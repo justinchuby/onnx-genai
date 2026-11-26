@@ -4,6 +4,7 @@
       "additionalProperties": false,
       "properties": {
         "alpha": {
+          "description": "Finite nonzero alpha; negative values require schema v1.21.",
           "format": "double",
           "type": "number"
         },
@@ -105,6 +106,15 @@
         "float32",
         "float16",
         "bfloat16",
+        "gguf:q4_0",
+        "gguf:q4_1",
+        "gguf:q5_0",
+        "gguf:q5_1",
+        "gguf:q2_k",
+        "gguf:q3_k",
+        "gguf:q4_k",
+        "gguf:q5_k",
+        "gguf:q6_k",
         "gguf:q8_0"
       ],
       "type": "string"
@@ -280,7 +290,7 @@
       "additionalProperties": false,
       "properties": {
         "alpha": {
-          "description": "Per-target alpha override; absent uses the artifact alpha.",
+          "description": "Finite nonzero per-target alpha; negative values require v1.21.\nAbsent uses the artifact alpha.",
           "format": "double",
           "type": [
             "number",
@@ -2639,7 +2649,7 @@
           "description": "Projection activation dtype used by graph-native delta application."
         },
         "alpha": {
-          "description": "Optional alpha policy for artifacts binding this target.",
+          "description": "Optional exact finite nonzero alpha policy; negative values require v1.21.",
           "format": "double",
           "type": [
             "number",
@@ -2748,6 +2758,7 @@
       "additionalProperties": false,
       "properties": {
         "alpha": {
+          "description": "Optional exact finite nonzero slice alpha; negative values require v1.21.",
           "format": "double",
           "type": [
             "number",
