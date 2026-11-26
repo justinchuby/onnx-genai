@@ -1056,8 +1056,14 @@ impl Engine {
             &options.effective_preserved_tokens(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut chain = build_processor_chain(options, Some(tokenizer), custom_sampler, decoder)
-            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let mut chain = build_processor_chain(
+            options,
+            Some(tokenizer),
+            custom_sampler,
+            decoder,
+            self.processor_allocation_scope()?,
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.retain_decoder_workspace(lease);
         Ok(chain)
     }
@@ -2679,7 +2685,7 @@ impl Engine {
                 self.prepare_session_prefix(session_id, &mut state, &prompt_tokens)?
             };
             let mut loop_state =
-                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs);
+                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs,chain.allocation_scope().clone());
             let has_custom_sampler = custom_sampler.is_some();
             loop_state.custom_sampler = custom_sampler.take();
 
@@ -3804,8 +3810,12 @@ impl Engine {
             } else {
                 self.prepare_session_prefix(request.session_id, &mut state, &prompt_tokens)?
             };
-            let mut loop_state =
-                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs);
+            let mut loop_state = DecodeLoopState::new(
+                prefix_cache_hit_len,
+                options.seed,
+                options.top_logprobs,
+                chain.allocation_scope().clone(),
+            );
             let (cursor, setup_finish) = {
                 let tokenizer = self
                     .tokenizer
@@ -7471,7 +7481,9 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut options = GenerateOptions {
             greedy: true,
             temperature: 0.0,

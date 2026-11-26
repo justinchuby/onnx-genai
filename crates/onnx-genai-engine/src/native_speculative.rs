@@ -199,7 +199,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             tokenizer,
             prompt_len: prompt_tokens.len(),
             phase_profile,
-            state: DecodeLoopState::new(0, options.seed, options.top_logprobs),
+            state: DecodeLoopState::new(
+                0,
+                options.seed,
+                options.top_logprobs,
+                chain.allocation_scope().clone(),
+            ),
             // Committed tokens not yet folded into the device KV cache. Mirrors
             // `NativeLoopAdapter::pending_tokens`: the plain loop also trails the
             // KV by one committed token.

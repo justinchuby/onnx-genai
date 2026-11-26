@@ -187,7 +187,12 @@ impl Drop for ForeignSampler {
 }
 
 impl Sampler for ForeignSampler {
-    fn sample(&mut self, logits: &[f32], context: &ProcessorContext) -> TokenId {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        context: &ProcessorContext,
+        _scope: &onnx_genai_engine::ProcessorAllocationScope,
+    ) -> TokenId {
         // SAFETY: pointers/lengths describe live slices for the call's duration;
         // the callback validity is guaranteed by `from_vtable`'s contract.
         unsafe {
@@ -460,7 +465,14 @@ mod tests {
 
         let logits = [0.5_f32, 9.0, 0.1];
         let context = ProcessorContext::default();
-        assert_eq!(sampler.sample(&logits, &context), 2);
+        assert_eq!(
+            sampler.sample(
+                &logits,
+                &context,
+                &onnx_genai_engine::ProcessorAllocationScope::standalone(1024)
+            ),
+            2
+        );
     }
 
     static FREE_CALLS: AtomicUsize = AtomicUsize::new(0);

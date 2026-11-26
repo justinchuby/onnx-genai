@@ -1150,7 +1150,7 @@ mod tests {
         }];
         for (tokens, expected) in [(vec![], false), (vec![4], false), (vec![4, 5], true)] {
             let context = ProcessorContext {
-                generated_tokens: tokens,
+                generated_tokens: &tokens,
                 ..Default::default()
             };
             assert_eq!(
@@ -1172,7 +1172,7 @@ mod tests {
         )
         .unwrap();
         let context = ProcessorContext {
-            generated_tokens: vec![4, 5],
+            generated_tokens: &[4, 5],
             ..Default::default()
         };
         assert!(plain.can_finish(&context).unwrap());
@@ -1211,13 +1211,26 @@ mod tests {
                     *prefix = "unowned prefix".to_owned();
                 }
                 assert!(
-                    build_processor_chain(&ambiguous, Some(&tokenizer), false, None,)
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("response_projection")
+                    build_processor_chain(
+                        &ambiguous,
+                        Some(&tokenizer),
+                        false,
+                        None,
+                        crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("response_projection")
                 );
-                let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+                let chain = build_processor_chain(
+                    &options,
+                    Some(&tokenizer),
+                    false,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                )
+                .unwrap();
                 let initial = mask(&chain, &[]);
                 assert!(initial[22].is_finite());
                 assert!(!initial[23].is_finite());
@@ -1305,7 +1318,7 @@ mod tests {
             .process(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: ids.into(),
+                    generated_tokens: ids,
                     ..Default::default()
                 },
             )
@@ -1382,7 +1395,7 @@ mod tests {
                 reference.plain_vocabulary = None;
                 for end in 0..=sequence.len() {
                     let context = ProcessorContext {
-                        generated_tokens: sequence[..end].to_vec(),
+                        generated_tokens: &sequence[..end],
                         ..Default::default()
                     };
                     let actual = fast.allowed_next_tokens(&context, &candidates).unwrap();
@@ -1455,7 +1468,7 @@ mod tests {
                 constraint
                     .allowed_next_tokens(
                         &ProcessorContext {
-                            generated_tokens: history,
+                            generated_tokens: &history,
                             ..Default::default()
                         },
                         &candidates,
@@ -1496,7 +1509,7 @@ mod tests {
                 let mask = bounded
                     .allowed_next_tokens(
                         &ProcessorContext {
-                            generated_tokens: vec![4],
+                            generated_tokens: &[4],
                             ..Default::default()
                         },
                         &candidates,
@@ -1578,7 +1591,7 @@ mod tests {
             let actual = constraint
                 .allowed_next_tokens(
                     &ProcessorContext {
-                        generated_tokens: history.clone(),
+                        generated_tokens: &history,
                         ..Default::default()
                     },
                     &candidates,
@@ -1589,7 +1602,7 @@ mod tests {
                 let pending = constraint
                     .allowed_next_tokens(
                         &ProcessorContext {
-                            generated_tokens: vec![10, 9, 9],
+                            generated_tokens: &[10, 9, 9],
                             ..Default::default()
                         },
                         &candidates,
@@ -1600,7 +1613,7 @@ mod tests {
                 let final_mask = constraint
                     .allowed_next_tokens(
                         &ProcessorContext {
-                            generated_tokens: vec![10, 9, 9, 9],
+                            generated_tokens: &[10, 9, 9, 9],
                             ..Default::default()
                         },
                         &candidates,
@@ -1637,9 +1650,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let error = build_processor_chain(&options, Some(&tokenizer), false, None)
-            .err()
-            .unwrap();
+        let error = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .err()
+        .unwrap();
         let message = format!("{error:#}");
         assert!(
             message.contains("vocabulary token") && message.contains("tokenizer.decoder"),
@@ -1689,7 +1708,7 @@ mod tests {
             legacy
                 .allowed_next_tokens(
                     &ProcessorContext {
-                        generated_tokens: vec![23],
+                        generated_tokens: &[23],
                         ..Default::default()
                     },
                     &candidates
@@ -1704,7 +1723,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for opening in [22u32, 23] {
             assert!(mask(&chain, &[])[opening as usize].is_finite());
             assert!(mask(&chain, &[opening])[4].is_finite());
@@ -1733,8 +1759,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain =
-            build_processor_chain(&declared_options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &declared_options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for opening in [22u32, 23] {
             assert!(mask(&chain, &[])[opening as usize].is_finite());
             assert!(mask(&chain, &[opening])[4].is_finite());
@@ -1826,7 +1858,7 @@ mod tests {
             vec![],
         ] {
             let context = ProcessorContext {
-                generated_tokens: history.clone(),
+                generated_tokens: &history,
                 ..Default::default()
             };
             assert_eq!(
@@ -1862,7 +1894,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(mask(&chain, &[])[4].is_finite());
         let pending = mask(&chain, &[4, 5, 6, 6, 7]);
         assert!(pending[8].is_finite() && !pending[9].is_finite() && !pending[3].is_finite());
@@ -1874,7 +1913,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { prefix, .. }) = &mut options.constraint {
             *prefix = "\"A".into();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(
             mask(&chain, &[])[16].is_finite(),
             "ordinary EOS quote finishes the actual JSON text"
@@ -1882,7 +1928,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { prefix, .. }) = &mut options.constraint {
             *prefix = "\"A\"".into();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(
             !mask(&chain, &[])[16].is_finite(),
             "EOS roles do not erase ordinary quote bytes"
@@ -1909,7 +1962,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
             *schema = json!({"const":"A"}).to_string();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for history in [
             vec![22],
             vec![22, 4],
@@ -1946,7 +2006,14 @@ mod tests {
                 &format!("A[r]old[/r]{}", &spelling[..split]),
                 &tokenizer,
             );
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut history = Vec::new();
             for &id in &ids[split..] {
                 assert!(
@@ -1969,7 +2036,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
             *schema = json!({"const":"é"}).to_string();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let first = mask(&chain, &[22]);
         assert!(first[4].is_finite());
         assert!(
@@ -2006,7 +2080,14 @@ mod tests {
             let prefix: String = "A[r]old[/r]".into();
             project(&mut options, template, &prefix, &tokenizer);
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(mask(&chain, &[22])[4].is_finite());
         assert!(!mask(&chain, &[22])[16].is_finite());
         assert!(mask(&chain, &[22, 4])[5].is_finite());
@@ -2021,7 +2102,14 @@ mod tests {
             if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
                 *schema = json!({"const":value}).to_string();
             }
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             assert_eq!(mask(&chain, &[22])[6].is_finite(), space_allowed);
             if space_allowed {
                 assert!(mask(&chain, &[22, 6])[23].is_finite());
@@ -2048,7 +2136,14 @@ mod tests {
                 let prefix: String = "A<c>".into();
                 project(&mut options, template, &prefix, &tokenizer);
             }
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             // C3 cannot extend X終, so the complete X closes content before it.
             assert!(mask(&chain, &[22, 23])[4].is_finite());
             assert!(mask(&chain, &[22, 23, 4])[5].is_finite());
@@ -2079,7 +2174,14 @@ mod tests {
             });
         }
         options.max_constraint_bytes = 64;
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let initial = mask(&chain, &[]);
         assert!(
             !initial[3].is_finite(),
@@ -2109,7 +2211,14 @@ mod tests {
                         .to_owned();
                     project(&mut options, template, &prefix, &tokenizer);
                 }
-                let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+                let chain = build_processor_chain(
+                    &options,
+                    Some(&tokenizer),
+                    false,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                )
+                .unwrap();
                 let mut logits = vec![0.0; 34];
                 chain
                     .process(&mut logits, &ProcessorContext::default())
@@ -2120,7 +2229,7 @@ mod tests {
                 );
                 assert!(!logits[32].is_finite() && !logits[33].is_finite());
                 let context = ProcessorContext {
-                    generated_tokens: vec![22],
+                    generated_tokens: &[22],
                     ..Default::default()
                 };
                 let mut logits = vec![0.0; 34];
@@ -2137,26 +2246,39 @@ mod tests {
     fn response_json_processor_replays_history_replacements_and_recovers_rejections() {
         let tokenizer = tokenizer(false);
         let options = options(&tokenizer);
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for ids in [vec![], vec![25], vec![22], vec![25], vec![], vec![22]] {
             let context = ProcessorContext {
-                generated_tokens: ids,
+                generated_tokens: &ids,
                 ..Default::default()
             };
             let mut actual = vec![0.0; 32];
             let mut expected = actual.clone();
             chain.process(&mut actual, &context).unwrap();
-            build_processor_chain(&options, Some(&tokenizer), false, None)
-                .unwrap()
-                .process(&mut expected, &context)
-                .unwrap();
+            build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap()
+            .process(&mut expected, &context)
+            .unwrap();
             assert_eq!(actual, expected);
         }
         let error = chain
             .process(
                 &mut [0.0; 32],
                 &ProcessorContext {
-                    generated_tokens: vec![23],
+                    generated_tokens: &[23],
                     ..Default::default()
                 },
             )
@@ -2170,7 +2292,7 @@ mod tests {
             .process(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: vec![22],
+                    generated_tokens: &[22],
                     ..Default::default()
                 },
             )
@@ -2226,7 +2348,7 @@ mod tests {
         assert!(!allows(&mask, 3));
         assert!(!allows(&mask, 6));
         let context = ProcessorContext {
-            generated_tokens: vec![4],
+            generated_tokens: &[4],
             ..Default::default()
         };
         let mask = constraint
@@ -2237,7 +2359,7 @@ mod tests {
         assert!(!allows(&mask, 4));
         assert!(!allows(&mask, 6));
         let context = ProcessorContext {
-            generated_tokens: vec![4, 5],
+            generated_tokens: &[4, 5],
             ..Default::default()
         };
         assert!(constraint.can_finish(&context).unwrap());

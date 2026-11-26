@@ -1,4 +1,6 @@
 //! Token-protocol reasoning budgets shared by all host sampling paths.
+#[cfg(test)]
+use crate::logits::ProcessorTestApply as _;
 use crate::{
     byte_stream::{ByteStreamContract, ByteStreamState},
     logits::{LogitProcessor, ProcessorContext, TokenId},
@@ -588,7 +590,12 @@ impl BudgetProcessor {
     }
 }
 impl LogitProcessor for BudgetProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut crate::ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("reasoning budget state is poisoned; restart this completion")
         })?;
@@ -736,10 +743,10 @@ mod tests {
     fn mask(processor: &BudgetProcessor, history: &[u32]) -> Vec<f32> {
         let mut logits = vec![1.0; 32];
         processor
-            .process(
+            .process_for_test(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: history.into(),
+                    generated_tokens: history,
                     ..Default::default()
                 },
             )
@@ -869,10 +876,10 @@ mod tests {
         forced(mask(&processor, &[]), 25);
         forced(mask(&processor, &[25]), 23);
         let error = processor
-            .process(
+            .process_for_test(
                 &mut [0.0; 32],
                 &ProcessorContext {
-                    generated_tokens: vec![6],
+                    generated_tokens: &[6],
                     ..Default::default()
                 },
             )
@@ -882,7 +889,7 @@ mod tests {
         let mut logits = vec![0.0; 32];
         logits[25] = f32::NEG_INFINITY;
         let error = processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap_err();
         assert!(format!("{error:#}").contains("rejected by prior logits/bias/grammar"));
         forced(mask(&processor, &[]), 25);
@@ -895,7 +902,14 @@ mod tests {
             reasoning_budget: Some(ReasoningBudget::resolve(&tokenizer, spec(Some(0))).unwrap()),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.names().contains(&"reasoning_budget"));
         assert!(!chain.preserves_argmax());
         let mut logits = vec![1.0; 32];
@@ -990,7 +1004,14 @@ mod tests {
                 eos_token_id: Some(3),
                 ..Default::default()
             };
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut logits = vec![1.0; 32];
             chain
                 .process(&mut logits, &ProcessorContext::default())
@@ -1002,7 +1023,7 @@ mod tests {
                 .process(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: vec![23],
+                        generated_tokens: &[23],
                         ..Default::default()
                     },
                 )

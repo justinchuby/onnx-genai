@@ -425,6 +425,30 @@ fn replacement_info(
             .context("canonical Replace omitted replacement content length")?,
     })
 }
+/// Conservative UTF-8 output length, preserving canonical regex and empty
+/// patterns for unforced decoding. Canonical Replace inserts literal content,
+/// rather than interpreting captures; at most input_bytes + token_count
+/// non-overlapping/zero-width matches can occur across the token strings.
+pub(crate) fn replacement_output_bound(
+    replace: &tokenizers::normalizers::replace::Replace,
+    input_bytes: usize,
+    token_count: usize,
+) -> anyhow::Result<usize> {
+    let info = replacement_info(replace)?;
+    let matches = if info.kind == ReplacePatternKind::Literal {
+        input_bytes / info.pattern_bytes
+    } else {
+        input_bytes
+            .checked_add(token_count)
+            .context("canonical Replace match bound overflow; shorten generated history")?
+    };
+    input_bytes
+        .checked_add(matches.checked_mul(info.content_bytes).context(
+            "canonical Replace output bound overflow; shorten history or replacement content",
+        )?)
+        .context("canonical Replace output bound overflow; shorten history or replacement content")
+}
+
 fn replacement_kind(
     replace: &tokenizers::normalizers::replace::Replace,
 ) -> anyhow::Result<ReplacePatternKind> {

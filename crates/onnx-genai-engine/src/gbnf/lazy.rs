@@ -47,6 +47,7 @@ pub(crate) struct LazyGrammarConstraint {
     max_bytes: usize,
     gate: Option<Mutex<crate::reasoning::GrammarCursor>>,
     state: Mutex<State>,
+    feedback: Mutex<crate::ProcessorArray<TokenId>>,
 }
 struct ResolvedTriggers {
     tokens: HashSet<TokenId>,
@@ -177,6 +178,7 @@ impl LazyGrammarConstraint {
         pieces: Vec<Vec<u8>>,
         endings: Vec<TokenId>,
         activation: &GrammarActivation,
+        scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         let ResolvedTriggers { tokens, patterns } = resolve_activation(
             tokenizer,
@@ -190,23 +192,30 @@ impl LazyGrammarConstraint {
                 "raw grammar byte vocabulary omits trigger token {id}; repair the tokenizer byte contract"
             );
         }
+        let initial = Compiled::Gbnf(GbnfReplay::compile(
+            grammar,
+            options.max_constraint_bytes,
+            token_resolver(tokenizer),
+        )?);
+        let gate = options
+            .reasoning_budget
+            .clone()
+            .map(crate::reasoning::GrammarCursor::new)
+            .transpose()?
+            .map(Mutex::new);
+        let feedback = scope.allocate(
+            options.max_new_tokens.min(MAX_ITEMS),
+            crate::ProcessorAllocationRole::History,
+        )?;
         Ok(Self {
-            initial: Compiled::Gbnf(GbnfReplay::compile(
-                grammar,
-                options.max_constraint_bytes,
-                token_resolver(tokenizer),
-            )?),
+            initial,
+            feedback: Mutex::new(feedback),
             pieces,
             endings: endings.into_iter().collect(),
             tokens,
             patterns,
             max_bytes: options.max_constraint_bytes,
-            gate: options
-                .reasoning_budget
-                .clone()
-                .map(crate::reasoning::GrammarCursor::new)
-                .transpose()?
-                .map(Mutex::new),
+            gate,
             state: Mutex::new(State::default()),
         })
     }
@@ -218,6 +227,7 @@ impl LazyGrammarConstraint {
         contract: crate::byte_stream::ByteStreamContract,
         endings: Vec<TokenId>,
         activation: &GrammarActivation,
+        scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         ensure!(
             options.max_constraint_bytes > 0 && schema.len() <= options.max_constraint_bytes,
@@ -241,19 +251,25 @@ impl LazyGrammarConstraint {
             options.max_constraint_bytes,
             &options.effective_preserved_tokens(),
         )?;
+        let gate = options
+            .reasoning_budget
+            .clone()
+            .map(crate::reasoning::GrammarCursor::new)
+            .transpose()?
+            .map(Mutex::new);
+        let feedback = scope.allocate(
+            options.max_new_tokens.min(MAX_ITEMS),
+            crate::ProcessorAllocationRole::History,
+        )?;
         Ok(Self {
             initial: Compiled::Json(Box::new(initial)),
+            feedback: Mutex::new(feedback),
             pieces,
             endings: endings.into_iter().collect(),
             tokens,
             patterns,
             max_bytes: options.max_constraint_bytes,
-            gate: options
-                .reasoning_budget
-                .clone()
-                .map(crate::reasoning::GrammarCursor::new)
-                .transpose()?
-                .map(Mutex::new),
+            gate,
             state: Mutex::new(State::default()),
         })
     }
@@ -285,7 +301,7 @@ impl LazyGrammarConstraint {
                     selected.push(token);
                     initial.allowed_next_tokens(
                         &ProcessorContext {
-                            generated_tokens: selected,
+                            generated_tokens: &selected,
                             ..Default::default()
                         },
                         &[],
@@ -305,7 +321,7 @@ impl LazyGrammarConstraint {
             (Cursor::Gbnf(cursor), _) => Ok(cursor.is_accepting()),
             (Cursor::Json { history }, Compiled::Json(initial)) => {
                 initial.can_finish(&ProcessorContext {
-                    generated_tokens: history.clone(),
+                    generated_tokens: history,
                     ..Default::default()
                 })
             }
@@ -445,7 +461,7 @@ impl Constraint for LazyGrammarConstraint {
             .transpose()?;
         let history = view
             .as_ref()
-            .map_or(context.generated_tokens.as_slice(), |view| view.tokens);
+            .map_or(context.generated_tokens, |view| view.tokens);
         let apply = view.as_ref().is_none_or(|view| view.apply);
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("lazy grammar state is poisoned; restart this completion")
@@ -477,7 +493,7 @@ impl Constraint for LazyGrammarConstraint {
                     return Ok(vec![false; candidates.len()]);
                 }
                 let context = ProcessorContext {
-                    generated_tokens: history.clone(),
+                    generated_tokens: history,
                     ..Default::default()
                 };
                 let mut mask = initial.allowed_next_tokens(&context, candidates)?;
@@ -539,8 +555,20 @@ impl Constraint for LazyGrammarConstraint {
             context.generated_tokens.len() < MAX_ITEMS,
             "lazy grammar selected token exceeds the {MAX_ITEMS}-token history budget; shorten the completion"
         );
-        let mut history = context.generated_tokens.clone();
-        history.push(token);
+        let mut feedback = self.feedback.lock().map_err(|_| {
+            anyhow::anyhow!(
+                "lazy grammar selected-history lock was poisoned; discard this request and retry"
+            )
+        })?;
+        let length = context.generated_tokens.len() + 1;
+        ensure!(
+            length <= feedback.len(),
+            "lazy grammar selected history needs {length} tokens but only {} were admitted; keep sampling within max_new_tokens or rebuild its request plan",
+            feedback.len()
+        );
+        feedback.as_mut_slice()[..length - 1].copy_from_slice(context.generated_tokens);
+        feedback.as_mut_slice()[length - 1] = token;
+        let history = &feedback.as_slice()[..length];
         self.allowed_next_tokens(
             &ProcessorContext {
                 generated_tokens: history,
@@ -619,14 +647,21 @@ mod tests {
         }
     }
     fn chain(grammar: &str, triggers: Vec<GrammarTrigger>) -> ProcessorChain {
-        build_processor_chain(&options(grammar, triggers), Some(&tokenizer()), false, None).unwrap()
+        build_processor_chain(
+            &options(grammar, triggers),
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap()
     }
     fn allowed(chain: &ProcessorChain, history: &[TokenId]) -> Result<Vec<usize>> {
         let mut logits = vec![0.; 32];
         chain.process(
             &mut logits,
             &ProcessorContext {
-                generated_tokens: history.to_vec(),
+                generated_tokens: history,
                 ..Default::default()
             },
         )?;
@@ -659,7 +694,14 @@ mod tests {
             greedy: true,
             ..Default::default()
         };
-        build_processor_chain(&options, Some(&tokenizer), false, None).unwrap()
+        build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -689,7 +731,7 @@ mod tests {
             projected
                 .allowed_next_tokens(
                     &ProcessorContext {
-                        generated_tokens: vec![22, 23, 22],
+                        generated_tokens: &[22, 23, 22],
                         ..Default::default()
                     },
                     &[],
@@ -710,7 +752,14 @@ mod tests {
             eos_token_id: Some(3),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(allowed(&chain, &[22]).unwrap().contains(&23));
         assert!(!allowed(&chain, &[22]).unwrap().contains(&24));
         assert!(allowed(&chain, &[22, 23]).unwrap().contains(&22));
@@ -744,7 +793,7 @@ mod tests {
             .on_selected(
                 3,
                 &ProcessorContext {
-                    generated_tokens: vec![29],
+                    generated_tokens: &[29],
                     ..Default::default()
                 },
             )
@@ -762,7 +811,7 @@ mod tests {
     fn lazy_chain_checks_last_selected_trigger_before_publication_and_recovers() {
         let chain = chain(r#"root ::= "OPENB""#, vec![GrammarTrigger::Token(23)]);
         let context = ProcessorContext {
-            generated_tokens: vec![22],
+            generated_tokens: &[22],
             ..Default::default()
         };
         assert_eq!(allowed(&chain, &[22]).unwrap().len(), 32);
@@ -781,7 +830,7 @@ mod tests {
         let chain = chain(r#"root ::= "OPENB""#, vec![GrammarTrigger::Token(25)]);
         chain.on_selected(25, &ProcessorContext::default()).unwrap();
         let context = ProcessorContext {
-            generated_tokens: vec![25],
+            generated_tokens: &[25],
             ..Default::default()
         };
         assert_eq!(allowed(&chain, &[25]).unwrap(), [24]);
@@ -796,7 +845,7 @@ mod tests {
             .on_selected(
                 3,
                 &ProcessorContext {
-                    generated_tokens: vec![25, 24],
+                    generated_tokens: &[25, 24],
                     ..Default::default()
                 },
             )
@@ -877,12 +926,25 @@ mod tests {
             vec![GrammarTrigger::Word("OPEN".into())],
         );
         let tokenizer = tokenizer();
-        let error = build_processor_chain(&single, Some(&tokenizer), false, None)
-            .err()
-            .unwrap();
+        let error = build_processor_chain(
+            &single,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("preserved_tokens"), "{error:#}");
         single.preserved_tokens.insert(25);
-        let single = build_processor_chain(&single, Some(&tokenizer), false, None).unwrap();
+        let single = build_processor_chain(
+            &single,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&single, &[25]).unwrap(), [24]);
         let multi = chain(
             r#"root ::= "op enB""#,
@@ -904,6 +966,7 @@ mod tests {
                     Some(&tokenizer),
                     false,
                     None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
                 )
                 .is_err()
             );
@@ -913,7 +976,14 @@ mod tests {
             vec![GrammarTrigger::Pattern("NEVER".into())],
         );
         bounded.max_constraint_bytes = 32;
-        let bounded = build_processor_chain(&bounded, Some(&tokenizer), false, None).unwrap();
+        let bounded = build_processor_chain(
+            &bounded,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let error = allowed(&bounded, &[23, 23, 23]).unwrap_err();
         assert!(format!("{error:#}").contains("awaiting-trigger buffer"));
         assert_eq!(allowed(&bounded, &[]).unwrap().len(), 32);
@@ -947,7 +1017,14 @@ mod tests {
     #[test]
     fn lazy_chain_hides_triggers_inside_reasoning_then_resumes_after_closer() {
         let options = reasoning_options(r#"root ::= "OPENB""#, false, vec![], None, 25);
-        let chain = build_processor_chain(&options, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&chain, &[29]).unwrap().len(), 32);
         assert_eq!(allowed(&chain, &[29, 25]).unwrap().len(), 32);
         assert_eq!(allowed(&chain, &[29, 25, 28]).unwrap().len(), 32);
@@ -958,18 +1035,39 @@ mod tests {
     fn lazy_chain_replays_complete_longest_reasoning_end_sequence() {
         let grammar = r#"root ::= <[30]> <[28]> "B""#;
         let options = reasoning_options(grammar, false, vec![], None, 30);
-        let chain = build_processor_chain(&options, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&chain, &[29, 25, 30]).unwrap().len(), 32);
         assert_eq!(allowed(&chain, &[29, 25, 30, 28]).unwrap(), [24]);
         let prefilled = reasoning_options(grammar, true, vec![30], None, 30);
-        let chain = build_processor_chain(&prefilled, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &prefilled,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&chain, &[]).unwrap().len(), 32);
         assert_eq!(allowed(&chain, &[28]).unwrap(), [24]);
     }
     #[test]
     fn lazy_chain_budget_forces_closer_without_grammar_conflict_and_rolls_back() {
         let options = reasoning_options(r#"root ::= <[30]> <[28]> "B""#, true, vec![], Some(1), 30);
-        let chain = build_processor_chain(&options, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&chain, &[22]).unwrap(), [30]);
         assert_eq!(allowed(&chain, &[22, 30]).unwrap(), [28]);
         assert_eq!(allowed(&chain, &[22, 30, 28]).unwrap(), [24]);
@@ -980,7 +1078,14 @@ mod tests {
     fn lazy_chain_live_control_does_not_reinterpret_past_hidden_tokens() {
         let options = reasoning_options(r#"root ::= <[30]> <[28]> "B""#, true, vec![], None, 30);
         let control = options.reasoning_budget.as_ref().unwrap().control();
-        let chain = build_processor_chain(&options, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(allowed(&chain, &[22, 25]).unwrap().len(), 32);
         control.request_end().unwrap();
         assert_eq!(allowed(&chain, &[22, 25]).unwrap(), [30]);
@@ -993,7 +1098,14 @@ mod tests {
     fn lazy_chain_masks_over_budget_candidates_without_losing_legal_eos() {
         let mut options = options(r#"root ::= "OPEN" "B"*"#, vec![GrammarTrigger::Token(25)]);
         options.max_constraint_bytes = 32;
-        let chain = build_processor_chain(&options, Some(&tokenizer()), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer()),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let mut history = vec![25];
         history.extend([24; 28]);
         assert_eq!(allowed(&chain, &history).unwrap(), [3]);

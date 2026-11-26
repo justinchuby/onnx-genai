@@ -499,7 +499,7 @@ mod tests {
             while let Some((cursor, history)) = pending.pop() {
                 let mask = reference.allowed_next_tokens(
                     &ProcessorContext {
-                        generated_tokens: history.clone(),
+                        generated_tokens: &history,
                         ..Default::default()
                     },
                     &candidates,

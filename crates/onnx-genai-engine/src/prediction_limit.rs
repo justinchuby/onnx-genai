@@ -56,7 +56,12 @@ impl PredictionTimeLimit {
     }
 }
 impl LogitProcessor for PredictionTimeLimit {
-    fn process(&self, _: &mut [f32], _: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        _: &mut [f32],
+        _: &ProcessorContext,
+        _workspace: &mut crate::ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     fn only_observes_committed_output(&self) -> bool {
@@ -77,8 +82,8 @@ mod tests {
     use super::*;
     fn context(text: &str, tokens: usize) -> ProcessorContext {
         ProcessorContext {
-            generated_tokens: vec![1; tokens],
-            generated_text: text.into(),
+            generated_tokens: &[1; tokens],
+            generated_text: text,
             ..Default::default()
         }
     }

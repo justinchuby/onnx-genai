@@ -32,6 +32,8 @@ pub mod logits_batch;
 pub mod processor_memory;
 pub mod processor_workspace;
 pub use logits::PreparedProcessorChain;
+mod canonical_decode_bound;
+mod processor_history;
 pub use logits_batch::{LogitsBatch, LogitsRow};
 pub use processor_memory::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,

@@ -2288,7 +2288,7 @@ pub(super) fn validate_request_processors(
     match (policy, options.processor_admission_requirement(tokenizer)?) {
         (
             ProcessorValidation::DriverOwnedBeforeSse,
-            onnx_genai_engine::ProcessorAdmissionRequirement::OwnedContextualDecoder,
+            onnx_genai_engine::ProcessorAdmissionRequirement::DriverOwnedProcessors,
         ) => Ok(()),
         _ => options.validate_processors(tokenizer),
     }

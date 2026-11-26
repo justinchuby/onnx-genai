@@ -387,7 +387,9 @@ fn apply_sampling_options(options: &mut GenerateOptions, args: &Args) {
 /// Build the host-side processor chain from the CLI sampling policy. Empty when
 /// sampling is OFF, so the greedy fast path stays armed.
 fn sampling_chain(args: &Args) -> ProcessorChain {
-    let mut chain = ProcessorChain::new();
+    let mut chain = ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+        1024 * 1024 * 1024,
+    ));
     if args.repetition_penalty != 1.0 {
         chain.add(Box::new(PenaltiesProcessor {
             repetition_penalty: args.repetition_penalty,
@@ -3830,7 +3832,9 @@ fn main() -> Result<()> {
             &mut session,
             &dump_prompt_tokens,
             &options,
-            &ProcessorChain::new(),
+            &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+                1024 * 1024 * 1024,
+            )),
         )?;
         let logprobs = result
             .logprobs

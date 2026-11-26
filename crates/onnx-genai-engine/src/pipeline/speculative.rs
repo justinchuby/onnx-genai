@@ -1644,6 +1644,7 @@ impl WorkflowRuntime {
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
         staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
+        allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<GenerateResult> {
         self.require_execution_admitted()?;
         anyhow::ensure!(
@@ -1723,6 +1724,7 @@ impl WorkflowRuntime {
             options,
             tokenizer,
             super::generation::OutputObservationMode::AcceptedPrefix,
+            allocation_scope,
         )
         .context("admit candidate-tree generation output controls")?;
         let mut host = CandidateTreeWorkflowHost {
@@ -2296,6 +2298,7 @@ impl WorkflowRuntime {
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
         mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
+        allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<GenerateResult> {
         self.require_execution_admitted()?;
         anyhow::ensure!(
@@ -2411,6 +2414,7 @@ impl WorkflowRuntime {
             options,
             tokenizer,
             super::generation::OutputObservationMode::AcceptedPrefix,
+            allocation_scope,
         )
         .context("admit DFlash generation output controls")?;
         let mut turn = super::TurnTransaction::admit_runtime_participant(

@@ -4,6 +4,8 @@ use std::path::Path;
 
 use crate::{OrtError, Result};
 use serde_json::Value;
+#[path = "tokenizer_string_bound.rs"]
+mod string_bound;
 
 /// Independent controls for inserted and recognized special tokens.
 #[derive(Debug, Clone, Copy)]
@@ -27,19 +29,34 @@ impl Default for TokenizationOptions {
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     legacy_eos_token_ids: Vec<u32>,
+    maximum_stored_string_bytes: usize,
 }
 
 impl Tokenizer {
     /// Load a tokenizer from a `tokenizer.json` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let inner = tokenizers::Tokenizer::from_file(path)
-            .map_err(|err| OrtError::Tokenizer(err.to_string()))?;
+        let source = std::fs::read(path).map_err(|error| {
+            OrtError::Tokenizer(format!(
+                "read tokenizer JSON at {}: {error}; verify this file is readable",
+                path.display()
+            ))
+        })?;
+        let inner = tokenizers::Tokenizer::from_bytes(&source)
+            .map_err(|err| OrtError::Tokenizer(format!("parse tokenizer JSON at {}: {err}; repair the tokenizer configuration or use a matching tokenizers format",path.display())))?;
         let legacy_eos_token_ids = load_legacy_eos_token_ids(path, &inner)?;
+        let maximum_stored_string_bytes = string_bound::maximum(&source);
         Ok(Self {
+            maximum_stored_string_bytes,
             inner,
             legacy_eos_token_ids,
         })
+    }
+
+    /// Upper bound on one raw vocabulary/added-token String clone. Computed
+    /// once from the exact canonical JSON source when this tokenizer loads.
+    pub fn maximum_stored_string_bytes(&self) -> usize {
+        self.maximum_stored_string_bytes
     }
 
     /// Encode text with an explicit special-token policy without mutating shared state.
@@ -239,8 +256,10 @@ mod tokenization_policy_tests {
         )))
         .unwrap();
         json["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
+        let inner = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
         let tokenizer = Tokenizer {
-            inner: tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap(),
+            maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
+            inner,
             legacy_eos_token_ids: vec![3],
         };
         let text = "hellotok31world";

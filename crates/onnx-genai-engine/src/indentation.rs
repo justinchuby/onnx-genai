@@ -132,7 +132,12 @@ impl IndentationLimit {
     }
 }
 impl crate::logits::LogitProcessor for IndentationLimit {
-    fn process(&self, _: &mut [f32], _: &crate::logits::ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        _: &mut [f32],
+        _: &crate::logits::ProcessorContext,
+        _workspace: &mut crate::ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     fn only_observes_committed_output(&self) -> bool {
@@ -236,8 +241,8 @@ mod processor_tests {
     use crate::logits::{LogitProcessor, ProcessorContext, ProcessorSignal, StopSequence};
     fn context(text: &str, count: usize) -> ProcessorContext {
         ProcessorContext {
-            generated_text: text.into(),
-            generated_tokens: vec![0; count],
+            generated_text: text,
+            generated_tokens: &[0; count],
             ..Default::default()
         }
     }
@@ -273,7 +278,9 @@ mod processor_tests {
             stop_on_eos: true,
             ..Default::default()
         };
-        let mut chain = crate::logits::ProcessorChain::new();
+        let mut chain = crate::logits::ProcessorChain::new(
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        );
         crate::processors::append_output_observers(&mut chain, &options);
         for (text, count) in [("head\n", 1), ("head\n ", 2), ("head\n bad", 3)] {
             assert_eq!(

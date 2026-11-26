@@ -22,7 +22,7 @@ use crate::kv_bridge::{
     RewindRequest, RewindRunnerPolicy, common_prefix_len, mirror_present_kv_to_pages,
     rewind_draft_state_to_len, rewind_target_state_to_len, trim_overmaterialized_target_kv,
 };
-use crate::logits::{ProcessorChain, ProcessorContext};
+use crate::logits::ProcessorChain;
 use crate::processors::select_next_token_with_rng;
 use crate::sampling::SamplingRng;
 use crate::session::{DraftModel, DraftSession, EngineSession};
@@ -2341,25 +2341,22 @@ impl Engine {
         let mut replacement = None;
         let mut candidate_logprobs = options.top_logprobs.map(|_| Vec::new());
         for idx in 0..draft_tokens.len() {
-            let mut context = ProcessorContext {
-                prompt_tokens: state.tokens[..base_len].to_vec(),
-                generated_tokens: generated_tokens
-                    .iter()
-                    .copied()
-                    .chain(draft_tokens[..idx].iter().copied())
-                    .collect(),
-                generated_text: crate::tokenization::decode_output(
-                    self.require_tokenizer()?,
-                    &generated_tokens
-                        .iter()
-                        .copied()
-                        .chain(draft_tokens[..idx].iter().copied())
-                        .collect::<Vec<_>>(),
-                    &options.effective_preserved_tokens(),
-                )
-                .context("decode speculative output history with preserved_tokens")?,
-                step: step + idx,
-            };
+            let mut history = crate::processor_history::ProcessorHistory::new(
+                chain.allocation_scope().clone(),
+                options.max_new_tokens,
+                options.max_constraint_bytes,
+            );
+            history.append_tokens(generated_tokens)?;
+            history.append_tokens(&draft_tokens[..idx])?;
+            let decoded = crate::canonical_decode_bound::decode(
+                self.require_tokenizer()?,
+                history.tokens(),
+                &options.effective_preserved_tokens(),
+                chain.allocation_scope(),
+            )?;
+            history.append_text(decoded.as_str())?;
+            drop(decoded);
+            let context = history.view(&state.tokens[..base_len], step + idx);
             let probabilities = ProbabilitySnapshot::capture(options, &target_logits[idx])?;
             let target_token = select_next_token_with_rng(
                 target_logits[idx].try_mut()?,
@@ -2381,7 +2378,6 @@ impl Engine {
                 accepted += 1;
             } else {
                 replacement = Some(target_token);
-                context.generated_tokens.push(target_token);
                 break;
             }
         }
@@ -2442,25 +2438,22 @@ impl Engine {
         } else if generated_tokens.len() + commit_tokens.len() < options.max_new_tokens
             && !reached_context_limit(base_len + commit_tokens.len(), max_context)
         {
-            let mut context = ProcessorContext {
-                prompt_tokens: state.tokens[..base_len].to_vec(),
-                generated_tokens: generated_tokens
-                    .iter()
-                    .copied()
-                    .chain(draft_tokens.iter().copied())
-                    .collect(),
-                generated_text: crate::tokenization::decode_output(
-                    self.require_tokenizer()?,
-                    &generated_tokens
-                        .iter()
-                        .copied()
-                        .chain(draft_tokens.iter().copied())
-                        .collect::<Vec<_>>(),
-                    &options.effective_preserved_tokens(),
-                )
-                .context("decode speculative output history with preserved_tokens")?,
-                step: step + draft_tokens.len(),
-            };
+            let mut history = crate::processor_history::ProcessorHistory::new(
+                chain.allocation_scope().clone(),
+                options.max_new_tokens,
+                options.max_constraint_bytes,
+            );
+            history.append_tokens(generated_tokens)?;
+            history.append_tokens(&draft_tokens[..])?;
+            let decoded = crate::canonical_decode_bound::decode(
+                self.require_tokenizer()?,
+                history.tokens(),
+                &options.effective_preserved_tokens(),
+                chain.allocation_scope(),
+            )?;
+            history.append_text(decoded.as_str())?;
+            drop(decoded);
+            let context = history.view(&state.tokens[..base_len], step + draft_tokens.len());
             let probabilities = ProbabilitySnapshot::capture(
                 options,
                 target_logits
@@ -2490,7 +2483,6 @@ impl Engine {
                     ),
                 );
             }
-            context.generated_tokens.push(token);
             commit_tokens.push(token);
         }
         Ok((commit_tokens, commit_logprobs))
@@ -2790,7 +2782,9 @@ mod tests {
     #[test]
     fn speculative_proposer_trait_supports_non_draft_sources() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = StubProposer {
             tokens: vec![3, 5],
             accepted: None,
@@ -2825,7 +2819,9 @@ mod tests {
     #[test]
     fn ngram_proposer_copies_most_recent_matching_continuation() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = NgramProposer::new(2, 4)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
             width: 3,
@@ -2856,7 +2852,9 @@ mod tests {
         );
 
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = |tokens| SpeculativeProposerContext {
             width: 4,
             context_tokens: tokens,
@@ -2880,7 +2878,9 @@ mod tests {
     #[test]
     fn ngram_proposer_respects_request_and_config_widths() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let tokens = [1, 2, 3, 4, 1, 2];
         let mut proposer = NgramProposer::new(2, 2)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
@@ -2967,7 +2967,9 @@ mod tests {
         LmHead::logits(&lm_head, &hidden, &mut logits)?;
         let guaranteed = argmax(&logits).context("target logits were empty")? as TokenId;
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = MtpProposer::new(&head, MtpDecodeOptions::default(), embedder, lm_head)?;
 
         fn assert_speculative_proposer<T: SpeculativeProposer>(_proposer: &T) {}
@@ -3060,7 +3062,9 @@ mod tests {
             },
         )?;
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let target_hc = vec![0.0; 4];
 
         let proposal = proposer.propose(&SpeculativeProposerContext {
@@ -3147,7 +3151,9 @@ mod tests {
             lcg_weights(0x3000_0003, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = Eagle3Proposer::new(&head, Eagle3DecodeOptions::default(), embedder)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
             width: 4,
@@ -3185,7 +3191,9 @@ mod tests {
             lcg_weights(0x3000_0003, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = SpeculativeProposerContext {
             width: 2,
             context_tokens: &[1, 2],
@@ -3269,7 +3277,9 @@ mod tests {
             lcg_weights(0x6000_0006, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = SpeculativeProposerContext {
             width: 3,
             context_tokens: &[4, 5, 6],

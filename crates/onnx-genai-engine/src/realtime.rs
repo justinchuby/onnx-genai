@@ -61,7 +61,7 @@ pub struct RealtimeSession<'a> {
 
 struct RealtimeGrammar {
     constraint: RealtimeConstraint,
-    context: crate::logits::ProcessorContext,
+    history: crate::processor_history::ProcessorHistory,
     vocabulary: usize,
     endings: Vec<u32>,
     text_ended: bool,
@@ -86,16 +86,24 @@ impl RealtimeGrammar {
                         is_eos: self.endings.contains(&(id as u32)),
                     })
                     .collect::<Vec<_>>();
-                let mask = constraint.allowed_next_tokens(&self.context, &candidates)?;
+                let mask = constraint.allowed_next_tokens(
+                    &self.history.view(&[], self.history.tokens().len()),
+                    &candidates,
+                )?;
                 ensure!(
-                    mask.iter().any(|allowed| *allowed) || constraint.can_finish(&self.context)?,
+                    mask.iter().any(|allowed| *allowed)
+                        || constraint
+                            .can_finish(&self.history.view(&[], self.history.tokens().len()))?,
                     "realtime grammar admits no token before logical completion; repair the grammar or tokenizer vocabulary"
                 );
                 Ok(mask)
             }
             RealtimeConstraint::Raw(chain) => {
                 let mut logits = vec![0.0; self.vocabulary];
-                chain.process(&mut logits, &self.context)?;
+                chain.process(
+                    &mut logits,
+                    &self.history.view(&[], self.history.tokens().len()),
+                )?;
                 Ok(logits.into_iter().map(|value| value.is_finite()).collect())
             }
         }
@@ -105,7 +113,9 @@ impl RealtimeGrammar {
             return Ok(true);
         }
         match &self.constraint {
-            RealtimeConstraint::Logical(constraint) => constraint.can_finish(&self.context),
+            RealtimeConstraint::Logical(constraint) => {
+                constraint.can_finish(&self.history.view(&[], self.history.tokens().len()))
+            }
             RealtimeConstraint::Raw(_) => {
                 let next = self.mask()?;
                 Ok(self
@@ -309,12 +319,17 @@ impl RealtimeSession<'_> {
                     Some(tokenizer),
                     false,
                     None,
+                    self.engine.processor_allocation_scope()?,
                 )?)
             };
             let grammar = RealtimeGrammar {
                 _decoder_workspace: decoder_workspace,
                 constraint,
-                context: Default::default(),
+                history: crate::processor_history::ProcessorHistory::new(
+                    self.engine.processor_allocation_scope()?,
+                    usize::MAX,
+                    options.max_constraint_bytes,
+                ),
                 vocabulary: usize::try_from(
                     tokenizer
                         .inner()
@@ -423,6 +438,16 @@ impl RealtimeSession<'_> {
             self.health == SessionHealth::Ready,
             "realtime session requires native reset after a failed quantum; configure a fresh conditioning context or close the session before submitting more input"
         );
+        // A constrained authored quantum can emit at most one text token.
+        // Realtime Unlimited is not the ordinary generation default token cap.
+        // Admit future capacity before mask/parser/native state can advance.
+        if let Some(grammar) = self.grammar.as_mut() {
+            let additional = usize::from(
+                operation != RealtimeOperation::Cancel
+                    && !matches!(budget, RealtimeTokenBudget::Remaining(0)),
+            );
+            grammar.history.reserve_tokens(additional)?;
+        }
         let mask = self
             .grammar
             .as_ref()
@@ -581,8 +606,7 @@ impl RealtimeSession<'_> {
             }
             let done = done.to_vec_bool()?[0];
             if let Some(grammar) = self.grammar.as_mut() {
-                grammar.context.generated_tokens.extend_from_slice(&tokens);
-                grammar.context.step = grammar.context.generated_tokens.len();
+                grammar.history.append_tokens(&tokens)?;
                 grammar.text_ended |= tokens
                     .last()
                     .is_some_and(|token| grammar.endings.contains(token));
@@ -629,6 +653,153 @@ impl Drop for RealtimeSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in ["tokenizer.json", "inference_metadata.yaml"] {
+            std::fs::copy(root.join(file), package.path().join(file))?;
+        }
+        let original =
+            "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }";
+        let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?;
+        anyhow::ensure!(
+            graph.contains(original),
+            "continuous fixture must replace the actual authored completion node"
+        );
+        let graph = graph.replace(
+            original,
+            "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }",
+        );
+        std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
+        for constraint in [
+            crate::GenerateConstraint::Regex {
+                pattern: "(?:hello)+".into(),
+                prefix: String::new(),
+            },
+            crate::GenerateConstraint::RawLark {
+                grammar: "%llguidance {}\nstart: \"hello\"+".into(),
+            },
+        ] {
+            let config = crate::EngineConfig {
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut engine = Engine::from_dir(package.path(), config)?;
+            let scope = engine.processor_allocation_scope()?;
+            let memory = engine.governor.memory().clone();
+            let (mut session, initial) = engine.open_realtime_session(
+                RealtimeMode::Duplex,
+                &[],
+                crate::GenerationControl::new(),
+            )?;
+            assert!(!initial.done);
+            session.set_constraint(Some(constraint))?;
+            let default_tokens = crate::GenerateOptions::default().max_new_tokens;
+            assert_eq!(
+                default_tokens, 512,
+                "fixture explicitly crosses the inherited ordinary default being regressed"
+            );
+            for index in 0..default_tokens {
+                let output = session.step(
+                    RealtimeInput::Generate(&[]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )?;
+                assert_eq!(
+                    output.tokens,
+                    [4],
+                    "native masked selection at quantum {index}"
+                );
+                assert_eq!(output.output_tokens, 1);
+                assert!(!output.done);
+            }
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), default_tokens);
+            assert!(history.iter().all(|token| *token == 4));
+            let pointer = history.as_ptr();
+            let before = memory.used(Tier::Host);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(memory.available(Tier::Host))?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let failure = session
+                .step(
+                    RealtimeInput::Audio(&[0.25]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("processor payload"),
+                "{failure:#}"
+            );
+            assert!(
+                session.health == SessionHealth::Ready,
+                "pre-quantum capacity refusal must not poison native state"
+            );
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), default_tokens);
+            assert_eq!(history.as_ptr(), pointer);
+            drop(pressure);
+            assert_eq!(
+                memory.used(Tier::Host),
+                before,
+                "failed capacity staging releases its grant"
+            );
+            let retry = session.step(
+                RealtimeInput::Audio(&[0.25]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(
+                retry.audio,
+                [0.25],
+                "denied audio quantum must not have advanced the actual native accumulator"
+            );
+            assert!(retry.tokens.is_empty());
+            assert!(!retry.done);
+            let following = session.step(
+                RealtimeInput::Audio(&[0.25]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(following.audio, [0.5]);
+            for index in default_tokens..default_tokens + 2 {
+                let output = session.step(
+                    RealtimeInput::Generate(&[]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )?;
+                assert_eq!(
+                    output.tokens,
+                    [4],
+                    "actual native selection beyond ordinary cap at {index}"
+                );
+                assert!(!output.done);
+            }
+            assert_eq!(
+                session.grammar.as_ref().unwrap().history.tokens().len(),
+                default_tokens + 2
+            );
+            let cancelled = session.step(
+                RealtimeInput::Cancel,
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert!(cancelled.done);
+            assert!(session.grammar.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_realtime_rejects_ignored_masks_and_premature_completion_until_reset()

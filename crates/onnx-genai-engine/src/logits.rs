@@ -35,15 +35,16 @@ pub enum StopSequence {
     Tokens(Vec<TokenId>),
 }
 
-/// Context passed to logit processors.
-#[derive(Debug, Clone, Default)]
-pub struct ProcessorContext {
+/// Borrowed history valid for one processor/sampler call. Retaining it requires
+/// an explicit caller-owned copy; engine producers retain admitted owners.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessorContext<'a> {
     /// Prompt token ids for the sequence.
-    pub prompt_tokens: Vec<TokenId>,
+    pub prompt_tokens: &'a [TokenId],
     /// Tokens generated so far in this sequence.
-    pub generated_tokens: Vec<TokenId>,
+    pub generated_tokens: &'a [TokenId],
     /// Generated text so far, if detokenization is available.
-    pub generated_text: String,
+    pub generated_text: &'a str,
     /// Current step index.
     pub step: usize,
 }
@@ -972,7 +973,7 @@ impl Constraint for LlguidanceConstraint {
         context: &ProcessorContext,
         candidates: &[TokenCandidate],
     ) -> anyhow::Result<Vec<bool>> {
-        let history = context.generated_tokens.as_slice();
+        let history = context.generated_tokens;
         let mut inner = self.inner.lock().map_err(|_| {
             anyhow::anyhow!(
                 "{} parser lock is poisoned; restart this generation with a fresh grammar state",
@@ -3916,9 +3917,46 @@ fn ranked_probabilities(
     }
 }
 
+/// Explicit finite allocation fixture for direct built-in processor tests.
+#[cfg(test)]
+pub(crate) trait ProcessorTestApply: LogitProcessor {
+    fn process_for_test(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+    ) -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024 * 1024);
+        let mut workspace = self.prepare(logits.len(), context, &scope)?;
+        self.process(logits, context, &mut workspace)
+    }
+    fn process_with_candidate_count_for_test(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        count: usize,
+    ) -> anyhow::Result<usize> {
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024 * 1024);
+        let mut workspace = self.prepare(logits.len(), context, &scope)?;
+        self.process_with_candidate_count(logits, context, count, &mut workspace)
+    }
+    fn process_with_candidates_for_test(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        candidates: &mut SamplingCandidates,
+    ) -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024 * 1024);
+        let mut workspace = self.prepare(logits.len(), context, &scope)?;
+        self.process_with_candidates(logits, context, candidates, &mut workspace)
+    }
+}
+#[cfg(test)]
+impl<P: LogitProcessor + ?Sized> ProcessorTestApply for P {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logits::ProcessorTestApply as _;
     use crate::sampling::{sample_categorical, sample_greedy};
 
     fn test_scope() -> ProcessorAllocationScope {
@@ -4043,11 +4081,14 @@ mod tests {
         }
     }
 
-    fn context(prompt_tokens: Vec<TokenId>, generated_tokens: Vec<TokenId>) -> ProcessorContext {
+    fn context<'a>(
+        prompt_tokens: &'a [TokenId],
+        generated_tokens: &'a [TokenId],
+    ) -> ProcessorContext<'a> {
         ProcessorContext {
             prompt_tokens,
             generated_tokens,
-            generated_text: String::new(),
+            generated_text: "",
             step: 0,
         }
     }
@@ -4180,7 +4221,7 @@ mod tests {
         let mut logits = vec![0.99_f32.ln(), 0.01_f32.ln()];
         let mut set = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         InfillProcessor { contract }
-            .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut set)
+            .process_with_candidates_for_test(&mut logits, &ProcessorContext::default(), &mut set)
             .unwrap();
         assert_eq!(set.indices(), [0, 1]);
         assert_eq!(
@@ -4218,11 +4259,11 @@ mod tests {
             let mut old = original.clone();
             let mut new = original.clone();
             let expected = counted
-                .process_with_candidate_count(&mut old, &ProcessorContext::default(), 4)
+                .process_with_candidate_count_for_test(&mut old, &ProcessorContext::default(), 4)
                 .unwrap();
             let mut set = SamplingCandidates::new(&original, &test_scope()).unwrap();
             identified
-                .process_with_candidates(&mut new, &ProcessorContext::default(), &mut set)
+                .process_with_candidates_for_test(&mut new, &ProcessorContext::default(), &mut set)
                 .unwrap();
             assert_eq!(set.len(), expected, "{}", identified.name());
             assert_eq!(new, old, "{}", identified.name());
@@ -4253,7 +4294,9 @@ mod tests {
                 Ok(count - 1)
             }
         }
-        let mut chain = ProcessorChain::new();
+        let mut chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         chain.add(Box::new(MissingIdentity));
         let error = format!(
             "{:#}",
@@ -4304,7 +4347,11 @@ mod tests {
             InfillProcessor {
                 contract: contract.clone(),
             }
-            .process_with_candidates(&mut actual, &ProcessorContext::default(), &mut actual_set)
+            .process_with_candidates_for_test(
+                &mut actual,
+                &ProcessorContext::default(),
+                &mut actual_set,
+            )
             .unwrap();
             expected_set.indices.as_mut_slice()[..expected_set.length].sort_unstable();
             actual_set.indices.as_mut_slice()[..actual_set.length].sort_unstable();
@@ -4324,13 +4371,21 @@ mod tests {
         let mut candidates = SamplingCandidates::new(&original, &test_scope()).unwrap();
         let mut logits = original.clone();
         TopKProcessor { top_k: 6 }
-            .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
+            .process_with_candidates_for_test(
+                &mut logits,
+                &ProcessorContext::default(),
+                &mut candidates,
+            )
             .unwrap();
         assert!(!candidates.indices().contains(&7));
         InfillProcessor {
             contract: contract.clone(),
         }
-        .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
+        .process_with_candidates_for_test(
+            &mut logits,
+            &ProcessorContext::default(),
+            &mut candidates,
+        )
         .unwrap();
         assert_eq!(candidates.indices(), [7]);
         assert_eq!(logits[7], 1.0);
@@ -4339,10 +4394,18 @@ mod tests {
         logits[7] = f32::NEG_INFINITY;
         let mut candidates = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         TopKProcessor { top_k: 6 }
-            .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
+            .process_with_candidates_for_test(
+                &mut logits,
+                &ProcessorContext::default(),
+                &mut candidates,
+            )
             .unwrap();
         let error = InfillProcessor { contract }
-            .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
+            .process_with_candidates_for_test(
+                &mut logits,
+                &ProcessorContext::default(),
+                &mut candidates,
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -4355,7 +4418,9 @@ mod tests {
     fn infill_identity_tracks_masked_eos_through_dynamic_temperature() {
         let contract = infill_fixture(&[b"a", b"b", b"", b"d"], vec![2], 2);
         let make = |top_k| {
-            let mut chain = ProcessorChain::new();
+            let mut chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+                1024 * 1024 * 1024,
+            ));
             chain.begin_optional_stages();
             if top_k {
                 chain.add(Box::new(TopKProcessor { top_k: 2 }));
@@ -4405,7 +4470,11 @@ mod tests {
         logits[4096] = -100.0;
         let mut candidates = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         InfillProcessor { contract }
-            .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
+            .process_with_candidates_for_test(
+                &mut logits,
+                &ProcessorContext::default(),
+                &mut candidates,
+            )
             .unwrap();
         assert_eq!(candidates.indices(), [0, 4096]);
         assert_eq!(logits[0], 0.0);
@@ -4422,37 +4491,37 @@ mod tests {
         let original = vec![0.8_f32.ln(), 0.2_f32.ln(), f32::NEG_INFINITY];
         let mut context = ProcessorContext::default();
         let mut first = original.clone();
-        processor.process(&mut first, &context).unwrap();
+        processor.process_for_test(&mut first, &context).unwrap();
         assert!((first[0] - 2.3333333).abs() < 1e-5);
         assert!((first[1] - -2.6190476).abs() < 1e-5);
         assert!(first[0] > first[1]);
         assert_eq!(first[2], f32::NEG_INFINITY);
-        processor.on_selected(0, &context).unwrap();
-        context.generated_tokens.push(0);
+        processor.on_selected(0, &context, &test_scope()).unwrap();
+        context.generated_tokens = &[0];
         let mut second = original.clone();
-        processor.process(&mut second, &context).unwrap();
+        processor.process_for_test(&mut second, &context).unwrap();
         assert!(
             second[1] > second[0],
             "accepted original probability 0.8 adapts target to 0.4"
         );
         assert!((processor.state.lock().unwrap().stats.weighted_sum - 0.8).abs() < 1e-6);
-        processor.on_selected(1, &context).unwrap();
+        processor.on_selected(1, &context, &test_scope()).unwrap();
         // Discard the staged second token and retry the identical accepted prefix.
         let mut retried = original.clone();
-        processor.process(&mut retried, &context).unwrap();
+        processor.process_for_test(&mut retried, &context).unwrap();
         assert_eq!(retried, second);
-        processor.on_selected(0, &context).unwrap();
-        context.generated_tokens.push(0);
+        processor.on_selected(0, &context, &test_scope()).unwrap();
+        context.generated_tokens = &[0, 0];
         let mut next = original.clone();
-        processor.process(&mut next, &context).unwrap();
+        processor.process_for_test(&mut next, &context).unwrap();
         assert_eq!(
             next, second,
             "discarded probability 0.2 must not leak into EMA"
         );
         // Rewind all choices: the request's initial target is restored.
-        context.generated_tokens.clear();
+        context.generated_tokens = &[];
         let mut reset = original;
-        processor.process(&mut reset, &context).unwrap();
+        processor.process_for_test(&mut reset, &context).unwrap();
         assert_eq!(reset, first);
     }
 
@@ -4465,17 +4534,17 @@ mod tests {
         .unwrap();
         let context = ProcessorContext::default();
         let mut logits = [0.8_f32.ln(), 0.2_f32.ln()];
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert!((logits[0] - logits[1]).abs() < 1e-5);
-        processor.on_selected(0, &context).unwrap();
+        processor.on_selected(0, &context, &test_scope()).unwrap();
         let state = processor.state.lock().unwrap();
         assert!((state.stats.weighted_sum - 5.3).abs() < 1e-5);
         assert!((state.stats.total_weight - 10.0).abs() < 1e-5);
         drop(state);
         let mut context = context;
-        context.generated_tokens.push(0);
+        context.generated_tokens = &[0];
         let mut logits = [0.8_f32.ln(), 0.2_f32.ln()];
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert!((logits[0] - -0.7619048).abs() < 1e-4);
         assert!((logits[1] - 0.7368421).abs() < 1e-4);
     }
@@ -4489,7 +4558,7 @@ mod tests {
         .unwrap();
         let mut logits = vec![0.0, 1.0];
         let error = processor
-            .process(&mut logits, &context(vec![], vec![0]))
+            .process_for_test(&mut logits, &context(&[], &[0]))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4497,18 +4566,23 @@ mod tests {
             "{error}"
         );
         let empty = ProcessorContext::default();
-        processor.process(&mut [0.0, 1.0], &empty).unwrap();
-        processor.on_selected(0, &empty).unwrap();
-        let accepted = context(vec![], vec![0]);
-        processor.process(&mut [0.0, 1.0], &accepted).unwrap();
-        let changed = context(vec![], vec![1]);
-        let error = processor.on_selected(1, &changed).unwrap_err().to_string();
+        processor.process_for_test(&mut [0.0, 1.0], &empty).unwrap();
+        processor.on_selected(0, &empty, &test_scope()).unwrap();
+        let accepted = context(&[], &[0]);
+        processor
+            .process_for_test(&mut [0.0, 1.0], &accepted)
+            .unwrap();
+        let changed = context(&[], &[1]);
+        let error = processor
+            .on_selected(1, &changed, &test_scope())
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("history changed") && error.contains("restart"),
             "{error}"
         );
         let error = processor
-            .process(&mut [f32::NEG_INFINITY], &ProcessorContext::default())
+            .process_for_test(&mut [f32::NEG_INFINITY], &ProcessorContext::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -4521,7 +4595,12 @@ mod tests {
     fn poisoned_sampler_errors_reach_selection_before_sampling() {
         struct NeverSample;
         impl crate::Sampler for NeverSample {
-            fn sample(&mut self, _: &[f32], _: &ProcessorContext) -> TokenId {
+            fn sample(
+                &mut self,
+                _: &[f32],
+                _: &ProcessorContext,
+                _scope: &crate::ProcessorAllocationScope,
+            ) -> TokenId {
                 panic!("error must stop terminal selection")
             }
             fn name(&self) -> &str {
@@ -4534,7 +4613,9 @@ mod tests {
             panic!("inject poisoned request state");
         }));
         assert!(poisoned.is_err());
-        let mut chain = ProcessorChain::new();
+        let mut chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         chain.add(Box::new(processor));
         let error = crate::processors::select_next_token_with_sampler(
             &mut [0.0, 1.0],
@@ -4561,7 +4642,7 @@ mod tests {
         };
         let mut logits = vec![4.0, -4.0, 8.0];
         processor
-            .process(&mut logits, &context(vec![0, 0], vec![1, 1]))
+            .process_for_test(&mut logits, &context(&[0, 0], &[1, 1]))
             .unwrap();
         assert_eq!(logits, vec![2.0, -8.0, 8.0]);
     }
@@ -4577,7 +4658,7 @@ mod tests {
         };
         let mut logits = vec![4.0, 4.0, 4.0, -4.0];
         processor
-            .process(&mut logits, &context(vec![0, 1], vec![2, 3]))
+            .process_for_test(&mut logits, &context(&[0, 1], &[2, 3]))
             .unwrap();
         assert_eq!(logits, vec![4.0, 4.0, 2.0, -8.0]);
     }
@@ -4591,7 +4672,7 @@ mod tests {
         };
         let mut logits = vec![4.0, 4.0];
         processor
-            .process(&mut logits, &context(vec![0], vec![1]))
+            .process_for_test(&mut logits, &context(&[0], &[1]))
             .unwrap();
         assert_eq!(logits, vec![4.0, 4.0]);
     }
@@ -4606,7 +4687,7 @@ mod tests {
         let mut logits = vec![4.0, -4.0, 8.0];
         let original = logits.clone();
         processor
-            .process(&mut logits, &context(vec![0, 1], vec![2]))
+            .process_for_test(&mut logits, &context(&[0, 1], &[2]))
             .unwrap();
         assert_eq!(logits, original);
     }
@@ -4619,7 +4700,7 @@ mod tests {
         };
         let mut logits = vec![4.0, 4.0, 4.0];
         processor
-            .process(&mut logits, &context(vec![0, 0], vec![0, 1, 1]))
+            .process_for_test(&mut logits, &context(&[0, 0], &[0, 1, 1]))
             .unwrap();
         assert_eq!(logits, vec![2.5, 3.0, 4.0]);
     }
@@ -4632,14 +4713,14 @@ mod tests {
         };
         let mut logits = vec![4.0, 4.0, 4.0];
         processor
-            .process(&mut logits, &context(vec![0], vec![1, 1, 2]))
+            .process_for_test(&mut logits, &context(&[0], &[1, 1, 2]))
             .unwrap();
         assert_eq!(logits, vec![3.25, 3.25, 3.25]);
     }
 
     #[test]
     fn penalties_share_one_window_across_prompt_generated_and_all_coefficients() {
-        let context = context(vec![0, 1, 0], vec![2, 0]);
+        let context = context(&[0, 1, 0], &[2, 0]);
         let mut processor = PenaltiesProcessor {
             repetition_penalty: 2.0,
             frequency_penalty: 0.5,
@@ -4648,22 +4729,22 @@ mod tests {
         };
         let original = vec![8.0, -4.0, 4.0, 8.0];
         let mut logits = original.clone();
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert_eq!(logits, vec![2.0, -4.0, 0.5, 8.0]);
         processor.window = None;
         let mut logits = original.clone();
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert_eq!(logits, vec![1.5, -9.5, 0.5, 8.0]);
         processor.window = Some(0);
         let mut logits = original.clone();
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert_eq!(logits, original);
         processor.window = Some(3);
         processor.repetition_penalty = 0.5;
         processor.frequency_penalty = -0.5;
         processor.presence_penalty = -1.0;
         let mut logits = original;
-        processor.process(&mut logits, &context).unwrap();
+        processor.process_for_test(&mut logits, &context).unwrap();
         assert_eq!(logits, vec![18.0, -4.0, 9.5, 8.0]);
     }
 
@@ -4676,7 +4757,7 @@ mod tests {
         };
         let mut logits = vec![1e20];
         processor
-            .process(&mut logits, &context(vec![0], vec![]))
+            .process_for_test(&mut logits, &context(&[0], &[]))
             .unwrap();
         assert_eq!(logits, [0.0]);
         assert_ne!((1e20_f32 - 1e20_f32) - 1.0, logits[0]);
@@ -4687,7 +4768,7 @@ mod tests {
         let processor = TopKProcessor { top_k: 2 };
         let mut logits = vec![0.0, 5.0, 1.0, 4.0];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits, vec![f32::NEG_INFINITY, 5.0, f32::NEG_INFINITY, 4.0]);
     }
@@ -4705,7 +4786,7 @@ mod tests {
                 let mut expected = logits.clone();
                 full_sort_top_k(&mut expected, k);
                 TopKProcessor { top_k: k }
-                    .process(&mut logits, &ProcessorContext::default())
+                    .process_for_test(&mut logits, &ProcessorContext::default())
                     .unwrap();
                 assert_eq!(logits, expected, "len={len} k={k}");
                 assert_eq!(logits.iter().filter(|value| value.is_finite()).count(), k);
@@ -4713,13 +4794,13 @@ mod tests {
                 for p in [0.5, 1.0] {
                     let mut sequential = expected.clone();
                     TopPProcessor { top_p: p }
-                        .process(&mut sequential, &ProcessorContext::default())
+                        .process_for_test(&mut sequential, &ProcessorContext::default())
                         .unwrap();
                     let mut fused = vec![2.0; len];
                     fused[0] = f32::NAN;
                     fused[len - 1] = 3.0;
                     TopKTopPProcessor { top_k: k, top_p: p }
-                        .process(&mut fused, &ProcessorContext::default())
+                        .process_for_test(&mut fused, &ProcessorContext::default())
                         .unwrap();
                     assert_eq!(fused, sequential, "len={len} k={k} p={p}");
                 }
@@ -4731,7 +4812,7 @@ mod tests {
         ] {
             let mut actual = row.clone();
             TopKProcessor { top_k: 1 }
-                .process(&mut actual, &ProcessorContext::default())
+                .process_for_test(&mut actual, &ProcessorContext::default())
                 .unwrap();
             assert_eq!(actual[0].to_bits(), row[0].to_bits());
             assert_eq!(actual[1..], [f32::NEG_INFINITY, f32::NEG_INFINITY]);
@@ -4756,7 +4837,7 @@ mod tests {
             let mut actual_logits = logits.clone();
             full_sort_top_k(&mut expected_logits, top_k);
             TopKProcessor { top_k }
-                .process(&mut actual_logits, &ProcessorContext::default())
+                .process_for_test(&mut actual_logits, &ProcessorContext::default())
                 .unwrap();
             assert_eq!(actual_logits, expected_logits, "top_k={top_k}");
         }
@@ -4767,7 +4848,7 @@ mod tests {
         let processor = TopPProcessor { top_p: 0.6 };
         let mut logits = vec![3.0, 2.0, 1.0];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[0].is_finite());
         assert_eq!(logits[1], f32::NEG_INFINITY);
@@ -4782,7 +4863,7 @@ mod tests {
             let mut actual = logits.clone();
             full_sort_top_p(&mut expected, top_p);
             TopPProcessor { top_p }
-                .process(&mut actual, &ProcessorContext::default())
+                .process_for_test(&mut actual, &ProcessorContext::default())
                 .unwrap();
             assert_eq!(actual, expected, "top_p={top_p}");
         }
@@ -4829,15 +4910,15 @@ mod tests {
                 for &top_p in &[0.1f32, 0.9, 0.999] {
                     let mut sequential = logits.clone();
                     TopKProcessor { top_k }
-                        .process(&mut sequential, &ProcessorContext::default())
+                        .process_for_test(&mut sequential, &ProcessorContext::default())
                         .unwrap();
                     TopPProcessor { top_p }
-                        .process(&mut sequential, &ProcessorContext::default())
+                        .process_for_test(&mut sequential, &ProcessorContext::default())
                         .unwrap();
 
                     let mut fused = logits.clone();
                     TopKTopPProcessor { top_k, top_p }
-                        .process(&mut fused, &ProcessorContext::default())
+                        .process_for_test(&mut fused, &ProcessorContext::default())
                         .unwrap();
 
                     // Compare surviving sets rather than raw bits: both paths
@@ -5058,10 +5139,10 @@ mod tests {
         full_sort_top_k(&mut expected, 20);
         full_sort_top_p(&mut expected, 0.95);
         TopKProcessor { top_k: 20 }
-            .process(&mut actual, &ProcessorContext::default())
+            .process_for_test(&mut actual, &ProcessorContext::default())
             .unwrap();
         TopPProcessor { top_p: 0.95 }
-            .process(&mut actual, &ProcessorContext::default())
+            .process_for_test(&mut actual, &ProcessorContext::default())
             .unwrap();
 
         assert_eq!(actual, expected);
@@ -5076,7 +5157,7 @@ mod tests {
         let processor = MinPProcessor { min_p: 0.5 };
         let mut logits = vec![0.0, -0.5, -1.0];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[0].is_finite());
         assert!(logits[1].is_finite());
@@ -5088,7 +5169,7 @@ mod tests {
         let processor = TopAProcessor { top_a: 0.5 };
         let mut logits = vec![0.6_f32.ln(), 0.3_f32.ln(), 0.1_f32.ln()];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[0].is_finite());
         assert!(logits[1].is_finite());
@@ -5096,7 +5177,7 @@ mod tests {
 
         let mut boundary = vec![0.5_f32.ln(), 0.25_f32.ln(), 0.25_f32.ln()];
         TopAProcessor { top_a: 1.0 }
-            .process(&mut boundary, &ProcessorContext::default())
+            .process_for_test(&mut boundary, &ProcessorContext::default())
             .unwrap();
         assert!(boundary.iter().all(|logit| logit.is_finite()));
     }
@@ -5106,19 +5187,19 @@ mod tests {
         let original = vec![0.0, 0.0, 0.0];
         let mut disabled = original.clone();
         TopAProcessor { top_a: 0.0 }
-            .process(&mut disabled, &ProcessorContext::default())
+            .process_for_test(&mut disabled, &ProcessorContext::default())
             .unwrap();
         assert_eq!(disabled, original);
 
         let mut equal = vec![0.0, 0.0, 0.0, 0.0];
         TopAProcessor { top_a: 1.0 }
-            .process(&mut equal, &ProcessorContext::default())
+            .process_for_test(&mut equal, &ProcessorContext::default())
             .unwrap();
         assert!(equal.iter().all(|logit| logit.is_finite()));
 
         let mut single = vec![4.0];
         TopAProcessor { top_a: 1.0 }
-            .process(&mut single, &ProcessorContext::default())
+            .process_for_test(&mut single, &ProcessorContext::default())
             .unwrap();
         assert_eq!(single, vec![4.0]);
     }
@@ -5129,7 +5210,7 @@ mod tests {
         let processor = TypicalPProcessor { typical_p: 0.6 };
         let mut logits = vec![0.5_f32.ln(), 0.3_f32.ln(), 0.2_f32.ln()];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[0].is_finite());
         assert!(logits[1].is_finite());
@@ -5141,13 +5222,13 @@ mod tests {
         let original = vec![1.0, 0.0];
         let mut disabled = original.clone();
         TypicalPProcessor { typical_p: 1.0 }
-            .process(&mut disabled, &ProcessorContext::default())
+            .process_for_test(&mut disabled, &ProcessorContext::default())
             .unwrap();
         assert_eq!(disabled, original);
 
         let mut equal = vec![0.0; 4];
         TypicalPProcessor { typical_p: 0.5 }
-            .process(&mut equal, &ProcessorContext::default())
+            .process_for_test(&mut equal, &ProcessorContext::default())
             .unwrap();
         assert!(equal[0].is_finite());
         assert!(equal[1].is_finite());
@@ -5156,7 +5237,7 @@ mod tests {
 
         let mut single = vec![0.0];
         TypicalPProcessor { typical_p: 0.1 }
-            .process(&mut single, &ProcessorContext::default())
+            .process_for_test(&mut single, &ProcessorContext::default())
             .unwrap();
         assert_eq!(single, vec![0.0]);
     }
@@ -5168,7 +5249,7 @@ mod tests {
         let processor = MirostatProcessor::new(1.0, 0.1, MirostatVersion::V1);
         let mut logits = vec![0.0, -(4.0_f32).ln(), -(9.0_f32).ln(), -(16.0_f32).ln()];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[0].is_finite());
         assert!(logits[1].is_finite());
@@ -5191,10 +5272,10 @@ mod tests {
         for _ in 0..5 {
             let mut logits = base_logits.clone();
             processor
-                .process(
+                .process_for_test(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: generated_tokens.clone(),
+                        generated_tokens: &generated_tokens,
                         ..Default::default()
                     },
                 )
@@ -5225,16 +5306,16 @@ mod tests {
         let processor = MirostatProcessor::new(0.5, 0.25, MirostatVersion::V2);
         let mut first = vec![0.6_f32.ln(), 0.3_f32.ln(), 0.1_f32.ln()];
         processor
-            .process(&mut first, &ProcessorContext::default())
+            .process_for_test(&mut first, &ProcessorContext::default())
             .unwrap();
 
         let initial_mu = processor.current_mu();
         let mut second = vec![0.9_f32.ln(), 0.1_f32.ln()];
         processor
-            .process(
+            .process_for_test(
                 &mut second,
                 &ProcessorContext {
-                    generated_tokens: vec![1],
+                    generated_tokens: &[1],
                     ..Default::default()
                 },
             )
@@ -5247,10 +5328,10 @@ mod tests {
         let lowered_mu = processor.current_mu();
         let mut third = vec![0.9_f32.ln(), 0.1_f32.ln()];
         processor
-            .process(
+            .process_for_test(
                 &mut third,
                 &ProcessorContext {
-                    generated_tokens: vec![1, 0],
+                    generated_tokens: &[1, 0],
                     ..Default::default()
                 },
             )
@@ -5267,7 +5348,7 @@ mod tests {
             let processor = MirostatProcessor::new(5.0, 0.1, version);
             let mut logits = vec![3.0];
             processor
-                .process(&mut logits, &ProcessorContext::default())
+                .process_for_test(&mut logits, &ProcessorContext::default())
                 .unwrap();
             assert_eq!(logits, vec![3.0]);
         }
@@ -5284,7 +5365,7 @@ mod tests {
         };
         let mut logits = vec![0.0; 5];
         processor
-            .process(&mut logits, &context(vec![1, 2, 3], vec![1, 2]))
+            .process_for_test(&mut logits, &context(&[1, 2, 3], &[1, 2]))
             .unwrap();
         assert_eq!(logits[3], -2.0);
         assert_eq!(logits[0], 0.0);
@@ -5306,13 +5387,13 @@ mod tests {
 
         let mut empty = original.clone();
         processor
-            .process(&mut empty, &ProcessorContext::default())
+            .process_for_test(&mut empty, &ProcessorContext::default())
             .unwrap();
         assert_eq!(empty, original);
 
         let mut short = original.clone();
         processor
-            .process(&mut short, &context(vec![1], vec![2]))
+            .process_for_test(&mut short, &context(&[1], &[2]))
             .unwrap();
         assert_eq!(short, original);
     }
@@ -5327,7 +5408,7 @@ mod tests {
             sequence_breakers: vec![],
             window: None,
         }
-        .process(&mut logits, &context(vec![1, 2, 3, 4], vec![1, 2, 3]))
+        .process_for_test(&mut logits, &context(&[1, 2, 3, 4], &[1, 2, 3]))
         .unwrap();
         assert_eq!(logits[4], -3.0);
     }
@@ -5344,10 +5425,7 @@ mod tests {
             sequence_breakers: vec![],
             window: None,
         }
-        .process(
-            &mut unbroken,
-            &context(prompt_tokens.clone(), generated_tokens.clone()),
-        )
+        .process_for_test(&mut unbroken, &context(&prompt_tokens, &generated_tokens))
         .unwrap();
         assert_eq!(unbroken[3], -3.0);
 
@@ -5359,7 +5437,7 @@ mod tests {
             sequence_breakers: vec![vec![9]],
             window: None,
         }
-        .process(&mut broken, &context(prompt_tokens, generated_tokens))
+        .process_for_test(&mut broken, &context(&prompt_tokens, &generated_tokens))
         .unwrap();
         assert!(broken.iter().all(|logit| *logit == 0.0));
     }
@@ -5376,21 +5454,18 @@ mod tests {
         let history = vec![1, 9, 2, 3, 1, 9, 2];
         let mut logits = vec![0.0; 10];
         processor
-            .process(&mut logits, &context(history.clone(), vec![]))
+            .process_for_test(&mut logits, &context(&history, &[]))
             .unwrap();
         assert_eq!(logits[3], -3.0);
         processor.window = Some(4);
         let mut logits = vec![0.0; 10];
         processor
-            .process(&mut logits, &context(history, vec![]))
+            .process_for_test(&mut logits, &context(&history, &[]))
             .unwrap();
         assert!(logits.iter().all(|value| *value == 0.0));
         processor.window = None;
         processor
-            .process(
-                &mut logits,
-                &context(vec![1, 9, 8, 2, 3, 1, 9, 8, 2], vec![]),
-            )
+            .process_for_test(&mut logits, &context(&[1, 9, 8, 2, 3, 1, 9, 8, 2], &[]))
             .unwrap();
         assert!(logits.iter().all(|value| *value == 0.0));
     }
@@ -5406,7 +5481,7 @@ mod tests {
             sequence_breakers: vec![],
             window: None,
         }
-        .process(&mut logits, &context(vec![1, 2, 3], vec![1, 2]))
+        .process_for_test(&mut logits, &context(&[1, 2, 3], &[1, 2]))
         .unwrap();
         assert_eq!(logits, original);
     }
@@ -5416,7 +5491,7 @@ mod tests {
         let processor = XtcProcessor::new(1.0, 0.25, Some(7));
         let mut logits = vec![0.5_f32.ln(), 0.3_f32.ln(), 0.2_f32.ln()];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits[0], f32::NEG_INFINITY);
         assert!(logits[1].is_finite());
@@ -5436,7 +5511,7 @@ mod tests {
         let processor = XtcProcessor::new(1.0, 0.0, Some(7));
         let mut logits = vec![0.7_f32.ln(), 0.3_f32.ln(), f32::NEG_INFINITY];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
 
         assert_eq!(logits[0], f32::NEG_INFINITY);
@@ -5452,7 +5527,7 @@ mod tests {
         let processor = XtcProcessor::new(1.0, threshold, Some(7));
         let mut logits = processor_logits;
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
 
         assert_eq!(logits[0], f32::NEG_INFINITY);
@@ -5466,7 +5541,7 @@ mod tests {
         let original = vec![2.0, 1.0];
         let mut disabled = original.clone();
         XtcProcessor::new(0.0, 0.1, Some(7))
-            .process(&mut disabled, &ProcessorContext::default())
+            .process_for_test(&mut disabled, &ProcessorContext::default())
             .unwrap();
         assert_eq!(disabled, original);
     }
@@ -5476,7 +5551,7 @@ mod tests {
         let original = vec![0.8_f32.ln(), 0.15_f32.ln(), 0.05_f32.ln()];
         let mut logits = original.clone();
         XtcProcessor::new(1.0, 0.5, Some(7))
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits, original);
     }
@@ -5490,7 +5565,7 @@ mod tests {
                 .map(|_| {
                     let mut logits = vec![0.5_f32.ln(), 0.3_f32.ln(), 0.2_f32.ln()];
                     processor
-                        .process(&mut logits, &ProcessorContext::default())
+                        .process_for_test(&mut logits, &ProcessorContext::default())
                         .unwrap();
                     logits
                 })
@@ -5514,7 +5589,7 @@ mod tests {
         assert!((processor.resolved_temperature(&logits, logits.len()) - expected).abs() < 1e-6);
         let mut scaled = logits;
         processor
-            .process(&mut scaled, &ProcessorContext::default())
+            .process_for_test(&mut scaled, &ProcessorContext::default())
             .unwrap();
         for (actual, original) in scaled.into_iter().zip(logits) {
             assert!((actual - original / expected).abs() < 1e-6);
@@ -5534,12 +5609,12 @@ mod tests {
         };
         let mut logits = [0.0, -1000.0, f32::NEG_INFINITY];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits, [0.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
         let mut single = [7.0];
         processor
-            .process(&mut single, &ProcessorContext::default())
+            .process_for_test(&mut single, &ProcessorContext::default())
             .unwrap();
         assert_eq!(single, [7.0]);
         processor.dynamic.as_mut().unwrap().exponent = 0.0;
@@ -5561,7 +5636,7 @@ mod tests {
         ] {
             let expected = crate::sampling::sample_greedy(&logits);
             processor
-                .process(&mut logits, &ProcessorContext::default())
+                .process_for_test(&mut logits, &ProcessorContext::default())
                 .unwrap();
             assert_eq!(crate::sampling::sample_greedy(&logits), expected);
         }
@@ -5575,7 +5650,7 @@ mod tests {
         };
         let mut logits = vec![2.0, -4.0];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits, vec![1.0, -2.0]);
     }
@@ -5587,7 +5662,7 @@ mod tests {
             StopSequence::Text("END".to_string()),
         ]);
         let token_context = ProcessorContext {
-            generated_tokens: vec![1, 2, 3],
+            generated_tokens: &[1, 2, 3],
             ..Default::default()
         };
         assert_eq!(
@@ -5596,7 +5671,7 @@ mod tests {
         );
 
         let text_context = ProcessorContext {
-            generated_text: "hello END".to_string(),
+            generated_text: "hello END",
             ..Default::default()
         };
         assert_eq!(
@@ -5615,7 +5690,7 @@ mod tests {
             StopSequence::Tokens(vec![]),
         ]);
         let context = ProcessorContext {
-            generated_text: "🙂 ENDtail LATE".into(),
+            generated_text: "🙂 ENDtail LATE",
             step: 1,
             ..Default::default()
         };
@@ -5637,17 +5712,17 @@ mod tests {
     fn stop_sequence_scans_utf8_overlap_and_resets_with_a_new_context() {
         let processor = StopSequenceProcessor::new(vec![StopSequence::Text("Xé".into())]);
         let mut context = ProcessorContext {
-            generated_text: "🙂X".into(),
+            generated_text: "🙂X",
             ..Default::default()
         };
         assert_eq!(processor.signal(&context), None);
-        context.generated_text.push_str("étail");
+        context.generated_text = "🙂Xétail";
         context.step = 1;
         assert_eq!(
             processor.signal(&context),
             Some(ProcessorSignal::StopSequence { index: 0 })
         );
-        context.generated_text = "Xétail".into();
+        context.generated_text = "Xétail";
         context.step = 0;
         assert_eq!(
             processor.signal(&context),
@@ -5728,14 +5803,14 @@ mod tests {
 
         for (step, &desired) in script.iter().enumerate() {
             let context = ProcessorContext {
-                generated_tokens: generated_tokens.clone(),
-                generated_text: generated_text.clone(),
+                generated_tokens: &generated_tokens,
+                generated_text: &generated_text,
                 step,
                 ..Default::default()
             };
             let mut logits = vec![f32::NEG_INFINITY; json_token_texts().len()];
             logits[desired as usize] = 1.0;
-            processor.process(&mut logits, &context).unwrap();
+            processor.process_for_test(&mut logits, &context).unwrap();
             let selected = sample_greedy(&logits);
             assert_eq!(selected, desired);
             if selected == eos_token_id {
@@ -6111,7 +6186,7 @@ mod tests {
             vec![0, 1],
         ] {
             let context = ProcessorContext {
-                generated_tokens: tokens.clone(),
+                generated_tokens: &tokens,
                 ..Default::default()
             };
             let expected = parser().allowed_next_tokens(&context, &candidates).unwrap();
@@ -6124,7 +6199,7 @@ mod tests {
         let error = shared
             .allowed_next_tokens(
                 &ProcessorContext {
-                    generated_tokens: vec![0, 0],
+                    generated_tokens: &[0, 0],
                     ..Default::default()
                 },
                 &candidates,
@@ -6138,7 +6213,7 @@ mod tests {
         let error = shared
             .allowed_next_tokens(
                 &ProcessorContext {
-                    generated_tokens: vec![0, 1, 3, 0],
+                    generated_tokens: &[0, 1, 3, 0],
                     ..Default::default()
                 },
                 &candidates,
@@ -6151,7 +6226,7 @@ mod tests {
             "{error:#}"
         );
         let retry = ProcessorContext {
-            generated_tokens: vec![0, 2],
+            generated_tokens: &[0, 2],
             ..Default::default()
         };
         assert_eq!(
@@ -6186,7 +6261,7 @@ mod tests {
             let mask = constraint
                 .allowed_next_tokens(
                     &ProcessorContext {
-                        generated_tokens: tokens.clone(),
+                        generated_tokens: &tokens,
                         ..Default::default()
                     },
                     &candidates,
@@ -6267,7 +6342,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let mask = constraint
             .allowed_next_tokens(
                 &ProcessorContext {
-                    generated_tokens: vec![6],
+                    generated_tokens: &[6],
                     ..Default::default()
                 },
                 &candidates,
@@ -6277,7 +6352,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let mask = constraint
             .allowed_next_tokens(
                 &ProcessorContext {
-                    generated_tokens: vec![6, 7],
+                    generated_tokens: &[6, 7],
                     ..Default::default()
                 },
                 &candidates,
@@ -6320,7 +6395,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let mask = constraint
             .allowed_next_tokens(
                 &ProcessorContext {
-                    generated_tokens: vec![0],
+                    generated_tokens: &[0],
                     ..Default::default()
                 },
                 &candidates,
@@ -6328,7 +6403,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             .unwrap();
         assert!(mask[1] && !mask[2], "{mask:?}");
         let context = ProcessorContext {
-            generated_tokens: vec![0, 1],
+            generated_tokens: &[0, 1],
             ..Default::default()
         };
         let mask = constraint
@@ -6369,7 +6444,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             ConstraintProcessor::new(Box::new(FailingMask), vec![Some("a".into())], vec![]);
         let mut logits = vec![2.0];
         let error = processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap_err();
         assert!(error.is::<MaskFailure>());
         assert!(
@@ -6398,7 +6473,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             ConstraintProcessor::new(Box::new(MalformedMask), vec![Some("a".into())], vec![]);
         let mut logits = vec![2.0];
         let error = processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap_err();
         assert!(
             error
@@ -6420,18 +6495,18 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let processor = json_processor(json_token_texts(), 14, "{\"a\":");
         let mut logits = vec![0.0; json_token_texts().len()];
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert!(logits[5].is_finite()); // 1 may complete the pending value.
         assert_eq!(logits[6], f32::NEG_INFINITY); // } cannot omit that value.
         assert_eq!(logits[14], f32::NEG_INFINITY);
         let mut logits = vec![0.0; json_token_texts().len()];
         processor
-            .process(
+            .process_for_test(
                 &mut logits,
                 &ProcessorContext {
-                    generated_text: "1}".into(),
-                    generated_tokens: vec![5, 6],
+                    generated_text: "1}",
+                    generated_tokens: &[5, 6],
                     ..Default::default()
                 },
             )
@@ -6444,7 +6519,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
     fn grammar_has_no_finite_candidate_returns_an_actionable_error_before_selection() {
         let processor = json_processor(vec![Some("word".into()), Some("<eos>".into())], 1, "");
         let error = processor
-            .process(&mut [1.0, 2.0], &ProcessorContext::default())
+            .process_for_test(&mut [1.0, 2.0], &ProcessorContext::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -6464,20 +6539,20 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         logits[6] = 10.0;
         logits[1] = 1.0;
         processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits[6], f32::NEG_INFINITY);
         assert!(logits[1].is_finite());
         assert_eq!(logits[14], f32::NEG_INFINITY);
 
         let complete_context = ProcessorContext {
-            generated_text: "{\"a\":1}".to_string(),
-            generated_tokens: vec![1, 2, 3, 4, 5, 6],
+            generated_text: "{\"a\":1}",
+            generated_tokens: &[1, 2, 3, 4, 5, 6],
             ..Default::default()
         };
         let mut complete_logits = vec![0.0; json_token_texts().len()];
         processor
-            .process(&mut complete_logits, &complete_context)
+            .process_for_test(&mut complete_logits, &complete_context)
             .unwrap();
         assert!(complete_logits[14].is_finite());
         assert_eq!(complete_logits[1], f32::NEG_INFINITY);
@@ -6543,15 +6618,15 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
 
         for (step, &desired) in script.iter().enumerate() {
             let context = ProcessorContext {
-                generated_tokens: generated_tokens.clone(),
-                generated_text: generated_text.clone(),
+                generated_tokens: &generated_tokens,
+                generated_text: &generated_text,
                 step,
                 ..Default::default()
             };
             let mut logits = vec![0.0; token_texts.len()];
             logits[0] = 100.0;
             logits[desired as usize] = 101.0;
-            processor.process(&mut logits, &context).unwrap();
+            processor.process_for_test(&mut logits, &context).unwrap();
             assert!(
                 logits[desired as usize].is_finite(),
                 "desired token {desired} was masked at {generated_text:?}"
@@ -6615,7 +6690,9 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let mut logits = vec![10.0, 1.0];
         assert_eq!(sample_greedy(&logits), 0);
 
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         chain.process(&mut logits, &context).unwrap();
 
         assert_eq!(sample_greedy(&logits), 0);
@@ -6670,19 +6747,21 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
     #[test]
     fn processor_chain_builder_registers_custom_processors_and_constraints() {
         let context = ProcessorContext::default();
-        let chain = ProcessorChain::builder()
-            .register_processor(Box::new(ForceTokenProcessor { token_id: 2 }))
-            .register_constraint(
-                Box::new(EvenTokenConstraint),
-                vec![
-                    Some("0".into()),
-                    Some("1".into()),
-                    Some("2".into()),
-                    Some("3".into()),
-                ],
-                Vec::new(),
-            )
-            .build();
+        let chain = ProcessorChain::builder(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ))
+        .register_processor(Box::new(ForceTokenProcessor { token_id: 2 }))
+        .register_constraint(
+            Box::new(EvenTokenConstraint),
+            vec![
+                Some("0".into()),
+                Some("1".into()),
+                Some("2".into()),
+                Some("3".into()),
+            ],
+            Vec::new(),
+        )
+        .build();
         let mut logits = vec![1.0, 1.0, 1.0, 1.0];
 
         chain.process(&mut logits, &context).unwrap();

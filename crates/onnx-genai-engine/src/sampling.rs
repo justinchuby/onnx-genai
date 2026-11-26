@@ -214,10 +214,24 @@ mod tests {
     fn sampler_trait_dispatch_matches_free_functions() {
         let context = ProcessorContext::default();
         let mut greedy = GreedySampler;
-        assert_eq!(greedy.sample(&[1.0, 2.0, 2.0], &context), 1);
+        assert_eq!(
+            greedy.sample(
+                &[1.0, 2.0, 2.0],
+                &context,
+                &ProcessorAllocationScope::standalone(1024)
+            ),
+            1
+        );
 
         let mut categorical = CategoricalSampler::new(0.75);
-        assert_eq!(categorical.sample(&[0.0, 0.0], &context), 1);
+        assert_eq!(
+            categorical.sample(
+                &[0.0, 0.0],
+                &context,
+                &ProcessorAllocationScope::standalone(1024)
+            ),
+            1
+        );
     }
 
     #[test]

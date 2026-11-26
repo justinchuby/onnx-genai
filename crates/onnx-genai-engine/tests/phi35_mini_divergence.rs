@@ -140,7 +140,9 @@ fn phi35_mini_int4_token103_teacher_forced_oracle_is_411() -> anyhow::Result<()>
     let result = engine.generate_native_from_token_ids(
         &DIVERGENCE_PREFIX,
         &options,
-        &ProcessorChain::new(),
+        &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        )),
         &tokenizer,
     )?;
 

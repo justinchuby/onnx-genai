@@ -734,7 +734,8 @@ pub(super) enum OutputObservationMode {
 pub(super) struct GenerationOutputObserver {
     chain: crate::logits::ProcessorChain,
     decoder: Option<crate::tokenization::TokenTextDecoder>,
-    context: crate::logits::ProcessorContext,
+    history: crate::processor_history::ProcessorHistory,
+    step: usize,
     max_tokens: usize,
     max_bytes: usize,
     stop_reason: Option<GenerationStopReason>,
@@ -744,6 +745,7 @@ impl GenerationOutputObserver {
         options: &GenerateOptions,
         tokenizer: Option<&Tokenizer>,
         mode: OutputObservationMode,
+        scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
         use crate::logits::{ProcessorChain, StopSequence};
         let time = options.max_prediction_time.filter(|limit| !limit.is_zero());
@@ -768,7 +770,7 @@ impl GenerationOutputObserver {
             !needs_text || tokenizer.is_some(),
             "text stops, indentation and prediction time limits require the package tokenizer; declare one before requesting these controls"
         );
-        let mut chain = ProcessorChain::new();
+        let mut chain = ProcessorChain::new(scope.clone());
         crate::processors::append_output_observers(&mut chain, options);
         Ok(Some(Self {
             chain,
@@ -777,7 +779,12 @@ impl GenerationOutputObserver {
                     &options.effective_preserved_tokens(),
                 )
             }),
-            context: Default::default(),
+            history: crate::processor_history::ProcessorHistory::new(
+                scope,
+                options.max_new_tokens,
+                options.max_constraint_bytes,
+            ),
+            step: 0,
             max_tokens: options.max_new_tokens,
             max_bytes: options.max_constraint_bytes,
             stop_reason: None,
@@ -785,26 +792,26 @@ impl GenerationOutputObserver {
     }
     fn append_text(&mut self, text: &str, options: &GenerateOptions) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.context
-                .generated_text
+            self.history
+                .text()
                 .len()
                 .checked_add(text.len())
                 .is_some_and(|size| size <= self.max_bytes),
             "generation output observer exceeds max_constraint_bytes={}; shorten generated output or increase its explicit byte budget",
             self.max_bytes
         );
-        self.context.generated_text.push_str(text);
+        self.history.append_text(text)?;
         if (self.stop_reason.is_none()
             || matches!(
                 self.stop_reason,
                 Some(GenerationStopReason::BudgetExhausted)
             ))
-            && !self.context.generated_tokens.is_empty()
+            && !self.history.tokens().is_empty()
         {
-            let signal = self.chain.signal(&self.context);
+            let signal = self.chain.signal(&self.history.view(&[], self.step));
             self.stop_reason = if self
-                .context
-                .generated_tokens
+                .history
+                .tokens()
                 .last()
                 .is_some_and(|token| options.terminates(*token))
             {
@@ -823,7 +830,7 @@ impl GenerationOutputObserver {
                         }
                     })
                     .or_else(|| {
-                        (self.context.generated_tokens.len() >= self.max_tokens)
+                        (self.history.tokens().len() >= self.max_tokens)
                             .then_some(GenerationStopReason::BudgetExhausted)
                     })
             };
@@ -832,8 +839,8 @@ impl GenerationOutputObserver {
     }
     fn ensure_token_budget(&self, count: usize) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.context
-                .generated_tokens
+            self.history
+                .tokens()
                 .len()
                 .checked_add(count)
                 .is_some_and(|size| size <= self.max_tokens),
@@ -850,7 +857,7 @@ impl GenerationOutputObserver {
     ) -> anyhow::Result<()> {
         self.ensure_token_budget(tokens.len())?;
         for &token in tokens {
-            self.context.generated_tokens.push(token);
+            self.history.append_tokens(&[token])?;
             let text = match self.decoder.as_mut() {
                 Some(decoder) => decoder.step(
                     tokenizer.context(
@@ -861,7 +868,7 @@ impl GenerationOutputObserver {
                 None => String::new(),
             };
             self.append_text(&text, options)?;
-            self.context.step += 1;
+            self.step += 1;
         }
         Ok(())
     }
@@ -1003,6 +1010,7 @@ pub(crate) fn run_declared_generation(
     mut core: Option<&mut dyn GenerationCore>,
     staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     mut callback: Option<&mut GenerateTokenCallback<'_>>,
+    scope: crate::ProcessorAllocationScope,
 ) -> anyhow::Result<GenerateResult> {
     // Commit-only output is delivered to callbacks below, after the workflow
     // turn has committed. A disconnected or backpressured consumer is then a
@@ -1029,6 +1037,7 @@ pub(crate) fn run_declared_generation(
             &request.request.options,
             tokenizer,
             OutputObservationMode::GenericLoop,
+            scope,
         )?
         .map(|output| (output, request.request.options.clone()))
     } else {
@@ -1312,6 +1321,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
         prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
         options: request.options.clone(),
     });
+    let allocation_scope = state.allocation_scope.clone();
     match staged_output_observer {
         Some(observer) => {
             let mut host = GenerationNodeHost::new_with_staged_output_observer(
@@ -1328,6 +1338,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 Some(&mut host),
                 None,
                 callback,
+                allocation_scope,
             )
         }
         None => {
@@ -1339,6 +1350,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 Some(&mut host),
                 None,
                 None,
+                allocation_scope,
             )
         }
     }
