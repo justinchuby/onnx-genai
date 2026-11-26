@@ -134,8 +134,8 @@ struct Mode {
 #[derive(Debug, Deserialize, Serialize)]
 struct Measurement {
     label: String,
-    token_ids: Vec<u32>,
-    text: String,
+    token_ids: onnx_genai_engine::TokenIds,
+    text: onnx_genai_engine::Utf8Text,
     seq_major: bool,
     physical_committed_bytes: usize,
     growth_events: u64,

@@ -479,6 +479,7 @@ impl<'a> ContinuousBatchManager<'a> {
                     0,
                     None,
                     &options,
+                    &self.allocation_scope,
                 )?,
             });
             return Ok(handle);
@@ -1165,6 +1166,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 row.state.prefix_cache_hit_len,
                 row.state.logprobs.as_deref(),
                 &row.options,
+                &self.allocation_scope,
             )?;
             row.turn.stage_finished(row.handle, result);
             Ok((token_id, true))

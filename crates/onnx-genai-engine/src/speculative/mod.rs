@@ -2353,6 +2353,7 @@ impl Engine {
                 history.tokens(),
                 &options.effective_preserved_tokens(),
                 chain.allocation_scope(),
+                crate::ProcessorAllocationRole::Scratch,
             )?;
             history.append_text(decoded.as_str())?;
             drop(decoded);
@@ -2450,6 +2451,7 @@ impl Engine {
                 history.tokens(),
                 &options.effective_preserved_tokens(),
                 chain.allocation_scope(),
+                crate::ProcessorAllocationRole::Scratch,
             )?;
             history.append_text(decoded.as_str())?;
             drop(decoded);

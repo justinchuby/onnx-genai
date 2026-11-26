@@ -397,7 +397,7 @@ pub(crate) trait GenerationCore: WorkflowNodeHost {
     fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>>;
     fn timings(&self) -> Option<crate::config::GenerationTimings>;
     /// The tokens this core committed, cross-checked against the emitted stream.
-    fn committed_tokens(&self) -> Vec<crate::TokenId>;
+    fn committed_tokens(&self) -> &[crate::TokenId];
     /// Whether this core already delivered each token to the request callback.
     fn streams_tokens(&self) -> bool;
     /// A normal host-requested stop, including committed tool calls.
@@ -708,8 +708,8 @@ impl<B: DecodeLoopBackend + ?Sized> GenerationCore for GenerationNodeHost<'_, '_
         self.state.logprobs.clone()
     }
 
-    fn committed_tokens(&self) -> Vec<crate::TokenId> {
-        self.state.generated_tokens.clone()
+    fn committed_tokens(&self) -> &[crate::TokenId] {
+        &self.state.generated_tokens
     }
     fn timings(&self) -> Option<crate::config::GenerationTimings> {
         self.state.clock.snapshot()
@@ -1037,7 +1037,7 @@ pub(crate) fn run_declared_generation(
             &request.request.options,
             tokenizer,
             OutputObservationMode::GenericLoop,
-            scope,
+            scope.clone(),
         )?
         .map(|output| (output, request.request.options.clone()))
     } else {
@@ -1053,6 +1053,11 @@ pub(crate) fn run_declared_generation(
         .map(|(name, _)| name)
         .context("generation requires one package output with role: tokens")?;
     let generic_execution = core.is_none();
+    let mut prepared_token_ids = None;
+    let mut prepared_text = None;
+    let mut prepared_fragments = None;
+    let replay_callbacks =
+        callback.is_some() && !core.as_deref().is_some_and(GenerationCore::streams_tokens);
     let (outputs, host_stop_reason) = {
         anyhow::ensure!(
             core.is_none() || staged_output_observer.is_none(),
@@ -1082,9 +1087,37 @@ pub(crate) fn run_declared_generation(
         let (values, row_outputs) = plan.execute_retained_with_host_before_commit(
             &mut host,
             |values, row_outputs, _ended_by_predicate| {
+                let tokens = prepare_generation_token_output(runtime, values, row_outputs, &scope)?;
                 if generic_execution {
-                    preflight_generic_generation_output(runtime, tokenizer, values, row_outputs)?;
+                    tokenizer
+                        .map(|tokenizer| tokenizer.decode(tokens.as_slice()))
+                        .transpose()?;
                 }
+                prepared_text = Some(match tokenizer {
+                    Some(tokenizer) => match output_options.as_ref() {
+                        Some(options) => crate::canonical_decode_bound::generation_text(
+                            tokenizer, &tokens, options, &scope,
+                        )?,
+                        None => crate::canonical_decode_bound::decode(
+                            tokenizer,
+                            &tokens,
+                            &preserved_tokens,
+                            &scope,
+                            crate::ProcessorAllocationRole::Output,
+                        )?
+                        .into_text()?,
+                    },
+                    None => crate::Utf8Text::empty(),
+                });
+                if replay_callbacks {
+                    prepared_fragments = Some(crate::canonical_decode_bound::fragments(
+                        tokenizer,
+                        &tokens,
+                        &preserved_tokens,
+                        &scope,
+                    )?);
+                }
+                prepared_token_ids = Some(tokens);
                 Ok(())
             },
         )?;
@@ -1104,31 +1137,23 @@ pub(crate) fn run_declared_generation(
         "generation cannot flatten multi-row ragged output '{output_name}'; consume semantic row \
          streams with the tensor workflow API instead"
     );
-    let token_ids = outputs
-        .aggregate(output_name)
-        .or_else(|| rows.first().map(|(_, value)| *value))
-        .with_context(|| format!("the workflow did not emit tokens output '{output_name}'"))?
-        .to_vec_i64()?
-        .into_iter()
-        .map(|token| u32::try_from(token).context("the workflow emitted a token outside uint32"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let token_ids = prepared_token_ids.context("generation committed without its pre-admitted token output owner; prepare token materialization before semantic commit")?;
 
     // The emitted stream and the core's committed history describe the same
     // generation. If they disagree, one is wrong and nothing outside can tell
     // which — so this refuses rather than picking one.
     if let Some(core) = core.as_deref() {
-        assert_streams_agree(output_name, &token_ids, &core.committed_tokens())?;
+        assert_streams_agree(output_name, &token_ids, core.committed_tokens())?;
     }
 
-    /// Reject generic token output conversion or decoding failures before its
-    /// enclosing turn commits. The same checks below then construct the result from
-    /// the already validated, commit-only output.
-    fn preflight_generic_generation_output(
+    /// Materialize exactly once while rollback remains possible. This owner is
+    /// carried through semantic commit into the returned result.
+    fn prepare_generation_token_output(
         runtime: &WorkflowRuntime,
-        tokenizer: Option<&Tokenizer>,
         values: &super::PipelineTensors,
         row_outputs: &std::collections::BTreeMap<String, Vec<String>>,
-    ) -> anyhow::Result<()> {
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::TokenIds> {
         let output = runtime
             .workflow_spec()
             .outputs
@@ -1136,32 +1161,26 @@ pub(crate) fn run_declared_generation(
             .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
             .map(|(name, _)| name)
             .context("generation requires one package output with role: tokens")?;
-        let rows = row_outputs
+        let mut rows = row_outputs
             .get(output)
             .into_iter()
             .flatten()
-            .filter_map(|name| values.get(name))
-            .collect::<Vec<_>>();
+            .filter_map(|name| values.get(name));
+        let first = rows.next();
         anyhow::ensure!(
-            rows.len() <= 1,
-            "generation cannot flatten multi-row ragged output '{output}'; consume semantic row \
-             streams with the tensor workflow API instead"
+            rows.next().is_none(),
+            "generation cannot flatten multi-row ragged output '{output}'; consume semantic row streams with the tensor workflow API instead"
         );
-        let tokens = values
+        let value = values
             .get(output)
-            .or_else(|| rows.first().copied())
-            .with_context(|| format!("the workflow did not emit tokens output '{output}'"))?
-            .to_vec_i64()?
-            .into_iter()
-            .map(|token| {
-                u32::try_from(token).context("the workflow emitted a token outside uint32")
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        tokenizer
-            .map(|tokenizer| tokenizer.decode(&tokens))
-            .transpose()?;
-
-        Ok(())
+            .or(first)
+            .with_context(|| format!("the workflow did not emit tokens output '{output}'"))?;
+        crate::TokenIds::from_i64_value(
+            scope.clone(),
+            value,
+            output,
+            crate::ProcessorAllocationRole::Output,
+        )
     }
 
     // Why the loop stopped, from whatever knows: a decode core that reached a
@@ -1182,23 +1201,17 @@ pub(crate) fn run_declared_generation(
         },
     };
 
-    let text = tokenizer
-        .map(|tokenizer| match output_options.as_ref() {
-            Some(options) => {
-                crate::tokenization::decode_generation_output(tokenizer, &token_ids, options)
-            }
-            None => crate::tokenization::decode_output(tokenizer, &token_ids, &preserved_tokens),
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let text=prepared_text.context("generation committed without its pre-admitted text owner; prepare canonical output before semantic commit")?;
 
     // A core that scored each token already delivered it. Replaying the stream
     // here would double every token a server streamed.
     let logprobs = core.as_deref().and_then(GenerationCore::logprobs);
     let already_streamed = core.as_deref().is_some_and(GenerationCore::streams_tokens);
     if let (Some(callback), false) = (callback.as_mut(), already_streamed) {
-        let pieces = crate::tokenization::token_texts(tokenizer, &token_ids, &preserved_tokens)?;
-        for (index, (token_id, token_text)) in token_ids.iter().copied().zip(pieces).enumerate() {
+        let pieces=prepared_fragments.as_ref().context("generation callback replay was not prepared before semantic commit; stage fragment owners in the retained-turn precommit boundary")?;
+        for (index, (token_id, token_text)) in
+            token_ids.iter().copied().zip(pieces.iter()).enumerate()
+        {
             callback(crate::config::GenerateToken {
                 timings: None,
                 logprob: logprobs
@@ -1206,7 +1219,7 @@ pub(crate) fn run_declared_generation(
                     .and_then(|values| values.get(index))
                     .cloned(),
                 token_id,
-                text: token_text,
+                text: token_text.clone(),
                 finish_reason: (index + 1 == token_ids.len()).then(|| finish_reason.clone()),
             })?;
         }
@@ -1298,6 +1311,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
             state.prefix_cache_hit_len,
             state.logprobs.as_deref(),
             request.options,
+            request.chain.allocation_scope(),
         )?;
         result.tool_calls = tool_calls;
         return Ok(result);

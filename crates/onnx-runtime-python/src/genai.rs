@@ -24,10 +24,8 @@ fn finish_reason_name(reason: &FinishReason) -> String {
 
 #[pyclass(module = "nxrt.genai", name = "GenerateResult", frozen)]
 struct GenerateResult {
-    #[pyo3(get)]
-    text: String,
-    #[pyo3(get)]
-    token_ids: Vec<u32>,
+    text: onnx_genai_engine::Utf8Text,
+    token_ids: onnx_genai_engine::TokenIds,
     #[pyo3(get)]
     finish_reason: String,
     #[pyo3(get)]
@@ -47,6 +45,19 @@ impl From<RustGenerateResult> for GenerateResult {
 
 #[pymethods]
 impl GenerateResult {
+    /// PyO3 copies into the foreign Python string while the actual Rust text
+    /// owner and its process/authority admission remain borrowed here.
+    #[getter]
+    fn text(&self) -> &str {
+        self.text.as_str()
+    }
+    /// Python list creation is the explicit foreign ownership boundary. The
+    /// Rust result retains its funded shared backing until this object drops.
+    #[getter]
+    fn token_ids(&self) -> Vec<u32> {
+        self.token_ids.as_slice().to_vec()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "GenerateResult(text={:?}, token_ids={}, finish_reason={:?}, \
@@ -279,7 +290,7 @@ impl Engine {
                             callback.call1(
                                 py,
                                 (
-                                    token.text,
+                                    token.text.as_str(),
                                     token.token_id,
                                     token.finish_reason.as_ref().map(finish_reason_name),
                                 ),
@@ -358,9 +369,9 @@ mod tests {
     fn generation_result_reports_indentation_limit() {
         let result = GenerateResult::from(RustGenerateResult {
             timings: None,
-            text: String::new(),
+            text: onnx_genai_engine::Utf8Text::empty(),
             preserved_tokens: Default::default(),
-            token_ids: vec![],
+            token_ids: onnx_genai_engine::TokenIds::empty(),
             finish_reason: FinishReason::IndentationLimit,
             tool_calls: vec![],
             prefix_cache_hit_len: 0,

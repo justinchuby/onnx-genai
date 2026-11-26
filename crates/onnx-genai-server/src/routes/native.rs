@@ -977,7 +977,7 @@ fn final_value(
         FinishReason::StopSequence { .. } => "word",
         FinishReason::EosToken | FinishReason::ToolCalls => "eos",
     };
-    let mut value = json!({"content":text_before_stop(&result.text, stops),"tokens":if return_tokens && !streaming { result.token_ids.clone() } else {vec![]},
+    let mut value = json!({"content":text_before_stop(&result.text, stops),"tokens":if return_tokens && !streaming { result.token_ids.clone() } else {onnx_genai_engine::TokenIds::empty()},
         "stop":true,"index":index,"model":model,"tokens_predicted":result.token_ids.len(),
         "tokens_evaluated":prompt_tokens,"tokens_cached":result.retained_cache_tokens,
         "stop_type":stop_type,"truncated":matches!(result.finish_reason, FinishReason::Length)});

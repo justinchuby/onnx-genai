@@ -4153,6 +4153,15 @@ mod output_budget_tests {
 
 #[cfg(test)]
 mod channel_gate_tests {
+    fn fixture_text(text: &str) -> onnx_genai_engine::Utf8Text {
+        onnx_genai_engine::Utf8Text::copy_from(
+            onnx_genai_engine::ProcessorAllocationScope::standalone(text.len() as u64),
+            text,
+            onnx_genai_engine::ProcessorAllocationRole::Output,
+        )
+        .unwrap()
+    }
+
     use super::*;
     #[test]
     fn declared_channels_use_the_rendered_prefix_and_never_echo_it() {
@@ -4202,8 +4211,8 @@ mod channel_gate_tests {
             timings: None,
             retained_cache_tokens: 0,
             preserved_tokens: Default::default(),
-            text: "</c><c>".into(),
-            token_ids: Vec::new(),
+            text: fixture_text("</c><c>"),
+            token_ids: onnx_genai_engine::TokenIds::empty(),
             finish_reason: onnx_genai_engine::FinishReason::MaxTokens,
             tool_calls: Vec::new(),
             prefix_cache_hit_len: 0,

@@ -30,7 +30,7 @@ impl<T: ProcessorElement> PayloadBacking<T> for ProcessorArray<T> {
 /// Payload drops before the real process/authority admission is refunded.
 struct AdmittedString {
     data: String,
-    admission: crate::ProcessorExternalAdmission,
+    admission: Arc<crate::ProcessorExternalAdmission>,
 }
 impl PayloadBacking<u8> for AdmittedString {
     fn as_slice(&self) -> &[u8] {
@@ -677,6 +677,12 @@ impl Utf8Text {
         text: String,
         admission: crate::ProcessorExternalAdmission,
     ) -> anyhow::Result<Self> {
+        Self::from_shared_admitted_string(text, Arc::new(admission))
+    }
+    pub(crate) fn from_shared_admitted_string(
+        text: String,
+        admission: Arc<crate::ProcessorExternalAdmission>,
+    ) -> anyhow::Result<Self> {
         let owner = AdmittedString {
             data: text,
             admission,
@@ -969,6 +975,48 @@ mod tests {
         assert_eq!(bytes.as_slice(), [1, 2]);
         drop(bytes);
         assert_eq!(scope.allocate::<u8>(32, ROLE)?.len(), 32);
+        Ok(())
+    }
+    #[test]
+    fn token_tensor_materializes_directly_into_admitted_u32_owner_and_invalid_values_release_capacity()
+    -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(64);
+        let input = onnx_genai_ort::Value::from_slice_i64(&[0, u32::MAX as i64, 42], &[1, 3])?;
+        let pressure = scope.allocate::<u8>(64, ROLE)?;
+        assert!(TokenIds::from_i64_value(scope.clone(), &input, "tokens", ROLE).is_err());
+        assert_eq!(input.to_vec_i64()?, [0, u32::MAX as i64, 42]);
+        drop(pressure);
+        let wrong_dtype = onnx_genai_ort::Value::from_slice_f32(&[1.], &[1])?;
+        let error = TokenIds::from_i64_value(scope.clone(), &wrong_dtype, "chosen_tokens", ROLE)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("chosen_tokens"));
+        assert!(format!("{error:#}").contains("Int64"));
+        let negative = onnx_genai_ort::Value::from_slice_i64(&[1, -1], &[1, 2])?;
+        let error =
+            TokenIds::from_i64_value(scope.clone(), &negative, "chosen_tokens", ROLE).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("chosen_tokens"));
+        assert!(message.contains("token 1"));
+        assert!(message.contains("-1"));
+        let overflow = onnx_genai_ort::Value::from_slice_i64(&[u32::MAX as i64 + 1], &[1])?;
+        assert!(TokenIds::from_i64_value(scope.clone(), &overflow, "tokens", ROLE).is_err());
+        assert_eq!(
+            scope.allocate::<u8>(64, ROLE)?.len(),
+            64,
+            "failed integer materialization releases its actual destination"
+        );
+        let ids = TokenIds::from_i64_value(scope.clone(), &input, "tokens", ROLE)?;
+        assert_eq!(ids, [0, u32::MAX, 42]);
+        let retained = ids.slice(1..2)?;
+        drop(ids);
+        drop(input);
+        assert_eq!(retained, [u32::MAX]);
+        assert!(
+            scope.allocate::<u8>(64, ROLE).is_err(),
+            "one-token view retains the complete three-token physical owner"
+        );
+        drop(retained);
+        assert_eq!(scope.allocate::<u8>(64, ROLE)?.len(), 64);
         Ok(())
     }
 }

@@ -4288,6 +4288,15 @@ mod admission_tests {
 
 #[cfg(test)]
 mod driver_delivery_tests {
+    fn fixture_text(text: &str) -> onnx_genai_engine::Utf8Text {
+        onnx_genai_engine::Utf8Text::copy_from(
+            onnx_genai_engine::ProcessorAllocationScope::standalone(text.len() as u64),
+            text,
+            onnx_genai_engine::ProcessorAllocationRole::Output,
+        )
+        .unwrap()
+    }
+
     use super::*;
     use onnx_genai_engine::FinishReason;
 
@@ -4296,7 +4305,7 @@ mod driver_delivery_tests {
             timings: None,
             logprob: None,
             token_id: id,
-            text: format!("t{id}"),
+            text: fixture_text(&format!("t{id}")),
             finish_reason: None,
         }
     }
@@ -4306,8 +4315,15 @@ mod driver_delivery_tests {
             timings: None,
             retained_cache_tokens: 0,
             preserved_tokens: Default::default(),
-            text: "done".to_string(),
-            token_ids: (0..tokens as u32).collect(),
+            text: fixture_text("done"),
+            token_ids: onnx_genai_engine::TokenIds::copy_from(
+                onnx_genai_engine::ProcessorAllocationScope::standalone(
+                    u64::try_from(tokens.checked_mul(4).unwrap()).unwrap(),
+                ),
+                &(0..tokens as u32).collect::<Vec<_>>(),
+                onnx_genai_engine::ProcessorAllocationRole::Output,
+            )
+            .unwrap(),
             finish_reason: FinishReason::EosToken,
             tool_calls: Vec::new(),
             prefix_cache_hit_len: 0,

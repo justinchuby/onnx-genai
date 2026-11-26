@@ -220,7 +220,7 @@ impl DecoderTurnParticipant {
     /// error reports a failed delivery of an already committed result, never an
     /// execution failure that would require retracting an irrevocable publication.
     fn publish_committed_tokens(
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        pieces: Option<&crate::canonical_decode_bound::TextFragments>,
         result: &GenerateResult,
         token_timings: &[(TokenId, Option<crate::config::GenerationTimings>)],
         callback: Option<&mut GenerateTokenCallback<'_>>,
@@ -228,12 +228,16 @@ impl DecoderTurnParticipant {
         let Some(callback) = callback else {
             return Ok(());
         };
-        let pieces = crate::tokenization::token_texts(
-            Some(tokenizer),
-            &result.token_ids,
-            &result.preserved_tokens,
+        let pieces = pieces.context(
+            "committed decoder callback fragments were not admitted before semantic commit",
         )?;
-        for (index, (token_id, text)) in result.token_ids.iter().copied().zip(pieces).enumerate() {
+        for (index, (token_id, text)) in result
+            .token_ids
+            .iter()
+            .copied()
+            .zip(pieces.iter())
+            .enumerate()
+        {
             callback(crate::config::GenerateToken {
                 timings: token_timings.get(index).and_then(|(_, sample)| *sample),
                 logprob: result
@@ -242,7 +246,7 @@ impl DecoderTurnParticipant {
                     .and_then(|values| values.get(index))
                     .cloned(),
                 token_id,
-                text,
+                text: text.clone(),
                 finish_reason: (index + 1 == result.token_ids.len())
                     .then(|| result.finish_reason.clone()),
             })?;
@@ -2772,8 +2776,22 @@ impl Engine {
             }
             Ok(result)
         });
+        let result = result.and_then(|result| {
+            let fragments = callback
+                .as_ref()
+                .map(|_| {
+                    crate::canonical_decode_bound::fragments(
+                        Some(self.require_tokenizer()?),
+                        &result.token_ids,
+                        &result.preserved_tokens,
+                        &self.processor_allocation_scope()?,
+                    )
+                })
+                .transpose()?;
+            Ok((result, fragments))
+        });
         let result = match result {
-            Ok(result) => {
+            Ok((result, fragments)) => {
                 let _outcome = turn.commit()?;
                 if let Some(control) = &control {
                     control.finish_commit();
@@ -2787,7 +2805,7 @@ impl Engine {
                         "committed decoder turn could not publish optional prefix-cache state"
                     );
                 }
-                Ok(result)
+                Ok((result, fragments))
             }
             Err(error) => {
                 if let Some(control) = &control {
@@ -2816,9 +2834,9 @@ impl Engine {
         };
         self.sessions.insert(session_id, state);
         self.scheduler.complete(session_id);
-        result.and_then(|result| {
+        result.and_then(|(result, fragments)| {
             DecoderTurnParticipant::publish_committed_tokens(
-                self.require_tokenizer()?,
+                fragments.as_ref(),
                 &result,
                 &token_timings,
                 callback,
@@ -3943,6 +3961,7 @@ impl Engine {
                 loop_state.prefix_cache_hit_len,
                 loop_state.logprobs.as_deref(),
                 &active.options,
+                active.chain.allocation_scope(),
             )?)
         } else {
             // Borrowed before the disjoint mutable borrows the backend takes.
@@ -4006,6 +4025,7 @@ impl Engine {
                     loop_state.prefix_cache_hit_len,
                     loop_state.logprobs.as_deref(),
                     &active.options,
+                    active.chain.allocation_scope(),
                 )?),
                 None => None,
             }
@@ -4295,13 +4315,18 @@ impl Engine {
         Ok(GenerateResult {
             timings: None,
             retained_cache_tokens: 0,
-            text: crate::tokenization::decode_generation_output(
+            text: crate::canonical_decode_bound::generation_text(
                 self.require_tokenizer()?,
                 generated_tokens,
                 options,
+                &self.processor_allocation_scope()?,
             )?,
             preserved_tokens: options.effective_preserved_tokens(),
-            token_ids: generated_tokens.to_vec(),
+            token_ids: crate::TokenIds::copy_from(
+                self.processor_allocation_scope()?,
+                generated_tokens,
+                crate::ProcessorAllocationRole::Output,
+            )?,
             finish_reason,
             tool_calls: Vec::new(),
             prefix_cache_hit_len,

@@ -2356,12 +2356,12 @@ pub struct GenerationBudgetCap {
 pub struct GenerateResult {
     /// Measured decoder work, absent when the executor has no timing contract.
     pub timings: Option<GenerationTimings>,
-    /// Detokenized generated text.
-    pub text: String,
+    /// Detokenized generated text with retained Host/process allocation ownership.
+    pub text: crate::Utf8Text,
     /// Resolved output policy used when reconstructing per-token publication.
     pub preserved_tokens: BTreeSet<TokenId>,
     /// Generated token ids, excluding prompt tokens.
-    pub token_ids: Vec<TokenId>,
+    pub token_ids: crate::TokenIds,
     /// Termination reason.
     pub finish_reason: FinishReason,
     /// Tool calls parsed and committed by the generation transaction.
@@ -2432,7 +2432,7 @@ pub struct GenerateToken {
     /// Incrementally decoded text, including required decoder lookbehind.
     /// May be empty while a UTF-8 sequence is incomplete; terminal delivery
     /// includes any pending text. Staged output may defer a changing prefix.
-    pub text: String,
+    pub text: crate::Utf8Text,
     pub finish_reason: Option<FinishReason>,
 }
 

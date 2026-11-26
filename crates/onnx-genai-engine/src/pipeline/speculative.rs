@@ -503,8 +503,8 @@ fn finish_candidate_tree_without_generation(
         timings: None,
         retained_cache_tokens: 0,
         preserved_tokens: preserved_tokens.clone(),
-        text: String::new(),
-        token_ids: Vec::new(),
+        text: crate::Utf8Text::empty(),
+        token_ids: crate::TokenIds::empty(),
         finish_reason: stop
             .as_ref()
             .map_or(finish_reason, |stop| stop.finish_reason()),
@@ -579,8 +579,11 @@ struct CandidateTreeWorkflowHost<'a> {
     traces: Vec<CandidateTreeBlockTrace>,
     blocks: u64,
     finish_reason: FinishReason,
-    text: String,
-    token_text: Vec<String>,
+    text: crate::Utf8Text,
+    token_text: Option<crate::canonical_decode_bound::TextFragments>,
+    result_tokens: crate::TokenIds,
+    allocation_scope: crate::ProcessorAllocationScope,
+    replay_callbacks: bool,
     commit_started: bool,
     loop_stop: Option<super::GenerationStopReason>,
     staged_output_observer: Option<&'a mut super::ToolCallStagedOutputObserver>,
@@ -1040,24 +1043,28 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
             self.plan.token_output_authority
         );
         self.observe(super::GenerationBoundary::BeforeAcceptedPathCommit)?;
-        self.text = self
-            .tokenizer
-            .map(|tokenizer| {
-                crate::tokenization::decode_generation_output(
-                    tokenizer,
-                    &self.authoritative_tokens,
-                    self.options,
-                )
-            })
-            .transpose()
-            .context("decode committed candidate-tree output before semantic commit")?
-            .unwrap_or_default();
-        self.token_text = crate::tokenization::token_texts(
-            self.tokenizer,
+        self.result_tokens = crate::TokenIds::copy_from(
+            self.allocation_scope.clone(),
             &self.authoritative_tokens,
-            &self.options.effective_preserved_tokens(),
-        )
-        .context("decode candidate-tree token events before semantic commit")?;
+            crate::ProcessorAllocationRole::Output,
+        )?;
+        self.text = match self.tokenizer {
+            Some(tokenizer) => crate::canonical_decode_bound::generation_text(
+                tokenizer,
+                &self.authoritative_tokens,
+                self.options,
+                &self.allocation_scope,
+            )?,
+            None => crate::Utf8Text::empty(),
+        };
+        if self.replay_callbacks {
+            self.token_text = Some(crate::canonical_decode_bound::fragments(
+                self.tokenizer,
+                &self.authoritative_tokens,
+                &self.options.effective_preserved_tokens(),
+                &self.allocation_scope,
+            )?);
+        }
         self.finalize_staged_output("candidate-tree semantic commit")?;
         match self.control.begin_commit() {
             Ok(true) => {
@@ -1724,7 +1731,7 @@ impl WorkflowRuntime {
             options,
             tokenizer,
             super::generation::OutputObservationMode::AcceptedPrefix,
-            allocation_scope,
+            allocation_scope.clone(),
         )
         .context("admit candidate-tree generation output controls")?;
         let mut host = CandidateTreeWorkflowHost {
@@ -1743,8 +1750,11 @@ impl WorkflowRuntime {
             traces: Vec::new(),
             blocks: 0,
             finish_reason: FinishReason::MaxTokens,
-            text: String::new(),
-            token_text: Vec::new(),
+            text: crate::Utf8Text::empty(),
+            token_text: None,
+            result_tokens: crate::TokenIds::empty(),
+            allocation_scope,
+            replay_callbacks: callback.is_some(),
             commit_started: false,
             loop_stop: None,
             staged_output_observer,
@@ -1803,7 +1813,7 @@ impl WorkflowRuntime {
                     timings: None,
                     logprob: None,
                     token_id: token,
-                    text: host.token_text[index].clone(),
+                    text: host.token_text.as_ref().context("candidate-tree callback fragments were not admitted before semantic commit")?.get(index).context("candidate-tree callback fragment count diverged from committed tokens")?.clone(),
                     finish_reason: (index + 1 == published_tokens.len())
                         .then(|| host.finish_reason.clone()),
                 }) {
@@ -1819,7 +1829,7 @@ impl WorkflowRuntime {
             retained_cache_tokens: 0,
             preserved_tokens: options.effective_preserved_tokens(),
             text: host.text,
-            token_ids: published_tokens,
+            token_ids: host.result_tokens,
             finish_reason: host.finish_reason,
             tool_calls,
             prefix_cache_hit_len: 0,
@@ -2398,8 +2408,8 @@ impl WorkflowRuntime {
                 timings: None,
                 retained_cache_tokens: 0,
                 preserved_tokens: options.effective_preserved_tokens(),
-                text: String::new(),
-                token_ids: Vec::new(),
+                text: crate::Utf8Text::empty(),
+                token_ids: crate::TokenIds::empty(),
                 finish_reason: FinishReason::Length,
                 tool_calls: staged_output_observer
                     .as_deref()
@@ -2414,7 +2424,7 @@ impl WorkflowRuntime {
             options,
             tokenizer,
             super::generation::OutputObservationMode::AcceptedPrefix,
-            allocation_scope,
+            allocation_scope.clone(),
         )
         .context("admit DFlash generation output controls")?;
         let mut turn = super::TurnTransaction::admit_runtime_participant(
@@ -2712,12 +2722,31 @@ impl WorkflowRuntime {
                 finish_reason = reason.finish_reason();
             }
         }
-        let text = tokenizer
-            .map(|tokenizer| {
-                crate::tokenization::decode_generation_output(tokenizer, &generated, options)
+        let result_tokens = crate::TokenIds::copy_from(
+            allocation_scope.clone(),
+            &generated,
+            crate::ProcessorAllocationRole::Output,
+        )?;
+        let text = match tokenizer {
+            Some(tokenizer) => crate::canonical_decode_bound::generation_text(
+                tokenizer,
+                &generated,
+                options,
+                &allocation_scope,
+            )?,
+            None => crate::Utf8Text::empty(),
+        };
+        let fragments = callback
+            .as_ref()
+            .map(|_| {
+                crate::canonical_decode_bound::fragments(
+                    tokenizer,
+                    &generated,
+                    &options.effective_preserved_tokens(),
+                    &allocation_scope,
+                )
             })
-            .transpose()?
-            .unwrap_or_default();
+            .transpose()?;
         if let Some(observer) = staged_output_observer.as_deref_mut()
             && matches!(
                 observer.finish("DFlash semantic commit").map_err(|error| {
@@ -2777,17 +2806,15 @@ impl WorkflowRuntime {
         // failure is therefore delivery-only: state is already committed and is
         // never semantically rolled back by an external receiver.
         if let Some(callback) = callback.as_mut() {
-            let pieces = crate::tokenization::token_texts(
-                tokenizer,
-                &generated,
-                &options.effective_preserved_tokens(),
-            )?;
-            for (index, (token, text)) in generated.iter().copied().zip(pieces).enumerate() {
+            let pieces = fragments
+                .as_ref()
+                .context("DFlash callback fragments were not admitted before semantic commit")?;
+            for (index, (token, text)) in generated.iter().copied().zip(pieces.iter()).enumerate() {
                 callback(crate::config::GenerateToken {
                     timings: None,
                     logprob: None,
                     token_id: token,
-                    text,
+                    text: text.clone(),
                     finish_reason: (index + 1 == generated.len()).then(|| finish_reason.clone()),
                 })
                 .with_context(|| {
@@ -2804,7 +2831,7 @@ impl WorkflowRuntime {
             retained_cache_tokens: 0,
             preserved_tokens: options.effective_preserved_tokens(),
             text,
-            token_ids: generated,
+            token_ids: result_tokens,
             finish_reason,
             tool_calls: staged_output_observer
                 .as_deref()

@@ -497,6 +497,15 @@ pub(crate) fn commit_selected_token(
         || !chain.is_empty()
         || state.custom_sampler.is_some()
         || chain.publication_decoder().is_some();
+    let publication_admission = if decode_text {
+        Some(crate::canonical_decode_bound::publication_admission(
+            tokenizer,
+            &state.generated_tokens,
+            &state.allocation_scope,
+        )?)
+    } else {
+        None
+    };
     let mut token_text = if decode_text {
         let _span = onnx_genai_ort::prof_span!("loop.detokenize");
         state.text_decoder.step(tokenizer, token_id)?
@@ -547,7 +556,10 @@ pub(crate) fn commit_selected_token(
                 .and_then(|values| values.last())
                 .cloned(),
             token_id,
-            text: token_text,
+            text: match publication_admission {
+                Some(admission) => crate::Utf8Text::from_admitted_string(token_text, admission)?,
+                None => crate::Utf8Text::empty(),
+            },
             finish_reason: finish_reason.clone(),
         })?;
     }
@@ -562,13 +574,23 @@ pub(crate) fn finish_result(
     prefix_cache_hit_len: usize,
     logprobs: Option<&[TokenLogprob]>,
     options: &GenerateOptions,
+    scope: &crate::ProcessorAllocationScope,
 ) -> anyhow::Result<GenerateResult> {
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
-        text: crate::tokenization::decode_generation_output(tokenizer, generated_tokens, options)?,
+        text: crate::canonical_decode_bound::generation_text(
+            tokenizer,
+            generated_tokens,
+            options,
+            scope,
+        )?,
         preserved_tokens: options.effective_preserved_tokens(),
-        token_ids: generated_tokens.to_vec(),
+        token_ids: crate::TokenIds::copy_from(
+            scope.clone(),
+            generated_tokens,
+            crate::ProcessorAllocationRole::Output,
+        )?,
         finish_reason,
         tool_calls: Vec::new(),
         prefix_cache_hit_len,
@@ -918,6 +940,7 @@ mod tests {
                         0,
                         None,
                         &options,
+                        chain.allocation_scope(),
                     )?;
                     assert_eq!(result.token_ids, [3]);
                     assert_eq!(result.text, text);

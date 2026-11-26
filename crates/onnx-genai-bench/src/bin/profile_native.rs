@@ -439,7 +439,7 @@ fn generate(
     _tokenizer: &Tokenizer,
     tokens: usize,
     args: &Args,
-) -> Result<Vec<u32>> {
+) -> Result<onnx_genai_engine::TokenIds> {
     let mut options = GenerateOptions {
         max_new_tokens: tokens,
         stop_on_eos: false,
@@ -508,7 +508,19 @@ fn native_session_generate(
         .decode(prompt_tokens, 0)?
         .pop()
         .context("prefill produced no logits")?;
-    let mut token_ids = Vec::with_capacity(options.max_new_tokens);
+    // The direct standalone profiler has no Engine authority. Its output scope
+    // is explicitly finite and owns the actual token destination.
+    let output_bytes = u64::try_from(
+        options
+            .max_new_tokens
+            .checked_mul(std::mem::size_of::<u32>())
+            .context("profile output token capacity overflows; lower max_new_tokens")?,
+    )?;
+    let mut token_ids = onnx_genai_engine::TokenIdsBuilder::new(
+        onnx_genai_engine::ProcessorAllocationScope::standalone(output_bytes),
+        options.max_new_tokens,
+        onnx_genai_engine::ProcessorAllocationRole::Output,
+    );
     let mut logprobs = options
         .top_logprobs
         .map(|_| Vec::with_capacity(options.max_new_tokens.max(1)));
@@ -523,7 +535,7 @@ fn native_session_generate(
             let _span = onnx_genai_ort::prof_span!("loop.sampling");
             argmax_lowest_index(&logits)
         };
-        token_ids.push(token);
+        token_ids.push(token)?;
         if token_ids.len() >= options.max_new_tokens {
             break;
         }
@@ -542,8 +554,8 @@ fn native_session_generate(
         timings: None,
         retained_cache_tokens: 0,
         preserved_tokens: Default::default(),
-        text: String::new(),
-        token_ids,
+        text: onnx_genai_engine::Utf8Text::empty(),
+        token_ids: token_ids.freeze(),
         finish_reason: FinishReason::MaxTokens,
         tool_calls: Vec::new(),
         prefix_cache_hit_len: 0,
@@ -2899,7 +2911,7 @@ fn run_native_decode_mid_flight_manager_solo_equivalence(
 
     let mut admitted_at: Vec<Option<usize>> = vec![None; requests];
     let mut finished_at: Vec<Option<usize>> = vec![None; requests];
-    let mut completed: Vec<Option<Vec<u32>>> = vec![None; requests];
+    let mut completed: Vec<Option<onnx_genai_engine::TokenIds>> = vec![None; requests];
     let mut mid_flight_admissions = 0usize;
 
     let record_admissions = |admissions: Vec<ContinuousBatchAdmission>,

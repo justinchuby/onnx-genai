@@ -257,6 +257,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 block.state.logprobs.as_deref(),
                 options,
+                chain.allocation_scope(),
             ),
         };
         result.map(|mut result| {
@@ -315,6 +316,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
+                chain.allocation_scope(),
             )?));
         }
         let context_len = prompt_len + state.generated_tokens.len();
@@ -326,6 +328,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
+                chain.allocation_scope(),
             )?));
         }
 
@@ -472,6 +475,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
+                    chain.allocation_scope(),
                 )?));
             }
             pending.push(token);
@@ -660,6 +664,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
+                    chain.allocation_scope(),
                 )?));
             }
             if is_bonus {

@@ -311,9 +311,14 @@ fn build_request(prompt: &str, max_new_tokens: usize) -> GenerateRequest {
     request
 }
 
-fn result_to_cstring(context: &str, result: anyhow::Result<String>) -> *mut c_char {
+fn result_to_cstring(
+    context: &str,
+    result: anyhow::Result<onnx_genai_engine::Utf8Text>,
+) -> *mut c_char {
     match result {
-        Ok(text) => match CString::new(text) {
+        // This copy creates the caller-freed C ABI allocation. Keep the engine
+        // owner borrowed until CString has completed its independent allocation.
+        Ok(text) => match CString::new(text.as_str().as_bytes()) {
             Ok(cstring) => cstring.into_raw(),
             Err(_) => {
                 set_last_error(format!(

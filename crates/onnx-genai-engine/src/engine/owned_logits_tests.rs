@@ -360,3 +360,120 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
     assert!((raw.logprobs.as_ref().unwrap()[0].logprob + std::f32::consts::LN_2).abs() < 1e-6);
     Ok(())
 }
+
+#[test]
+fn actual_native_result_and_callback_text_keep_their_process_owned_payloads_after_engine_drop()
+-> anyhow::Result<()> {
+    let (mut engine, context) = managed_engine()?;
+    let manager = engine.governor.process_memory_manager();
+    let session = engine.create_session()?;
+    let mut callbacks = Vec::new();
+    let mut configured = request(crate::LogprobSource::Model);
+    configured.options.top_logprobs = None;
+    configured.options.greedy = true;
+    let result = engine.generate_in_session_with_control_callbacks(
+        session,
+        configured,
+        crate::GenerationControl::new(),
+        None,
+        Some(&mut |token| {
+            callbacks.push(token);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(result.token_ids.len(), 1);
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].token_id, result.token_ids[0]);
+    let expected = engine
+        .require_tokenizer()?
+        .decode(result.token_ids.as_slice())?;
+    assert_eq!(result.text, expected);
+    assert_eq!(callbacks[0].text, result.text);
+    let text = result.text.clone();
+    let ids = result.token_ids.clone();
+    drop(result);
+    drop(engine);
+    drop(context);
+    assert_eq!(text, expected);
+    assert_eq!(ids.len(), 1);
+    assert!(
+        manager.process_used(Tier::Host) > 0,
+        "shared result and callback owners must keep real process capacity after Engine/session destruction"
+    );
+    drop(text);
+    drop(ids);
+    assert!(
+        manager.process_used(Tier::Host) > 0,
+        "callback strings independently retain their actual external admission"
+    );
+    drop(callbacks);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        0,
+        "last real payload owner releases process funding; no dummy standing array or orphan lease"
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_native_late_commit_denial_releases_prepared_result_and_callback_owners_and_same_engine_retries()
+-> anyhow::Result<()> {
+    let (mut engine, context) = managed_engine()?;
+    let session = engine.create_session()?;
+    let memory = engine.governor.memory().clone();
+    let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
+    let reached = Arc::new(AtomicBool::new(false));
+    let control = crate::GenerationControl::new().with_checkpoint({
+        let blocker = blocker.clone();
+        let reached = reached.clone();
+        let context = context.clone();
+        move |boundary| {
+            if boundary == crate::GenerationBoundary::BeforeSemanticCommit
+                && !reached.swap(true, Ordering::Relaxed)
+            {
+                let available = memory.available(Tier::Host);
+                anyhow::ensure!(
+                    available > 0,
+                    "Native fixture must prepare real output with available Host capacity"
+                );
+                *blocker.lock().unwrap() = Some(context.array::<u8>(usize::try_from(available)?)?);
+            }
+            Ok(())
+        }
+    });
+    let mut configured = request(crate::LogprobSource::Model);
+    configured.options.top_logprobs = None;
+    let mut callbacks = Vec::new();
+    let error = engine
+        .generate_in_session_with_control_callbacks(
+            session,
+            configured.clone(),
+            control,
+            None,
+            Some(&mut |token| {
+                callbacks.push(token);
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        reached.load(Ordering::Relaxed),
+        "quota refusal must happen after actual Native output preparation"
+    );
+    assert!(
+        callbacks.is_empty(),
+        "no staged owner may be published before durable semantic commit"
+    );
+    assert_eq!(engine.session_token_count(session)?, 0);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    assert!(format!("{error:#}").contains("admit"), "{error:#}");
+    drop(blocker.lock().unwrap().take());
+    let retried = engine.generate_in_session(session, configured.clone())?;
+    let (mut cold, _) = managed_engine()?;
+    let cold_session = cold.create_session()?;
+    let expected = cold.generate_in_session(cold_session, configured)?;
+    assert_eq!(retried.token_ids, expected.token_ids);
+    assert_eq!(retried.text, expected.text);
+    assert_eq!(retried.logprobs, expected.logprobs);
+    Ok(())
+}

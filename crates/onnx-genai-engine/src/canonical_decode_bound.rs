@@ -2,6 +2,10 @@
 //! Bounds follow tokenizers 0.23.2 DecoderWrapper implementations, not model
 //! identities. Third-party regex/alignment/allocator bookkeeping remains an
 //! explicit opaque boundary; these are UTF-8, token-ID and String-slot payloads.
+//! Canonical replay still constructs its own literal ByteStreamContract on the
+//! first token. That owned vocabulary/spec compilation is a separate required
+//! admission/transfer slice, not part of these selected-token/string bounds or
+//! a third-party opaque allocation.
 use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission, TokenId,
 };
@@ -18,8 +22,9 @@ fn mul(a: usize, b: usize) -> anyhow::Result<usize> {
 fn grant(
     scope: &ProcessorAllocationScope,
     bytes: usize,
+    role: ProcessorAllocationRole,
 ) -> anyhow::Result<ProcessorExternalAdmission> {
-    scope.reserve_external(u64::try_from(bytes)?,ProcessorAllocationRole::Scratch).with_context(||format!("admit {bytes} bytes for canonical speculative tokenizer input/output before allocation; release retained state or increase Host/process headroom"))
+    scope.reserve_external(u64::try_from(bytes)?,role).with_context(||format!("admit {bytes} bytes for canonical speculative tokenizer input/output before allocation; release retained state or increase Host/process headroom"))
 }
 
 fn stage(
@@ -77,17 +82,26 @@ impl CanonicalDecoded {
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
+    pub(crate) fn into_text(self) -> anyhow::Result<crate::Utf8Text> {
+        crate::Utf8Text::from_admitted_string(self.text, self._lease)
+    }
 }
-pub(crate) fn decode(
+/// The actual selected token strings are inspected under a short-lived lookup
+/// admission. Bounds are monotone in raw-byte length and token count, so the
+/// same pair also bounds every prefix used by canonical replay.
+fn payload_bounds(
     tokenizer: &Tokenizer,
     ids: &[TokenId],
-    preserved: &std::collections::BTreeSet<TokenId>,
     scope: &ProcessorAllocationScope,
-) -> anyhow::Result<CanonicalDecoded> {
+) -> anyhow::Result<(usize, usize)> {
     let lookup = if ids.is_empty() {
         None
     } else {
-        Some(grant(scope, tokenizer.maximum_stored_string_bytes())?)
+        Some(grant(
+            scope,
+            tokenizer.maximum_stored_string_bytes(),
+            ProcessorAllocationRole::Scratch,
+        )?)
     };
     let mut raw_bytes = 0;
     for &id in ids {
@@ -112,7 +126,17 @@ pub(crate) fn decode(
     };
     // Final join allocates its own String while decoder-stage results live.
     live = add(live, add(mul(output, 2)?, 8)?)?;
-    let lease = grant(scope, live)?;
+    Ok((output, live))
+}
+pub(crate) fn decode(
+    tokenizer: &Tokenizer,
+    ids: &[TokenId],
+    preserved: &std::collections::BTreeSet<TokenId>,
+    scope: &ProcessorAllocationScope,
+    role: ProcessorAllocationRole,
+) -> anyhow::Result<CanonicalDecoded> {
+    let (output, live) = payload_bounds(tokenizer, ids, scope)?;
+    let lease = grant(scope, live, role)?;
     let text = crate::tokenization::decode_output(tokenizer, ids, preserved)?;
     anyhow::ensure!(
         text.len() <= output && text.capacity() <= live,
@@ -123,6 +147,144 @@ pub(crate) fn decode(
     Ok(CanonicalDecoded {
         text,
         _lease: lease,
+    })
+}
+
+/// Admit the actual next publication String and its canonical decoder staging.
+/// This does not replace ownership of the persistent incremental decoder state.
+pub(crate) fn publication_admission(
+    tokenizer: &Tokenizer,
+    ids: &[TokenId],
+    scope: &ProcessorAllocationScope,
+) -> anyhow::Result<ProcessorExternalAdmission> {
+    let (output, live) = payload_bounds(tokenizer, ids, scope)?;
+    grant(
+        scope,
+        add(live, add(mul(output, 4)?, 64)?)?,
+        ProcessorAllocationRole::Output,
+    )
+}
+
+/// Preserve the existing indentation replay semantics while admitting all of
+/// its output/prefix storage before the opaque canonical decoder is entered.
+/// This is deliberately separate from incremental publication: buffered output
+/// continues accepting decoders that revise previously decoded prefixes.
+pub(crate) fn generation_text(
+    tokenizer: &Tokenizer,
+    ids: &[TokenId],
+    options: &crate::GenerateOptions,
+    scope: &ProcessorAllocationScope,
+) -> anyhow::Result<crate::Utf8Text> {
+    if options.minimum_indent == 0 {
+        return decode(
+            tokenizer,
+            ids,
+            &options.effective_preserved_tokens(),
+            scope,
+            ProcessorAllocationRole::Output,
+        )?
+        .into_text();
+    }
+    let (output, live) = payload_bounds(tokenizer, ids, scope)?;
+    // Successful incremental steps only extend a published prefix; a changed
+    // prefix fails instead of accumulating revised text. Consequently the sum
+    // of emitted deltas is bounded by the largest full-prefix output, not by
+    // token_count * output. Keep old/new String growth and terminal staging.
+    let replay_bytes = output;
+    let bytes = add(
+        live,
+        add(
+            mul(replay_bytes, 8)?,
+            mul(ids.len(), 2 * std::mem::size_of::<TokenId>())?,
+        )?,
+    )?;
+    crate::Utf8Text::produce(
+        scope,
+        u64::try_from(bytes)?,
+        ProcessorAllocationRole::Output,
+        || crate::tokenization::decode_generation_output(tokenizer, ids, options),
+    )
+}
+
+/// The actual opaque batch allocation and every moved String retain the same
+/// process/authority admission. Borrowing callbacks never detaches funding.
+pub(crate) enum TextFragments {
+    Empty,
+    Funded {
+        values: Vec<crate::Utf8Text>,
+        _admission: std::sync::Arc<ProcessorExternalAdmission>,
+    },
+}
+impl TextFragments {
+    fn as_slice(&self) -> &[crate::Utf8Text] {
+        match self {
+            Self::Empty => &[],
+            Self::Funded { values, .. } => values,
+        }
+    }
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, crate::Utf8Text> {
+        self.as_slice().iter()
+    }
+    pub(crate) fn get(&self, index: usize) -> Option<&crate::Utf8Text> {
+        self.as_slice().get(index)
+    }
+}
+pub(crate) fn fragments(
+    tokenizer: Option<&Tokenizer>,
+    ids: &[TokenId],
+    preserved: &std::collections::BTreeSet<TokenId>,
+    scope: &ProcessorAllocationScope,
+) -> anyhow::Result<TextFragments> {
+    // No token event can be delivered. Avoid reserving vocabulary or batch
+    // capacity for an actually allocation-free empty publication.
+    if ids.is_empty() {
+        return Ok(TextFragments::Empty);
+    }
+    let (output, live) = match tokenizer {
+        Some(tokenizer) => payload_bounds(tokenizer, ids, scope)?,
+        None => (0, 0),
+    };
+    // Each accepted piece is checked against final_text[offset..] before offset
+    // advances, so retained pieces partition at most one final output. Include
+    // a terminal candidate, concat, prefix scratch and String growth; failed
+    // nonmonotonic attempts drop before allocating their fallback batch.
+    let deltas = output;
+    let slots = mul(
+        ids.len(),
+        2 * std::mem::size_of::<String>() + 2 * std::mem::size_of::<crate::Utf8Text>(),
+    )?;
+    let bytes = add(live, add(mul(deltas, 8)?, add(slots, 64)?)?)?;
+    let admission = std::sync::Arc::new(grant(scope, bytes, ProcessorAllocationRole::Output)?);
+    let strings = crate::tokenization::token_texts(tokenizer, ids, preserved)?;
+    anyhow::ensure!(
+        strings.len() == ids.len(),
+        "canonical token replay emitted {} fragments for {} token IDs; preserve the one-fragment-per-token publication contract",
+        strings.len(),
+        ids.len()
+    );
+    let string_slots = mul(strings.capacity(), std::mem::size_of::<String>())?;
+    let retained_strings = strings
+        .iter()
+        .try_fold(string_slots, |total, text| add(total, text.capacity()))?;
+    let mut values = Vec::new();
+    values.try_reserve_exact(strings.len()).context("allocate admitted callback fragment slots; release retained output or increase Host/process headroom")?;
+    let retained = add(
+        retained_strings,
+        mul(values.capacity(), std::mem::size_of::<crate::Utf8Text>())?,
+    )?;
+    anyhow::ensure!(
+        retained <= bytes,
+        "canonical callback batch retained {retained} bytes but its preallocation proof admitted only {bytes}; report tokenizer/source allocation-bound mismatch before publishing output"
+    );
+    for text in strings {
+        values.push(crate::Utf8Text::from_shared_admitted_string(
+            text,
+            admission.clone(),
+        )?);
+    }
+    Ok(TextFragments::Funded {
+        values,
+        _admission: admission,
     })
 }
 
@@ -203,14 +365,26 @@ mod tests {
         let pressure = scope.allocate::<u8>(4000, crate::ProcessorAllocationRole::Scratch)?;
         let ids = [0, 1];
         let preserved = std::collections::BTreeSet::new();
-        let error = match decode(&tokenizer, &ids, &preserved, &scope) {
+        let error = match decode(
+            &tokenizer,
+            &ids,
+            &preserved,
+            &scope,
+            crate::ProcessorAllocationRole::Scratch,
+        ) {
             Ok(_) => anyhow::bail!("expected real Host-headroom refusal before opaque decoding"),
             Err(error) => error,
         };
         assert!(format!("{error:#}").contains("canonical speculative tokenizer"));
         assert_eq!(ids, [0, 1]);
         drop(pressure);
-        let decoded = decode(&tokenizer, &ids, &preserved, &scope)?;
+        let decoded = decode(
+            &tokenizer,
+            &ids,
+            &preserved,
+            &scope,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
         assert_eq!(decoded.as_str(), "$1éa$1éé$1é");
         assert_eq!(decoded.as_str(), tokenizer.decode(&ids)?);
         drop(decoded);
@@ -233,7 +407,13 @@ mod tests {
         let tokenizer = Tokenizer::from_file(path)?;
         assert!(tokenizer.maximum_stored_string_bytes() >= 16384);
         let scope = ProcessorAllocationScope::standalone(2048);
-        let decoded = decode(&tokenizer, &[], &Default::default(), &scope)?;
+        let decoded = decode(
+            &tokenizer,
+            &[],
+            &Default::default(),
+            &scope,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
         assert_eq!(decoded.as_str(), "X");
         assert_eq!(decoded.as_str(), tokenizer.decode(&[])?);
         drop(decoded);
@@ -242,6 +422,104 @@ mod tests {
                 .allocate::<u8>(2048, ProcessorAllocationRole::Scratch)?
                 .len(),
             2048
+        );
+        Ok(())
+    }
+    #[test]
+    fn buffered_fragment_owners_preserve_nonmonotonic_canonical_fallback_and_release_whole_batch()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"a$"},"content":"X"}]},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}),
+            )?,
+        )?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        let scope = ProcessorAllocationScope::standalone(8192);
+        let pressure = scope.allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?;
+        assert!(fragments(Some(&tokenizer), &[0, 1], &Default::default(), &scope).is_err());
+        drop(pressure);
+        let batch = fragments(Some(&tokenizer), &[0, 1], &Default::default(), &scope)?;
+        assert_eq!(batch.get(0).unwrap(), "");
+        assert_eq!(batch.get(1).unwrap(), "ab");
+        let last = batch.get(1).unwrap().clone();
+        drop(batch);
+        drop(tokenizer);
+        assert_eq!(last, "ab");
+        assert!(
+            scope
+                .allocate::<u8>(8192, ProcessorAllocationRole::Scratch)
+                .is_err(),
+            "shared fragment must retain its actual batch admission after producer drop"
+        );
+        drop(last);
+        assert_eq!(
+            scope
+                .allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?
+                .len(),
+            8192
+        );
+        Ok(())
+    }
+    #[test]
+    fn buffered_indentation_owner_uses_existing_replay_with_unforced_output_budget_independent_of_constraint_limit()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"start\n":0," x":1,"\n":2," y":3},"merges":[]}}),
+            )?,
+        )?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        let scope = ProcessorAllocationScope::standalone(16384);
+        let mut options = crate::GenerateOptions::default();
+        options.minimum_indent = 2;
+        options.max_constraint_bytes = 1;
+        let ids = [0, 1, 2, 3];
+        let expected = crate::tokenization::decode_generation_output(&tokenizer, &ids, &options)?;
+        let text = generation_text(&tokenizer, &ids, &options, &scope)?;
+        assert_eq!(text, expected);
+        assert!(
+            text.len() > options.max_constraint_bytes,
+            "plain output must not inherit the unrelated constraint byte bound"
+        );
+        drop(text);
+        assert_eq!(
+            scope
+                .allocate::<u8>(16384, ProcessorAllocationRole::Scratch)?
+                .len(),
+            16384
+        );
+        Ok(())
+    }
+    #[test]
+    fn canonical_fragment_reservation_scales_with_partitioned_text_not_token_count_times_output()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}),
+            )?,
+        )?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        let scope = ProcessorAllocationScope::standalone(96 * 1024);
+        let ids = vec![0; 256];
+        let batch = fragments(Some(&tokenizer), &ids, &Default::default(), &scope)?;
+        let text = batch.iter().map(|piece| piece.as_str()).collect::<String>();
+        assert_eq!(text, "a".repeat(256));
+        assert_eq!(batch.iter().count(), 256);
+        drop(batch);
+        assert_eq!(
+            scope
+                .allocate::<u8>(96 * 1024, ProcessorAllocationRole::Scratch)?
+                .len(),
+            96 * 1024
         );
         Ok(())
     }
