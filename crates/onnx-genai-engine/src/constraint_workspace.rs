@@ -13,6 +13,7 @@ pub struct PreparedConstraint {
     history: Option<ProcessorArray<u32>>,
     consumed: bool,
     successor: Option<(usize, usize)>,
+    content_capacity: Option<crate::response_constraint::PreparedContentCapacity>,
 }
 pub(crate) fn fingerprint(context: &ProcessorContext) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -38,6 +39,7 @@ impl PreparedConstraint {
             history: None,
             consumed: false,
             successor: None,
+            content_capacity: None,
         }
     }
     /// Reserve for one authored quantum without pretending its yet-unknown
@@ -67,6 +69,22 @@ impl PreparedConstraint {
         self.fingerprint = fingerprint(context);
         self.successor = None;
         Ok(())
+    }
+    pub(crate) fn with_content_capacity(
+        mut self,
+        capacity: crate::response_constraint::PreparedContentCapacity,
+    ) -> Self {
+        self.content_capacity = Some(capacity);
+        self
+    }
+    pub(crate) fn take_content_capacity(
+        &mut self,
+    ) -> anyhow::Result<crate::response_constraint::PreparedContentCapacity> {
+        anyhow::ensure!(
+            self.consumed,
+            "nested content capacity requires a validated outer history proof; consume the prepared lazy constraint first"
+        );
+        self.content_capacity.take().context("lazy JSON content history capacity was not pre-admitted; prepare its outer constraint before decoder/parser mutation")
     }
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.scope

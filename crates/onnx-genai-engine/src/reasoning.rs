@@ -79,6 +79,23 @@ impl fmt::Debug for ReasoningBudget {
     }
 }
 impl ReasoningBudget {
+    /// Closing markers replay hidden generated tokens once. Only the initial
+    /// assistant prefill can contribute tokens not counted in generated history:
+    /// at most one incomplete closer prefix. Every later activation resets the
+    /// end matcher, so later closers cannot duplicate earlier visible tokens.
+    pub(crate) fn visible_history_upper_bound(&self, generated: usize) -> anyhow::Result<usize> {
+        let closer_prefix = self
+            .contract
+            .end
+            .sequences
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        generated.checked_add(self.contract.prefix.len().min(closer_prefix))
+            .context("reasoning-visible history bound overflows; shorten generated history or the declared assistant prefill/closing protocol")
+    }
     pub fn resolve(tokenizer: &Tokenizer, mut spec: ReasoningBudgetSpec) -> anyhow::Result<Self> {
         ensure!(
             (spec.initially_active || !spec.start_sequences.is_empty())
@@ -495,6 +512,9 @@ impl GrammarCursor {
             visible: Vec::new(),
             failed: false,
         })
+    }
+    pub(crate) fn visible_history_upper_bound(&self, generated: usize) -> anyhow::Result<usize> {
+        self.budget.visible_history_upper_bound(generated)
     }
     fn apply(&self) -> bool {
         matches!(self.machine.phase, Phase::Idle | Phase::Done)

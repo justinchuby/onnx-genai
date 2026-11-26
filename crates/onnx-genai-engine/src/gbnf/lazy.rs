@@ -209,10 +209,8 @@ impl LazyGrammarConstraint {
             options.max_new_tokens.min(MAX_ITEMS),
             crate::ProcessorAllocationRole::History,
         )?;
-        let json_feedback = scope.allocate(
-            options.max_new_tokens.min(MAX_ITEMS),
-            crate::ProcessorAllocationRole::History,
-        )?;
+        // A compiled GBNF cursor never enters the JSON child path.
+        let json_feedback = scope.allocate(0, crate::ProcessorAllocationRole::History)?;
         Ok(Self {
             allocation_scope: scope,
             initial,
@@ -269,10 +267,16 @@ impl LazyGrammarConstraint {
             options.max_new_tokens.min(MAX_ITEMS),
             crate::ProcessorAllocationRole::History,
         )?;
-        let json_feedback = scope.allocate(
-            options.max_new_tokens.min(MAX_ITEMS),
-            crate::ProcessorAllocationRole::History,
-        )?;
+        let raw_limit = options.max_new_tokens.min(MAX_ITEMS);
+        let visible_limit = options
+            .reasoning_budget
+            .as_ref()
+            .map(|budget| budget.visible_history_upper_bound(raw_limit))
+            .transpose()?
+            .unwrap_or(raw_limit)
+            .min(MAX_ITEMS);
+        let json_feedback =
+            scope.allocate(visible_limit, crate::ProcessorAllocationRole::History)?;
         Ok(Self {
             allocation_scope: scope,
             initial: Compiled::Json(Box::new(initial)),
@@ -468,6 +472,43 @@ impl LazyGrammarConstraint {
     }
 }
 impl Constraint for LazyGrammarConstraint {
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Result<crate::PreparedConstraint> {
+        ensure!(
+            context.generated_tokens.len() <= MAX_ITEMS,
+            "lazy grammar raw history exceeds {MAX_ITEMS} tokens; shorten the completion"
+        );
+        let prepared = crate::PreparedConstraint::empty(context, scope);
+        if let Compiled::Json(initial) = &self.initial {
+            let generated = context
+                .generated_tokens
+                .len()
+                .checked_add(1)
+                .context("lazy JSON history length overflows; shorten generation")?;
+            let required = self
+                .gate
+                .as_ref()
+                .map(|gate| {
+                    gate.lock()
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "lazy grammar reasoning gate is poisoned; restart this completion"
+                            )
+                        })?
+                        .visible_history_upper_bound(generated)
+                })
+                .transpose()?
+                .unwrap_or(generated)
+                .min(MAX_ITEMS);
+            Ok(prepared.with_content_capacity(initial.prepare_capacity(required, scope)?))
+        } else {
+            Ok(prepared)
+        }
+    }
+
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
@@ -477,6 +518,10 @@ impl Constraint for LazyGrammarConstraint {
     ) -> Result<()> {
         candidates.validate_mask(allowed)?;
         prepared.begin(context)?;
+        if let Compiled::Json(initial) = &self.initial {
+            initial.install_capacity(prepared.take_content_capacity()?)?;
+        }
+
         ensure!(
             context.generated_tokens.len() <= MAX_ITEMS,
             "lazy grammar raw history exceeds {MAX_ITEMS} tokens; shorten the completion"
@@ -748,6 +793,200 @@ mod tests {
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn lazy_json_stages_complete_prefilled_reasoning_closer_before_zero_headroom_replay() {
+        use onnx_runtime_memory_api::Tier;
+        let tokenizer = tokenizer_pieces(&[(22, "{\"n\":"), (25, "\n"), (26, " "), (24, "1}")]);
+        let scope = crate::ProcessorAllocationScope::standalone(128);
+        let budget = crate::reasoning::ReasoningBudget::resolve(
+            &tokenizer,
+            crate::reasoning::ReasoningBudgetSpec {
+                start_sequences: vec![vec![29]],
+                initially_active: true,
+                end_sequences: vec![vec![22, 25, 26, 24]],
+                forced_tokens: vec![],
+                prefix_tokens: vec![22, 25, 26],
+                max_tokens: None,
+            },
+        )
+        .unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: 1,
+            reasoning_budget: Some(budget),
+            ..Default::default()
+        };
+        let activation = GrammarActivation::new(
+            vec![GrammarTrigger::Token(22)],
+            crate::GrammarCollation::Libcxx,
+        )
+        .unwrap();
+        let contract = crate::byte_stream::ByteStreamContract::resolve(
+            &tokenizer,
+            crate::tokenization::SpecialTokenHandling::Preserve,
+        )
+        .unwrap()
+        .unwrap();
+        let constraint = LazyGrammarConstraint::json_schema(
+            "{\"const\":{\"n\":1}}",
+            &tokenizer,
+            &options,
+            contract,
+            vec![3],
+            &activation,
+            scope.clone(),
+        )
+        .unwrap();
+        let baseline = scope.memory_governor().used(Tier::Host);
+        let previous = ProcessorContext::default();
+        let mut future = constraint.prepare_advance(&previous, &scope).unwrap();
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            baseline + 16,
+            "one generated token may replay the four-token closer including its three prefilled IDs"
+        );
+        assert!(constraint.state.lock().unwrap().active.is_none());
+        let pressure = scope
+            .allocate::<u8>(
+                usize::try_from(scope.memory_governor().available(Tier::Host)).unwrap(),
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .unwrap();
+        let next = ProcessorContext {
+            generated_tokens: &[24],
+            step: 1,
+            ..Default::default()
+        };
+        future.bind_successor(&next).unwrap();
+        let ending = [TokenCandidate {
+            token_id: 3,
+            text: "",
+            is_eos: true,
+        }];
+        let mut allowed = [false];
+        constraint
+            .allowed_next_tokens(
+                &next,
+                TokenCandidateSource::from_slice(&ending),
+                &mut allowed,
+                &mut future,
+            )
+            .unwrap();
+        assert_eq!(allowed, [true]);
+        assert_eq!(constraint.state.lock().unwrap().history, [22, 25, 26, 24]);
+        assert_eq!(
+            scope.memory_governor().available(Tier::Host),
+            0,
+            "all nested Content token synchronization must use the pre-admitted visible-history bound"
+        );
+        drop(pressure);
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn lazy_json_prepares_nested_history_before_outer_mutation_and_finishes_with_zero_host_headroom()
+     {
+        use onnx_runtime_memory_api::Tier;
+        let tokenizer = tokenizer_pieces(&[(22, "{\"n\":"), (24, "1}")]);
+        let scope = crate::ProcessorAllocationScope::standalone(128);
+        let options = GenerateOptions {
+            max_new_tokens: 4,
+            ..Default::default()
+        };
+        let activation = GrammarActivation::new(
+            vec![GrammarTrigger::Token(22)],
+            crate::GrammarCollation::Libcxx,
+        )
+        .unwrap();
+        let contract = crate::byte_stream::ByteStreamContract::resolve(
+            &tokenizer,
+            crate::tokenization::SpecialTokenHandling::Preserve,
+        )
+        .unwrap()
+        .unwrap();
+        let constraint = LazyGrammarConstraint::json_schema(
+            "{\"const\":{\"n\":1}}",
+            &tokenizer,
+            &options,
+            contract,
+            vec![3],
+            &activation,
+            scope.clone(),
+        )
+        .unwrap();
+        let baseline = scope.memory_governor().used(Tier::Host);
+        let context = ProcessorContext {
+            generated_tokens: &[22],
+            step: 1,
+            ..Default::default()
+        };
+        let pressure = scope
+            .allocate::<u8>(
+                usize::try_from(scope.memory_governor().available(Tier::Host)).unwrap(),
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .unwrap();
+        assert!(constraint.prepare(&context, &scope).is_err());
+        assert!(constraint.state.lock().unwrap().history.is_empty());
+        assert!(constraint.state.lock().unwrap().active.is_none());
+        drop(pressure);
+        let candidate = constraint.prepare(&context, &scope).unwrap();
+        assert_eq!(scope.memory_governor().used(Tier::Host), baseline + 8);
+        assert!(constraint.state.lock().unwrap().active.is_none());
+        drop(candidate);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            baseline,
+            "a later outer-stage refusal drops nested unpublished capacity"
+        );
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::empty(),
+                &mut [],
+                &mut prepared,
+            )
+            .unwrap();
+        let mut future = constraint.prepare_advance(&context, &scope).unwrap();
+        let pressure = scope
+            .allocate::<u8>(
+                usize::try_from(scope.memory_governor().available(Tier::Host)).unwrap(),
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .unwrap();
+        assert_eq!(scope.memory_governor().available(Tier::Host), 0);
+        let next = ProcessorContext {
+            generated_tokens: &[22, 24],
+            step: 2,
+            ..Default::default()
+        };
+        future.bind_successor(&next).unwrap();
+        let ending = [TokenCandidate {
+            token_id: 3,
+            text: "",
+            is_eos: true,
+        }];
+        let mut allowed = [false];
+        constraint
+            .allowed_next_tokens(
+                &next,
+                TokenCandidateSource::from_slice(&ending),
+                &mut allowed,
+                &mut future,
+            )
+            .unwrap();
+        assert_eq!(
+            allowed,
+            [true],
+            "nested JSON synchronization and completion consume only already-funded history"
+        );
+        assert_eq!(scope.memory_governor().available(Tier::Host), 0);
+        drop(pressure);
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
     }
 
     #[test]

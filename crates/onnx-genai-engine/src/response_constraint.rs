@@ -139,11 +139,79 @@ impl LogicalPrefix {
     }
 }
 
+/// Logical history is independent of retained funded capacity. Empty history
+/// has no allocator until the caller supplies its real request scope.
+#[derive(Default)]
+struct ContentTokenHistory {
+    storage: Option<crate::ProcessorArray<TokenId>>,
+    length: usize,
+}
+impl ContentTokenHistory {
+    fn capacity(&self) -> usize {
+        self.storage.as_ref().map_or(0, |storage| storage.len())
+    }
+    fn clear(&mut self) {
+        self.length = 0;
+    }
+    fn ensure_append(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.length < self.capacity(),
+            "response content history has no admitted capacity for token {}; prepare this context before advancing its decoder",
+            self.length
+        );
+        Ok(())
+    }
+    fn push(&mut self, token: TokenId) -> anyhow::Result<()> {
+        self.ensure_append()?;
+        self.storage
+            .as_mut()
+            .context("response content history owner disappeared; prepare this request again")?
+            .as_mut_slice()[self.length] = token;
+        self.length += 1;
+        Ok(())
+    }
+    fn install(
+        &mut self,
+        replacement: Option<crate::ProcessorArray<TokenId>>,
+    ) -> anyhow::Result<()> {
+        if let Some(mut replacement) = replacement {
+            // An earlier current-mask consumption may already have installed
+            // equal or larger capacity. Keep that live owner rather than
+            // publishing a stale smaller candidate during completion.
+            if replacement.len() <= self.capacity() {
+                return Ok(());
+            }
+            ensure!(
+                self.length <= replacement.len(),
+                "response content history grew beyond its prepared capacity; prepare this exact context again"
+            );
+            replacement.as_mut_slice()[..self.length].copy_from_slice(self);
+            self.storage = Some(replacement);
+        }
+        Ok(())
+    }
+}
+impl std::ops::Deref for ContentTokenHistory {
+    type Target = [TokenId];
+    fn deref(&self) -> &Self::Target {
+        self.storage
+            .as_ref()
+            .map_or(&[], |storage| &storage.as_slice()[..self.length])
+    }
+}
+
+/// Nested lazy recognizers retain this uncommitted capacity in the outer
+/// preparation. It is installed only after that outer proof is consumed.
+pub(crate) struct PreparedContentCapacity {
+    identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
+    replacement: Option<crate::ProcessorArray<TokenId>>,
+}
+
 struct State {
     projection: TextProjection,
     decoder: DecoderState,
     json: GrammarByteCursor,
-    history: Vec<TokenId>,
+    history: ContentTokenHistory,
     raw: String,
     normalized: LogicalPrefix,
     ended: bool,
@@ -174,6 +242,7 @@ impl ConstraintTokens {
 }
 
 pub(crate) struct ContentConstraint {
+    identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
     normalization: Normalization,
     projection_kind: ProjectionKind,
     prefix: String,
@@ -323,6 +392,7 @@ impl ContentConstraint {
         };
         let decoder = codec.new_state(&preserved);
         Ok(Self {
+            identity: Arc::new(crate::constraint_workspace::ConstraintOwnerIdentity),
             normalization,
             projection_kind,
             prefix: prefix.into(),
@@ -336,12 +406,42 @@ impl ContentConstraint {
                 projection,
                 decoder,
                 json,
-                history: Vec::new(),
+                history: ContentTokenHistory::default(),
                 raw,
                 normalized,
                 ended: false,
             }),
         })
+    }
+
+    pub(crate) fn prepare_capacity(
+        &self,
+        required: usize,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<PreparedContentCapacity> {
+        let state = self.state.lock().map_err(|_| {
+            anyhow::anyhow!("response content history state is poisoned; rebuild this constraint")
+        })?;
+        let replacement = if required > state.history.capacity() {
+            let capacity = required.checked_next_power_of_two().unwrap_or(required);
+            Some(scope.allocate(capacity, crate::ProcessorAllocationRole::History).context("admit response content committed token history before decoder/parser mutation; release Host headroom or shorten generation")?)
+        } else {
+            None
+        };
+        Ok(PreparedContentCapacity {
+            identity: self.identity.clone(),
+            replacement,
+        })
+    }
+    pub(crate) fn install_capacity(&self, prepared: PreparedContentCapacity) -> anyhow::Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &prepared.identity),
+            "prepared content capacity belongs to another grammar; prepare the matching lazy recognizer before consuming its history"
+        );
+        let mut state = self.state.lock().map_err(|_| {
+            anyhow::anyhow!("response content history state is poisoned; rebuild this constraint")
+        })?;
+        state.history.install(prepared.replacement)
     }
 
     fn reset(&self, state: &mut State) -> anyhow::Result<()> {
@@ -895,9 +995,10 @@ impl ContentConstraint {
     }
 
     fn advance(&self, state: &mut State, id: TokenId) -> anyhow::Result<()> {
+        state.history.ensure_append()?;
         let bytes = self.decode(&mut state.decoder, id, self.endings.contains(&id), false)?;
         self.advance_bytes(state, &bytes, self.endings.contains(&id))?;
-        state.history.push(id);
+        state.history.push(id)?;
         state.ended = self.endings.contains(&id);
         Ok(())
     }
@@ -945,6 +1046,41 @@ impl ContentConstraint {
 }
 
 impl Constraint for ContentConstraint {
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        // Candidate previews never append committed history. Synchronizing an
+        // ordinary mask needs exactly the supplied token count.
+        let capacity = self.prepare_capacity(context.generated_tokens.len(), scope)?;
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            capacity.replacement,
+        ))
+    }
+    fn prepare_advance(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        let required = context
+            .generated_tokens
+            .len()
+            .checked_add(1)
+            .context("response content quantum history length overflows; shorten generation")?;
+        let capacity = self.prepare_capacity(required, scope)?;
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            capacity.replacement,
+        )
+        .for_successor(context))
+    }
+
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
@@ -953,9 +1089,10 @@ impl Constraint for ContentConstraint {
         prepared: &mut crate::PreparedConstraint,
     ) -> anyhow::Result<()> {
         candidates.validate_mask(allowed)?;
-        prepared.begin(context)?;
+        let replacement = prepared.take_history(context, &self.identity)?;
         let mut state = self.state.lock().map_err(|_|anyhow::anyhow!(
             "response content constraint state is poisoned; restart this generation with a fresh constraint"))?;
+        state.history.install(replacement)?;
         if !context.generated_tokens.starts_with(&state.history) {
             self.reset(&mut state)?;
         }
@@ -1102,6 +1239,130 @@ mod tests {
         let path = scratch.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         Tokenizer::from_file(path).unwrap()
+    }
+
+    fn history_constraint() -> ContentConstraint {
+        ContentConstraint::text(
+            &tokenizer(false),
+            &crate::config::TextGrammar::Regex("hello world".into()),
+            ProjectionKind::Plain,
+            "",
+            4096,
+            ConstraintTokens::decoded(vec![3], &Default::default(), None),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn content_history_quota_refusal_precedes_decoder_mutation_and_retry_preserves_truncated_backing()
+     {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(12);
+        let constraint = history_constraint();
+        let source = [TokenCandidate {
+            token_id: 3,
+            text: "",
+            is_eos: true,
+        }];
+        let candidates = TokenCandidateSource::from_slice(&source);
+        let context = ProcessorContext {
+            generated_tokens: &[4, 5],
+            ..Default::default()
+        };
+        let blocker = scope
+            .allocate::<u8>(5, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = constraint
+            .prepare(&context, &scope)
+            .err()
+            .expect("eight-byte history must not fit beside the five-byte blocker");
+        assert!(format!("{failure:#}").contains("response content committed token history"));
+        {
+            let state = constraint.state.lock().unwrap();
+            assert!(state.history.is_empty());
+            assert_eq!(state.history.capacity(), 0);
+            assert!(state.raw.is_empty());
+        }
+        assert_eq!(scope.memory_governor().used(Tier::Host), 5);
+        drop(blocker);
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        assert_eq!(
+            constraint.state.lock().unwrap().history.capacity(),
+            0,
+            "preparation owns but does not publish replacement storage"
+        );
+        let mut allowed = [false];
+        constraint
+            .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
+            .unwrap();
+        assert_eq!(allowed, [true]);
+        let pointer = constraint.state.lock().unwrap().history.as_ptr();
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        for (history, complete) in [(&[4][..], false), (&[4, 5][..], true)] {
+            let context = ProcessorContext {
+                generated_tokens: history,
+                ..Default::default()
+            };
+            let mut prepared = constraint.prepare(&context, &scope).unwrap();
+            constraint
+                .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
+                .unwrap();
+            assert_eq!(allowed, [complete]);
+            assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+            assert_eq!(scope.memory_governor().used(Tier::Host), 8);
+        }
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn content_history_capacity_stages_old_plus_new_peak_and_copies_current_prefix_only_at_commit()
+    {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(24);
+        let constraint = history_constraint();
+        let context = ProcessorContext {
+            generated_tokens: &[4, 5],
+            ..Default::default()
+        };
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::empty(),
+                &mut [],
+                &mut prepared,
+            )
+            .unwrap();
+        let pointer = constraint.state.lock().unwrap().history.as_ptr();
+        let blocker = scope
+            .allocate::<u8>(8, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        assert!(constraint.prepare_capacity(4, &scope).is_err());
+        assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        drop(blocker);
+        let candidate = constraint.prepare_capacity(4, &scope).unwrap();
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            24,
+            "old and unpublished new capacities remain funded simultaneously"
+        );
+        assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        constraint.install_capacity(candidate).unwrap();
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        assert_ne!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 16);
+        let wrong = history_constraint();
+        let candidate = constraint
+            .prepare_capacity(8, &crate::ProcessorAllocationScope::standalone(32))
+            .unwrap();
+        assert!(
+            wrong.install_capacity(candidate).is_err(),
+            "capacity proof cannot transfer across recognizer identities"
+        );
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
     }
 
     #[test]
