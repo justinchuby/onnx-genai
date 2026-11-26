@@ -810,3 +810,14 @@ impl<'a, T: ProcessorElement> IntoIterator for &'a ProcessorArray<T> {
         self.as_slice().iter()
     }
 }
+
+impl<T: ProcessorElement + PartialEq> PartialEq for ProcessorArray<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}

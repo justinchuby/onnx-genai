@@ -72,7 +72,11 @@ pub fn logit_processor_chain() -> ProcessorChain {
     chain
 }
 
-pub fn grammar_constraint(tokenizer: &Tokenizer) -> LlguidanceConstraint {
+pub fn grammar_constraint(
+    tokenizer: &Tokenizer,
+    scope: &onnx_genai_engine::ProcessorAllocationScope,
+    max_history_tokens: usize,
+) -> LlguidanceConstraint {
     let vocab = tokenizer.get_vocab(true);
     let mut token_texts = vec![None; tokenizer.get_vocab_size(false)];
     for (text, id) in vocab {
@@ -85,6 +89,8 @@ pub fn grammar_constraint(tokenizer: &Tokenizer) -> LlguidanceConstraint {
         "hello( world)*",
         &token_texts,
         Some(3),
+        scope,
+        max_history_tokens,
     )
     .expect("tiny tokenizer must support the benchmark grammar")
 }

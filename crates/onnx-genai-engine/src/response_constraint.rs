@@ -4,7 +4,10 @@ use crate::byte_grammar::{
 };
 use crate::byte_stream::{ByteStreamBufferExceeded, ByteStreamContract, ByteStreamState};
 use crate::json_prefix::{InvalidJsonEscape, JsonPrefix};
-use crate::logits::{Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidate, TokenId};
+use crate::logits::{
+    Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidate, TokenCandidateSource,
+    TokenId,
+};
 use crate::response_template::{
     IncompleteResponseUtf8, MissingResponseField, NonMonotonicProjection, ResponseBufferExceeded,
     projection_extension,
@@ -806,8 +809,18 @@ impl ContentConstraint {
     /// Test end of the logical decoded text without inventing an EOS token.
     /// Ordinary ending tokens may contain real grammar characters; checking a
     /// candidate ending is therefore different from checking existing output.
-    pub(crate) fn can_finish(&self, context: &ProcessorContext) -> anyhow::Result<bool> {
-        self.allowed_next_tokens(context, &[])?;
+    pub(crate) fn can_finish(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<bool> {
+        let mut prepared = self.prepare(context, scope)?;
+        self.allowed_next_tokens(
+            context,
+            TokenCandidateSource::empty(),
+            &mut [],
+            &mut prepared,
+        )?;
         let mut state = self.state.lock().map_err(|_| anyhow::anyhow!("response content constraint state is poisoned; restart generation with a fresh constraint"))?;
         if state.ended {
             return Ok(true);
@@ -932,8 +945,12 @@ impl Constraint for ContentConstraint {
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
-        candidates: &[TokenCandidate],
-    ) -> anyhow::Result<Vec<bool>> {
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        candidates.validate_mask(allowed)?;
+        prepared.begin(context)?;
         let mut state = self.state.lock().map_err(|_|anyhow::anyhow!(
             "response content constraint state is poisoned; restart this generation with a fresh constraint"))?;
         if !context.generated_tokens.starts_with(&state.history) {
@@ -949,10 +966,11 @@ impl Constraint for ContentConstraint {
                 self.advance(&mut state, id)?;
             }
             if state.ended {
-                return Ok(vec![false; candidates.len()]);
+                allowed.fill(false);
+                return Ok(());
             }
             if candidates.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             if let (Some(vocabulary), Codec::Bytes(contract)) =
                 (&self.plain_vocabulary, &self.codec)
@@ -964,15 +982,15 @@ impl Constraint for ContentConstraint {
                     && state.raw.ends_with([' ', '\t', '\r', '\n'])
                     && !state.normalized.canonical().ends_with([' ', '\t', '\r', '\n']))
             {
-                let pending = state
-                    .projection
-                    .plain_pending()?
-                    .context("compiled plain JSON vocabulary requires a plain text projection")?
-                    .to_vec();
-                let mask = state.json.vocabulary_mask(vocabulary, &pending)?;
-                return candidates
-                    .iter()
-                    .map(|candidate| {
+                let mask = {
+                    let current = &mut *state;
+                    let pending = current.projection.plain_pending()?.context(
+                        "compiled plain JSON vocabulary requires a plain text projection",
+                    )?;
+                    current.json.vocabulary_mask(vocabulary, pending)?
+                };
+                for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                    *target = {
                         let id = candidate.token_id;
                         let piece = contract.pieces.get(id as usize);
                         // The trie walks literal model bytes. Escapes and DEL
@@ -990,34 +1008,32 @@ impl Constraint for ContentConstraint {
                             && !(state.normalized.canonical().is_empty()
                                 && piece.first().is_some_and(u8::is_ascii_whitespace))
                         {
-                            Ok((id as usize) < mask.len()
+                            (id as usize) < mask.len()
                                 && mask.get(id as usize)
-                                && state.projection.can_append_plain(piece.len()))
+                                && state.projection.can_append_plain(piece.len())
                         } else {
-                            self.token_allowed(&mut state, id)
+                            self.token_allowed(&mut state, id)?
                         }
-                    })
-                    .collect();
+                    };
+                }
+                return Ok(());
             }
-            candidates
-                .iter()
-                .map(|candidate| {
-                    if self.plain_vocabulary.is_some()
-                        && state.normalized.has_pending_escape()
-                        && state.decoder.is_identity()
-                        && let Codec::Bytes(contract) = &self.codec
-                        && !contract
-                            .pieces
-                            .get(candidate.token_id as usize)
-                            .is_some_and(|piece| {
-                                state.normalized.pending_piece_syntax_viable(piece)
-                            })
-                    {
-                        return Ok(false);
-                    }
-                    self.token_allowed(&mut state, candidate.token_id)
-                })
-                .collect()
+            for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                if self.plain_vocabulary.is_some()
+                    && state.normalized.has_pending_escape()
+                    && state.decoder.is_identity()
+                    && let Codec::Bytes(contract) = &self.codec
+                    && !contract
+                        .pieces
+                        .get(candidate.token_id as usize)
+                        .is_some_and(|piece| state.normalized.pending_piece_syntax_viable(piece))
+                {
+                    *target = false;
+                    continue;
+                }
+                *target = self.token_allowed(&mut state, candidate.token_id)?;
+            }
+            Ok(())
         })();
         match result {
             Err(operation) => {
@@ -1044,10 +1060,13 @@ impl Constraint for ContentConstraint {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
+
     use super::*;
     use crate::config::{GenerateConstraint, GenerateOptions};
     use crate::processors::build_processor_chain;
     use crate::response_template::ResponseTemplate;
+    use crate::token_candidate::ConstraintMaskTestExt as _;
     use serde_json::{Value, json};
 
     fn tokenizer(byte_level: bool) -> Tokenizer {
@@ -1101,26 +1120,54 @@ mod tests {
         )
         .unwrap();
         constraint.seed_raw_bytes(b"\"\xc3").unwrap();
-        assert!(!constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            !constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         let candidate = TokenCandidate {
             token_id: 5,
-            text: String::new(),
+            text: "",
             is_eos: false,
         };
-        assert_eq!(
+        assert_mask_eq!(
             constraint
-                .allowed_next_tokens(&ProcessorContext::default(), &[candidate])
+                .mask_owned_for_test(&ProcessorContext::default(), &[candidate])
                 .unwrap(),
             [true]
         );
         assert!(constraint.seed_raw_bytes(b"\"wrong\"").is_err());
         constraint.seed_raw_bytes("\"é\"".as_bytes()).unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         constraint.seed_raw_bytes(b"\"\\u00e9\"").unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         assert!(constraint.seed_raw_bytes(&[b' '; 129]).is_err());
         constraint.seed_raw_bytes("\"é\"".as_bytes()).unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1153,8 +1200,8 @@ mod tests {
                 generated_tokens: &tokens,
                 ..Default::default()
             };
-            assert_eq!(
-                grammar.allowed_next_tokens(&context, &eos).unwrap(),
+            assert_mask_eq!(
+                grammar.mask_owned_for_test(&context, &eos).unwrap(),
                 [expected]
             );
         }
@@ -1175,9 +1222,16 @@ mod tests {
             generated_tokens: &[4, 5],
             ..Default::default()
         };
-        assert!(plain.can_finish(&context).unwrap());
-        assert_eq!(
-            plain.allowed_next_tokens(&context, &eos).unwrap(),
+        assert!(
+            plain
+                .can_finish(
+                    &context,
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
+        assert_mask_eq!(
+            plain.mask_owned_for_test(&context, &eos).unwrap(),
             [false],
             "an ordinary ending piece would add unwanted text after the completed root"
         );
@@ -1349,7 +1403,7 @@ mod tests {
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -1398,11 +1452,11 @@ mod tests {
                         generated_tokens: &sequence[..end],
                         ..Default::default()
                     };
-                    let actual = fast.allowed_next_tokens(&context, &candidates).unwrap();
-                    assert_eq!(
+                    let actual = fast.mask_owned_for_test(&context, &candidates).unwrap();
+                    assert_mask_eq!(
                         actual,
                         reference
-                            .allowed_next_tokens(&context, &candidates)
+                            .mask_owned_for_test(&context, &candidates)
                             .unwrap(),
                         "history={:?}",
                         context.generated_tokens
@@ -1460,13 +1514,13 @@ mod tests {
             let candidates = (0..32)
                 .map(|token_id| TokenCandidate {
                     token_id,
-                    text: String::new(),
+                    text: "",
                     is_eos: token_id == 3,
                 })
                 .collect::<Vec<_>>();
             let allowed = |history: Vec<u32>| {
                 constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
                             generated_tokens: &history,
                             ..Default::default()
@@ -1507,7 +1561,7 @@ mod tests {
                 )
                 .unwrap();
                 let mask = bounded
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
                             generated_tokens: &[4],
                             ..Default::default()
@@ -1584,12 +1638,12 @@ mod tests {
             let candidates = (0..32)
                 .map(|token_id| TokenCandidate {
                     token_id,
-                    text: String::new(),
+                    text: "",
                     is_eos: token_id == 3,
                 })
                 .collect::<Vec<_>>();
             let actual = constraint
-                .allowed_next_tokens(
+                .mask_owned_for_test(
                     &ProcessorContext {
                         generated_tokens: &history,
                         ..Default::default()
@@ -1600,7 +1654,7 @@ mod tests {
             assert_eq!(actual[allowed_id], expected, "{strips}");
             if strips.as_array().unwrap().len() == 1 && strips[0]["stop"] == 2 {
                 let pending = constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
                             generated_tokens: &[10, 9, 9],
                             ..Default::default()
@@ -1611,7 +1665,7 @@ mod tests {
                 assert!(!pending[3]);
                 assert!(pending[9]);
                 let final_mask = constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
                             generated_tokens: &[10, 9, 9, 9],
                             ..Default::default()
@@ -1695,18 +1749,20 @@ mod tests {
             tokenizer.inner(),
             32,
             Some(3),
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
         assert!(
             legacy
-                .allowed_next_tokens(
+                .mask_owned_for_test(
                     &ProcessorContext {
                         generated_tokens: &[23],
                         ..Default::default()
@@ -1835,7 +1891,7 @@ mod tests {
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -1861,10 +1917,10 @@ mod tests {
                 generated_tokens: &history,
                 ..Default::default()
             };
-            assert_eq!(
-                fast.allowed_next_tokens(&context, &candidates).unwrap(),
+            assert_mask_eq!(
+                fast.mask_owned_for_test(&context, &candidates).unwrap(),
                 reference
-                    .allowed_next_tokens(&context, &candidates)
+                    .mask_owned_for_test(&context, &candidates)
                     .unwrap(),
                 "{history:?}"
             );
@@ -2331,7 +2387,7 @@ mod tests {
             .into_iter()
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -2342,7 +2398,7 @@ mod tests {
                 .unwrap()]
         };
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(allows(&mask, 4));
         assert!(!allows(&mask, 3));
@@ -2352,7 +2408,7 @@ mod tests {
             ..Default::default()
         };
         let mask = constraint
-            .allowed_next_tokens(&context, &candidates)
+            .mask_owned_for_test(&context, &candidates)
             .unwrap();
         assert!(allows(&mask, 5));
         assert!(!allows(&mask, 3));
@@ -2362,7 +2418,14 @@ mod tests {
             generated_tokens: &[4, 5],
             ..Default::default()
         };
-        assert!(constraint.can_finish(&context).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &context,
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
     }
 }
 

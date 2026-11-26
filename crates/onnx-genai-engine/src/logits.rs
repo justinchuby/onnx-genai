@@ -10,8 +10,8 @@ use crate::{
 };
 use anyhow::Context as _;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::config::MirostatVersion;
 use onnx_genai_llguidance::api::TopLevelGrammar;
@@ -63,13 +63,7 @@ pub enum ProcessorSignal {
     },
 }
 
-/// A candidate token considered by a constrained decoder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenCandidate {
-    pub token_id: TokenId,
-    pub text: String,
-    pub is_eos: bool,
-}
+pub use crate::token_candidate::{TokenCandidate, TokenCandidateSource};
 
 /// A decoding constraint returns the mask of tokens that keep the output valid.
 ///
@@ -77,13 +71,24 @@ pub struct TokenCandidate {
 /// character level. Decoding every vocabulary token is intentionally simple and
 /// correct, but can be slow for large vocabularies.
 pub trait Constraint: Send + Sync {
+    /// Prepare owned replacements without changing semantic state or old capacity.
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        Ok(crate::PreparedConstraint::empty(context, scope))
+    }
+
     /// Return exactly one decision per candidate. A grammar rejection is false;
     /// parser/history failures are errors, never a fabricated all-false mask.
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
-        candidates: &[TokenCandidate],
-    ) -> anyhow::Result<Vec<bool>>;
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()>;
 
     /// Whether accepting a selected token can change constraint validity before
     /// another mask is requested (for example, lazy grammar activation).
@@ -299,6 +304,7 @@ pub trait LogitProcessor: Send + Sync {
 /// Per-step prepared ownership proof. Numeric payloads cannot be reused for
 /// another geometry or consumed twice.
 pub struct PreparedProcessorChain {
+    context_fingerprint: [u8; 32],
     identity: std::sync::Arc<ProcessorChainIdentity>,
     stages: Vec<ProcessorWorkspace>,
     candidates: Option<SamplingCandidates>,
@@ -493,6 +499,7 @@ impl ProcessorChain {
             .then(|| SamplingCandidates::prepare(logits_len, &self.allocation_scope))
             .transpose()?;
         Ok(PreparedProcessorChain {
+            context_fingerprint: crate::constraint_workspace::fingerprint(context),
             identity: self.identity.clone(),
             stages,
             candidates,
@@ -515,6 +522,8 @@ impl ProcessorChain {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             std::sync::Arc::ptr_eq(&self.identity, &prepared.identity)
+                && prepared.context_fingerprint
+                    == crate::constraint_workspace::fingerprint(context)
                 && !prepared.consumed
                 && prepared.logits_len == logits.len()
                 && prepared.stages.len() == self.processors.len()
@@ -669,29 +678,32 @@ impl ConstraintProcessor {
 }
 
 impl LogitProcessor for ConstraintProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        // Validate token ID geometry before admitting or mutating parser state.
+        TokenCandidateSource::vocabulary(&self.token_texts, &self.eos_token_ids, logits_len)?;
+        let mut workspace = ProcessorWorkspace::allocate(scope, &[], &[], &[logits_len], &[])?;
+        workspace.set_constraint(self.constraint.prepare(context, scope)?);
+        Ok(workspace)
+    }
     fn process(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
-        _workspace: &mut ProcessorWorkspace,
+        workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
-        let candidates: Vec<_> = (0..logits.len())
-            .map(|idx| {
-                let token_id = idx as TokenId;
-                TokenCandidate {
-                    token_id,
-                    text: self
-                        .token_texts
-                        .get(idx)
-                        .and_then(|text| text.clone())
-                        .unwrap_or_default(),
-                    is_eos: self.eos_token_ids.contains(&token_id),
-                }
-            })
-            .collect();
-        let mask = self
-            .constraint
-            .allowed_next_tokens(context, &candidates)
+        let mut mask = workspace.take_flags(0)?;
+        let candidates =
+            TokenCandidateSource::vocabulary(&self.token_texts, &self.eos_token_ids, logits.len())?;
+        candidates.validate_mask(mask.as_slice())?;
+        let mut prepared = workspace.take_constraint()?;
+        prepared.validate_context(context)?;
+        self.constraint
+            .allowed_next_tokens(context, candidates, mask.as_mut_slice(), &mut prepared)
             .with_context(|| {
                 format!(
                     "{} could not compute a token mask at generated offset {}",
@@ -699,13 +711,6 @@ impl LogitProcessor for ConstraintProcessor {
                     context.generated_tokens.len()
                 )
             })?;
-        anyhow::ensure!(
-            mask.len() == logits.len(),
-            "{} returned {} mask entries for {} candidate logits; repair the constraint implementation so every candidate has one decision",
-            self.constraint.name(),
-            mask.len(),
-            logits.len()
-        );
         for (idx, logit) in logits.iter_mut().enumerate() {
             if !mask.get(idx).copied().unwrap_or(false) {
                 *logit = f32::NEG_INFINITY;
@@ -765,6 +770,8 @@ pub struct ConstraintPrefixError {
 /// unchanged while still using llguidance's compute-mask/commit-token loop.
 pub struct LlguidanceConstraint {
     kind: GrammarConstraintKind,
+    identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
+    max_history_tokens: usize,
     completion_only_eos: Option<Vec<TokenId>>,
     sampled_vocab_size: usize,
     inner: Mutex<LlguidanceState>,
@@ -773,7 +780,8 @@ pub struct LlguidanceConstraint {
 struct LlguidanceState {
     constraint: LlgConstraint,
     initial: LlgConstraint,
-    committed_tokens: Vec<TokenId>,
+    committed_tokens: ProcessorArray<TokenId>,
+    committed_len: usize,
 }
 
 impl LlguidanceConstraint {
@@ -790,13 +798,23 @@ impl LlguidanceConstraint {
         tokenizer: &tokenizers::Tokenizer,
         vocab_size: usize,
         eos_token_id: Option<TokenId>,
+        scope: &ProcessorAllocationScope,
+        max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
         let mut byte_tokenizer = crate::tokenization::grammar_byte_tokenizer(tokenizer)?;
         if let Some(eos_token_id) = eos_token_id {
             byte_tokenizer.set_eos_token(eos_token_id);
         }
         let tok_env = byte_tokenizer.into_tok_env(Some(vocab_size))?;
-        Self::from_tok_env(kind, grammar, &tok_env, &[], vocab_size)
+        Self::from_tok_env(
+            kind,
+            grammar,
+            &tok_env,
+            &[],
+            vocab_size,
+            scope,
+            max_history_tokens,
+        )
     }
 
     pub fn from_token_texts(
@@ -804,6 +822,8 @@ impl LlguidanceConstraint {
         grammar: &str,
         token_texts: &[Option<String>],
         eos_token_id: Option<TokenId>,
+        scope: &ProcessorAllocationScope,
+        max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
         let token_bytes = token_texts
             .iter()
@@ -815,6 +835,8 @@ impl LlguidanceConstraint {
             token_bytes,
             &eos_token_id.into_iter().collect::<Vec<_>>(),
             "",
+            scope,
+            max_history_tokens,
         )
     }
 
@@ -827,6 +849,8 @@ impl LlguidanceConstraint {
         token_bytes: Vec<Vec<u8>>,
         endings: &[TokenId],
         prefix: &str,
+        scope: &ProcessorAllocationScope,
+        max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !prefix.is_empty(),
@@ -843,7 +867,15 @@ impl LlguidanceConstraint {
             ),
             _ => std::borrow::Cow::Borrowed(prefix),
         };
-        Self::from_token_bytes(kind, grammar, token_bytes, endings, &value_prefix)
+        Self::from_token_bytes(
+            kind,
+            grammar,
+            token_bytes,
+            endings,
+            &value_prefix,
+            scope,
+            max_history_tokens,
+        )
     }
 
     pub(crate) fn from_token_bytes(
@@ -852,6 +884,8 @@ impl LlguidanceConstraint {
         mut token_bytes: Vec<Vec<u8>>,
         endings: &[TokenId],
         prefix: &str,
+        scope: &ProcessorAllocationScope,
+        max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
         let sampled_vocab_size = token_bytes.len();
         anyhow::ensure!(
@@ -920,7 +954,15 @@ impl LlguidanceConstraint {
         };
         let tok_env: onnx_genai_llguidance::toktrie::TokEnv =
             std::sync::Arc::new(ApproximateTokEnv::new(tok_trie));
-        Self::from_tok_env(kind, grammar, &tok_env, &prefix_ids, sampled_vocab_size)
+        Self::from_tok_env(
+            kind,
+            grammar,
+            &tok_env,
+            &prefix_ids,
+            sampled_vocab_size,
+            scope,
+            max_history_tokens,
+        )
     }
 
     fn from_tok_env(
@@ -929,6 +971,8 @@ impl LlguidanceConstraint {
         tok_env: &onnx_genai_llguidance::toktrie::TokEnv,
         prefix_ids: &[TokenId],
         sampled_vocab_size: usize,
+        scope: &ProcessorAllocationScope,
+        max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
         let grammar = top_level_grammar(kind, grammar)?;
         let factory = ParserFactory::new(tok_env, InferenceCapabilities::default(), &[])?;
@@ -942,12 +986,15 @@ impl LlguidanceConstraint {
         }
         Ok(Self {
             kind,
+            identity: Arc::new(crate::constraint_workspace::ConstraintOwnerIdentity),
+            max_history_tokens,
             completion_only_eos: None,
             sampled_vocab_size,
             inner: Mutex::new(LlguidanceState {
                 initial: constraint.deep_clone(),
                 constraint,
-                committed_tokens: Vec::new(),
+                committed_tokens: scope.allocate(0, ProcessorAllocationRole::History)?,
+                committed_len: 0,
             }),
         })
     }
@@ -968,11 +1015,50 @@ fn top_level_grammar(
 }
 
 impl Constraint for LlguidanceConstraint {
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        let inner = self.inner.lock().map_err(|_| {
+            anyhow::anyhow!("llguidance parser lock is poisoned; rebuild this request")
+        })?;
+        anyhow::ensure!(
+            context.generated_tokens.len() <= self.max_history_tokens,
+            "llguidance generated history exceeds explicit limit {}; remain within the request limit or prepare an unlimited realtime constraint",
+            self.max_history_tokens
+        );
+        let needed = if context.generated_tokens.len() < self.max_history_tokens {
+            context.generated_tokens.len() + 1
+        } else {
+            context.generated_tokens.len()
+        };
+        let history = if needed > inner.committed_tokens.len() {
+            let capacity = needed
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(self.max_history_tokens);
+            Some(scope.allocate(capacity,ProcessorAllocationRole::History).context("admit llguidance committed token history before mask/state mutation; release Host headroom or shorten the request")?)
+        } else {
+            None
+        };
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            history,
+        ))
+    }
+
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
-        candidates: &[TokenCandidate],
-    ) -> anyhow::Result<Vec<bool>> {
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        candidates.validate_mask(allowed)?;
+        let replacement = prepared.take_history(context, &self.identity)?;
         let history = context.generated_tokens;
         let mut inner = self.inner.lock().map_err(|_| {
             anyhow::anyhow!(
@@ -980,23 +1066,39 @@ impl Constraint for LlguidanceConstraint {
                 self.name()
             )
         })?;
-        if !history.starts_with(&inner.committed_tokens) {
+        if let Some(mut replacement) = replacement {
+            anyhow::ensure!(
+                inner.committed_len <= replacement.len(),
+                "committed history changed after preparation; prepare this exact context again before computing a mask"
+            );
+            replacement.as_mut_slice()[..inner.committed_len]
+                .copy_from_slice(&inner.committed_tokens.as_slice()[..inner.committed_len]);
+            inner.committed_tokens = replacement;
+        }
+        anyhow::ensure!(
+            history.len() <= inner.committed_tokens.len(),
+            "llguidance generated history needs {} tokens but only {} were admitted; remain within max_new_tokens or rebuild the constraint with a sufficient explicit history limit",
+            history.len(),
+            inner.committed_tokens.len()
+        );
+        if !history.starts_with(&inner.committed_tokens.as_slice()[..inner.committed_len]) {
             inner.reset();
         }
-        let result = (|| -> anyhow::Result<Vec<bool>> {
-            for &token in &history[inner.committed_tokens.len()..] {
+        let result = (|| -> anyhow::Result<()> {
+            for &token in &history[inner.committed_len..] {
                 anyhow::ensure!(
                     (token as usize) < self.sampled_vocab_size,
                     "grammar history token {token} is outside the sampled vocabulary of {} entries; repair generated history or its tokenizer",
                     self.sampled_vocab_size
                 );
-                let offset = inner.committed_tokens.len();
-                let step = inner.current_step().with_context(|| {
+                let offset = inner.committed_len;
+                inner.ensure_current_step().with_context(|| {
                     format!(
                         "prepare {} before committing history token {token} at offset {offset}",
                         self.name()
                     )
                 })?;
+                let step = inner.constraint.step_result();
                 anyhow::ensure!(
                     !step.is_stop() || inner.constraint.tok_trie().eos_tokens().contains(&token),
                     "{} history token {token} at offset {offset} continues after the grammar completed; truncate the stale suffix or start a new generation",
@@ -1018,7 +1120,7 @@ impl Constraint for LlguidanceConstraint {
                     .with_context(|| {
                         format!(
                             "commit history token {token} at offset {} into {}",
-                            inner.committed_tokens.len(),
+                            inner.committed_len,
                             self.name()
                         )
                     })?;
@@ -1030,38 +1132,38 @@ impl Constraint for LlguidanceConstraint {
                     commit.backtrack,
                     commit.ff_tokens
                 );
-                inner.committed_tokens.push(token);
+                let offset = inner.committed_len;
+                inner.committed_tokens.as_mut_slice()[offset] = token;
+                inner.committed_len += 1;
             }
-            let step = inner.current_step().with_context(|| {
+            inner.ensure_current_step().with_context(|| {
                 format!(
                     "compute {} after {} generated tokens",
                     self.name(),
                     history.len()
                 )
             })?;
+            let step = inner.constraint.step_result();
             if step.is_stop() {
-                return Ok(candidates
-                    .iter()
-                    .map(|candidate| {
-                        (candidate.token_id as usize) < self.sampled_vocab_size && candidate.is_eos
-                    })
-                    .collect());
+                for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                    *target =
+                        (candidate.token_id as usize) < self.sampled_vocab_size && candidate.is_eos;
+                }
+                return Ok(());
             }
             let eos_allowed =
                 self.completion_only_eos.is_none() || inner.constraint.parser.is_accepting();
             let mask=step.sample_mask.as_ref().with_context(||format!("{} returned neither a stop nor a sampling mask; use a grammar compatible with ordinary token sampling",self.name()))?;
-            Ok(candidates
-                .iter()
-                .map(|candidate| {
-                    let idx = candidate.token_id as usize;
-                    idx < self.sampled_vocab_size
-                        && if self.completion_only_eos.is_some() && candidate.is_eos {
-                            eos_allowed
-                        } else {
-                            idx < mask.len() && mask.get(idx)
-                        }
-                })
-                .collect())
+            for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                let index = candidate.token_id as usize;
+                *target = index < self.sampled_vocab_size
+                    && if self.completion_only_eos.is_some() && candidate.is_eos {
+                        eos_allowed
+                    } else {
+                        index < mask.len() && mask.get(index)
+                    };
+            }
+            Ok(())
         })();
         if result.is_err() {
             inner.reset();
@@ -1079,17 +1181,18 @@ impl Constraint for LlguidanceConstraint {
 }
 
 impl LlguidanceState {
-    fn current_step(&mut self) -> anyhow::Result<onnx_genai_llguidance::toktrie::StepResult> {
+    fn ensure_current_step(&mut self) -> anyhow::Result<()> {
         let previous = self.constraint.step_result();
         if previous.is_stop() || previous.sample_mask.is_some() {
-            return Ok(previous.clone());
+            return Ok(());
         }
-        Ok(self.constraint.compute_mask()?.clone())
+        self.constraint.compute_mask()?;
+        Ok(())
     }
 
     fn reset(&mut self) {
         self.constraint = self.initial.deep_clone();
-        self.committed_tokens.clear();
+        self.committed_len = 0;
     }
 }
 
@@ -3955,9 +4058,12 @@ impl<P: LogitProcessor + ?Sized> ProcessorTestApply for P {}
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
+
     use super::*;
     use crate::logits::ProcessorTestApply as _;
     use crate::sampling::{sample_categorical, sample_greedy};
+    use crate::token_candidate::ConstraintMaskTestExt as _;
 
     fn test_scope() -> ProcessorAllocationScope {
         ProcessorAllocationScope::standalone(64 * 1024 * 1024)
@@ -5845,6 +5951,8 @@ mod tests {
                 bytes.clone(),
                 &[5],
                 prefix,
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )
             .unwrap();
             let candidates = bytes
@@ -5852,12 +5960,12 @@ mod tests {
                 .enumerate()
                 .map(|(id, bytes)| TokenCandidate {
                     token_id: id as u32,
-                    text: String::from_utf8(bytes.clone()).unwrap(),
+                    text: std::str::from_utf8(bytes).unwrap(),
                     is_eos: id == 5,
                 })
                 .collect::<Vec<_>>();
             let mask = constraint
-                .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+                .mask_owned_for_test(&ProcessorContext::default(), &candidates)
                 .unwrap();
             assert_eq!(mask.len(), bytes.len());
             assert!(
@@ -5878,6 +5986,8 @@ mod tests {
             bytes,
             &[5],
             "{\"b\":",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .err()
         .expect("undeclared property prefix must fail");
@@ -5897,6 +6007,8 @@ mod tests {
             vec![b"\"".to_vec(), b"x".to_vec()],
             &[],
             &prefix,
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = vec![
@@ -5912,7 +6024,7 @@ mod tests {
             },
         ];
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert_eq!(mask.len(), 2);
         assert!(
@@ -5930,17 +6042,19 @@ mod tests {
             vec![b"1".to_vec(), b"<eos>".to_vec(), b"<eot>".to_vec()],
             &[1, 2],
             "1",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = (0..4)
             .map(|id| TokenCandidate {
                 token_id: id,
-                text: String::new(),
+                text: "",
                 is_eos: id == 1 || id == 2,
             })
             .collect::<Vec<_>>();
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(
             !mask[3],
@@ -5960,6 +6074,8 @@ mod tests {
             vec![vec![b'a'; 2048], b"<eos>".to_vec()],
             &[1],
             "{",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .err()
         .expect("oversized trie chain must be refused");
@@ -5978,7 +6094,7 @@ mod tests {
         let candidates = (0..3)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 2,
             })
             .collect::<Vec<_>>();
@@ -5992,10 +6108,12 @@ mod tests {
                 pieces.clone(),
                 &[2],
                 prefix,
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )
             .unwrap();
             let mask = constraint
-                .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+                .mask_owned_for_test(&ProcessorContext::default(), &candidates)
                 .unwrap();
             assert_eq!(
                 mask.iter().position(|allowed| *allowed),
@@ -6010,11 +6128,13 @@ mod tests {
             pieces.clone(),
             &[2],
             r#""\\u005b"#,
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
-        assert_eq!(
+        assert_mask_eq!(
             literal
-                .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+                .mask_owned_for_test(&ProcessorContext::default(), &candidates)
                 .unwrap(),
             [true, false, false]
         );
@@ -6024,6 +6144,8 @@ mod tests {
             pieces,
             &[2],
             r#""\udca1"#,
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .err()
         .expect("unpaired low surrogate must be rejected");
@@ -6039,6 +6161,8 @@ mod tests {
             vec![b"\"".to_vec(), b"<eos>".to_vec()],
             &[1],
             " \n\"\\udca1",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .err()
         .expect("invalid Unicode prefix after whitespace must be rejected");
@@ -6064,6 +6188,8 @@ mod tests {
                 vec![b"\"".to_vec(), b"<eos>".to_vec()],
                 &[1],
                 &prefix,
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )
             .unwrap();
             let candidates = [
@@ -6074,13 +6200,13 @@ mod tests {
                 },
                 TokenCandidate {
                     token_id: 1,
-                    text: String::new(),
+                    text: "",
                     is_eos: true,
                 },
             ];
-            assert_eq!(
+            assert_mask_eq!(
                 constraint
-                    .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+                    .mask_owned_for_test(&ProcessorContext::default(), &candidates)
                     .unwrap(),
                 [true, false],
                 "{escape}"
@@ -6126,6 +6252,8 @@ mod tests {
                 vec![suffix.as_bytes().to_vec(), b"<eos>".to_vec()],
                 &[1],
                 prefix,
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )
             .unwrap();
             let candidates = [
@@ -6136,13 +6264,13 @@ mod tests {
                 },
                 TokenCandidate {
                     token_id: 1,
-                    text: String::new(),
+                    text: "",
                     is_eos: true,
                 },
             ];
-            assert_eq!(
+            assert_mask_eq!(
                 constraint
-                    .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+                    .mask_owned_for_test(&ProcessorContext::default(), &candidates)
                     .unwrap(),
                 [true, false]
             );
@@ -6162,13 +6290,15 @@ mod tests {
                     Some("<eos>".into()),
                 ],
                 Some(3),
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )
             .unwrap()
         }
         let candidates = (0..4)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -6189,15 +6319,15 @@ mod tests {
                 generated_tokens: &tokens,
                 ..Default::default()
             };
-            let expected = parser().allowed_next_tokens(&context, &candidates).unwrap();
-            assert_eq!(
-                shared.allowed_next_tokens(&context, &candidates).unwrap(),
+            let expected = parser().mask_owned_for_test(&context, &candidates).unwrap();
+            assert_mask_eq!(
+                shared.mask_owned_for_test(&context, &candidates).unwrap(),
                 expected,
                 "history={tokens:?}"
             );
         }
         let error = shared
-            .allowed_next_tokens(
+            .mask_owned_for_test(
                 &ProcessorContext {
                     generated_tokens: &[0, 0],
                     ..Default::default()
@@ -6211,7 +6341,7 @@ mod tests {
         );
         assert!(error.chain().count() > 1);
         let error = shared
-            .allowed_next_tokens(
+            .mask_owned_for_test(
                 &ProcessorContext {
                     generated_tokens: &[0, 1, 3, 0],
                     ..Default::default()
@@ -6229,9 +6359,9 @@ mod tests {
             generated_tokens: &[0, 2],
             ..Default::default()
         };
-        assert_eq!(
-            shared.allowed_next_tokens(&retry, &candidates).unwrap(),
-            parser().allowed_next_tokens(&retry, &candidates).unwrap()
+        assert_mask_eq!(
+            shared.mask_owned_for_test(&retry, &candidates).unwrap(),
+            parser().mask_owned_for_test(&retry, &candidates).unwrap()
         );
     }
 
@@ -6248,18 +6378,20 @@ mod tests {
             ],
             &[3],
             "a",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = (0..4)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
         for tokens in [vec![], vec![1], vec![], vec![2]] {
             let mask = constraint
-                .allowed_next_tokens(
+                .mask_owned_for_test(
                     &ProcessorContext {
                         generated_tokens: &tokens,
                         ..Default::default()
@@ -6282,6 +6414,8 @@ mod tests {
             "a",
             &[Some("a".into())],
             None,
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6290,7 +6424,7 @@ mod tests {
         }));
         assert!(panic.is_err());
         let error = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &[])
+            .mask_owned_for_test(&ProcessorContext::default(), &[])
             .unwrap_err();
         assert!(
             error.to_string().contains("parser lock is poisoned")
@@ -6323,6 +6457,8 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
                 .map(|piece| Some((*piece).into()))
                 .collect::<Vec<_>>(),
             Some(5),
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = pieces
@@ -6335,12 +6471,12 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             })
             .collect::<Vec<_>>();
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(mask[0] && mask[1] && mask[3], "{mask:?}");
         assert!(!mask[2] && !mask[4] && !mask[5], "{mask:?}");
         let mask = constraint
-            .allowed_next_tokens(
+            .mask_owned_for_test(
                 &ProcessorContext {
                     generated_tokens: &[6],
                     ..Default::default()
@@ -6350,7 +6486,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             .unwrap();
         assert!(mask[7] && !mask[8], "{mask:?}");
         let mask = constraint
-            .allowed_next_tokens(
+            .mask_owned_for_test(
                 &ProcessorContext {
                     generated_tokens: &[6, 7],
                     ..Default::default()
@@ -6379,21 +6515,23 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             ],
             &[4],
             "思考",
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = (0..5)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 4,
             })
             .collect::<Vec<_>>();
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(mask[0] && !mask[4], "{mask:?}");
         let mask = constraint
-            .allowed_next_tokens(
+            .mask_owned_for_test(
                 &ProcessorContext {
                     generated_tokens: &[0],
                     ..Default::default()
@@ -6407,17 +6545,17 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             ..Default::default()
         };
         let mask = constraint
-            .allowed_next_tokens(&context, &candidates)
+            .mask_owned_for_test(&context, &candidates)
             .unwrap();
         assert!(mask[4], "{mask:?}");
-        assert_eq!(
+        assert_mask_eq!(
             constraint
-                .allowed_next_tokens(&context, &candidates)
+                .mask_owned_for_test(&context, &candidates)
                 .unwrap(),
             mask
         );
         let rewind = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(rewind[0] && !rewind[4], "{rewind:?}");
     }
@@ -6430,8 +6568,10 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         fn allowed_next_tokens(
             &self,
             _: &ProcessorContext,
-            _: &[TokenCandidate],
-        ) -> anyhow::Result<Vec<bool>> {
+            _: TokenCandidateSource<'_>,
+            _: &mut [bool],
+            _: &mut crate::PreparedConstraint,
+        ) -> anyhow::Result<()> {
             Err(MaskFailure.into())
         }
         fn name(&self) -> &str {
@@ -6459,9 +6599,11 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         fn allowed_next_tokens(
             &self,
             _: &ProcessorContext,
-            _: &[TokenCandidate],
-        ) -> anyhow::Result<Vec<bool>> {
-            Ok(vec![])
+            _: TokenCandidateSource<'_>,
+            _: &mut [bool],
+            _: &mut crate::PreparedConstraint,
+        ) -> anyhow::Result<()> {
+            panic!("malformed caller workspace must be rejected before invoking the constraint")
         }
         fn name(&self) -> &str {
             "malformed_boundary"
@@ -6472,13 +6614,15 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         let processor =
             ConstraintProcessor::new(Box::new(MalformedMask), vec![Some("a".into())], vec![]);
         let mut logits = vec![2.0];
+        let scope = test_scope();
+        let mut workspace = ProcessorWorkspace::allocate(&scope, &[], &[], &[0], &[]).unwrap();
         let error = processor
-            .process_for_test(&mut logits, &ProcessorContext::default())
+            .process(&mut logits, &ProcessorContext::default(), &mut workspace)
             .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("0 mask entries for 1 candidate logits"),
+                .contains("mask has 0 entries for 1 candidate logits"),
             "{error:#}"
         );
         assert_eq!(logits, vec![2.0]);
@@ -6609,6 +6753,8 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
                 grammar,
                 &token_texts,
                 Some(eos_token_id),
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )?),
             token_texts.clone(),
             vec![eos_token_id],
@@ -6731,12 +6877,16 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         fn allowed_next_tokens(
             &self,
             _context: &ProcessorContext,
-            candidates: &[TokenCandidate],
-        ) -> anyhow::Result<Vec<bool>> {
-            Ok(candidates
-                .iter()
-                .map(|candidate| candidate.token_id % 2 == 0)
-                .collect())
+            candidates: TokenCandidateSource<'_>,
+            allowed: &mut [bool],
+            prepared: &mut crate::PreparedConstraint,
+        ) -> anyhow::Result<()> {
+            candidates.validate_mask(allowed)?;
+            prepared.begin(_context)?;
+            for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                *target = candidate.token_id % 2 == 0;
+            }
+            Ok(())
         }
 
         fn name(&self) -> &str {
@@ -6777,3 +6927,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
 #[cfg(test)]
 #[path = "processor_workspace_tests.rs"]
 mod prepared_workspace_tests;
+
+#[cfg(test)]
+#[path = "constraint_payload_tests.rs"]
+mod constraint_payload_tests;

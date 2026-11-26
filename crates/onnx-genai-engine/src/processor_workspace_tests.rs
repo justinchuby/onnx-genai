@@ -171,6 +171,25 @@ fn prepared_chain_rejects_another_source_reconfiguration_and_double_consumption_
             .is_err()
     );
     assert_eq!(logits, [1., 2.]);
+    let tagged = ProcessorContext {
+        generated_text: "a",
+        ..Default::default()
+    };
+    let mut tagged_prepared = chain.prepare(2, &tagged).unwrap();
+    let changed = ProcessorContext {
+        generated_text: "b",
+        ..Default::default()
+    };
+    assert!(
+        chain
+            .process_prepared(&mut logits, &changed, &mut tagged_prepared)
+            .is_err()
+    );
+    assert_eq!(
+        logits,
+        [1., 2.],
+        "equal-length changed text must reject before any processor write"
+    );
     let mut prepared = chain.prepare(2, &context).unwrap();
     chain.add(Box::new(TemperatureProcessor {
         temperature: 2.,

@@ -168,8 +168,7 @@ pub(crate) fn build_processor_chain(
                     let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             LlguidanceConstraint::from_token_bytes(
-                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "",
-                            )
+                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "", chain.allocation_scope(), options.max_new_tokens)
                         }),
                     ).context("compile raw grammar against the resolved model byte vocabulary; repair the grammar or tokenizer.decoder")?;
                     Box::new(constraint.with_completion_only_eos(endings))
@@ -254,6 +253,8 @@ pub(crate) fn build_processor_chain(
                         &token_texts,
                         options.eos_token_id,
                         &terminal_token_ids(options),
+                        chain.allocation_scope(),
+                        options.max_new_tokens,
                     )?
                 }
             }
@@ -318,6 +319,8 @@ pub(crate) fn build_processor_chain(
                         &token_texts,
                         options.eos_token_id,
                         &terminal_token_ids(options),
+                        chain.allocation_scope(),
+                        options.max_new_tokens,
                     )?
                 }
             }
@@ -693,6 +696,8 @@ fn build_llguidance_constraint(
     token_texts: &[Option<String>],
     eos_token_id: Option<TokenId>,
     endings: &[TokenId],
+    scope: &crate::ProcessorAllocationScope,
+    max_history_tokens: usize,
 ) -> anyhow::Result<Box<dyn crate::logits::Constraint>> {
     if !prefix.is_empty() {
         let ids = (0..token_texts.len())
@@ -712,7 +717,13 @@ fn build_llguidance_constraint(
             }
         }
         return LlguidanceConstraint::from_token_bytes_with_prefix(
-            kind, grammar, bytes, endings, prefix,
+            kind,
+            grammar,
+            bytes,
+            endings,
+            prefix,
+            scope,
+            max_history_tokens,
         )
         .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>);
     }
@@ -721,15 +732,14 @@ fn build_llguidance_constraint(
         grammar,
         tokenizer.inner(),
         token_texts.len(),
-        eos_token_id,
-    ) {
+        eos_token_id, scope, max_history_tokens) {
         Ok(constraint) => Ok(Box::new(constraint)),
+        Err(hf_error) if hf_error.chain().any(|cause|cause.is::<onnx_runtime_memory_api::MemoryError>() || cause.is::<std::collections::TryReserveError>()) => Err(hf_error.context("admit llguidance request history before tokenizer fallback; release Host headroom or reduce max_new_tokens")),
         Err(hf_error) => LlguidanceConstraint::from_token_texts(
             kind,
             grammar,
             token_texts,
-            eos_token_id,
-        )
+            eos_token_id, scope, max_history_tokens)
         .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>)
         .with_context(|| {
             format!(

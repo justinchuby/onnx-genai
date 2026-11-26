@@ -8,6 +8,7 @@ use anyhow::Context as _;
 /// each vocabulary/history-sized allocation retains its own actual owner.
 pub struct ProcessorWorkspace {
     scope: ProcessorAllocationScope,
+    constraint: Option<crate::PreparedConstraint>,
     floats: Vec<Option<ProcessorArray<f32>>>,
     indices: Vec<Option<ProcessorArray<usize>>>,
     flags: Vec<Option<ProcessorArray<bool>>>,
@@ -17,11 +18,18 @@ impl ProcessorWorkspace {
     pub fn empty(scope: &ProcessorAllocationScope) -> Self {
         Self {
             scope: scope.clone(),
+            constraint: None,
             floats: Vec::new(),
             indices: Vec::new(),
             flags: Vec::new(),
             tokens: Vec::new(),
         }
+    }
+    pub(crate) fn set_constraint(&mut self, prepared: crate::PreparedConstraint) {
+        self.constraint = Some(prepared);
+    }
+    pub(crate) fn take_constraint(&mut self) -> anyhow::Result<crate::PreparedConstraint> {
+        self.constraint.take().context("constraint workspace was not prepared or was consumed twice; prepare the same processor step before execution")
     }
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.scope

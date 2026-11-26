@@ -1,4 +1,5 @@
 //! Native, session-owned realtime execution. Transport framing lives in server.
+use crate::realtime_mask::RealtimeMask;
 use crate::{
     Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, SessionId,
 };
@@ -60,6 +61,8 @@ pub struct RealtimeSession<'a> {
 }
 
 struct RealtimeGrammar {
+    allocation_scope: crate::ProcessorAllocationScope,
+    terminal_mask: RealtimeMask,
     constraint: RealtimeConstraint,
     history: crate::processor_history::ProcessorHistory,
     vocabulary: usize,
@@ -72,50 +75,63 @@ enum RealtimeConstraint {
     Raw(crate::ProcessorChain),
 }
 impl RealtimeGrammar {
-    fn mask(&self) -> anyhow::Result<Vec<bool>> {
+    fn mask(&self) -> anyhow::Result<RealtimeMask> {
         if self.text_ended {
-            return Ok(vec![false; self.vocabulary]);
+            return self.terminal_mask.try_clone();
         }
+        // Both the semantic mask and its serialized workflow backing are
+        // admitted before any constraint/parser or sampler state changes.
+        let (mut allowed, bytes) = RealtimeMask::allocate(
+            &self.allocation_scope,
+            self.vocabulary,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
         match &self.constraint {
             RealtimeConstraint::Logical(constraint) => {
                 use crate::logits::Constraint as _;
-                let candidates = (0..self.vocabulary)
-                    .map(|id| crate::logits::TokenCandidate {
-                        token_id: id as u32,
-                        text: String::new(),
-                        is_eos: self.endings.contains(&(id as u32)),
-                    })
-                    .collect::<Vec<_>>();
-                let mask = constraint.allowed_next_tokens(
-                    &self.history.view(&[], self.history.tokens().len()),
-                    &candidates,
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                let context = self.history.view(&[], self.history.tokens().len());
+                let mut prepared = constraint.prepare(&context, &self.allocation_scope)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared,
                 )?;
                 ensure!(
-                    mask.iter().any(|allowed| *allowed)
-                        || constraint
-                            .can_finish(&self.history.view(&[], self.history.tokens().len()))?,
+                    allowed.iter().any(|allowed| *allowed)
+                        || constraint.can_finish(
+                            &self.history.view(&[], self.history.tokens().len()),
+                            &self.allocation_scope
+                        )?,
                     "realtime grammar admits no token before logical completion; repair the grammar or tokenizer vocabulary"
                 );
-                Ok(mask)
             }
             RealtimeConstraint::Raw(chain) => {
-                let mut logits = vec![0.0; self.vocabulary];
+                let mut logits = self
+                    .allocation_scope
+                    .allocate::<f32>(self.vocabulary, crate::ProcessorAllocationRole::Scratch)?;
                 chain.process(
-                    &mut logits,
+                    logits.as_mut_slice(),
                     &self.history.view(&[], self.history.tokens().len()),
                 )?;
-                Ok(logits.into_iter().map(|value| value.is_finite()).collect())
+                for (target, &value) in allowed.as_mut_slice().iter_mut().zip(logits.iter()) {
+                    *target = value.is_finite();
+                }
             }
         }
+        RealtimeMask::finish(allowed, bytes)
     }
     fn can_finish(&self) -> anyhow::Result<bool> {
         if self.text_ended {
             return Ok(true);
         }
         match &self.constraint {
-            RealtimeConstraint::Logical(constraint) => {
-                constraint.can_finish(&self.history.view(&[], self.history.tokens().len()))
-            }
+            RealtimeConstraint::Logical(constraint) => constraint.can_finish(
+                &self.history.view(&[], self.history.tokens().len()),
+                &self.allocation_scope,
+            ),
             RealtimeConstraint::Raw(_) => {
                 let next = self.mask()?;
                 Ok(self
@@ -214,6 +230,7 @@ impl RealtimeSession<'_> {
             let tokenizer = self.engine.workflow_runtime().package_tokenizer().context("realtime constrained sampling requires the workflow package tokenizer; declare and load its tokenizer artifact")?;
             let endings = self.contract.ending_tokens().to_vec();
             let mut options = GenerateOptions {
+                max_new_tokens: usize::MAX,
                 greedy: true,
                 constraint: Some(constraint),
                 eos_token_id: endings.first().copied(),
@@ -322,25 +339,30 @@ impl RealtimeSession<'_> {
                     self.engine.processor_allocation_scope()?,
                 )?)
             };
+            let allocation_scope = self.engine.processor_allocation_scope()?;
+            let vocabulary = usize::try_from(
+                tokenizer
+                    .inner()
+                    .get_vocab(true)
+                    .values()
+                    .copied()
+                    .max()
+                    .context("realtime constraint tokenizer vocabulary is empty")?,
+            )?
+            .checked_add(1)
+            .context("realtime tokenizer ID span exceeds address space")?;
+            let terminal_mask = RealtimeMask::blank(&allocation_scope, vocabulary)?;
             let grammar = RealtimeGrammar {
+                allocation_scope: allocation_scope.clone(),
+                terminal_mask,
                 _decoder_workspace: decoder_workspace,
                 constraint,
                 history: crate::processor_history::ProcessorHistory::new(
-                    self.engine.processor_allocation_scope()?,
+                    allocation_scope,
                     usize::MAX,
                     options.max_constraint_bytes,
                 ),
-                vocabulary: usize::try_from(
-                    tokenizer
-                        .inner()
-                        .get_vocab(true)
-                        .values()
-                        .copied()
-                        .max()
-                        .context("realtime constraint tokenizer vocabulary is empty")?,
-                )?
-                .checked_add(1)
-                .context("realtime tokenizer ID span exceeds address space")?,
+                vocabulary,
                 endings,
                 text_ended: false,
             };
@@ -460,7 +482,7 @@ impl RealtimeSession<'_> {
                     // Terminal control must remain executable even if an unfinished
                     // grammar has no continuation in this tokenizer's vocabulary.
                     // No text/EOS is permitted; the normal output guard still runs.
-                    Ok(vec![false; grammar.vocabulary])
+                    grammar.terminal_mask.try_clone()
                 } else {
                     grammar.mask()
                 }
@@ -499,16 +521,14 @@ impl RealtimeSession<'_> {
             )?,
         );
         if let Some(endpoint) = &inputs.token_mask {
-            let mask = mask.as_deref().unwrap_or(&[]);
-            request = request.with_input(
-                endpoint,
-                Value::from_raw_bytes(
-                    mask.iter().map(|allowed| u8::from(*allowed)).collect(),
-                    &[i64::try_from(mask.len())?],
-                    onnx_genai_ort::DataType::Bool,
-                )?,
-            );
+            let value = if let Some(mask) = &mask {
+                mask.wire_value()?
+            } else {
+                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_ort::DataType::Bool)?
+            };
+            request = request.with_input(endpoint, value);
         }
+
         let execution = self.engine.run_pipeline_outputs(request).with_context(|| {
             format!(
                 "realtime profile '{}' failed {operation:?} quantum",

@@ -273,7 +273,9 @@ fn logit_processing(c: &mut Criterion) {
 
 fn grammar_masking(c: &mut Criterion) {
     let tokenizer = tokenizer();
-    let constraint = grammar_constraint(&tokenizer);
+    let scope = onnx_genai_engine::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+    // This workload repeatedly queries an empty committed prefix.
+    let constraint = grammar_constraint(&tokenizer, &scope, 0);
     let vocab = tokenizer.get_vocab(true);
     let mut token_texts = vec![String::new(); tokenizer.get_vocab_size(false)];
     for (text, id) in vocab {
@@ -282,34 +284,49 @@ fn grammar_masking(c: &mut Criterion) {
         }
     }
     let candidates = token_texts
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(token_id, text)| TokenCandidate {
             token_id: token_id as u32,
-            text,
+            text: text.as_str(),
             is_eos: token_id == 3,
         })
         .collect::<Vec<_>>();
     // This case measures a cached query at a valid grammar position. Sampler
     // history fixtures are arbitrary token ids and are not a grammar prefix.
     let context = onnx_genai_engine::ProcessorContext::default();
-    let initial = constraint
-        .allowed_next_tokens(&context, &candidates)
+    let source = onnx_genai_engine::TokenCandidateSource::from_slice(&candidates);
+    let mut mask = scope
+        .allocate::<bool>(
+            candidates.len(),
+            onnx_genai_engine::ProcessorAllocationRole::Scratch,
+        )
+        .unwrap();
+    let mut prepared = constraint.prepare(&context, &scope).unwrap();
+    constraint
+        .allowed_next_tokens(&context, source, mask.as_mut_slice(), &mut prepared)
         .expect("valid grammar benchmark context");
     assert!(
-        initial.iter().any(|allowed| *allowed),
+        mask.iter().any(|allowed| *allowed),
         "grammar benchmark must have a selectable token"
     );
     let mut group = c.benchmark_group("grammar_masking");
     group.throughput(Throughput::Elements(1));
     group.bench_with_input(
         BenchmarkId::new("llguidance_cached_mask", candidates.len()),
-        &candidates,
-        |b, candidates| {
+        &source,
+        |b, source| {
             b.iter(|| {
+                let mut prepared = constraint.prepare(&context, &scope).unwrap();
                 constraint
-                    .allowed_next_tokens(black_box(&context), black_box(candidates))
-                    .expect("valid grammar benchmark context")
+                    .allowed_next_tokens(
+                        black_box(&context),
+                        black_box(*source),
+                        mask.as_mut_slice(),
+                        &mut prepared,
+                    )
+                    .expect("valid grammar benchmark context");
+                black_box(mask.as_slice());
             })
         },
     );

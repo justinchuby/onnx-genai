@@ -361,6 +361,7 @@ fn utf8_extent(prefix: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_candidate::ConstraintMaskTestExt as _;
     fn grammar(source: &str) -> GbnfReplay {
         GbnfReplay::compile(source, 4096, |spelling| {
             Ok(if spelling == "<[7]>" { 7 } else { 8 })
@@ -484,6 +485,8 @@ mod tests {
                 pieces.iter().map(|s| s.as_bytes().to_vec()).collect(),
                 &[4],
                 "",
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                4096,
             )?
             .with_completion_only_eos(vec![4]);
             let candidates = pieces
@@ -497,7 +500,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut pending = vec![(initial, Vec::new())];
             while let Some((cursor, history)) = pending.pop() {
-                let mask = reference.allowed_next_tokens(
+                let mask = reference.mask_owned_for_test(
                     &ProcessorContext {
                         generated_tokens: &history,
                         ..Default::default()
