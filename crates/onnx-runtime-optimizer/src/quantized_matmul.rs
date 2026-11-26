@@ -130,8 +130,9 @@ fn lower_gguf(
         && !captured.contains(&p.weight)
         && !graph.value(p.weight).is_graph_output
         && !graph.value(p.weight).is_graph_input;
-    // Reshaping an external reference preserves the backing bytes, but a
-    // second inline initializer would allocate another full packed matrix.
+    // Keep the existing conservative exclusion of non-owned inline operands.
+    // Shape COW now shares immutable physical bytes, but this rewrite still
+    // requires the same private-source topology proof as before.
     if !owned && matches!(source, WeightRef::Inline(_)) {
         return;
     }
@@ -407,6 +408,11 @@ mod ownership_tests {
         assert_eq!(source.data, payload);
         assert_eq!(changed.dims, vec![2, 1, 34]);
         assert_eq!(changed.data, source.data);
+        assert_eq!(
+            changed.data.as_ptr(),
+            source.data.as_ptr(),
+            "shape-only COW must retain the immutable physical payload"
+        );
         assert!(
             !Arc::ptr_eq(source, changed),
             "descriptor mutation must COW instead of altering the original source"

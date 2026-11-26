@@ -92,6 +92,75 @@ pub fn read_vec_le<T: FromLeBytes>(bytes: &[u8]) -> Result<Vec<T>, RawBytesError
         .collect())
 }
 
+/// Immutable physical bytes of a numeric/packed constant. Implementations must
+/// expose the same bytes for their entire lifetime and retain all backing and
+/// allocation admission owners until drop. The IR imposes no allocator policy.
+/// Bytes are serialized little-endian; no dtype alignment is promised by this
+/// interface, so consumers must use byte decoding rather than typed casts.
+pub trait TensorByteStorage: std::fmt::Debug + Send + Sync + 'static {
+    fn as_bytes(&self) -> &[u8];
+}
+impl TensorByteStorage for Vec<u8> {
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+/// A shared immutable byte owner, including any concrete allocator/process
+/// grants held by its storage. Cloning never copies physical tensor bytes.
+/// There is no mutable slice or implicit copy-on-write API: actual byte changes
+/// require constructing a fresh owner under the caller's allocation policy.
+#[derive(Clone)]
+pub struct TensorBytes(Arc<dyn TensorByteStorage>);
+impl TensorBytes {
+    pub fn from_storage(storage: impl TensorByteStorage) -> Self {
+        Self(Arc::new(storage))
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+impl From<Vec<u8>> for TensorBytes {
+    /// Standalone construction transfers existing bytes without admission.
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_storage(bytes)
+    }
+}
+impl Default for TensorBytes {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+impl std::ops::Deref for TensorBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+impl AsRef<[u8]> for TensorBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for TensorBytes {
+    fn eq(&self, other: &T) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+impl Eq for TensorBytes {}
+impl std::fmt::Debug for TensorBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(formatter)
+    }
+}
+impl<'a> IntoIterator for &'a TensorBytes {
+    type Item = &'a u8;
+    type IntoIter = std::slice::Iter<'a, u8>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A concrete constant tensor held inline (e.g. an attribute value or a small
 /// initializer). Element bytes are stored little-endian and densely packed.
 ///
@@ -102,13 +171,13 @@ pub struct TensorData {
     pub dtype: DataType,
     /// Static dimensions (constants always have a fully known shape).
     pub dims: Vec<usize>,
-    /// Shared immutable little-endian element bytes. Cloning IR preserves the
-    /// payload owner instead of copying weight bytes. Retaining the Vec owner
-    /// also adopts its allocation without repacking into a new shared slice.
+    /// Immutable shared little-endian element bytes. Clones retain the actual
+    /// physical owner, including any allocation policy it carries. Standalone
+    /// Vec construction does not provide pre-allocation admission.
     /// Sub-byte values are densely packed
     /// (two 4-bit or four 2-bit elements per byte); for [`DataType::String`]
     /// this is empty and `strings` is used instead.
-    pub data: Arc<Vec<u8>>,
+    pub data: TensorBytes,
     /// Shared immutable string payloads for [`DataType::String`] tensors.
     pub strings: Arc<Vec<Vec<u8>>>,
 }
@@ -233,7 +302,7 @@ mod tests {
             original_allocation,
             "publishing a constant must adopt its payload allocation"
         );
-        let numeric_lifetime = Arc::downgrade(&numeric.data);
+        let numeric_lifetime = Arc::downgrade(&numeric.data.0);
         graph.set_initializer(value, WeightRef::Inline(numeric.into()));
         let mut text = TensorData::from_raw(DataType::String, vec![2], vec![]);
         let strings = vec![b"a\0b".to_vec(), vec![0xff; 1024]];
@@ -252,7 +321,7 @@ mod tests {
         else {
             panic!("expected inline tensor")
         };
-        assert!(Arc::ptr_eq(&a.data, &b.data));
+        assert!(Arc::ptr_eq(&a.data.0, &b.data.0));
         let (Some(Attribute::Tensor(a)), Some(Attribute::Tensor(b))) =
             (graph.node(id).attr("value"), cloned.node(id).attr("value"))
         else {
@@ -268,6 +337,50 @@ mod tests {
         drop(cloned);
         assert!(numeric_lifetime.upgrade().is_none());
         assert!(text_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn physical_tensor_bytes_keep_storage_owner_through_descriptor_clones() {
+        #[derive(Debug)]
+        struct Storage {
+            bytes: Vec<u8>,
+            alive: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl TensorByteStorage for Storage {
+            fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl Drop for Storage {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let alive = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let original = TensorData {
+            name: None,
+            dtype: DataType::Uint8,
+            dims: vec![2, 2],
+            data: TensorBytes::from_storage(Storage {
+                bytes: vec![1, 2, 3, 4],
+                alive: Arc::clone(&alive),
+            }),
+            strings: vec![].into(),
+        };
+        let pointer = original.data.as_ptr();
+        let mut reshaped = original.clone();
+        reshaped.dims = vec![4];
+        assert_eq!(original.dims, vec![2, 2]);
+        assert_eq!(reshaped.data.as_ptr(), pointer);
+        drop(original);
+        assert_eq!(alive.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reshaped.data, [1, 2, 3, 4]);
+        let retained = reshaped.data.clone();
+        drop(reshaped);
+        assert_eq!(retained.as_ptr(), pointer);
+        assert_eq!(alive.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(retained);
+        assert_eq!(alive.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

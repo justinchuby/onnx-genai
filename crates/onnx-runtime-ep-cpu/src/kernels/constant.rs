@@ -10,7 +10,7 @@ use onnx_runtime_ir::{Attribute, DataType, Node, TensorData};
 use super::{check_arity, write_dense_bytes};
 
 enum ConstantValue {
-    ByteAligned(std::sync::Arc<Vec<u8>>),
+    ByteAligned(onnx_runtime_ir::TensorBytes),
     Packed(TensorData),
 }
 
