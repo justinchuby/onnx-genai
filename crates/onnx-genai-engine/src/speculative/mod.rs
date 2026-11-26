@@ -124,20 +124,18 @@ pub struct LinearLmHead {
 
 #[derive(Debug, Clone)]
 struct TargetInitializerMatrix {
-    store: Arc<WeightStore>,
-    weight: WeightRef,
+    source: onnx_runtime_loader::NamedInitializer,
     rows: usize,
     cols: usize,
 }
 
 impl TargetInitializerMatrix {
     fn new(
-        store: Arc<WeightStore>,
-        weight: WeightRef,
+        source: onnx_runtime_loader::NamedInitializer,
         rows: usize,
         cols: usize,
     ) -> anyhow::Result<Self> {
-        let dtype = weight.dtype();
+        let dtype = source.weight().dtype();
         if !matches!(
             dtype,
             IrDataType::Float32 | IrDataType::Float16 | IrDataType::BFloat16
@@ -146,8 +144,8 @@ impl TargetInitializerMatrix {
                 "MTP target initializer dtype {dtype:?} is not supported; Phase 1 supports Float32, Float16, and BFloat16 shared weights"
             );
         }
-        let bytes = store
-            .bytes(&weight)
+        let bytes = source
+            .bytes()
             .context("target initializer bytes are not available")?;
         let expected = dtype.storage_bytes(
             rows.checked_mul(cols)
@@ -159,12 +157,7 @@ impl TargetInitializerMatrix {
                 bytes.len()
             );
         }
-        Ok(Self {
-            store,
-            weight,
-            rows,
-            cols,
-        })
+        Ok(Self { source, rows, cols })
     }
 
     fn value(&self, row: usize, col: usize) -> anyhow::Result<f32> {
@@ -173,10 +166,10 @@ impl TargetInitializerMatrix {
             .and_then(|start| start.checked_add(col))
             .context("target initializer index overflow")?;
         let bytes = self
-            .store
-            .bytes(&self.weight)
+            .source
+            .bytes()
             .context("target initializer bytes are not available")?;
-        Ok(match self.weight.dtype() {
+        Ok(match self.source.weight().dtype() {
             IrDataType::Float32 => {
                 let start = index * 4;
                 f32::from_le_bytes(bytes[start..start + 4].try_into().expect("four bytes"))
@@ -384,33 +377,22 @@ fn is_dense_float_dtype(dtype: IrDataType) -> bool {
 }
 
 pub(crate) fn load_target_initializer_adapters(
-    model_path: &Path,
+    store: Arc<WeightStore>,
     embedding_name: &str,
     lm_head_name: &str,
     hidden_size: usize,
     projection: Option<DraftProjectionDevice>,
-    keyed_weight_files: &[onnx_runtime_loader::KeyedWeightFile],
 ) -> anyhow::Result<(MtpEmbedder, MtpLmHead, usize)> {
-    let (graph, store) =
-        onnx_runtime_loader::load_model_with_keyed_weights(model_path, keyed_weight_files)
-            .with_context(|| {
-                format!(
-                    "Failed to load target initializers from '{}'",
-                    model_path.display()
-                )
-            })?;
-    let find_weight = |name: &str| -> anyhow::Result<WeightRef> {
-        graph
-            .initializers
-            .iter()
-            .find_map(|(&value_id, weight)| {
-                (graph.value(value_id).name.as_deref() == Some(name)).then(|| weight.clone())
-            })
-            .with_context(|| format!("target model initializer '{name}' was not found"))
+    let find_weight = |name: &str| {
+        store.named_initializer(name).with_context(|| {
+            format!(
+                "target model initializer '{name}' was not found in its original source catalog"
+            )
+        })
     };
     let embedding_weight = find_weight(embedding_name)?;
     let lm_head_weight = find_weight(lm_head_name)?;
-    let embedding_dims = embedding_weight.dims();
+    let embedding_dims = embedding_weight.weight().dims();
     if embedding_dims.len() != 2 || embedding_dims[1] != hidden_size {
         anyhow::bail!(
             "target embedding initializer '{embedding_name}' shape {embedding_dims:?} must be [vocab, {hidden_size}]"
@@ -418,14 +400,9 @@ pub(crate) fn load_target_initializer_adapters(
     }
     let vocab_size = embedding_dims[0];
     let embedder = TargetInitializerEmbedder {
-        matrix: TargetInitializerMatrix::new(
-            Arc::clone(&store),
-            embedding_weight,
-            vocab_size,
-            hidden_size,
-        )?,
+        matrix: TargetInitializerMatrix::new(embedding_weight, vocab_size, hidden_size)?,
     };
-    let lm_head_dims = lm_head_weight.dims();
+    let lm_head_dims = lm_head_weight.weight().dims();
     // The MTP draft head reuses the target's shared LM-head to project its hidden
     // state into draft logits. A *dense* [vocab, hidden] / [hidden, vocab] weight
     // (f32/f16/bf16) is projected host-side by `TargetInitializerLmHead`. An int4
@@ -435,11 +412,10 @@ pub(crate) fn load_target_initializer_adapters(
     // projected on the GPU (or CPU) via a standalone single-node MatMulNBits
     // session that reuses the target's own quantised initializers zero-copy —
     // running *outside* the captured decode step, so capture-safety is preserved.
-    if lm_head_dims.len() != 2 || !is_dense_float_dtype(lm_head_weight.dtype()) {
+    if lm_head_dims.len() != 2 || !is_dense_float_dtype(lm_head_weight.weight().dtype()) {
         #[cfg(feature = "native-backend")]
         if let Some(projection) = projection {
             let (lm_head, head_vocab) = build_quantized_draft_lm_head(
-                &graph,
                 Arc::clone(&store),
                 lm_head_name,
                 hidden_size,
@@ -461,7 +437,7 @@ pub(crate) fn load_target_initializer_adapters(
              which is not a dense f32/f16/bf16 [vocab, hidden] matrix. A quantised (e.g. int4 \
              MatMulNBits) shared LM-head requires a GPU/CPU projection device (only the native \
              backend supplies one); it cannot be dequantised host-side.",
-            lm_head_weight.dtype()
+            lm_head_weight.weight().dtype()
         );
     }
     let _ = projection;
@@ -483,7 +459,7 @@ pub(crate) fn load_target_initializer_adapters(
         );
     };
     let lm_head = TargetInitializerLmHead {
-        matrix: TargetInitializerMatrix::new(store, lm_head_weight, rows, cols)?,
+        matrix: TargetInitializerMatrix::new(lm_head_weight, rows, cols)?,
         layout,
         hidden: hidden_size,
         vocab: vocab_size,
@@ -600,7 +576,6 @@ impl LmHead for QuantizedDraftLmHead {
 /// stays alive.
 #[cfg(feature = "native-backend")]
 fn build_quantized_draft_lm_head(
-    graph: &onnx_runtime_ir::Graph,
     store: Arc<WeightStore>,
     lm_head_name: &str,
     hidden_size: usize,
@@ -616,9 +591,9 @@ fn build_quantized_draft_lm_head(
     // the projection session's EP re-run the quantised GEMV. `weight`/`scales`
     // are required; `zero_points` is optional (symmetric quantisation).
     let find_initializer = |name: &str| -> Option<WeightRef> {
-        graph.initializers.iter().find_map(|(&vid, weight)| {
-            (graph.value(vid).name.as_deref() == Some(name)).then(|| weight.clone())
-        })
+        store
+            .named_initializer(name)
+            .map(|source| source.weight().clone())
     };
     let weight_ref = find_initializer(lm_head_name)
         .with_context(|| format!("shared LM-head initializer '{lm_head_name}' was not found"))?;
@@ -2722,9 +2697,19 @@ mod tests {
             .insert("block_size".to_string(), Attribute::Int(block_size));
         graph.insert_node(node);
 
+        let mut store = WeightStore::new();
+        for (value, weight) in std::mem::take(&mut graph.initializers) {
+            store.insert_named_initializer(
+                graph.value(value).name.clone().unwrap(),
+                value,
+                weight,
+            )?;
+        }
+        drop(graph);
+        let store = Arc::new(store);
+        let weak_source = Arc::downgrade(&store);
         let (lm_head, vocab) = build_quantized_draft_lm_head(
-            &graph,
-            Arc::new(WeightStore::new()),
+            Arc::clone(&store),
             "lm_head.weight",
             k,
             DraftProjectionDevice::Cpu {
@@ -2733,6 +2718,12 @@ mod tests {
         )?;
         assert_eq!(vocab, n);
         assert_eq!(lm_head.vocab_size(), n);
+        assert!(Arc::ptr_eq(
+            lm_head.session.lock().unwrap().initializer_store(),
+            &store
+        ));
+        drop(store);
+        assert!(weak_source.upgrade().is_some());
 
         // One-hot hidden at k=0 selects each column's lead weight.
         let mut hidden = vec![0.0f32; k];
@@ -2754,6 +2745,8 @@ mod tests {
                 );
             }
         }
+        drop(lm_head);
+        assert!(weak_source.upgrade().is_none());
         Ok(())
     }
 
@@ -3098,16 +3091,73 @@ mod tests {
     }
 
     #[test]
+    fn mtp_dense_catalog_preserves_all_float_storage_and_source_lifetime() -> anyhow::Result<()> {
+        use onnx_runtime_ir::{DataType, TensorData, ValueId};
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let bytes = [1.0_f32, 2.0, 3.0, 4.0]
+                .into_iter()
+                .flat_map(|value| match dtype {
+                    DataType::Float32 => value.to_le_bytes().to_vec(),
+                    DataType::Float16 => half::f16::from_f32(value).to_le_bytes().to_vec(),
+                    DataType::BFloat16 => half::bf16::from_f32(value).to_le_bytes().to_vec(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let payload = Arc::new(TensorData::from_raw(dtype, vec![2, 2], bytes));
+            let pointer = payload.data.as_ptr();
+            let mut store = WeightStore::new();
+            store.insert_named_initializer(
+                "embedding".into(),
+                ValueId(0),
+                WeightRef::Inline(Arc::clone(&payload)),
+            )?;
+            store.insert_named_initializer(
+                "head".into(),
+                ValueId(1),
+                WeightRef::Inline(payload),
+            )?;
+            let store = Arc::new(store);
+            let weak_source = Arc::downgrade(&store);
+            let error =
+                load_target_initializer_adapters(Arc::clone(&store), "missing", "head", 2, None)
+                    .err()
+                    .expect("missing original name must fail");
+            assert!(error.to_string().contains("initializer 'missing'"));
+            let (embedder, head, vocab) =
+                load_target_initializer_adapters(Arc::clone(&store), "embedding", "head", 2, None)?;
+            assert_eq!(vocab, 2);
+            drop(store);
+            let MtpEmbedder::TargetInitializer(ref source) = embedder else {
+                panic!("catalog embedder")
+            };
+            assert_eq!(source.matrix.source.bytes().unwrap().as_ptr(), pointer);
+            let mut embedding = [0.0; 2];
+            embedder.embed(1, &mut embedding)?;
+            assert_eq!(embedding, [3.0, 4.0]);
+            let mut logits = [0.0; 2];
+            head.logits(&[1.0, 2.0], &mut logits)?;
+            assert_eq!(logits, [7.0, 10.0], "{dtype:?}");
+            drop(embedder);
+            assert!(weak_source.upgrade().is_some());
+            drop(head);
+            assert!(weak_source.upgrade().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mtp_package_references_borrow_target_initializers() -> anyhow::Result<()> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+        let (graph, store) =
+            onnx_runtime_loader::load_model_with_weights(fixture.join("model.onnx.textproto"))?;
+        drop(graph);
         let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(
-            &fixture.join("model.onnx.textproto"),
+            store,
             "transformer.wte.weight",
             "lm_head.weight_t",
             16,
             None,
-            &[],
         )?;
         assert_eq!(vocab_size, 32);
 

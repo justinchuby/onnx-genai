@@ -45,11 +45,34 @@ fn checked_mapping_capacity(current: u64, added: u64) -> Result<u64, LoaderError
 pub struct WeightStore {
     /// IR weight descriptors, keyed by the graph value they initialize.
     pub weights: HashMap<ValueId, WeightRef>,
+    // Original root initializer names, independent of optimized graph liveness.
+    initializer_names: HashMap<String, ValueId>,
     /// Live memory maps for external-data files, keyed by absolute path.
     mmaps: HashMap<PathBuf, MappedFile>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
     // Last: callbacks/registration remain alive through mapping/grant teardown.
     mapping_admission: Option<Arc<dyn ExternalMappingAdmission>>,
+}
+
+/// An immutable original initializer and the canonical store backing its bytes.
+/// Cloning this handle shares inline payloads and external mapping grants. It
+/// neither retains the original graph nor retroactively admits inline storage.
+#[derive(Debug, Clone)]
+pub struct NamedInitializer {
+    store: Arc<WeightStore>,
+    value: ValueId,
+}
+
+impl NamedInitializer {
+    pub fn weight(&self) -> &WeightRef {
+        // Only WeightStore::named_initializer can construct a handle, and the
+        // retained Arc prevents subsequent mutation of its source catalog.
+        &self.store.weights[&self.value]
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.store.bytes(self.weight())
+    }
 }
 
 #[derive(Debug)]
@@ -63,6 +86,34 @@ struct MappedFile {
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
 
 impl WeightStore {
+    /// Publish an original named initializer before sharing the store.
+    /// The caller transfers its existing owner; this does not fund new payloads.
+    pub fn insert_named_initializer(
+        &mut self,
+        name: String,
+        value: ValueId,
+        weight: WeightRef,
+    ) -> Result<(), LoaderError> {
+        if self.initializer_names.contains_key(&name) || self.weights.contains_key(&value) {
+            return Err(LoaderError::GraphBuild(format!(
+                "cannot publish initializer {name:?} at {value:?}: its name or value is already registered; provide unique root initializer names and values"
+            )));
+        }
+        self.initializer_names.insert(name, value);
+        self.weights.insert(value, weight);
+        Ok(())
+    }
+
+    /// Look up an original root initializer without retaining an original graph.
+    pub fn named_initializer(self: &Arc<Self>, name: &str) -> Option<NamedInitializer> {
+        let value = *self.initializer_names.get(name)?;
+        self.weights.get(&value)?;
+        Some(NamedInitializer {
+            store: Arc::clone(self),
+            value,
+        })
+    }
+
     /// Construct a store whose future external maps all require this policy.
     /// Cannot retrofit funding onto already-open mappings or inline payloads.
     pub fn with_mapping_admission(admission: Arc<dyn ExternalMappingAdmission>) -> Self {
@@ -951,7 +1002,7 @@ pub(crate) fn load_weights_with_keyed_files(
             model_dir,
             (!files.is_empty()).then_some(&mut keyed),
         )?;
-        store.weights.insert(vid, weight);
+        store.insert_named_initializer(init.name.clone(), vid, weight)?;
     }
 
     keyed.finish()?;
@@ -1477,6 +1528,104 @@ mod tests {
 
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn original_initializer_catalog_retains_inline_owner_without_a_graph() {
+        let model = ModelProto {
+            graph: Some(crate::proto::onnx::GraphProto {
+                initializer: vec![TensorProto {
+                    name: "original".into(),
+                    dims: vec![2],
+                    data_type: DataType::Float32.to_onnx(),
+                    float_data: vec![1.0, 2.0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store = Arc::new(
+            load_weights(
+                &model,
+                Path::new("."),
+                &HashMap::from([("original".into(), ValueId(0))]),
+            )
+            .unwrap(),
+        );
+        let weak = Arc::downgrade(&store);
+        let source = store.named_initializer("original").unwrap();
+        let WeightRef::Inline(raw) = &store.weights[&ValueId(0)] else {
+            panic!("inline source")
+        };
+        let pointer = raw.data.as_ptr();
+        let WeightRef::Inline(retained) = source.weight() else {
+            panic!("inline catalog")
+        };
+        assert!(Arc::ptr_eq(raw, retained));
+        assert!(store.named_initializer("unknown").is_none());
+        drop(store);
+        drop(model);
+        assert_eq!(source.bytes().unwrap().as_ptr(), pointer);
+        assert_eq!(
+            source.bytes().unwrap(),
+            [1.0_f32.to_le_bytes(), 2.0_f32.to_le_bytes()].concat()
+        );
+        assert!(weak.upgrade().is_some());
+        drop(source);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn original_initializer_catalog_keeps_one_mapping_grant_until_last_handle() {
+        let path = admission_test_path("named-source");
+        std::fs::write(&path, [3_u8; 8]).unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy = Arc::new(TestMappingAdmission {
+            active: Arc::clone(&active),
+            action: std::sync::Mutex::new(None),
+        });
+        let mut store = WeightStore::with_mapping_admission(policy);
+        store.map_external(&path).unwrap();
+        store
+            .insert_named_initializer(
+                "external".into(),
+                ValueId(0),
+                WeightRef::External {
+                    path: path.clone(),
+                    offset: 2,
+                    length: 4,
+                    dtype: DataType::Uint8,
+                    dims: vec![4],
+                },
+            )
+            .unwrap();
+        let duplicate =
+            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![1], vec![9]).into());
+        assert!(
+            store
+                .insert_named_initializer("external".into(), ValueId(1), duplicate.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("unique root initializer")
+        );
+        assert!(
+            store
+                .insert_named_initializer("other".into(), ValueId(0), duplicate)
+                .is_err()
+        );
+        let store = Arc::new(store);
+        let first = store.named_initializer("external").unwrap();
+        let second = first.clone();
+        let pointer = first.bytes().unwrap().as_ptr();
+        drop(store);
+        drop(first);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(second.bytes().unwrap().as_ptr(), pointer);
+        assert_eq!(second.bytes().unwrap(), &[3; 4]);
+        drop(second);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn keyed_placeholder_weight_bytes_come_from_geometry_not_file_region_length() {

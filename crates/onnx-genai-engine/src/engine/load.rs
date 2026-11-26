@@ -1589,6 +1589,9 @@ impl Engine {
                 directory: &model_directory,
                 graph_weights: &graph_weights,
                 mapping_admission: fixed_mapping_admission,
+                target_initializers: Arc::clone(
+                    native_session.inference_session().initializer_store(),
+                ),
             },
             &native_device,
             governor.cpu_memory_resources(cache_retention.clone()),
@@ -2870,12 +2873,20 @@ fn load_mtp_model(
         Some(build_mtp_model_from_resolved(
             mtp_config,
             head,
-            model_directory,
             // The ORT target path has no native projection device; a quantised
             // shared LM-head therefore still fails fast in the adapter loader,
             // preserving the existing ORT-backend behaviour exactly.
             None,
-            &[],
+            || {
+                onnx_runtime_loader::load_model_with_weights(&model_directory.model_path)
+                    .map(|(_, store)| store)
+                    .with_context(|| {
+                        format!(
+                            "load original ORT-reference MTP target initializer source '{}'",
+                            model_directory.model_path.display()
+                        )
+                    })
+            },
         )?)
     } else {
         None
@@ -2885,12 +2896,14 @@ fn load_mtp_model(
 
 /// Build shared embedding/projection and validate the resolved head executor.
 /// Target hidden metadata is validated by the caller for its selected backend.
+/// Resolve the original source only if the declared weights need it, after
+/// existing head/configuration validation. Native supplies its already-loaded
+/// canonical store; the reference backend performs one canonical cold load.
 fn build_mtp_model_from_resolved(
     mtp_config: ResolvedMtpConfig,
     head_session: MtpHeadModel,
-    model_directory: &ModelDirectory,
     draft_projection: Option<crate::speculative::DraftProjectionDevice>,
-    keyed_weight_files: &[onnx_runtime_loader::KeyedWeightFile],
+    target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
 ) -> anyhow::Result<MtpModel> {
     if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
         anyhow::bail!(
@@ -2941,12 +2954,11 @@ fn build_mtp_model_from_resolved(
             MtpWeightSource::TargetInitializer(lm_head),
         ) => {
             let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(
-                &model_directory.model_path,
+                target_initializers()?,
                 embedding,
                 lm_head,
                 mtp_config.public_config.hidden_size,
                 draft_projection,
-                keyed_weight_files,
             )?;
             if vocab_size != mtp_config.public_config.vocab_size {
                 anyhow::bail!(
@@ -2976,6 +2988,7 @@ fn build_mtp_model_from_resolved(
 /// creating an ORT environment or reference session.
 #[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
+    target_initializers: Arc<onnx_runtime_loader::WeightStore>,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     metadata: &'a InferenceMetadata,
     directory: &'a ModelDirectory,
@@ -2992,6 +3005,7 @@ fn load_native_mtp_proposer(
     enabled: bool,
 ) -> anyhow::Result<Option<MtpModel>> {
     let NativeMtpPackage {
+        target_initializers,
         mapping_admission,
         metadata,
         directory: model_directory,
@@ -3044,11 +3058,8 @@ fn load_native_mtp_proposer(
     Ok(Some(build_mtp_model_from_resolved(
         resolved,
         head,
-        model_directory,
         Some(draft_projection),
-        graph_weights
-            .for_graph(&model_directory.model_path)?
-            .map_or(&[][..], |files| files.containers.as_slice()),
+        || Ok(target_initializers),
     )?))
 }
 

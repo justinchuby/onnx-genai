@@ -71,8 +71,8 @@ pub use keyed_weights::{
 };
 pub use weights::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, ExpertWeightRegion,
-    ExternalMappingAdmission, ExternalMappingLease, NonPageableReason, Pageability,
-    WeightRegionCatalog, WeightStore, qmoe_expert_tensor_layout,
+    ExternalMappingAdmission, ExternalMappingLease, NamedInitializer, NonPageableReason,
+    Pageability, WeightRegionCatalog, WeightStore, qmoe_expert_tensor_layout,
 };
 pub use writer::{EpContextDumpConfig, EpContextPartition, dump_ep_context};
 

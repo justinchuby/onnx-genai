@@ -1285,6 +1285,13 @@ fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) 
 }
 
 impl InferenceSession {
+    /// Original canonical initializer owners, independent of optimized graph
+    /// liveness. Sharing this store retains existing mapping grants and inline
+    /// payloads; it does not admit additional payload allocations.
+    pub fn initializer_store(&self) -> &std::sync::Arc<onnx_runtime_loader::WeightStore> {
+        self.exec.weights()
+    }
+
     /// Primary entry point: load a model with auto device detection.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder().model(path).build()
