@@ -1,5 +1,5 @@
-//! Independent integer wire construction for Q4/Q5 test factors. No runtime
-//! quantizer, dequantizer or floating conversion is used to obtain expected data.
+// Independent integer wire construction for Q4/Q5 test factors. No runtime
+// quantizer, dequantizer or floating conversion is used to obtain expected data.
 #[derive(Clone, Copy, Debug)]
 pub enum Encoding {
     Q4_0,

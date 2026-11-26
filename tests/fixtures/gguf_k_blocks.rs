@@ -1,5 +1,5 @@
-//! Independently authored GGML K-block wire fixtures. Small integer lanes and
-//! explicit IEEE half bit patterns are packed directly, without a runtime codec.
+// Independently authored GGML K-block wire fixtures. Small integer lanes and
+// explicit IEEE half bit patterns are packed directly, without a runtime codec.
 #[derive(Clone, Copy, Debug)]
 pub enum Encoding {
     Q2K,
