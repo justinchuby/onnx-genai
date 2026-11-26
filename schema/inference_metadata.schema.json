@@ -99,6 +99,33 @@
       ],
       "type": "string"
     },
+    "AdapterFactorStorage": {
+      "description": "Exact saved A/B factor encodings. Quantization is a wire layout, not a model dtype guess.",
+      "enum": [
+        "float32",
+        "float16",
+        "bfloat16",
+        "gguf:q8_0"
+      ],
+      "type": "string"
+    },
+    "AdapterFactorStoragePair": {
+      "additionalProperties": false,
+      "description": "Per-binding GGUF saved storage; absent uses the uniform artifact dtype.",
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/AdapterFactorStorage"
+        },
+        "b": {
+          "$ref": "#/$defs/AdapterFactorStorage"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "type": "object"
+    },
     "AdapterPlanningContract": {
       "additionalProperties": false,
       "properties": {
@@ -259,6 +286,17 @@
             "number",
             "null"
           ]
+        },
+        "factor_storage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdapterFactorStoragePair"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact A/B saved factor encodings, available only for GGUF sources."
         },
         "rank": {
           "description": "Per-target rank override; absent uses the artifact rank.",

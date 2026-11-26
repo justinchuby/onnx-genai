@@ -632,6 +632,16 @@ scheduler identity, has no meaning outside the invocation that produced it, and
 Runtime execution **MUST NOT** discover adapter targets from model-family
 conventions. If a parameter is adaptable, the manifest says so.
 
+Schema v1.20 adds optional per-binding `factor_storage: {a, b}` for GGUF-only
+artifacts. Both encodings are explicit (`float32`, `float16`, `bfloat16`, or
+`gguf:q8_0`); absence preserves the uniform artifact storage dtype. The single
+canonical loader remains `onnx-genai.adapters.gguf@1`. This generation's reader
+validates original decoded matrix geometry separately from the packed UINT8
+initializer layout, exact saved encodings, complete block spans and finite F32
+normalization. Other quantized formats require their own supported execution
+semantics rather than being admitted because the container parser recognizes a
+tag. External GGUF binary/quantization versions are independent wire facts.
+
 ### 9.2 What the runtime owns
 
 Loading, caching, budgeting, eviction, residency, and the concrete application

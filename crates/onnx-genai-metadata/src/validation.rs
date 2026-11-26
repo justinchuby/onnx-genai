@@ -164,6 +164,17 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
     }
     if let Some(service) = &metadata.adapters {
         for (name, artifact) in &service.artifacts {
+            for (index, binding) in artifact.bindings.iter().enumerate() {
+                if binding.factor_storage.is_some()
+                    && let Err(error) = crate::version::gate_feature_use(
+                        version,
+                        crate::version::SchemaFeature::GgufFactorStorage,
+                        &format!("adapters.artifacts.{name}.bindings[{index}].factor_storage"),
+                    )
+                {
+                    errors.push(error);
+                }
+            }
             for (index, weight) in artifact.weights.iter().enumerate() {
                 if weight.format == crate::schema::AdapterWeightFormat::Gguf
                     && let Err(error) = crate::version::gate_feature_use(
@@ -1994,6 +2005,14 @@ fn validate_adapter_service(
             .any(|weight| weight.format == crate::schema::AdapterWeightFormat::OrtGenai);
         for (index, binding) in artifact.bindings.iter().enumerate() {
             let target_path = format!("{path}.bindings[{index}]");
+            if binding.factor_storage.is_some()
+                && artifact
+                    .weights
+                    .iter()
+                    .any(|weight| weight.format != crate::schema::AdapterWeightFormat::Gguf)
+            {
+                errors.push(format!("{target_path}.factor_storage is only supported for GGUF-only artifacts; remove the override or declare a separate GGUF artifact"));
+            }
             if binding.target.trim().is_empty() || binding.weight_key.trim().is_empty() {
                 errors.push(format!(
                     "{target_path} target and weight_key must not be empty"

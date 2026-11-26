@@ -1775,10 +1775,8 @@ fn decode_q6_k_block(block: &[u8], output: &mut [f32]) {
 fn decode_q8_0_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), Q8_0_BLOCK_BYTES);
     debug_assert_eq!(output.len(), Q8_0_QK);
-    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-    for (value, &quant) in output.iter_mut().zip(&block[2..]) {
-        *value = scale * f32::from(quant as i8);
-    }
+    let source = block.try_into().expect("validated Q8_0 block byte width");
+    output.copy_from_slice(&onnx_runtime_quantization::dequantize_q8_0_block(source));
 }
 
 fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {

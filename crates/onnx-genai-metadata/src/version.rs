@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 20);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -215,6 +215,9 @@ pub const AUDIO_FEATURE_INPUT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new
 /// The version introducing graph-scoped keyed weight container declarations.
 pub const GRAPH_WEIGHTS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 17);
 
+/// The version introducing explicit per-factor GGUF storage, including Q8_0.
+pub const GGUF_FACTOR_STORAGE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 20);
+
 /// The version introducing explicitly bound GGUF LoRA adapters.
 pub const GGUF_ADAPTER_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
 
@@ -238,6 +241,7 @@ pub enum SchemaFeature {
     GraphWeights,
     InfillContext,
     GgufAdapter,
+    GgufFactorStorage,
 }
 
 impl SchemaFeature {
@@ -257,6 +261,7 @@ impl SchemaFeature {
             Self::GraphWeights => GRAPH_WEIGHTS_SCHEMA_VERSION,
             Self::InfillContext => INFILL_CONTEXT_SCHEMA_VERSION,
             Self::GgufAdapter => GGUF_ADAPTER_SCHEMA_VERSION,
+            Self::GgufFactorStorage => GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
         }
     }
 
@@ -275,6 +280,7 @@ impl SchemaFeature {
             Self::DecisionAudio => "typed mixed decision media and spoken instructions",
             Self::InfillContext => "explicit FIM control tokens and caller-supplied file context",
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
+            Self::GgufFactorStorage => "per-binding GGUF factor storage and Q8_0 encoding",
             Self::GraphWeights => "graph-scoped GGUF and SafeTensors initializer bindings",
             Self::AudioFeatureInputs => {
                 "externally executed audio programs bound to feature media inputs"
@@ -300,6 +306,9 @@ impl SchemaFeature {
             Self::DecisionProfiles => "Declare decision prompting and answer policies explicitly",
             Self::GgufAdapter => {
                 "Declare exact GGUF adapter source prefixes and ONNX target bindings"
+            }
+            Self::GgufFactorStorage => {
+                "Declare both factor_storage.a and factor_storage.b and the canonical GGUF loader capability"
             }
             Self::InfillContext => {
                 "Declare package.infill control tokens and extra-context template explicitly"
@@ -359,6 +368,9 @@ pub fn gate_feature_use(
              {required}. Remove `pipeline.workflow.publication_mode` to keep a pre-{required} \
              document, or upgrade `schema_version` to \"{required}\" and author a valid mode \
              (`commit_only` or `provisional_revisions`)"
+        )),
+        SchemaFeature::GgufFactorStorage => Err(format!(
+            "{path} requires minimum schema version {required}; re-emit with schema_version '{required}', explicit A/B factor_storage and onnx-genai.adapters.gguf@1, or omit the storage override"
         )),
         SchemaFeature::GgufAdapter => Err(format!(
             "{path} requires minimum schema version {required}; re-emit the package with schema_version '{required}' and explicit GGUF LoRA target bindings, or choose a supported adapter format"
@@ -511,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_canonical_version_prints_the_way_a_document_should_write_it() {
-        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.19");
+        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.20");
         assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
     }
 

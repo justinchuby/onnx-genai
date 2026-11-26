@@ -133,6 +133,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
             Entry {
                 dtype,
                 packed_format: None,
+                decoded_dims: None,
                 dims: tensor.shape,
                 offset: 8 + len + start,
                 len: size,

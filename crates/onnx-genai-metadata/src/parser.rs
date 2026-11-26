@@ -311,6 +311,24 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         .and_then(serde_yaml::Value::as_mapping)
     {
         for (name, artifact) in artifacts {
+            if let Some(bindings) = artifact
+                .get("bindings")
+                .and_then(serde_yaml::Value::as_sequence)
+            {
+                for (index, binding) in bindings.iter().enumerate() {
+                    if binding.get("factor_storage").is_some() {
+                        crate::version::gate_feature_use(
+                            version,
+                            crate::version::SchemaFeature::GgufFactorStorage,
+                            &format!(
+                                "adapters.artifacts.{}.bindings[{index}].factor_storage",
+                                name.as_str().unwrap_or("<invalid-name>")
+                            ),
+                        )
+                        .map_err(crate::MetadataError::Parse)?;
+                    }
+                }
+            }
             if let Some(weights) = artifact
                 .get("weights")
                 .and_then(serde_yaml::Value::as_sequence)

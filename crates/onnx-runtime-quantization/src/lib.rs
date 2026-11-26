@@ -1287,3 +1287,9 @@ pub const IQ3S_GRID: [u32; 512] = [
     0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 ];
+
+mod q8_0;
+pub use q8_0::{
+    Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, Q8_0DecodeError, dequantize_q8_0_block,
+    dequantize_q8_0_rows,
+};

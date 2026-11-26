@@ -28,6 +28,7 @@ A reader that accepts a schema version must implement that version's typed SSA/d
 | `v1.17` | Each ONNX graph can declare immutable GGUF/SafeTensors containers with explicit tensor-key mappings; geometry and executable semantics stay in the graph. |
 | `v1.18` | Explicit infill control roles, ordering and additional terminators are package facts; native /infill renders authored ordered file context even for an empty list, with no filesystem lookup or guessed separators. |
 | `v1.19` | GGUF LoRA sources declare exact source/target bindings, factor storage and explicit alpha/rank composition; the loader is a semantic-required extension and unsupported adapter variants fail closed. |
+| `v1.20` | Per-binding GGUF A/B storage is explicit, including mixed Q8_0/scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative. |
 
 ## Optional semantic extensions
 

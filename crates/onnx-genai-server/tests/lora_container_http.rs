@@ -208,8 +208,107 @@ async fn call(router: axum::Router, method: &str, path: &str, body: Value) -> (S
 fn generation() -> Value {
     json!({"prompt":[2,4],"n_predict":2,"temperature":0,"ignore_eos":true,"return_tokens":true,"cache_prompt":false})
 }
-async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>) {
-    let root = package(format, storage, false, unity);
+fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::TempDir {
+    // The real fixture has 33 input features, so converter-style Q8_0 output
+    // must keep A scalar and can pack B when its rank is a multiple of 32.
+    let root = package("gguf", "F16", embedding, unity);
+    let file = root.path().join("inference_metadata.yaml");
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let original: Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("adapters/red/adapter.json")).unwrap(),
+    )
+    .unwrap();
+    let values = original["targets"]["projection"]["a"].as_array().unwrap();
+    let width = original["targets"]["projection"]["b"]
+        .as_array()
+        .unwrap()
+        .len();
+    let rank = 32;
+    let alpha = if unity.is_some() { 4.0 } else { 32.0 };
+    doc["schema_version"] = serde_yaml::to_value("1.20").unwrap();
+    doc["adapters"]["artifacts"]["red"]["rank"] = serde_yaml::to_value(rank).unwrap();
+    doc["adapters"]["artifacts"]["red"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["artifacts"]["red"]["weights"][0]["loader_capability"] =
+        serde_yaml::to_value("onnx-genai.adapters.gguf@1").unwrap();
+    doc["adapters"]["artifacts"]["red"]["bindings"][0]["factor_storage"] =
+        serde_yaml::to_value(json!({"a":"float16","b":"gguf:q8_0"})).unwrap();
+    doc["adapters"]["target_manifest"]["targets"][0]["rank"] = serde_yaml::to_value(rank).unwrap();
+    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    let mut a = Vec::new();
+    for row in 0..rank {
+        for value in values {
+            let bits: u16 = if row != 0 || value.as_f64() == Some(0.0) {
+                0
+            } else {
+                assert_eq!(value.as_f64().unwrap(), 1.0);
+                0x3c00
+            };
+            a.extend(bits.to_le_bytes());
+        }
+    }
+    let mut b = Vec::new();
+    for output in 0..width {
+        b.extend(0x5800_u16.to_le_bytes()); // independent fp16 scale128
+        let mut lanes = [0_u8; 32];
+        lanes[0] = if output == 4 {
+            64
+        } else if output == 6 {
+            192
+        } else {
+            0
+        };
+        b.extend(lanes);
+    }
+    let mut facts = vec![
+        ("general.type".into(), 8, wire::string("adapter")),
+        ("adapter.type".into(), 8, wire::string("lora")),
+        (
+            "general.quantization_version".into(),
+            4,
+            2_u32.to_le_bytes().to_vec(),
+        ),
+    ];
+    match unity {
+        None => facts.push((
+            "adapter.lora.alpha".into(),
+            6,
+            32_f32.to_le_bytes().to_vec(),
+        )),
+        Some(Some(alpha)) => {
+            facts.push(("adapter.lora.alpha".into(), 6, alpha.to_le_bytes().to_vec()))
+        }
+        Some(None) => {}
+    }
+    let tensors = vec![
+        (
+            "exported.projection.lora_a".into(),
+            1,
+            vec![rank as u64, values.len() as u64],
+            a,
+        ),
+        (
+            "exported.projection.lora_b".into(),
+            8,
+            vec![width as u64, rank as u64],
+            b,
+        ),
+    ];
+    std::fs::write(
+        root.path().join("adapters/red/adapter.gguf"),
+        wire::container(&facts, &tensors),
+    )
+    .unwrap();
+    root
+}
+async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>, q8: bool) {
+    let root = if q8 {
+        q8_http_package(false, unity)
+    } else {
+        package(format, storage, false, unity)
+    };
     let router = app(AppState::load_with_config(
         root.path(),
         Some("containers".into()),
@@ -297,7 +396,11 @@ async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>) {
         json!([4, 4]),
         "invalid selection cannot corrupt active default"
     );
-    let embeddings = package(format, storage, true, unity);
+    let embeddings = if q8 {
+        q8_http_package(true, unity)
+    } else {
+        package(format, storage, true, unity)
+    };
     let router = app(AppState::load_with_config(
         embeddings.path(),
         Some("containers".into()),
@@ -354,13 +457,13 @@ async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>) {
 #[tokio::test]
 async fn native_http_hf_peft_only_catalogue_defaults_and_request_scales_use_actual_factors() {
     for storage in ["F32", "F16", "BF16"] {
-        exercise("hf_peft", storage, None).await;
+        exercise("hf_peft", storage, None, false).await;
     }
 }
 #[tokio::test]
 async fn native_http_gguf_only_catalogue_defaults_and_request_scales_use_actual_factors() {
     for storage in ["F32", "F16", "BF16"] {
-        exercise("gguf", storage, None).await;
+        exercise("gguf", storage, None, false).await;
     }
 }
 
@@ -368,7 +471,14 @@ async fn native_http_gguf_only_catalogue_defaults_and_request_scales_use_actual_
 async fn native_http_gguf_baked_zero_and_missing_alpha_drive_generation_and_raw_embeddings() {
     for storage in ["F32", "F16", "BF16"] {
         for alpha in [Some(0.0), None] {
-            exercise("gguf", storage, Some(alpha)).await;
+            exercise("gguf", storage, Some(alpha), false).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn native_http_gguf_mixed_f16_q8_factors_drive_generation_and_raw_embeddings() {
+    for unity in [None, Some(Some(0.0)), Some(None)] {
+        exercise("gguf", "F16", unity, true).await;
     }
 }

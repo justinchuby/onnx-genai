@@ -895,6 +895,7 @@ mod tests {
             bindings: vec![AdapterTargetBinding {
                 target: "projection".to_string(),
                 weight_key: "projection".to_string(),
+                factor_storage: None,
                 rank: None,
                 alpha: None,
             }],
@@ -990,6 +991,7 @@ mod tests {
         artifact.bindings.push(AdapterTargetBinding {
             target: "tail".into(),
             weight_key: "tail".into(),
+            factor_storage: None,
             rank: None,
             alpha: None,
         });
@@ -1191,6 +1193,7 @@ mod tests {
         artifact.bindings.push(AdapterTargetBinding {
             target: "projection_2".to_string(),
             weight_key: "projection_2".to_string(),
+            factor_storage: None,
             rank: Some(2),
             alpha: Some(6.0),
         });

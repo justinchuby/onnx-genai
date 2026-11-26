@@ -66,3 +66,66 @@ fn gguf_baked_is_explicit_while_manifest_alpha_policies_stay_positive() {
         "{error}"
     );
 }
+
+#[test]
+fn per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source() {
+    let mut doc = document();
+    doc["schema_version"] = json!("1.20");
+    doc["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
+        json!({"a":"gguf:q8_0","b":"float16"});
+    doc["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
+        json!("onnx-genai.adapters.gguf@1");
+    validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap();
+    let mut old = doc.clone();
+    old["schema_version"] = json!("1.19");
+    let error = parse_metadata_json(&old).unwrap_err().to_string();
+    assert!(
+        error.contains("bindings[0].factor_storage") && error.contains("1.20"),
+        "{error}"
+    );
+    let mut typed = parse_metadata_json(&doc).unwrap();
+    typed.schema_version = Some("1.19".into());
+    assert!(
+        validate_metadata(&typed)
+            .unwrap_err()
+            .join("\n")
+            .contains("factor_storage")
+    );
+    let mut wrong = doc.clone();
+    wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
+        json!("onnx-genai.adapters.gguf@2");
+    assert!(
+        validate_metadata(&parse_metadata_json(&wrong).unwrap())
+            .unwrap_err()
+            .join("\n")
+            .contains("gguf@1")
+    );
+    let mut wrong = doc.clone();
+    wrong["adapters"]["artifacts"]["peft"]["weights"][0]["format"] = json!("safetensors");
+    wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
+        json!("onnx-genai.adapters.safetensors@1");
+    assert!(
+        validate_metadata(&parse_metadata_json(&wrong).unwrap())
+            .unwrap_err()
+            .join("\n")
+            .contains("GGUF-only")
+    );
+    let mut wrong = doc.clone();
+    wrong["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"]["a"] =
+        json!("gguf:q4_0");
+    assert!(
+        parse_metadata_json(&wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("factor_storage")
+    );
+    let mut wrong = doc;
+    wrong["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
+        json!({"a":"gguf:q8_0"});
+    assert!(
+        parse_metadata_json(&wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("factor_storage")
+    );
+}

@@ -257,7 +257,7 @@ fn compressed_state_has_an_exact_v1_8_schema_floor() {
     let reported = error.to_string();
     assert!(
         reported.contains("schema version v1.20")
-            && reported.contains("reads up to v1.19")
+            && reported.contains("reads up to v1.20")
             && !reported.contains("unknown variant"),
         "{reported}"
     );

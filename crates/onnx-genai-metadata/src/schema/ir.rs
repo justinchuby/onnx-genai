@@ -696,6 +696,27 @@ pub enum AdapterScaleEncoding {
     Baked,
 }
 
+/// Exact saved A/B factor encodings. Quantization is a wire layout, not a model dtype guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum AdapterFactorStorage {
+    #[serde(rename = "float32")]
+    Float32,
+    #[serde(rename = "float16")]
+    Float16,
+    #[serde(rename = "bfloat16")]
+    Bfloat16,
+    #[serde(rename = "gguf:q8_0")]
+    GgufQ8_0,
+}
+
+/// Per-binding GGUF saved storage; absent uses the uniform artifact dtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterFactorStoragePair {
+    pub a: AdapterFactorStorage,
+    pub b: AdapterFactorStorage,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterTargetBinding {
@@ -703,6 +724,9 @@ pub struct AdapterTargetBinding {
     pub target: String,
     /// Key used to find this target's A/B tensors in the adapter bundle.
     pub weight_key: String,
+    /// Exact A/B saved factor encodings, available only for GGUF sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor_storage: Option<AdapterFactorStoragePair>,
     /// Per-target rank override; absent uses the artifact rank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,

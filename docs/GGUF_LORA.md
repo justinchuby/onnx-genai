@@ -10,9 +10,11 @@ manifest names the actual ONNX component, initializer, node/output and optional
 output slice. It supplies rank and input/output geometry. There is no model,
 architecture, layer-name or target discovery from GGUF names.
 
-This implementation admits little-endian GGUF v2/v3 and unquantized
-GGML F32, F16 (wire type 1) and BF16 (wire type 30) factors. Both factors
-must exactly match the manifest storage dtype; mixed storage is rejected.
+This implementation admits little-endian GGUF v2/v3, GGML F32, F16
+(wire type 1), BF16 (wire type 30), and explicitly declared Q8_0 factors.
+Without a binding storage override, both factors must exactly match the uniform
+artifact storage dtype. Schema v1.20 adds explicit per-factor storage pairs for
+GGUF-only artifacts; other formats reject this declaration.
 F16/BF16 values widen to F32 using the same saved-factor classifier and
 little-endian conversion as PEFT. Base weights, inputs, live normalized factors
 and portable computation remain F32; JSON factors remain F32-only. The canonical
@@ -43,7 +45,7 @@ Missing, wrong-type and duplicate metadata are distinct errors. Other
 provenance fields can be present; a `general.architecture` label does not choose
 or construct an executable graph. The package author owns the exact source-to-
 graph mapping, including feature ordering. Negative source alpha,
-DoRA/aLoRA, quantized factors, arbitrary embedding/norm
+DoRA/aLoRA, other quantized formats, arbitrary embedding/norm
 adapters, automatic target/base-model discovery and device-fused execution
 remain unsupported. This is not bare-GGUF model import.
 
@@ -84,3 +86,56 @@ catalogue/default/request scales and invalid-selection recovery. These sources
 are executable test definitions, not a fresh passing result or full GPU/model/
 streaming acceptance claim. Cache-hit scratch-denial under external host pressure
 is a separate acceptance case from initial container staging denial.
+
+## Explicit mixed scalar/Q8_0 factors
+
+The canonical loader remains `onnx-genai.adapters.gguf@1`. Schema `v1.20`
+gates a binding's optional `factor_storage` pair; this is not another version
+of the external GGUF binary format or a second loader compatibility path:
+
+```yaml
+schema_version: v1.20
+# Within an explicitly bound GGUF artifact:
+bindings:
+  - target: projection
+    weight_key: exact.saved.prefix
+    factor_storage:
+      a: gguf:q8_0
+      b: float16
+```
+
+Both `a` and `b` must be authored. Supported values are exactly `float32`,
+`float16`, `bfloat16` and `gguf:q8_0`; absent pairs keep `artifact.dtype` as the
+uniform saved-storage default. Every saved type must match the declared factor
+encoding. Mixed storage is explicit, never inferred from a filename, model
+identity, byte count or a failed conversion. Overrides require GGUF-only source
+artifacts; they cannot silently change JSON, PEFT or ORT adapter semantics.
+
+Q8_0 requires `general.quantization_version: UINT32 = 2`. Each contiguous
+row has a multiple of 32 values, encoded as a little-endian F16 scale followed
+by 32 signed i8 lanes per 34-byte block. A uses the binding's input feature
+width; B uses its rank as contiguous width. Thus ordinary converter output may
+use Q8_0 A and F16 B when the rank is not divisible by 32, or F16 A and Q8_0 B
+when only the rank is divisible. The canonical parser preserves the original
+decoded matrix geometry separately from the physical UINT8 initializer shape;
+equal packed byte counts do not establish equal matrix layouts.
+
+One shared, allocation-free block/row decoder normalizes the declared factors
+into already-admitted F32 cache backing. CPU packed kernels use that same
+scalar primitive. The neutral primitive preserves IEEE nonfinite behavior;
+the LoRA consumer separately rejects nonfinite factors. Existing alpha/rank
+and explicit Baked scaling, request scales, staging/live cache grants and
+whole-container identity checks remain in force. Quantized activation arithmetic
+in another backend may differ, so this is not a bitwise GGML execution claim.
+
+Source-linked tests cover mixed A/B orientations and both-Q8 factors, analytical
+signed/zero row outputs, same-byte-count wrong geometry, mismatched encodings,
+wire version/span/nonfinite rejection, cache mutation and governed staging
+failure/recovery. In-process HTTP tests execute actual Native CPU generation
+and raw embeddings, including Baked zero/missing alpha. Fresh execution on the
+final revision is required; these definitions do not establish device-fused,
+all-quant-format or bare-GGUF base-model support.
+
+Upstream source contracts: [LoRA converter output choices](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/convert_lora_to_gguf.py#L290),
+[per-tensor F16 fallback](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/conversion/base.py#L1647),
+and [Q8_0 scalar decoding](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c#L518).

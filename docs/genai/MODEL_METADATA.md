@@ -150,3 +150,14 @@ such as file separators have no implicit stopping meaning in this declaration.
 including an empty list. OpenAI completion `suffix` and engine FIM convenience
 methods use the declared control roles without this wire-specific template.
 Prepared-token FIM execution can carry the already rendered context.
+
+## Per-factor GGUF adapter storage
+
+Schema `v1.20` adds `adapters.artifacts.<name>.bindings[].factor_storage`.
+An authored pair names both A and B saved encodings (`float32`, `float16`,
+`bfloat16`, or `gguf:q8_0`); absence keeps the artifact's uniform storage dtype.
+The field is supported only for GGUF-only artifacts under the one canonical
+`onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
+encodings are checked before normalization; packed UINT8 byte shape is not a
+logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
+storage, scale rules, limits and the remaining quantized-format gaps.

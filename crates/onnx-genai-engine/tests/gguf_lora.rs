@@ -546,3 +546,242 @@ fn native_gguf_baked_rejects_nonzero_nonfinite_and_wrong_type_then_recovers() {
         }
     }
 }
+
+fn q8_tensors(both: bool) -> Vec<wire::Tensor> {
+    let rank = if both { 32 } else { 2 };
+    let mut a = Vec::new();
+    for row in 0..rank {
+        // Independent wire facts: scales 1 and 0.5; signed lanes are authored,
+        // never obtained from the runtime quantizer/dequantizer.
+        a.extend(if row == 1 { 0x3800_u16 } else { 0x3c00 }.to_le_bytes());
+        let mut lanes = [0_u8; 32];
+        if row == 0 {
+            lanes[..3].copy_from_slice(&[1, 255, 2]);
+        }
+        if row == 1 {
+            lanes[..3].copy_from_slice(&[1, 4, 254]);
+        }
+        a.extend(lanes);
+    }
+    let (b_kind, b) = if both {
+        let mut bytes = Vec::new();
+        for lanes in [[2_u8, 1], [255_u8, 2]] {
+            bytes.extend(0x3800_u16.to_le_bytes());
+            let mut row = [0_u8; 32];
+            row[..2].copy_from_slice(&lanes);
+            bytes.extend(row);
+        }
+        (8, bytes)
+    } else {
+        (
+            1,
+            [0x3c00_u16, 0x3800, 0xb800, 0x3c00]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )
+    };
+    vec![
+        (format!("{PREFIX}.lora_a"), 8, vec![rank, 32], a),
+        (format!("{PREFIX}.lora_b"), b_kind, vec![2, rank], b),
+    ]
+}
+fn q8_facts(both: bool, baked: bool) -> Vec<wire::Fact> {
+    let mut f = facts();
+    f[2].2 = (if baked {
+        0_f32
+    } else if both {
+        64.0
+    } else {
+        4.0
+    })
+    .to_le_bytes()
+    .to_vec();
+    f.push((
+        "general.quantization_version".into(),
+        4,
+        2_u32.to_le_bytes().to_vec(),
+    ));
+    f
+}
+fn q8_package(both: bool, baked: bool) -> tempfile::TempDir {
+    let root = package();
+    let path = root.path().join("inference_metadata.yaml");
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc["schema_version"] = serde_yaml::to_value("1.20").unwrap();
+    let rank = if both { 32 } else { 2 };
+    let alpha = if both { 64.0 } else { 4.0 };
+    doc["adapters"]["artifacts"]["gguf"]["rank"] = serde_yaml::to_value(rank).unwrap();
+    doc["adapters"]["artifacts"]["gguf"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["artifacts"]["gguf"]["weights"][0]["loader_capability"] =
+        serde_yaml::to_value("onnx-genai.adapters.gguf@1").unwrap();
+    doc["adapters"]["artifacts"]["gguf"]["weights"][0]["scale_encoding"] =
+        serde_yaml::to_value(if baked { "baked" } else { "alpha_over_rank" }).unwrap();
+    doc["adapters"]["artifacts"]["gguf"]["bindings"][0]["factor_storage"] =
+        serde_yaml::to_value(json!({"a":"gguf:q8_0","b":if both {"gguf:q8_0"}else{"float16"}}))
+            .unwrap();
+    for (field, value) in [
+        ("input_features", json!(32)),
+        ("rank", json!(rank)),
+        ("alpha", json!(alpha)),
+    ] {
+        doc["adapters"]["target_manifest"]["targets"][0][field] =
+            serde_yaml::to_value(value).unwrap();
+    }
+    doc["pipeline"]["workflow"]["inputs"]["activations"]["contract"]["shape"][1] =
+        serde_yaml::to_value(32).unwrap();
+    doc["pipeline"]["workflow"]["components"]["overlay"]["ports"]["inputs"]["input"]["shape"][1] =
+        serde_yaml::to_value(32).unwrap();
+    doc["pipeline"]["workflow"]["components"]["decoder"]["ports"]["inputs"]["activations"]["shape"]
+        [1] = serde_yaml::to_value(32).unwrap();
+    std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    let mut projection = vec![0_f32; 64];
+    projection[0] = 2.0;
+    projection[3] = 3.0;
+    let data = projection
+        .iter()
+        .map(|v| format!("float_data:{v} "))
+        .collect::<String>();
+    let graph=std::fs::read_to_string(root.path().join("model.onnx.textproto")).unwrap()
+        .replace("dims:3 dims:2 float_data:2 float_data:0 float_data:0 float_data:3 float_data:0 float_data:0",&format!("dims:32 dims:2 {data}"))
+        .replace("dim_value:3","dim_value:32");
+    std::fs::write(root.path().join("model.onnx.textproto"), graph).unwrap();
+    std::fs::write(
+        self::path(root.path()),
+        wire::container(&q8_facts(both, baked), &q8_tensors(both)),
+    )
+    .unwrap();
+    root
+}
+fn run_q8(engine: &mut Engine, scales: &[Option<f32>]) -> anyhow::Result<Vec<f32>> {
+    let mut selection = AdapterSelection::default();
+    let mut values = Vec::new();
+    for (row, scale) in scales.iter().enumerate() {
+        selection = selection.with_row(scale.map(|scale| AdapterActivation::new("gguf", scale)));
+        let mut input = [0_f32; 32];
+        input[..3].copy_from_slice(if row == 0 {
+            &[2.0, 5.0, 7.0]
+        } else {
+            &[7.0, 11.0, 13.0]
+        });
+        values.extend(input);
+    }
+    let request = PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: GenerateOptions {
+            adapter_selection: Some(selection),
+            ..Default::default()
+        },
+    })
+    .with_input(
+        "activations",
+        Value::from_slice_f32(&values, &[scales.len() as i64, 32])?,
+    );
+    Ok(engine.run_pipeline(request)?["result"].to_vec_f32()?)
+}
+#[test]
+fn native_gguf_q8_mixed_and_both_packed_preserve_analytical_rows_and_scale_modes() {
+    for both in [false, true] {
+        for baked in [false, true] {
+            let root = q8_package(both, baked);
+            let mut native = engine(root.path());
+            assert_eq!(
+                run_q8(&mut native, &[Some(0.5), Some(-0.25)]).unwrap(),
+                if baked {
+                    [10.5, 14.25, 6.9375, 32.625]
+                } else {
+                    [17.0, 13.5, -0.125, 32.25]
+                }
+            );
+            assert_eq!(
+                run_q8(&mut native, &[Some(0.0), None]).unwrap(),
+                [4.0, 15.0, 14.0, 33.0]
+            );
+            let original = std::fs::read(path(root.path())).unwrap();
+            let mut changed = q8_tensors(both);
+            changed[0].3[2] = 2;
+            let bytes = wire::container(&q8_facts(both, baked), &changed);
+            assert_eq!(bytes.len(), original.len());
+            std::fs::write(path(root.path()), bytes).unwrap();
+            let error = run_q8(&mut native, &[Some(0.5)]).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("changed after loading"),
+                "{error:#}"
+            );
+            assert_eq!(run_q8(&mut native, &[None]).unwrap(), [4.0, 15.0]);
+            std::fs::write(path(root.path()), original).unwrap();
+            assert_eq!(
+                run_q8(&mut native, &[Some(0.5)]).unwrap(),
+                if baked { [10.5, 14.25] } else { [17.0, 13.5] }
+            );
+        }
+    }
+}
+#[test]
+fn native_gguf_q8_bad_geometry_encoding_spans_versions_nonfinite_and_staging_recover() {
+    let valid = q8_tensors(false);
+    let f = q8_facts(false, false);
+    let mut cases = Vec::new();
+    let mut wrong = valid.clone();
+    wrong[0].2 = vec![1, 64];
+    cases.push((wire::container(&f, &wrong), "decoded shape"));
+    let mut wrong = valid.clone();
+    wrong[0].1 = 2;
+    wrong[0].3 = vec![0; 36];
+    cases.push((wire::container(&f, &wrong), "gguf:q8_0"));
+    let mut wrong = valid.clone();
+    wrong[1].1 = 0;
+    wrong[1].3 = vec![0; 16];
+    cases.push((wire::container(&f, &wrong), "declared storage dtype"));
+    let mut wrong = f.clone();
+    wrong.last_mut().unwrap().2 = 1_u32.to_le_bytes().to_vec();
+    cases.push((wire::container(&wrong, &valid), "version-2"));
+    let mut wrong = f.clone();
+    wrong.pop();
+    cases.push((wire::container(&wrong, &valid), "version-2"));
+    for bits in [0x7c00_u16, 0x7e00] {
+        let mut wrong = valid.clone();
+        wrong[0].3[..2].copy_from_slice(&bits.to_le_bytes());
+        cases.push((wire::container(&f, &wrong), "nonfinite"));
+    }
+    let mut wrong = valid.clone();
+    wrong[1].3.pop();
+    cases.push((wire::container(&f, &wrong), "GGUF"));
+    let mut huge = f.clone();
+    huge.push((
+        "general.description".into(),
+        8,
+        wire::string(&"x".repeat(8 * 1024 * 1024)),
+    ));
+    cases.push((
+        wire::container(&huge, &valid),
+        "reserve adapter container parsing memory",
+    ));
+    for (bytes, message) in cases {
+        let root = q8_package(false, false);
+        let original = std::fs::read(path(root.path())).unwrap();
+        std::fs::write(path(root.path()), bytes).unwrap();
+        let mut native = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                limits: onnx_genai_engine::ResourceLimits {
+                    host_ram_limit: onnx_genai_engine::ResourceLimit::Bytes(64 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = run_q8(&mut native, &[Some(0.5)]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(message),
+            "{message}: {error:#}"
+        );
+        assert_eq!(run_q8(&mut native, &[None]).unwrap(), [4.0, 15.0]);
+        std::fs::write(path(root.path()), original).unwrap();
+        assert_eq!(run_q8(&mut native, &[Some(0.5)]).unwrap(), [17.0, 13.5]);
+    }
+}

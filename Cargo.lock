@@ -2137,6 +2137,7 @@ dependencies = [
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-quantization",
  "onnx-runtime-session",
  "onnx-runtime-tracer",
  "onnx-std",

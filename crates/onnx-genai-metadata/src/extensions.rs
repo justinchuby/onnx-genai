@@ -574,6 +574,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         crate::version::GGUF_ADAPTER_SCHEMA_VERSION,
         "GGUF LoRA sources declare exact source/target bindings, factor storage and explicit alpha/rank composition; the loader is a semantic-required extension and unsupported adapter variants fail closed.",
     ),
+    (
+        crate::version::GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
+        "Per-binding GGUF A/B storage is explicit, including mixed Q8_0/scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.
