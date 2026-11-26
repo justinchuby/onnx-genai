@@ -719,6 +719,20 @@ fn signed_peft_package(alpha: f64) -> tempfile::TempDir {
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     doc["schema_version"] = serde_yaml::to_value("1.21").unwrap();
+    doc["pipeline"]["workflow"]["publication_mode"] =
+        serde_yaml::Value::String("commit_only".into());
+    doc["pipeline"]["workflow"]["outputs"]["result"]["family"] =
+        serde_yaml::to_value(json!({"kind":"materialized"})).unwrap();
+    for component in ["decoder", "overlay"] {
+        doc["pipeline"]["workflow"]["components"][component]["batch_capacity"] =
+            serde_yaml::to_value(json!({"budgets":[{"dimensions":["batch"],"max_total":2}]}))
+                .unwrap();
+    }
+    let contract = json!({"dtype":"float32","shape":["batch",2],"batch_layout":{"kind":"request_aligned","axis":0}});
+    doc["pipeline"]["workflow"]["components"]["decoder"]["ports"] = serde_yaml::to_value(
+        json!({"inputs":{"activations":contract},"outputs":{"projection.output":contract}}),
+    )
+    .unwrap();
     doc["adapters"]["artifacts"]["peft"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"]["peft"]["bindings"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
