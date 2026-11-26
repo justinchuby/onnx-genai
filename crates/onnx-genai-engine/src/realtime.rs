@@ -441,13 +441,17 @@ impl RealtimeSession<'_> {
         // A constrained authored quantum can emit at most one text token.
         // Realtime Unlimited is not the ordinary generation default token cap.
         // Admit future capacity before mask/parser/native state can advance.
-        if let Some(grammar) = self.grammar.as_mut() {
-            let additional = usize::from(
-                operation != RealtimeOperation::Cancel
-                    && !matches!(budget, RealtimeTokenBudget::Remaining(0)),
-            );
-            grammar.history.reserve_tokens(additional)?;
-        }
+        let mut prepared_history = self
+            .grammar
+            .as_ref()
+            .map(|grammar| {
+                let additional = usize::from(
+                    operation != RealtimeOperation::Cancel
+                        && !matches!(budget, RealtimeTokenBudget::Remaining(0)),
+                );
+                grammar.history.prepare_tokens(additional)
+            })
+            .transpose()?;
         let mask = self
             .grammar
             .as_ref()
@@ -606,7 +610,7 @@ impl RealtimeSession<'_> {
             }
             let done = done.to_vec_bool()?[0];
             if let Some(grammar) = self.grammar.as_mut() {
-                grammar.history.append_tokens(&tokens)?;
+                grammar.history.commit_tokens(prepared_history.take().context("realtime grammar lost its staged history admission; prepare before invoking the native quantum")?,&tokens)?;
                 grammar.text_ended |= tokens
                     .last()
                     .is_some_and(|token| grammar.endings.contains(token));
@@ -755,6 +759,39 @@ mod tests {
                 before,
                 "failed capacity staging releases its grant"
             );
+            // The candidate token owner fits; the following mask/constraint
+            // preparation must refuse and release that uncommitted candidate.
+            let replacement_bytes =
+                u64::try_from(2 * default_tokens * std::mem::size_of::<crate::TokenId>())?;
+            let available = memory.available(Tier::Host);
+            assert!(available > replacement_bytes);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(available - replacement_bytes)?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let pressured = memory.used(Tier::Host);
+            let failure = session
+                .step(
+                    RealtimeInput::Audio(&[0.25]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("processor"),
+                "later-stage refusal: {failure:#}"
+            );
+            assert_eq!(
+                memory.used(Tier::Host),
+                pressured,
+                "later-stage refusal releases the separately prepared history candidate"
+            );
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), default_tokens);
+            assert_eq!(history.as_ptr(), pointer);
+            assert!(session.health == SessionHealth::Ready);
+            drop(pressure);
+            assert_eq!(memory.used(Tier::Host), before);
             let retry = session.step(
                 RealtimeInput::Audio(&[0.25]),
                 RealtimeTokenBudget::Unlimited,

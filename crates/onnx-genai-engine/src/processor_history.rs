@@ -10,7 +10,7 @@ macro_rules! buffer {
         impl $name {
             fn new(limit:usize)->Self {Self{data:None,length:0,limit}}
             fn slice(&self)->&[$element] {self.data.as_ref().map_or(&[],|data|&data.as_slice()[..self.length])}
-            fn reserve(&mut self,scope:&ProcessorAllocationScope,additional:usize)->anyhow::Result<()> {
+            fn prepare(&self,scope:&ProcessorAllocationScope,additional:usize)->anyhow::Result<Option<ProcessorArray<$element>>> {
                 let needed=self.length.checked_add(additional).context("processor history length overflow; shorten generation")?;
                 anyhow::ensure!(needed<=self.limit,"processor history needs {needed} elements, exceeding its {}-element retained limit; shorten generation or increase the explicit history limit",self.limit);
                 let capacity=self.data.as_ref().map_or(0,ProcessorArray::len);
@@ -19,13 +19,14 @@ macro_rules! buffer {
                     // Old and new owners coexist; publish capacity only after admission/copy.
                     let mut replacement=scope.allocate(next,ProcessorAllocationRole::History)?;
                     replacement.as_mut_slice()[..self.length].copy_from_slice(self.slice());
-                    self.data=Some(replacement);
+                    return Ok(Some(replacement));
                 }
-                Ok(())
+                Ok(None)
             }
             fn append(&mut self,scope:&ProcessorAllocationScope,values:&[$element])->anyhow::Result<()> {
-                self.reserve(scope,values.len())?;
+                let replacement=self.prepare(scope,values.len())?;
                 let needed=self.length+values.len();
+                if let Some(mut replacement)=replacement {replacement.as_mut_slice()[self.length..needed].copy_from_slice(values);self.data=Some(replacement);self.length=needed;return Ok(());}
                 if !values.is_empty() {
                     self.data.as_mut().context("nonempty processor history lost its admitted backing; report this invariant failure")?.as_mut_slice()[self.length..needed].copy_from_slice(values);
                 }
@@ -38,7 +39,15 @@ macro_rules! buffer {
 buffer!(Tokens, TokenId);
 buffer!(Text, u8);
 
+pub(crate) struct PreparedHistoryTokens {
+    identity: std::sync::Arc<()>,
+    replacement: Option<ProcessorArray<TokenId>>,
+    length: usize,
+    capacity: usize,
+    additional: usize,
+}
 pub(crate) struct ProcessorHistory {
+    identity: std::sync::Arc<()>,
     tokens: Tokens,
     text: Text,
     scope: ProcessorAllocationScope,
@@ -50,6 +59,7 @@ impl ProcessorHistory {
         max_bytes: usize,
     ) -> Self {
         Self {
+            identity: std::sync::Arc::new(()),
             tokens: Tokens::new(max_tokens),
             text: Text::new(max_bytes),
             scope,
@@ -64,10 +74,49 @@ impl ProcessorHistory {
         // Capacity padding is never exposed, and no mutable byte view escapes.
         unsafe { std::str::from_utf8_unchecked(self.text.slice()) }
     }
-    /// Admit the next authored quantum's maximum text-token output without
-    /// changing logical history, parser state or native state.
-    pub(crate) fn reserve_tokens(&mut self, additional: usize) -> anyhow::Result<()> {
-        self.tokens.reserve(&self.scope, additional)
+    /// Keep a possible replacement separately until every admission stage and
+    /// the authored quantum succeeds. Dropping this proof leaves history and
+    /// its original allocation untouched.
+    pub(crate) fn prepare_tokens(
+        &self,
+        additional: usize,
+    ) -> anyhow::Result<PreparedHistoryTokens> {
+        Ok(PreparedHistoryTokens {
+            identity: self.identity.clone(),
+            replacement: self.tokens.prepare(&self.scope, additional)?,
+            length: self.tokens.length,
+            capacity: self.tokens.data.as_ref().map_or(0, ProcessorArray::len),
+            additional,
+        })
+    }
+    pub(crate) fn commit_tokens(
+        &mut self,
+        prepared: PreparedHistoryTokens,
+        tokens: &[TokenId],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::sync::Arc::ptr_eq(&prepared.identity, &self.identity)
+                && prepared.length == self.tokens.length
+                && prepared.capacity == self.tokens.data.as_ref().map_or(0, ProcessorArray::len)
+                && tokens.len() <= prepared.additional,
+            "processor history preparation no longer matches its token prefix/capacity or admitted quantum; prepare a fresh token append before native execution"
+        );
+        let needed = self.tokens.length + tokens.len();
+        if let Some(mut replacement) = prepared.replacement {
+            replacement.as_mut_slice()[self.tokens.length..needed].copy_from_slice(tokens);
+            self.tokens.data = Some(replacement);
+        } else if !tokens.is_empty() {
+            self.tokens
+                .data
+                .as_mut()
+                .context(
+                    "prepared processor history lost its backing; report this invariant failure",
+                )?
+                .as_mut_slice()[self.tokens.length..needed]
+                .copy_from_slice(tokens);
+        }
+        self.tokens.length = needed;
+        Ok(())
     }
     pub(crate) fn append_tokens(&mut self, tokens: &[TokenId]) -> anyhow::Result<()> {
         self.tokens.append(&self.scope, tokens)
