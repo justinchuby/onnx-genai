@@ -746,28 +746,10 @@ pub(crate) fn prepare_literal_output(
     )))
 }
 
-fn tokenizer_bytes(tokenizer: &Tokenizer) -> anyhow::Result<u64> {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| std::io::Error::other("tokenizer serialized size overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut source = Count(0);
-    serde_json::to_writer(&mut source, tokenizer.inner())
-        .context("count tokenizer configuration for contextual decoder admission")?;
-    Ok(source.0)
-}
 fn literal_catalog_limit(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
     usize::try_from(
-        tokenizer_bytes(tokenizer)?
+        tokenizer
+            .canonical_serialized_bytes()
             .checked_mul(4)
             .and_then(|n| {
                 u64::try_from(tokenizer.inner().get_vocab_size(true))
