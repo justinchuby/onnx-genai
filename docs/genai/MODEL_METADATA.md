@@ -161,3 +161,13 @@ The field is supported only for GGUF-only artifacts under the one canonical
 encodings are checked before normalization; packed UINT8 byte shape is not a
 logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
 storage, scale rules, limits and the remaining quantized-format gaps.
+
+
+Schema v1.21 introduces signed nonzero adapter alpha semantics. Negative values
+in artifact `alpha`, binding overrides, target policies or output-slice policies
+require that explicit reader floor in both raw parsing and typed validation.
+All alpha policies remain finite and nonzero; ordinary application preserves
+`request_scale * alpha / rank`, without source-factor rewriting. Positive
+legacy declarations still work. GGUF zero/missing header alpha still requires
+explicit `scale_encoding: baked` unity; it never makes a zero manifest marker
+valid. GGUF and HF PEFT retain their existing loader identities.

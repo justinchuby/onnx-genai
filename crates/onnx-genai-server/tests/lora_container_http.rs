@@ -26,6 +26,7 @@ fn package_with_original(
     storage: &str,
     embedding: bool,
     unity: Option<Option<f32>>,
+    source_alpha: f32,
 ) -> (tempfile::TempDir, Value) {
     let root = tempfile::tempdir().unwrap();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
@@ -73,6 +74,9 @@ fn package_with_original(
     .unwrap();
     let mut artifact = doc["adapters"]["artifacts"]["red"].clone();
     artifact["index"] = serde_yaml::to_value(0).unwrap();
+    artifact["alpha"] = serde_yaml::to_value(source_alpha).unwrap();
+    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(source_alpha).unwrap();
     let prefix = if format == "gguf" {
         "exported.projection"
     } else {
@@ -117,7 +121,7 @@ fn package_with_original(
     }
     if format == "hf_peft" {
         weight["config_location"] = json!("adapters/red/adapter_config.json");
-        std::fs::write(root.path().join("adapters/red/adapter_config.json"),serde_json::to_vec(&json!({"peft_type":"LORA","r":1,"lora_alpha":1,"target_modules":["projection"],"bias":"none","fan_in_fan_out":false})).unwrap()).unwrap();
+        std::fs::write(root.path().join("adapters/red/adapter_config.json"),serde_json::to_vec(&json!({"peft_type":"LORA","r":1,"lora_alpha":source_alpha,"target_modules":["projection"],"bias":"none","fan_in_fan_out":false})).unwrap()).unwrap();
         let header=serde_json::to_vec(&json!({format!("{prefix}.lora_A.weight"):{"dtype":storage,"shape":[1,a.len()],"data_offsets":[0,a.len()*element_bytes]},format!("{prefix}.lora_B.weight"):{"dtype":storage,"shape":[width,1],"data_offsets":[a.len()*element_bytes,(a.len()+b.len())*element_bytes]}})).unwrap();
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend(header);
@@ -127,7 +131,11 @@ fn package_with_original(
         let mut facts = vec![
             ("general.type".into(), 8, wire::string("adapter")),
             ("adapter.type".into(), 8, wire::string("lora")),
-            ("adapter.lora.alpha".into(), 6, 1f32.to_le_bytes().to_vec()),
+            (
+                "adapter.lora.alpha".into(),
+                6,
+                source_alpha.to_le_bytes().to_vec(),
+            ),
             ("general.architecture".into(), 8, wire::string("llama")),
         ];
         if let Some(alpha) = unity {
@@ -175,7 +183,8 @@ fn package_with_original(
     artifact["weights"] = serde_yaml::to_value(vec![weight]).unwrap();
     doc["adapters"]["artifacts"] = serde_yaml::to_value(json!({})).unwrap();
     doc["adapters"]["artifacts"]["red"] = artifact;
-    doc["schema_version"] = serde_yaml::Value::String("1.19".into());
+    doc["schema_version"] =
+        serde_yaml::Value::String(if source_alpha < 0.0 { "1.21" } else { "1.19" }.into());
     doc["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in doc["pipeline"]["workflow"]["outputs"]
@@ -195,7 +204,7 @@ fn package(
     embedding: bool,
     unity: Option<Option<f32>>,
 ) -> tempfile::TempDir {
-    package_with_original(format, storage, embedding, unity).0
+    package_with_original(format, storage, embedding, unity, 1.0).0
 }
 async fn call(router: axum::Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let response = router
@@ -260,10 +269,11 @@ fn packed_http_package(
     embedding: bool,
     unity: Option<Option<f32>>,
     encoding: HttpPackedEncoding,
+    sign: f32,
 ) -> tempfile::TempDir {
     // The fixture has 33 input features, so preserve A as scalar and give B
     // a rank equal to its explicitly selected wire format's block width.
-    let (root, original) = package_with_original("gguf", "F16", embedding, unity);
+    let (root, original) = package_with_original("gguf", "F16", embedding, unity, 1.0);
     let file = root.path().join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -273,8 +283,12 @@ fn packed_http_package(
         .unwrap()
         .len();
     let rank = encoding.rank();
-    let alpha = if unity.is_some() { 4.0 } else { rank as f32 };
-    doc["schema_version"] = serde_yaml::to_value("1.20").unwrap();
+    let alpha = if unity.is_some() {
+        4.0
+    } else {
+        sign * rank as f32
+    };
+    doc["schema_version"] = serde_yaml::to_value(if sign < 0.0 { "1.21" } else { "1.20" }).unwrap();
     doc["adapters"]["artifacts"]["red"]["rank"] = serde_yaml::to_value(rank).unwrap();
     doc["adapters"]["artifacts"]["red"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"]["red"]["weights"][0]["loader_capability"] =
@@ -359,7 +373,7 @@ fn packed_http_package(
         None => facts.push((
             "adapter.lora.alpha".into(),
             6,
-            (rank as f32).to_le_bytes().to_vec(),
+            (sign * rank as f32).to_le_bytes().to_vec(),
         )),
         Some(Some(alpha)) => {
             facts.push(("adapter.lora.alpha".into(), 6, alpha.to_le_bytes().to_vec()))
@@ -394,7 +408,7 @@ async fn exercise(
     packed: Option<HttpPackedEncoding>,
 ) {
     let root = if let Some(encoding) = packed {
-        packed_http_package(false, unity, encoding)
+        packed_http_package(false, unity, encoding, 1.0)
     } else {
         package(format, storage, false, unity)
     };
@@ -486,7 +500,7 @@ async fn exercise(
         "invalid selection cannot corrupt active default"
     );
     let embeddings = if let Some(encoding) = packed {
-        packed_http_package(true, unity, encoding)
+        packed_http_package(true, unity, encoding, 1.0)
     } else {
         package(format, storage, true, unity)
     };
@@ -593,6 +607,133 @@ async fn native_http_gguf_mixed_f16_k_factors_preserve_selection_generation_and_
     for encoding in k_wire::Encoding::ALL {
         for unity in [None, Some(Some(0.0)), Some(None)] {
             exercise("gguf", "F16", unity, Some(HttpPackedEncoding::K(encoding))).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_http_signed_source_alpha_preserves_catalogue_selection_generation_and_ranked_raw_embeddings()
+ {
+    for format in ["gguf", "hf_peft"] {
+        for packed in [
+            None,
+            Some(HttpPackedEncoding::Q8_0),
+            Some(HttpPackedEncoding::K(k_wire::Encoding::Q4K)),
+        ] {
+            if format == "hf_peft" && packed.is_some() {
+                continue;
+            }
+            for sign in [1_f32, -1.0] {
+                for embedding in [false, true] {
+                    let root = if let Some(encoding) = packed {
+                        packed_http_package(embedding, None, encoding, sign)
+                    } else {
+                        package_with_original(format, "F16", embedding, None, sign).0
+                    };
+                    let router = app(AppState::load_with_config(
+                        root.path(),
+                        Some("containers".into()),
+                        ServerConfig {
+                            engine_config: EngineConfig {
+                                decode_backend: EngineDecodeBackend::Native,
+                                native_device: Some(NativeDecodeDevice::Cpu),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap());
+                    let (status, catalogue) =
+                        call(router.clone(), "GET", "/lora-adapters", Value::Null).await;
+                    assert_eq!(status, StatusCode::OK, "{catalogue}");
+                    assert_eq!(catalogue[0]["scale"], 1.0);
+                    if !embedding {
+                        let (status, result) =
+                            call(router.clone(), "POST", "/completion", generation()).await;
+                        assert_eq!(status, StatusCode::OK, "{result}");
+                        assert_eq!(
+                            result["tokens"],
+                            if sign < 0.0 {
+                                json!([6, 6])
+                            } else {
+                                json!([4, 4])
+                            }
+                        );
+                    }
+                    for scale in [0.5_f32, -0.5, 0.0] {
+                        if embedding {
+                            let (status,result)=call(router.clone(),"POST","/embedding",json!({"content":[2,4],"embd_normalize":-1,"lora":[{"id":0,"scale":scale}]})).await;
+                            assert_eq!(status, StatusCode::OK, "{result}");
+                            assert_eq!(
+                                result[0]["embedding"][0][4],
+                                json!(f64::from(sign) * f64::from(scale) * 8192.0)
+                            );
+                            assert_eq!(
+                                result[0]["embedding"][0][6],
+                                json!(-f64::from(sign) * f64::from(scale) * 8192.0)
+                            );
+                            assert_eq!(result[0]["embedding"][0][7], 3.0);
+                        } else {
+                            let mut request = generation();
+                            request["lora"] = json!([{"id":0,"scale":scale}]);
+                            let (status, result) =
+                                call(router.clone(), "POST", "/completion", request).await;
+                            assert_eq!(status, StatusCode::OK, "{result}");
+                            let expected = if scale == 0.0 {
+                                7
+                            } else if sign * scale > 0.0 {
+                                4
+                            } else {
+                                6
+                            };
+                            assert_eq!(result["tokens"], json!([expected, expected]));
+                        }
+                    }
+                    if !embedding {
+                        let (status, result) = call(
+                            router.clone(),
+                            "POST",
+                            "/lora-adapters",
+                            json!([{"id":0,"scale":-0.5}]),
+                        )
+                        .await;
+                        assert_eq!(status, StatusCode::OK, "{result}");
+                        let (status, result) =
+                            call(router.clone(), "POST", "/completion", generation()).await;
+                        assert_eq!(status, StatusCode::OK, "{result}");
+                        assert_eq!(
+                            result["tokens"],
+                            if sign < 0.0 {
+                                json!([4, 4])
+                            } else {
+                                json!([6, 6])
+                            }
+                        );
+                        let (status, error) = call(
+                            router.clone(),
+                            "POST",
+                            "/lora-adapters",
+                            json!([{"id":99,"scale":1.0}]),
+                        )
+                        .await;
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                        let (_, catalogue) =
+                            call(router.clone(), "GET", "/lora-adapters", Value::Null).await;
+                        assert_eq!(catalogue[0]["scale"], -0.5);
+                        let (status, result) =
+                            call(router, "POST", "/completion", generation()).await;
+                        assert_eq!(status, StatusCode::OK, "{result}");
+                        assert_eq!(
+                            result["tokens"],
+                            if sign < 0.0 {
+                                json!([4, 4])
+                            } else {
+                                json!([6, 6])
+                            }
+                        );
+                    }
+                }
+            }
         }
     }
 }

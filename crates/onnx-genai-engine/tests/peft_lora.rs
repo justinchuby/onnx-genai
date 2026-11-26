@@ -712,3 +712,63 @@ fn native_portable_json_requires_f32_storage_instead_of_guessing_half_from_numbe
         assert_eq!(run(&mut repaired, Some(0.5)).unwrap(), [40.0, 63.0]);
     }
 }
+
+fn signed_peft_package(alpha: f64) -> tempfile::TempDir {
+    let root = package();
+    let file = root.path().join("inference_metadata.yaml");
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    doc["schema_version"] = serde_yaml::to_value("1.21").unwrap();
+    doc["adapters"]["artifacts"]["peft"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["artifacts"]["peft"]["bindings"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    let mut cfg = config();
+    cfg["lora_alpha"] = json!(alpha);
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    root
+}
+#[test]
+fn native_peft_signed_source_alpha_uses_common_metadata_and_request_scale_mathematics() {
+    for alpha in [2.0, -2.0] {
+        let root = signed_peft_package(alpha);
+        let mut native = engine(root.path());
+        for (scale, positive, negative) in [
+            (0.5, [40.0, 63.0], [-32.0, -33.0]),
+            (-0.25, [-14.0, -9.0], [22.0, 39.0]),
+            (0.0, [4.0, 15.0], [4.0, 15.0]),
+        ] {
+            assert_eq!(
+                run(&mut native, Some(scale)).unwrap(),
+                if alpha < 0.0 { negative } else { positive },
+                "alpha{alpha}/scale{scale}"
+            );
+        }
+        assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+    }
+}
+#[test]
+fn native_peft_signed_alpha_bad_configuration_preserves_base_and_corrected_retry() {
+    for value in [
+        json!(0.0),
+        json!(-0.0),
+        json!("NaN"),
+        json!("Infinity"),
+        serde_json::Value::Null,
+        json!(2.0),
+    ] {
+        let root = signed_peft_package(-2.0);
+        let original = std::fs::read(config_path(root.path())).unwrap();
+        let mut cfg = config();
+        cfg["lora_alpha"] = value;
+        std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut native = engine(root.path());
+        let error = run(&mut native, Some(0.5)).unwrap_err();
+        assert!(format!("{error:#}").contains("alpha"), "{error:#}");
+        assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+        std::fs::write(config_path(root.path()), original).unwrap();
+        assert_eq!(run(&mut native, Some(0.5)).unwrap(), [-32.0, -33.0]);
+    }
+}

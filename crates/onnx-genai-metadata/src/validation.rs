@@ -163,6 +163,27 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
         errors.extend(error.errors);
     }
     if let Some(service) = &metadata.adapters {
+        let mut gate_alpha = |alpha: Option<f64>, path: &str| {
+            if let Some(alpha) = alpha
+                && let Err(error) = crate::version::gate_signed_adapter_alpha(version, alpha, path)
+            {
+                errors.push(error);
+            }
+        };
+        for (index, target) in service.target_manifest.targets.iter().enumerate() {
+            let path = format!("adapters.target_manifest.targets[{index}]");
+            gate_alpha(target.alpha, &format!("{path}.alpha"));
+            if let Some(slice) = &target.output_slice {
+                gate_alpha(slice.alpha, &format!("{path}.output_slice.alpha"));
+            }
+        }
+        for (name, artifact) in &service.artifacts {
+            let path = format!("adapters.artifacts.{name}");
+            gate_alpha(Some(artifact.alpha), &format!("{path}.alpha"));
+            for (index, binding) in artifact.bindings.iter().enumerate() {
+                gate_alpha(binding.alpha, &format!("{path}.bindings[{index}].alpha"));
+            }
+        }
         for (name, artifact) in &service.artifacts {
             for (index, binding) in artifact.bindings.iter().enumerate() {
                 if binding.factor_storage.is_some()
@@ -1815,19 +1836,23 @@ fn validate_adapter_service(
         }
         if target
             .alpha
-            .is_some_and(|alpha| !alpha.is_finite() || alpha <= 0.0)
+            .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
         {
             errors.push(format!(
-                "{path}.alpha must be finite and greater than zero when present"
+                "{path}.alpha must be finite and nonzero when present"
             ));
+        }
+        if let Some(slice) = &target.output_slice
+            && slice
+                .alpha
+                .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
+        {
+            errors.push(format!("{path}.output_slice.alpha must be finite and nonzero when present; author signed nonzero alpha or omit the policy"));
         }
         if let Some(slice) = &target.output_slice
             && (slice.role.trim().is_empty()
                 || slice.width == 0
                 || slice.rank == Some(0)
-                || slice
-                    .alpha
-                    .is_some_and(|alpha| !alpha.is_finite() || alpha <= 0.0)
                 || slice
                     .offset
                     .checked_add(slice.width)
@@ -1900,8 +1925,8 @@ fn validate_adapter_service(
         if artifact.rank == 0 {
             errors.push(format!("{path}.rank must be greater than zero"));
         }
-        if !artifact.alpha.is_finite() || artifact.alpha <= 0.0 {
-            errors.push(format!("{path}.alpha must be finite and greater than zero"));
+        if !artifact.alpha.is_finite() || artifact.alpha == 0.0 {
+            errors.push(format!("{path}.alpha must be finite and nonzero"));
         }
         if !matches!(
             artifact.dtype.as_str(),
@@ -2044,10 +2069,10 @@ fn validate_adapter_service(
             }
             if binding
                 .alpha
-                .is_some_and(|alpha| !alpha.is_finite() || alpha <= 0.0)
+                .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
             {
                 errors.push(format!(
-                    "{target_path}.alpha must be finite and greater than zero when present"
+                    "{target_path}.alpha must be finite and nonzero when present"
                 ));
             }
             let effective_rank = binding.rank.unwrap_or(artifact.rank);

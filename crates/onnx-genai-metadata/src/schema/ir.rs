@@ -643,6 +643,7 @@ pub struct AdapterArtifact {
     pub identity: String,
     pub version: String,
     pub rank: usize,
+    /// Finite nonzero alpha; negative values require schema v1.21.
     pub alpha: f64,
     #[schemars(with = "schema_vocabulary::TensorDType")]
     pub dtype: String,
@@ -748,7 +749,8 @@ pub struct AdapterTargetBinding {
     /// Per-target rank override; absent uses the artifact rank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
-    /// Per-target alpha override; absent uses the artifact alpha.
+    /// Finite nonzero per-target alpha; negative values require v1.21.
+    /// Absent uses the artifact alpha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
 }
@@ -784,7 +786,7 @@ pub struct LoraTargetDescriptor {
     /// Optional rank policy for artifacts binding this target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
-    /// Optional alpha policy for artifacts binding this target.
+    /// Optional exact finite nonzero alpha policy; negative values require v1.21.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
     /// Resolved child range within a fused output; producer/import tooling owns discovery.
@@ -805,6 +807,7 @@ pub struct LoraTargetSlice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional exact finite nonzero slice alpha; negative values require v1.21.
     pub alpha: Option<f64>,
 }
 

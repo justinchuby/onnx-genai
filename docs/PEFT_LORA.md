@@ -67,3 +67,14 @@ large-model, CUDA-fused, distributed or packaged importer acceptance.
 The HTTP catalogue shares the engine's portable container selector; a PEFT-only
 artifact no longer needs a JSON duplicate. Explicit GGUF LoRA support and its
 separate bounded F32 capability are described in [GGUF LoRA](GGUF_LORA.md).
+
+
+Signed ordinary alpha requires inference metadata schema v1.21. Artifact,
+binding, target and slice declarations use the same finite nonzero rule as
+GGUF/JSON; PEFT configuration `lora_alpha` must retain and exactly match that
+signed value. The [upstream ordinary LoRA layer](https://github.com/huggingface/peft/blob/main/src/peft/tuners/lora/layer.py)
+uses alpha/rank scaling; this path does not implement rsLoRA or alter saved
+factors to hide a sign. Positive legacy declarations remain valid; negative
+ones authored below v1.21 reject. Zero/nonfinite configuration alpha is invalid
+for this nonzero-alpha contract; use zero request scale to deactivate. The
+HF PEFT loader capability remains `onnx-genai.adapters.hf-peft@1`.

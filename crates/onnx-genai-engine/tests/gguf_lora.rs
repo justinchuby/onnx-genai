@@ -205,8 +205,8 @@ fn native_gguf_rejects_bad_metadata_storage_and_truncation_then_recovers() {
         (0, 4, 0u32.to_le_bytes().to_vec(), "STRING"),
         (1, 6, 1f32.to_le_bytes().to_vec(), "STRING"),
         (2, 4, 4u32.to_le_bytes().to_vec(), "FLOAT32"),
-        (2, 6, 0f32.to_le_bytes().to_vec(), "finite and positive"),
-        (2, 6, f32::NAN.to_le_bytes().to_vec(), "finite and positive"),
+        (2, 6, 0f32.to_le_bytes().to_vec(), "finite and nonzero"),
+        (2, 6, f32::NAN.to_le_bytes().to_vec(), "finite and nonzero"),
         (2, 6, 8f32.to_le_bytes().to_vec(), "disagrees"),
     ] {
         let mut f = facts();
@@ -1223,5 +1223,131 @@ fn native_gguf_k_geometry_storage_span_version_finite_and_quota_errors_preserve_
             std::fs::write(path(root.path()), original).unwrap();
             assert_eq!(run_k(&mut native, &[Some(0.5)]).unwrap(), [16.25, 12.0]);
         }
+    }
+}
+
+fn signed_metadata(root: &Path, name: &str, alpha: f64) {
+    let file = root.join("inference_metadata.yaml");
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    doc["schema_version"] = serde_yaml::to_value("1.21").unwrap();
+    doc["adapters"]["artifacts"][name]["alpha"] = serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["artifacts"][name]["bindings"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
+}
+#[test]
+fn native_gguf_signed_source_alpha_preserves_request_signs_and_independent_rank_goldens() {
+    for sign in [1_f32, -1.0] {
+        for case in 0..5 {
+            let (root, mut f, t, alpha) = match case {
+                0 => (package(), facts(), tensors(), 4.0),
+                1 => (
+                    half_package("float16"),
+                    facts(),
+                    half_tensors("float16"),
+                    4.0,
+                ),
+                2 => (
+                    half_package("bfloat16"),
+                    facts(),
+                    half_tensors("bfloat16"),
+                    4.0,
+                ),
+                3 => (
+                    q8_package(true, false),
+                    q8_facts(true, false),
+                    q8_tensors(true),
+                    64.0,
+                ),
+                _ => (
+                    k_package(k_wire::Encoding::Q4K, true, false),
+                    k_facts(true, false),
+                    k_tensors(k_wire::Encoding::Q4K, true),
+                    512.0,
+                ),
+            };
+            f[2].2 = (sign * alpha).to_le_bytes().to_vec();
+            signed_metadata(root.path(), "gguf", f64::from(sign * alpha));
+            std::fs::write(path(root.path()), wire::container(&f, &t)).unwrap();
+            let mut native = engine(root.path());
+            let mut run_case = |scales: &[Option<f32>]| {
+                if case == 4 {
+                    run_k(&mut native, scales)
+                } else if case == 3 {
+                    run_q8(&mut native, scales)
+                } else {
+                    run(&mut native, scales)
+                }
+            };
+            let expected = match (case == 4, sign < 0.0) {
+                (false, false) => [17.0, 13.5, -0.125, 32.25],
+                (false, true) => [-9.0, 16.5, 28.125, 33.75],
+                (true, false) => [16.25, 12.0, 1.0, 34.5],
+                (true, true) => [-8.25, 18.0, 27.0, 31.5],
+            };
+            assert_eq!(
+                run_case(&[Some(0.5), Some(-0.25)]).unwrap(),
+                expected,
+                "case{case}/alpha{}",
+                sign * alpha
+            );
+            assert_eq!(
+                run_case(&[Some(0.0), None]).unwrap(),
+                [4.0, 15.0, 14.0, 33.0]
+            );
+        }
+    }
+}
+#[test]
+fn native_negative_gguf_alpha_bad_wire_zero_nonfinite_and_mismatch_preserve_base_and_retry() {
+    let mut cases = Vec::new();
+    for value in [0_f32, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut f = facts();
+        f[2].2 = value.to_le_bytes().to_vec();
+        cases.push((wire::container(&f, &tensors()), "finite and nonzero"));
+    }
+    for value in [4_f32, -8.0] {
+        let mut f = facts();
+        f[2].2 = value.to_le_bytes().to_vec();
+        cases.push((wire::container(&f, &tensors()), "disagrees"));
+    }
+    let mut f = facts();
+    f[2].1 = 4;
+    f[2].2 = 4_u32.to_le_bytes().to_vec();
+    cases.push((wire::container(&f, &tensors()), "FLOAT32 wire type"));
+    let mut f = facts();
+    f.remove(2);
+    cases.push((wire::container(&f, &tensors()), "missing"));
+    for (bytes, message) in cases {
+        let root = package();
+        signed_metadata(root.path(), "gguf", -4.0);
+        let mut good = facts();
+        good[2].2 = (-4_f32).to_le_bytes().to_vec();
+        std::fs::write(path(root.path()), bytes).unwrap();
+        let mut native = engine(root.path());
+        let error = run(&mut native, &[Some(0.5)]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(message),
+            "{message}: {error:#}"
+        );
+        assert_eq!(run(&mut native, &[None]).unwrap(), [4.0, 15.0]);
+        std::fs::write(path(root.path()), wire::container(&good, &tensors())).unwrap();
+        assert_eq!(run(&mut native, &[Some(0.5)]).unwrap(), [-9.0, 16.5]);
+    }
+}
+
+#[test]
+fn native_gguf_baked_unity_preserves_zero_missing_source_with_signed_manifest_markers() {
+    for alpha in [Some(0.0), Some(-0.0), None] {
+        let root = unity_package("float32", alpha);
+        signed_metadata(root.path(), "gguf", -4.0);
+        let mut native = engine(root.path());
+        assert_eq!(
+            run(&mut native, &[Some(0.5), Some(-0.25)]).unwrap(),
+            [10.5, 14.25, 6.9375, 32.625]
+        );
     }
 }

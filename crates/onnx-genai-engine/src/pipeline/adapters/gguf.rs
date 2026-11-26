@@ -65,17 +65,17 @@ pub(super) fn load(
     };
     match weight.scale_encoding {
         AdapterScaleEncoding::AlphaOverRank => {
-            let alpha=alpha.with_context(||format!("GGUF adapter {}@{} adapter.lora.alpha is missing; alpha_over_rank requires explicit positive FLOAT32 alpha, or declare baked for an upstream unity-scale source",artifact.identity,artifact.version))?;
+            let alpha=alpha.with_context(||format!("GGUF adapter {}@{} adapter.lora.alpha is missing; alpha_over_rank requires explicit finite nonzero FLOAT32 alpha, or declare baked for an upstream unity-scale source",artifact.identity,artifact.version))?;
             ensure!(
-                alpha.is_finite() && alpha > 0.0,
-                "GGUF adapter {}@{} adapter.lora.alpha must be finite and positive for alpha_over_rank, got {alpha}; use baked only for zero/missing source alpha",
+                alpha.is_finite() && alpha != 0.0,
+                "GGUF adapter {}@{} adapter.lora.alpha must be finite and nonzero for alpha_over_rank, got {alpha}; use baked only for zero/missing source alpha",
                 artifact.identity,
                 artifact.version
             );
         }
         AdapterScaleEncoding::Baked => ensure!(
             alpha.is_none_or(|a| a.is_finite() && a == 0.0),
-            "GGUF adapter {}@{} baked scaling requires zero or missing adapter.lora.alpha, got {alpha:?}; use alpha_over_rank with matching positive manifest alpha for nonzero source alpha",
+            "GGUF adapter {}@{} baked scaling requires zero or missing adapter.lora.alpha, got {alpha:?}; use alpha_over_rank with matching signed manifest alpha for finite nonzero source alpha",
             artifact.identity,
             artifact.version
         ),

@@ -400,3 +400,27 @@ fn gguf_factor_storage_has_core_obligations_and_one_canonical_loader() {
     .unwrap();
     onnx_genai_metadata::validate_metadata(&metadata).unwrap();
 }
+
+#[test]
+fn signed_alpha_core_floor_has_valid_fixture_and_explicit_semantic_obligations() {
+    let floor = onnx_genai_metadata::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION;
+    let row = CORE_CONFORMANCE
+        .iter()
+        .find_map(|(version, row)| (*version == floor).then_some(*row))
+        .unwrap();
+    for obligation in [
+        "source signs",
+        "artifact, binding, target and slice",
+        "v1.21",
+        "Baked unity",
+        "nonfinite",
+    ] {
+        assert!(row.contains(obligation), "{obligation}: {row}");
+    }
+    let metadata = parse_metadata(
+        include_str!("fixtures/signed_adapter_alpha_v1_21.json"),
+        Some("json"),
+    )
+    .unwrap();
+    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
+}

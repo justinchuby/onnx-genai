@@ -578,6 +578,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         crate::version::GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
         "Per-binding GGUF A/B storage is explicit, including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K and scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative.",
     ),
+    (
+        crate::version::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
+        "Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.
