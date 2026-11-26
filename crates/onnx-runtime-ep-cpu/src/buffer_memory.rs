@@ -13,11 +13,39 @@ use onnx_runtime_memory_governor::{
 /// One ordinary execution-buffer domain, shared by clones, not a copied budget.
 ///
 /// Every allocation is uncached and charged for its actual nonzero capacity.
-/// This covers provider-owned tensor/state backing, not mmap weight residency,
-/// arbitrary IR heap, or caller-owned tensors. Workspace and packed weights keep
+/// This covers provider-owned tensor/state backing and explicit role-labelled
+/// owned byte payloads, not mmap weight residency, arbitrary IR heap, or
+/// caller-owned tensors. Workspace and packed weights keep
 /// their separate resource domains and must use the same Host authority.
 #[derive(Clone)]
 pub struct CpuBufferMemory(Arc<BufferDomain>);
+
+/// Uniquely owned initialized Host bytes in this CPU domain. Mutable access
+/// requires exclusive ownership; physical backing and grants drop before the
+/// retained domain registration. No Clone or ungoverned growth is exposed.
+pub struct CpuOwnedBytes {
+    backing: DeviceBuffer,
+    length: usize,
+    _domain: CpuBufferMemory,
+}
+impl CpuOwnedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: owned_bytes initialized the complete Host allocation and no
+        // other object can mutate this private backing.
+        unsafe { std::slice::from_raw_parts(self.backing.as_ptr().cast(), self.length) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: unique self/backing ownership and initialized bounded bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.backing.as_mut_ptr().cast(), self.length) }
+    }
+}
+impl std::fmt::Debug for CpuOwnedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuOwnedBytes")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
 
 struct BufferDomain {
     manager: ProcessMemoryManager,
@@ -133,11 +161,35 @@ impl CpuBufferMemory {
         pool.authority_id() == Some(self.authority_id())
             && pool.uses_process_manager(&self.0.manager)
     }
+    /// Admit and initialize actual owned bytes with an explicit payload role.
+    /// Clones of the domain share the same authority, holder and process books.
+    pub fn owned_bytes(&self, size: usize, role: MemoryRole) -> Result<CpuOwnedBytes> {
+        let mut backing = self.allocate_with_role(size, 256, DeviceId::cpu(), role)?;
+        // SAFETY: this is a uniquely owned writable Host allocation. Initialize
+        // its full physical capacity before any safe byte slice is published.
+        unsafe {
+            std::ptr::write_bytes(backing.as_mut_ptr().cast::<u8>(), 0, backing.len());
+        }
+        Ok(CpuOwnedBytes {
+            backing,
+            length: size,
+            _domain: self.clone(),
+        })
+    }
     pub(crate) fn allocate(
         &self,
         size: usize,
         alignment: usize,
         device: DeviceId,
+    ) -> Result<DeviceBuffer> {
+        self.allocate_with_role(size, alignment, device, MemoryRole::Activation)
+    }
+    fn allocate_with_role(
+        &self,
+        size: usize,
+        alignment: usize,
+        device: DeviceId,
+        role: MemoryRole,
     ) -> Result<DeviceBuffer> {
         let bytes = size.max(1);
         if bytes > isize::MAX as usize
@@ -158,7 +210,7 @@ impl CpuBufferMemory {
             bytes,
             alignment,
             Tier::Host,
-            MemoryRole::Activation,
+            role,
             self.0.holder.clone(),
             bytes64,
         )
@@ -194,6 +246,32 @@ mod tests {
             0,
         )))
     }
+    #[test]
+    fn owned_weight_bytes_are_initialized_role_correct_and_keep_domain_until_release() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(8);
+        let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        assert!(domain.owned_bytes(usize::MAX, MemoryRole::Weights).is_err());
+        assert_eq!(governor.used(Tier::Host), 0);
+        let mut bytes = domain.owned_bytes(8, MemoryRole::Weights).unwrap();
+        assert_eq!(bytes.as_slice(), &[0; 8]);
+        bytes
+            .as_mut_slice()
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(domain.owned_bytes(1, MemoryRole::Weights).is_err());
+        let snapshot = manager.snapshot().unwrap();
+        assert_eq!(snapshot.allocations.len(), 1);
+        assert_eq!(snapshot.allocations[0].role, MemoryRole::Weights);
+        drop(domain);
+        assert_eq!(bytes.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(governor.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        drop(bytes);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
     #[test]
     fn ordinary_buffers_contend_across_real_providers_and_refund_after_release() {
         let manager = ProcessMemoryManager::new().unwrap();

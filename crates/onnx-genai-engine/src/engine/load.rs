@@ -1595,14 +1595,12 @@ impl Engine {
             },
             &native_device,
             governor.cpu_memory_resources(cache_retention.clone()),
-            match native_device.cuda_index() {
-                Some(index) => crate::speculative::DraftProjectionDevice::Cuda {
-                    index,
-                    retain_caches: cache_retention.is_admitted(),
+            crate::speculative::DraftProjection {
+                device: match native_device.cuda_index() {
+                    Some(index) => crate::speculative::DraftProjectionDevice::Cuda { index },
+                    None => crate::speculative::DraftProjectionDevice::Cpu,
                 },
-                None => crate::speculative::DraftProjectionDevice::Cpu {
-                    retain_caches: cache_retention.is_admitted(),
-                },
+                cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
             },
             config.num_speculative_tokens,
             matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
@@ -2902,7 +2900,7 @@ fn load_mtp_model(
 fn build_mtp_model_from_resolved(
     mtp_config: ResolvedMtpConfig,
     head_session: MtpHeadModel,
-    draft_projection: Option<crate::speculative::DraftProjectionDevice>,
+    draft_projection: Option<crate::speculative::DraftProjection>,
     target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
 ) -> anyhow::Result<MtpModel> {
     if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
@@ -3000,7 +2998,7 @@ fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
     resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    draft_projection: crate::speculative::DraftProjectionDevice,
+    draft_projection: crate::speculative::DraftProjection,
     requested_drafts: usize,
     enabled: bool,
 ) -> anyhow::Result<Option<MtpModel>> {
