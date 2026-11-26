@@ -1143,8 +1143,7 @@ impl Constraint for LlguidanceConstraint {
                     history.len()
                 )
             })?;
-            let step = inner.constraint.step_result();
-            if step.is_stop() {
+            if inner.constraint.step_result().is_stop() {
                 for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                     *target =
                         (candidate.token_id as usize) < self.sampled_vocab_size && candidate.is_eos;
@@ -1153,6 +1152,7 @@ impl Constraint for LlguidanceConstraint {
             }
             let eos_allowed =
                 self.completion_only_eos.is_none() || inner.constraint.parser.is_accepting();
+            let step = inner.constraint.step_result();
             let mask=step.sample_mask.as_ref().with_context(||format!("{} returned neither a stop nor a sampling mask; use a grammar compatible with ordinary token sampling",self.name()))?;
             for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                 let index = candidate.token_id as usize;
