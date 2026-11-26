@@ -38,6 +38,62 @@ impl ScalarRanges {
     }
 }
 
+/// Zero/one edges fit directly in the node. Larger edge lists are immutable
+/// initialized usize arrays; no temporary Vec materializes numeric indices.
+#[derive(Clone)]
+enum NodeIndices {
+    Empty,
+    One(NodeId),
+    Shared(Arc<crate::ProcessorArray<NodeId>>),
+}
+impl NodeIndices {
+    fn as_slice(&self) -> &[NodeId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Shared(indices) => indices.as_slice(),
+        }
+    }
+    fn iter(&self) -> std::slice::Iter<'_, NodeId> {
+        self.as_slice().iter()
+    }
+}
+
+enum ProgramIndexBuffer {
+    Empty,
+    One(NodeId),
+    Owned(crate::ProcessorArray<NodeId>),
+}
+impl ProgramIndexBuffer {
+    fn new(
+        length: usize,
+        scope: &crate::ProcessorAllocationScope,
+        label: &'static str,
+    ) -> Result<Self> {
+        match length {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::One(0)),
+            _ => scope.allocate(length, crate::ProcessorAllocationRole::Program)
+                .with_context(|| format!("admit compiled GBNF {label} index array of {length} nodes before compiling its members; release retained programs or increase Host/process headroom"))
+                .map(Self::Owned),
+        }
+    }
+    fn as_mut_slice(&mut self) -> &mut [NodeId] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(id) => std::slice::from_mut(id),
+            Self::Owned(indices) => indices.as_mut_slice(),
+        }
+    }
+    fn freeze(self) -> NodeIndices {
+        match self {
+            Self::Empty => NodeIndices::Empty,
+            Self::One(id) => NodeIndices::One(id),
+            Self::Owned(indices) => NodeIndices::Shared(Arc::new(indices)),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Node {
     Scalar(ScalarRanges),
@@ -45,8 +101,8 @@ enum Node {
         id: u32,
         negate: bool,
     },
-    Sequence(Vec<NodeId>),
-    Choice(Vec<NodeId>),
+    Sequence(NodeIndices),
+    Choice(NodeIndices),
     Repeat {
         body: NodeId,
         min: usize,
@@ -96,21 +152,29 @@ impl Compiler<'_> {
         expression: &Expression,
         resolve: &mut impl FnMut(&str) -> Result<u32>,
     ) -> Result<NodeId> {
-        let mut choices = Vec::new();
-        for sequence in expression {
-            let mut items = Vec::new();
-            for item in sequence {
+        let mut choices = ProgramIndexBuffer::new(expression.len(), self.scope, "choice")?;
+        for (sequence, choice_slot) in expression.iter().zip(choices.as_mut_slice()) {
+            let mut items = ProgramIndexBuffer::new(sequence.len(), self.scope, "sequence")?;
+            for (item, item_slot) in sequence.iter().zip(items.as_mut_slice()) {
                 let mut node = match &item.atom {
                     Atom::Reference(id) => *id,
                     Atom::Literal(text) => {
-                        let scalars = text
-                            .chars()
-                            .map(|c| self.push(Node::Scalar(ScalarRanges::single(c as u32))))
-                            .collect::<Result<Vec<_>>>()?;
-                        self.push(Node::Sequence(scalars))?
+                        let mut scalars = ProgramIndexBuffer::new(
+                            text.chars().count(),
+                            self.scope,
+                            "literal scalar sequence",
+                        )?;
+                        for (scalar, slot) in text.chars().zip(scalars.as_mut_slice()) {
+                            *slot = self.push(Node::Scalar(ScalarRanges::single(scalar as u32)))?;
+                        }
+                        self.push(Node::Sequence(scalars.freeze()))?
                     }
                     Atom::Class(class) => {
-                        self.push(Node::Scalar(class_ranges(class, self.scope)?))?
+                        let next_node = self.nodes.len();
+                        let ranges = class_ranges(class, self.scope).with_context(|| {
+                            format!("compile GBNF character class at program node {next_node}")
+                        })?;
+                        self.push(Node::Scalar(ranges))?
                     }
                     Atom::Any => self.push(Node::Scalar(ScalarRanges::any()))?,
                     Atom::Token { spelling, negate } => self.push(Node::Token {
@@ -127,11 +191,11 @@ impl Compiler<'_> {
                         max,
                     })?;
                 }
-                items.push(node);
+                *item_slot = node;
             }
-            choices.push(self.push(Node::Sequence(items))?);
+            *choice_slot = self.push(Node::Sequence(items.freeze()))?;
         }
-        self.push(Node::Choice(choices))
+        self.push(Node::Choice(choices.freeze()))
     }
 }
 
@@ -189,8 +253,8 @@ fn enqueue(queue: &mut Vec<Stack>, queued: &mut usize, visited: usize, stack: St
 impl GbnfReplay {
     /// Resolve token spellings through the model's actual vocabulary. The byte
     /// budget covers the authored grammar and, separately, accepted replay data.
-    /// Scope governs compiled Unicode bound arrays. Parsed AST, node/edge
-    /// descriptors, replay stacks and UTF-8 work remain separate ownership work;
+    /// Scope governs compiled Unicode bounds and sequence/choice index arrays.
+    /// Parsed AST, node descriptors, replay stacks and UTF-8 work remain separate ownership work;
     /// this does not assert complete program or inference heap accounting.
     pub fn compile(
         source: &str,
@@ -200,7 +264,7 @@ impl GbnfReplay {
     ) -> Result<Self> {
         let parsed = parse(source, max_bytes)?;
         let mut compiler = Compiler {
-            nodes: vec![Node::Sequence(Vec::new()); parsed.rules.len()],
+            nodes: vec![Node::Sequence(NodeIndices::Empty); parsed.rules.len()],
             scope,
         };
         for (id, rule) in parsed.rules.iter().enumerate() {
@@ -210,7 +274,7 @@ impl GbnfReplay {
                     .context("GBNF replay rule is undefined")?,
                 &mut resolve,
             )?;
-            compiler.nodes[id] = Node::Sequence(vec![body]);
+            compiler.nodes[id] = Node::Sequence(NodeIndices::One(body));
         }
         let root = *parsed
             .names
@@ -260,7 +324,7 @@ impl GbnfReplay {
                         enqueue(&mut queue, &mut queued, cells, stack)?;
                     }
                     Node::Choice(choices) => {
-                        for &id in choices {
+                        for &id in choices.iter() {
                             let mut branch = stack.clone();
                             branch.push(Frame::Node(id));
                             enqueue(&mut queue, &mut queued, cells, branch)?;
@@ -454,6 +518,152 @@ mod tests {
             .expect("fixture must compile a nonliteral Unicode class")
     }
     #[test]
+    fn compiled_sequence_indices_enforce_real_process_quota_and_retain_exact_shared_backing() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let index_bytes = 5 * std::mem::size_of::<NodeId>() as u64;
+        let (scope, manager, books) = process_scope(index_bytes + 1);
+        let blocker = scope
+            .allocate::<u8>(2, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = GbnfReplay::compile("root ::= \"hello\"", 4096, |_| unreachable!(), &scope)
+            .err()
+            .expect("the actual five-element literal edge payload must not fit beside the blocker");
+        assert!(
+            format!("{failure:#}").contains("literal scalar sequence index array of 5 nodes"),
+            "{failure:#}"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 2);
+        drop(blocker);
+        let cursor =
+            GbnfReplay::compile("root ::= \"hello\"", 4096, |_| unreachable!(), &scope).unwrap();
+        let edges = cursor
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                Node::Sequence(NodeIndices::Shared(edges)) => Some(edges.as_ref()),
+                _ => None,
+            })
+            .expect("authored five-scalar literal must have a shared compiled edge list");
+        assert_eq!(edges.as_slice(), &[1, 2, 3, 4, 5]);
+        let pointer = edges.as_slice().as_ptr();
+        let mut retained = cursor.clone();
+        let retained_edges = retained
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                Node::Sequence(NodeIndices::Shared(edges)) => Some(edges.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(retained_edges.as_slice().as_ptr(), pointer);
+        assert!(Arc::ptr_eq(&cursor.nodes, &retained.nodes));
+        assert_eq!(books.used(Tier::Host), index_bytes);
+        assert_eq!(manager.process_used(Tier::Host), index_bytes);
+        drop(scope);
+        drop(cursor);
+        assert_eq!(manager.process_used(Tier::Host), index_bytes);
+        assert!(retained.consume(0, b"hello").unwrap());
+        assert!(retained.is_accepting());
+        drop(retained);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
+    }
+    #[test]
+    fn failed_later_sequence_index_admission_refunds_all_earlier_edge_owners_before_retry() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
+        let (scope, manager, books) = process_scope(3 * edge_bytes - 1);
+        let failure = GbnfReplay::compile("root ::= \"ab\" \"cd\"", 4096, |_| unreachable!(), &scope).err().expect("outer two-item sequence and first two-scalar literal must leave no room for the second literal");
+        assert!(
+            format!("{failure:#}").contains("literal scalar sequence index array of 2 nodes"),
+            "{failure:#}"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+        let mut retry =
+            GbnfReplay::compile("root ::= \"ab\"", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), edge_bytes);
+        assert!(retry.consume(0, b"ab").unwrap());
+        assert!(retry.is_accepting());
+        drop(retry);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
+    fn funded_choice_and_sequence_indices_preserve_nullable_unicode_and_token_reference_order() {
+        use onnx_runtime_memory_api::Tier;
+        let word = std::mem::size_of::<NodeId>() as u64;
+        let (scope, manager, _) = process_scope(7 * word);
+        let initial = GbnfReplay::compile(
+            "root ::= (\"ab\" | \"é\" | <[7]>) \"x\"?",
+            4096,
+            |_| Ok(7),
+            &scope,
+        )
+        .unwrap();
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            7 * word,
+            "three choice IDs, two outer sequence IDs and two literal scalar IDs are the complete heap index payloads"
+        );
+        for text in ["ab", "abx", "é", "éx"] {
+            let mut cursor = initial.clone();
+            assert!(cursor.consume(0, text.as_bytes()).unwrap(), "{text}");
+            assert!(cursor.is_accepting(), "{text}");
+        }
+        let mut referenced = initial.clone();
+        assert!(
+            referenced.consume(7, b"\xff").unwrap(),
+            "token references consume original token identity independently of its scalar spelling"
+        );
+        assert!(referenced.is_accepting());
+        assert!(referenced.consume(9, b"x").unwrap());
+        assert!(referenced.is_accepting());
+        assert_eq!(manager.process_used(Tier::Host), 7 * word);
+        drop(referenced);
+        drop(initial);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        let forward = grammar("root ::= unit unit\nunit ::= \"x\"");
+        let mut repeated = forward.clone();
+        assert!(repeated.consume(0, b"x").unwrap());
+        assert!(!repeated.is_accepting());
+        assert!(repeated.consume(0, b"x").unwrap());
+        assert!(repeated.is_accepting());
+        let mut too_long = forward.clone();
+        assert!(!too_long.consume(0, b"xxx").unwrap());
+        let nullable = grammar("root ::= (\"\" | \"a\") \"b\"");
+        for (text, expected) in [("b", true), ("ab", true), ("c", false), ("aab", false)] {
+            let mut cursor = nullable.clone();
+            assert_eq!(
+                cursor.consume(0, text.as_bytes()).unwrap(),
+                expected,
+                "nullable choice: {text}"
+            );
+            if expected {
+                assert!(cursor.is_accepting());
+            }
+        }
+        let negated = grammar("root ::= (!<[8]> | \"ab\") \"x\"");
+        let mut blocked = negated.clone();
+        assert!(!blocked.consume(8, b"ignored").unwrap());
+        let mut original_identity = negated.clone();
+        assert!(original_identity.consume(7, b"ignored").unwrap());
+        assert!(!original_identity.is_accepting());
+        assert!(original_identity.consume(0, b"x").unwrap());
+        assert!(original_identity.is_accepting());
+        let mut literal_branch = negated.clone();
+        assert!(
+            literal_branch.consume(8, b"ab").unwrap(),
+            "the scalar alternative remains available even when the token-reference alternative excludes that token ID"
+        );
+        assert!(!literal_branch.is_accepting());
+        assert!(literal_branch.consume(0, b"x").unwrap());
+        assert!(literal_branch.is_accepting());
+    }
+
+    #[test]
     fn compiled_unicode_bounds_enforce_actual_process_quota_and_share_last_owner_lifetime() {
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::MemoryGovernor as _;
@@ -511,7 +721,8 @@ mod tests {
     fn failed_later_unicode_class_compile_refunds_partial_program_and_preserves_retry() {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor as _;
-        let (scope, manager, books) = process_scope(24);
+        let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
+        let (scope, manager, books) = process_scope(edge_bytes + 24);
         let failure = GbnfReplay::compile(
             "root ::= [a-cx-z] [d-fq-s]",
             4096,
@@ -523,6 +734,10 @@ mod tests {
             "the second sixteen-byte class must be denied, after the first was actually admitted",
         );
         assert!(format!("{failure:#}").contains("compiled GBNF Unicode class"));
+        assert!(
+            format!("{failure:#}").contains("program node 2"),
+            "the first class and actual two-edge sequence must already be admitted: {failure:#}"
+        );
         assert_eq!(
             books.used(Tier::Host),
             0,
@@ -532,9 +747,16 @@ mod tests {
         let mut retry =
             GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
         assert_eq!(manager.process_used(Tier::Host), 16);
+        let blocker = scope
+            .allocate::<u8>(
+                usize::try_from(edge_bytes).unwrap(),
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .unwrap();
         assert!(
             GbnfReplay::compile("root ::= [d-fq-s]", 4096, |_| unreachable!(), &scope).is_err()
         );
+        drop(blocker);
         assert_eq!(books.used(Tier::Host), 16);
         assert!(retry.consume(0, b"a").unwrap());
         assert!(retry.is_accepting());
