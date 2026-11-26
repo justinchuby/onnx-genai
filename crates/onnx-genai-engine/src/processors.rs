@@ -73,258 +73,14 @@ pub(crate) fn build_processor_chain(
     }
     append_output_observers(&mut chain, options);
 
-    if let Some(constraint) = &options.constraint {
+    if options.constraint.is_some() {
         let tokenizer = tokenizer.context("constrained decoding requires a tokenizer")?;
-        let token_texts = match constraint {
-            // Raw constraints resolve their own exact byte vocabulary and consume
-            // candidate IDs. A token decoded in isolation has no stream context
-            // and may even panic in an otherwise valid composed Strip decoder.
-            GenerateConstraint::Gbnf { .. }
-            | GenerateConstraint::RawLark { .. }
-            | GenerateConstraint::LazyJsonSchema { .. } => Vec::new(),
-            _ => tokenizer_token_texts(tokenizer)?,
-        };
-        let projection = &options.response_projection;
-        let plain_prefix = match constraint {
-            GenerateConstraint::Json { prefix }
-            | GenerateConstraint::JsonSchema { prefix, .. }
-            | GenerateConstraint::Regex { prefix, .. }
-            | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::XmlToolCall { prefix, .. } => prefix.as_str(),
-            GenerateConstraint::Gbnf { .. }
-            | GenerateConstraint::RawLark { .. }
-            | GenerateConstraint::LazyJsonSchema { .. } => "",
-        };
-        anyhow::ensure!(
-            projection.is_none() || plain_prefix.is_empty(),
-            "constraint prefix conflicts with response_projection ownership; leave the constraint prefix empty and put the complete assistant prefill in response_projection"
-        );
-        let max_bytes = projection
-            .as_ref()
-            .map_or(options.max_constraint_bytes, |projection| {
-                projection.max_bytes().min(options.max_constraint_bytes)
-            });
-        let prefix = |plain: &str| {
-            projection.as_ref().map_or_else(
-                || plain.to_owned(),
-                |projection| projection.prefix().to_owned(),
-            )
-        };
-        let kind = || {
-            projection.as_ref().map_or(
-                crate::text_projection::ProjectionKind::Plain,
-                |projection| {
-                    crate::text_projection::ProjectionKind::Declared(projection.template().clone())
-                },
-            )
-        };
-        let endings = || {
-            if options.stop_on_eos {
-                terminal_token_ids(options)
-            } else {
-                Vec::new()
-            }
-        };
-        let grammar: Box<dyn crate::logits::Constraint> = match constraint {
-            GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
-                let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
-                // GBNF inspects raw pieces, including declared special tokens.
-                // Only explicitly resolved ending roles receive an EOS frame.
-                // The shared byte contract proves density and exact decoder
-                // transforms without adapter guesses based on token spelling.
-                let endings = terminal_token_ids(options);
-                if let GenerateConstraint::Gbnf {
-                    activation: Some(activation),
-                    ..
-                } = constraint
-                {
-                    Box::new(crate::gbnf::lazy::LazyGrammarConstraint::new(
-                        grammar,
-                        tokenizer,
-                        options,
-                        contract.pieces,
-                        endings,
-                        activation,
-                        chain.allocation_scope().clone(),
-                    )?)
-                } else {
-                    let lark = match constraint {
-                        GenerateConstraint::RawLark { .. } => {
-                            anyhow::ensure!(
-                                options.max_constraint_bytes > 0
-                                    && grammar.len() <= options.max_constraint_bytes,
-                                "raw Lark grammar is {} bytes with max_constraint_bytes={}; shorten grammar or configure a positive sufficient budget",
-                                grammar.len(),
-                                options.max_constraint_bytes
-                            );
-                            grammar.clone()
-                        }
-                        _ => {
-                            crate::gbnf::compile(grammar, options.max_constraint_bytes, tokenizer)?
-                        }
-                    };
-                    let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            LlguidanceConstraint::from_token_bytes(
-                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "", chain.allocation_scope(), options.max_new_tokens)
-                        }),
-                    ).context("compile raw grammar against the resolved model byte vocabulary; repair the grammar or tokenizer.decoder")?;
-                    Box::new(constraint.with_completion_only_eos(endings))
-                }
-            }
-
-            GenerateConstraint::LazyJsonSchema { schema, activation } => {
-                let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for lazy JSON")?
-                    .context("lazy JSON requires a resolved lossless tokenizer.decoder byte contract; use a supported raw byte decoder")?;
-                Box::new(crate::gbnf::lazy::LazyGrammarConstraint::json_schema(
-                    schema,
-                    tokenizer,
-                    options,
-                    contract,
-                    terminal_token_ids(options),
-                    activation,
-                    chain.allocation_scope().clone(),
-                )?)
-            }
-
-            GenerateConstraint::Json { prefix: plain } => {
-                Box::new(crate::response_constraint::ContentConstraint::json_schema(
-                    tokenizer,
-                    &serde_json::Value::Bool(true),
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            }
-            GenerateConstraint::JsonSchema {
-                schema,
-                prefix: plain,
-            } => {
-                let schema = serde_json::from_str(schema)
-                    .context("parse JSON Schema constraint; supply a valid JSON schema value")?;
-                Box::new(crate::response_constraint::ContentConstraint::json_schema(
-                    tokenizer,
-                    &schema,
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            }
-            GenerateConstraint::Regex {
-                pattern,
-                prefix: plain,
-            } => {
-                if projection.is_some()
-                    || decoder.is_some()
-                    || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
-                {
-                    Box::new(crate::response_constraint::ContentConstraint::text(
-                        tokenizer,
-                        &crate::config::TextGrammar::Regex(pattern.clone()),
-                        kind(),
-                        &prefix(plain),
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?)
-                } else {
-                    build_llguidance_constraint(
-                        GrammarConstraintKind::Regex,
-                        pattern,
-                        plain,
-                        tokenizer,
-                        &token_texts,
-                        options.eos_token_id,
-                        &terminal_token_ids(options),
-                        chain.allocation_scope(),
-                        options.max_new_tokens,
-                    )?
-                }
-            }
-            GenerateConstraint::XmlToolCall {
-                grammar,
-                prefix: plain,
-            } => {
-                let (kind, prefix) = if let Some(projection) = projection {
-                    (
-                        crate::text_projection::ProjectionKind::Declared(
-                            projection.template().clone(),
-                        ),
-                        projection.prefix(),
-                    )
-                } else {
-                    (
-                        crate::text_projection::ProjectionKind::Plain,
-                        plain.as_str(),
-                    )
-                };
-                Box::new(
-                    crate::response_constraint::ContentConstraint::xml_tool_call(
-                        tokenizer,
-                        grammar,
-                        kind,
-                        prefix,
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?,
-                )
-            }
-            GenerateConstraint::Lark {
-                grammar,
-                prefix: plain,
-            } => {
-                if projection.is_some()
-                    || decoder.is_some()
-                    || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
-                {
-                    Box::new(crate::response_constraint::ContentConstraint::text(
-                        tokenizer,
-                        &crate::config::TextGrammar::Lark(grammar.clone()),
-                        kind(),
-                        &prefix(plain),
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?)
-                } else {
-                    build_llguidance_constraint(
-                        GrammarConstraintKind::Lark,
-                        grammar,
-                        plain,
-                        tokenizer,
-                        &token_texts,
-                        options.eos_token_id,
-                        &terminal_token_ids(options),
-                        chain.allocation_scope(),
-                        options.max_new_tokens,
-                    )?
-                }
-            }
-        };
+        let (grammar, token_texts) = build_constraint(
+            options,
+            tokenizer,
+            decoder.clone(),
+            chain.allocation_scope(),
+        )?;
         chain.add(Box::new(ConstraintProcessor::new(
             grammar,
             token_texts,
@@ -385,6 +141,268 @@ pub(crate) fn build_processor_chain(
         chain.add(Box::new(AdaptivePProcessor::new(options.adaptive_p)?));
     }
     Ok(chain)
+}
+
+/// Canonical constraint compiler shared by ordinary sampling and authored
+/// realtime. Realtime supplies its own Native token selection and therefore
+/// consumes this exact constraint without numeric sampler stages.
+pub(crate) fn build_constraint(
+    options: &GenerateOptions,
+    tokenizer: &Tokenizer,
+    decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<(Box<dyn crate::logits::Constraint>, Vec<Option<String>>)> {
+    let constraint = options.constraint.as_ref().context("constraint compiler requires an explicit request constraint; install one before building its cursor")?;
+    if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some() {
+        options.validate_preserved_tokens(tokenizer)?;
+    }
+    let token_texts = match constraint {
+        // Raw constraints resolve their own exact byte vocabulary and consume
+        // candidate IDs. A token decoded in isolation has no stream context
+        // and may even panic in an otherwise valid composed Strip decoder.
+        GenerateConstraint::Gbnf { .. }
+        | GenerateConstraint::RawLark { .. }
+        | GenerateConstraint::LazyJsonSchema { .. } => Vec::new(),
+        _ => tokenizer_token_texts(tokenizer)?,
+    };
+    let projection = &options.response_projection;
+    let plain_prefix = match constraint {
+        GenerateConstraint::Json { prefix }
+        | GenerateConstraint::JsonSchema { prefix, .. }
+        | GenerateConstraint::Regex { prefix, .. }
+        | GenerateConstraint::Lark { prefix, .. }
+        | GenerateConstraint::XmlToolCall { prefix, .. } => prefix.as_str(),
+        GenerateConstraint::Gbnf { .. }
+        | GenerateConstraint::RawLark { .. }
+        | GenerateConstraint::LazyJsonSchema { .. } => "",
+    };
+    anyhow::ensure!(
+        projection.is_none() || plain_prefix.is_empty(),
+        "constraint prefix conflicts with response_projection ownership; leave the constraint prefix empty and put the complete assistant prefill in response_projection"
+    );
+    let max_bytes = projection
+        .as_ref()
+        .map_or(options.max_constraint_bytes, |projection| {
+            projection.max_bytes().min(options.max_constraint_bytes)
+        });
+    let prefix = |plain: &str| {
+        projection.as_ref().map_or_else(
+            || plain.to_owned(),
+            |projection| projection.prefix().to_owned(),
+        )
+    };
+    let kind = || {
+        projection.as_ref().map_or(
+            crate::text_projection::ProjectionKind::Plain,
+            |projection| {
+                crate::text_projection::ProjectionKind::Declared(projection.template().clone())
+            },
+        )
+    };
+    let endings = || {
+        if options.stop_on_eos {
+            terminal_token_ids(options)
+        } else {
+            Vec::new()
+        }
+    };
+    let grammar: Box<dyn crate::logits::Constraint> = match constraint {
+        GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
+            let contract = crate::byte_stream::ByteStreamContract::resolve(
+                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
+                ).context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
+            // GBNF inspects raw pieces, including declared special tokens.
+            // Only explicitly resolved ending roles receive an EOS frame.
+            // The shared byte contract proves density and exact decoder
+            // transforms without adapter guesses based on token spelling.
+            let endings = terminal_token_ids(options);
+            if let GenerateConstraint::Gbnf {
+                activation: Some(activation),
+                ..
+            } = constraint
+            {
+                Box::new(crate::gbnf::lazy::LazyGrammarConstraint::new(
+                    grammar,
+                    tokenizer,
+                    options,
+                    contract.pieces,
+                    endings,
+                    activation,
+                    scope.clone(),
+                )?)
+            } else {
+                let lark = match constraint {
+                    GenerateConstraint::RawLark { .. } => {
+                        anyhow::ensure!(
+                            options.max_constraint_bytes > 0
+                                && grammar.len() <= options.max_constraint_bytes,
+                            "raw Lark grammar is {} bytes with max_constraint_bytes={}; shorten grammar or configure a positive sufficient budget",
+                            grammar.len(),
+                            options.max_constraint_bytes
+                        );
+                        grammar.clone()
+                    }
+                    _ => crate::gbnf::compile(grammar, options.max_constraint_bytes, tokenizer)?,
+                };
+                let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            LlguidanceConstraint::from_token_bytes(
+                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "", scope, options.max_new_tokens)
+                        }),
+                    ).context("compile raw grammar against the resolved model byte vocabulary; repair the grammar or tokenizer.decoder")?;
+                Box::new(constraint.with_completion_only_eos(endings))
+            }
+        }
+
+        GenerateConstraint::LazyJsonSchema { schema, activation } => {
+            let contract = crate::byte_stream::ByteStreamContract::resolve(
+                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
+                ).context("resolve tokenizer.decoder byte contract for lazy JSON")?
+                    .context("lazy JSON requires a resolved lossless tokenizer.decoder byte contract; use a supported raw byte decoder")?;
+            Box::new(crate::gbnf::lazy::LazyGrammarConstraint::json_schema(
+                schema,
+                tokenizer,
+                options,
+                contract,
+                terminal_token_ids(options),
+                activation,
+                scope.clone(),
+            )?)
+        }
+
+        GenerateConstraint::Json { prefix: plain } => {
+            Box::new(crate::response_constraint::ContentConstraint::json_schema(
+                tokenizer,
+                &serde_json::Value::Bool(true),
+                kind(),
+                &prefix(plain),
+                max_bytes,
+                crate::response_constraint::ConstraintTokens::decoded(
+                    endings(),
+                    &options.effective_preserved_tokens(),
+                    decoder.clone(),
+                ),
+            )?)
+        }
+        GenerateConstraint::JsonSchema {
+            schema,
+            prefix: plain,
+        } => {
+            let schema = serde_json::from_str(schema)
+                .context("parse JSON Schema constraint; supply a valid JSON schema value")?;
+            Box::new(crate::response_constraint::ContentConstraint::json_schema(
+                tokenizer,
+                &schema,
+                kind(),
+                &prefix(plain),
+                max_bytes,
+                crate::response_constraint::ConstraintTokens::decoded(
+                    endings(),
+                    &options.effective_preserved_tokens(),
+                    decoder.clone(),
+                ),
+            )?)
+        }
+        GenerateConstraint::Regex {
+            pattern,
+            prefix: plain,
+        } => {
+            if projection.is_some()
+                || decoder.is_some()
+                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+            {
+                Box::new(crate::response_constraint::ContentConstraint::text(
+                    tokenizer,
+                    &crate::config::TextGrammar::Regex(pattern.clone()),
+                    kind(),
+                    &prefix(plain),
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?)
+            } else {
+                build_llguidance_constraint(
+                    GrammarConstraintKind::Regex,
+                    pattern,
+                    plain,
+                    tokenizer,
+                    &token_texts,
+                    options.eos_token_id,
+                    &terminal_token_ids(options),
+                    scope,
+                    options.max_new_tokens,
+                )?
+            }
+        }
+        GenerateConstraint::XmlToolCall {
+            grammar,
+            prefix: plain,
+        } => {
+            let (kind, prefix) = if let Some(projection) = projection {
+                (
+                    crate::text_projection::ProjectionKind::Declared(projection.template().clone()),
+                    projection.prefix(),
+                )
+            } else {
+                (
+                    crate::text_projection::ProjectionKind::Plain,
+                    plain.as_str(),
+                )
+            };
+            Box::new(
+                crate::response_constraint::ContentConstraint::xml_tool_call(
+                    tokenizer,
+                    grammar,
+                    kind,
+                    prefix,
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?,
+            )
+        }
+        GenerateConstraint::Lark {
+            grammar,
+            prefix: plain,
+        } => {
+            if projection.is_some()
+                || decoder.is_some()
+                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+            {
+                Box::new(crate::response_constraint::ContentConstraint::text(
+                    tokenizer,
+                    &crate::config::TextGrammar::Lark(grammar.clone()),
+                    kind(),
+                    &prefix(plain),
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?)
+            } else {
+                build_llguidance_constraint(
+                    GrammarConstraintKind::Lark,
+                    grammar,
+                    plain,
+                    tokenizer,
+                    &token_texts,
+                    options.eos_token_id,
+                    &terminal_token_ids(options),
+                    scope,
+                    options.max_new_tokens,
+                )?
+            }
+        }
+    };
+    Ok((grammar, token_texts))
 }
 
 fn append_sampler_stage(

@@ -72,7 +72,11 @@ struct RealtimeGrammar {
 }
 enum RealtimeConstraint {
     Logical(Box<crate::response_constraint::ContentConstraint>),
-    Raw(crate::ProcessorChain),
+    Raw(Box<dyn crate::logits::Constraint>),
+}
+struct PreparedRealtimeFinish {
+    constraint: crate::PreparedConstraint,
+    allowed: Option<crate::ProcessorArray<bool>>,
 }
 impl RealtimeGrammar {
     fn mask(&self) -> anyhow::Result<RealtimeMask> {
@@ -108,38 +112,76 @@ impl RealtimeGrammar {
                     "realtime grammar admits no token before logical completion; repair the grammar or tokenizer vocabulary"
                 );
             }
-            RealtimeConstraint::Raw(chain) => {
-                let mut logits = self
-                    .allocation_scope
-                    .allocate::<f32>(self.vocabulary, crate::ProcessorAllocationRole::Scratch)?;
-                chain.process(
-                    logits.as_mut_slice(),
-                    &self.history.view(&[], self.history.tokens().len()),
+            RealtimeConstraint::Raw(constraint) => {
+                let context = self.history.view(&[], self.history.tokens().len());
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                let mut prepared = constraint.prepare(&context, &self.allocation_scope)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared,
                 )?;
-                for (target, &value) in allowed.as_mut_slice().iter_mut().zip(logits.iter()) {
-                    *target = value.is_finite();
-                }
+                ensure!(
+                    allowed.iter().any(|allowed| *allowed),
+                    "realtime raw grammar admits no selectable token; repair the grammar or tokenizer vocabulary"
+                );
             }
         }
         RealtimeMask::finish(allowed, bytes)
     }
-    fn can_finish(&self) -> anyhow::Result<bool> {
+    fn prepare_finish(&self) -> anyhow::Result<PreparedRealtimeFinish> {
+        use crate::logits::Constraint as _;
+        let context = self.history.view(&[], self.history.tokens().len());
+        match &self.constraint {
+            RealtimeConstraint::Logical(constraint) => Ok(PreparedRealtimeFinish {
+                constraint: constraint.prepare_advance(&context, &self.allocation_scope)?,
+                allowed: None,
+            }),
+            RealtimeConstraint::Raw(constraint) => {
+                let allowed = self
+                    .allocation_scope
+                    .allocate(self.vocabulary, crate::ProcessorAllocationRole::Scratch)?;
+                let constraint = constraint.prepare_advance(&context, &self.allocation_scope)?;
+                Ok(PreparedRealtimeFinish {
+                    constraint,
+                    allowed: Some(allowed),
+                })
+            }
+        }
+    }
+    fn finish_prepared(&self, prepared: &mut PreparedRealtimeFinish) -> anyhow::Result<bool> {
         if self.text_ended {
             return Ok(true);
         }
+        let context = self.history.view(&[], self.history.tokens().len());
+        prepared.constraint.bind_successor(&context)?;
         match &self.constraint {
-            RealtimeConstraint::Logical(constraint) => constraint.can_finish(
-                &self.history.view(&[], self.history.tokens().len()),
-                &self.allocation_scope,
-            ),
-            RealtimeConstraint::Raw(_) => {
-                let next = self.mask()?;
+            RealtimeConstraint::Logical(constraint) => {
+                constraint.can_finish_prepared(&context, &mut prepared.constraint)
+            }
+            RealtimeConstraint::Raw(constraint) => {
+                let allowed = prepared.allowed.as_mut().context("raw realtime completion lost its pre-admitted mask; prepare before the Native quantum")?;
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared.constraint,
+                )?;
                 Ok(self
                     .endings
                     .iter()
-                    .any(|id| next.get(*id as usize) == Some(&true)))
+                    .any(|id| allowed.get(*id as usize) == Some(&true)))
             }
         }
+    }
+    #[cfg(test)]
+    fn can_finish(&self) -> anyhow::Result<bool> {
+        let mut prepared = self.prepare_finish()?;
+        self.finish_prepared(&mut prepared)
     }
 }
 
@@ -331,13 +373,15 @@ impl RealtimeSession<'_> {
                     !endings.is_empty(),
                     "raw realtime grammar requires package tokenizer EOS IDs to prove token grammar completion"
                 );
-                RealtimeConstraint::Raw(crate::processors::build_processor_chain(
-                    &options,
-                    Some(tokenizer),
-                    false,
-                    None,
-                    self.engine.processor_allocation_scope()?,
-                )?)
+                RealtimeConstraint::Raw(
+                    crate::processors::build_constraint(
+                        &options,
+                        tokenizer,
+                        None,
+                        &self.engine.processor_allocation_scope()?,
+                    )?
+                    .0,
+                )
             };
             let allocation_scope = self.engine.processor_allocation_scope()?;
             let vocabulary = usize::try_from(
@@ -473,6 +517,18 @@ impl RealtimeSession<'_> {
                 );
                 grammar.history.prepare_tokens(additional)
             })
+            .transpose()?;
+        // Completion can be reported by this Native quantum. Admit its
+        // synchronization/mask before even the current mask changes parser state.
+        let mut prepared_finish = self
+            .grammar
+            .as_ref()
+            .filter(|grammar| {
+                !grammar.text_ended
+                    && operation != RealtimeOperation::Cancel
+                    && !matches!(budget, RealtimeTokenBudget::Remaining(0))
+            })
+            .map(RealtimeGrammar::prepare_finish)
             .transpose()?;
         let mask = self
             .grammar
@@ -640,7 +696,9 @@ impl RealtimeSession<'_> {
                     && !grammar.text_ended
                     && !at_response_limit
                 {
-                    let complete = grammar.can_finish()?;
+                    let complete = grammar.finish_prepared(prepared_finish.as_mut().context(
+                        "realtime completion was not pre-admitted; prepare before invoking Native",
+                    )?)?;
                     ensure!(
                         complete,
                         "realtime workflow completed before its constrained grammar accepted an ending; continue sampling or cancel explicitly"
@@ -854,6 +912,89 @@ mod tests {
             )?;
             assert!(cancelled.done);
             assert!(session.grammar.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_realtime_completion_consumes_prepared_owners_under_exhausted_host_quota()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in ["tokenizer.json", "inference_metadata.yaml"] {
+            std::fs::copy(root.join(file), package.path().join(file))?;
+        }
+        // Keep the response active after its actual Native token. This permits
+        // retaining the exact prepared completion owner across the forward and
+        // independently exhausting every remaining Host byte before consuming it.
+        let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?.replace(
+            "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }",
+            "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }",
+        );
+        std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
+        for constraint in [
+            crate::GenerateConstraint::Regex {
+                pattern: "hello".into(),
+                prefix: String::new(),
+            },
+            crate::GenerateConstraint::RawLark {
+                grammar: "%llguidance {}\nstart: \"hello\"".into(),
+            },
+            crate::GenerateConstraint::Gbnf {
+                grammar: "root ::= \"hello\"".into(),
+                activation: None,
+            },
+        ] {
+            let config = crate::EngineConfig {
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut engine = Engine::from_dir(package.path(), config)?;
+            let scope = engine.processor_allocation_scope()?;
+            let memory = engine.governor.memory().clone();
+            let (mut session, _) = engine.open_realtime_session(
+                RealtimeMode::Realtime,
+                &[],
+                crate::GenerationControl::new(),
+            )?;
+            session.set_constraint(Some(constraint))?;
+            let mut prepared = session.grammar.as_ref().unwrap().prepare_finish()?;
+            let output = session.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(output.tokens, [4]);
+            assert!(!output.done);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(memory.available(Tier::Host))?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let full = memory.used(Tier::Host);
+            assert_eq!(memory.available(Tier::Host), 0);
+            let grammar = session.grammar.as_mut().unwrap();
+            assert!(grammar.finish_prepared(&mut prepared)?);
+            let after_completion = memory.used(Tier::Host);
+            assert!(
+                after_completion <= full,
+                "completion consumes existing owners without fresh Host admission; replacing an earlier history owner may refund its capacity"
+            );
+            grammar.text_ended = true;
+            let terminal = grammar.mask()?;
+            assert!(terminal.iter().all(|allowed| !allowed));
+            assert_eq!(
+                memory.used(Tier::Host),
+                after_completion,
+                "terminal mask reuses standing physical backing under pressure"
+            );
+            drop(terminal);
+            drop(pressure);
         }
         Ok(())
     }

@@ -80,6 +80,17 @@ pub trait Constraint: Send + Sync {
         Ok(crate::PreparedConstraint::empty(context, scope))
     }
 
+    /// Stage synchronization of zero or one token emitted by an authored
+    /// quantum. The replacement remains unpublished until the quantum's
+    /// validated history is bound and consumed.
+    fn prepare_advance(
+        &self,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        Ok(self.prepare(context, scope)?.for_successor(context))
+    }
+
     /// Return exactly one decision per candidate. A grammar rejection is false;
     /// parser/history failures are errors, never a fabricated all-false mask.
     fn allowed_next_tokens(

@@ -12,6 +12,7 @@ pub struct PreparedConstraint {
     identity: Option<Arc<ConstraintOwnerIdentity>>,
     history: Option<ProcessorArray<u32>>,
     consumed: bool,
+    successor: Option<(usize, usize)>,
 }
 pub(crate) fn fingerprint(context: &ProcessorContext) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -36,7 +37,36 @@ impl PreparedConstraint {
             identity: None,
             history: None,
             consumed: false,
+            successor: None,
         }
+    }
+    /// Reserve for one authored quantum without pretending its yet-unknown
+    /// selected token is already part of the prepared context.
+    pub(crate) fn for_successor(mut self, context: &ProcessorContext) -> Self {
+        self.successor = Some((context.generated_tokens.len(), context.step));
+        self
+    }
+    pub(crate) fn bind_successor(&mut self, context: &ProcessorContext) -> anyhow::Result<()> {
+        let (length, step) = self.successor.context("completion proof was not prepared for an authored quantum; prepare before invoking Native")?;
+        anyhow::ensure!(
+            !self.consumed
+                && context.generated_tokens.len() >= length
+                && context.generated_tokens.len() - length <= 1,
+            "completion proof permits at most one appended token; validate the authored quantum before completing its grammar"
+        );
+        let prefix = ProcessorContext {
+            generated_tokens: &context.generated_tokens[..length],
+            step,
+            ..*context
+        };
+        anyhow::ensure!(
+            self.fingerprint == fingerprint(&prefix)
+                && Some(context.step) == step.checked_add(context.generated_tokens.len() - length),
+            "completion proof history/text differs from the prepared quantum prefix; keep the response cursor immutable until Native returns"
+        );
+        self.fingerprint = fingerprint(context);
+        self.successor = None;
+        Ok(())
     }
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.scope
@@ -54,7 +84,7 @@ impl PreparedConstraint {
     }
     pub fn validate_context(&self, context: &ProcessorContext) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.consumed && self.fingerprint == fingerprint(context),
+            !self.consumed && self.successor.is_none() && self.fingerprint == fingerprint(context),
             "prepared constraint belongs to different or already-consumed history/text/step; prepare this exact context before computing a mask"
         );
         Ok(())

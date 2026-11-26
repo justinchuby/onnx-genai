@@ -248,3 +248,75 @@ fn later_chain_refusal_releases_unpublished_constraint_history_and_retry_uses_or
     drop(constraint);
     assert_eq!(scope.memory_governor().used(Tier::Host), 0);
 }
+
+#[test]
+fn staged_constraint_advance_binds_only_one_unchanged_prefix_without_future_token_reservation() {
+    let scope = ProcessorAllocationScope::standalone(7);
+    let texts = vec![Some("a".into()), Some("b".into()), Some("<eos>".into())];
+    let constraint = LlguidanceConstraint::from_token_texts(
+        GrammarConstraintKind::Regex,
+        "a",
+        &texts,
+        Some(2),
+        &scope,
+        usize::MAX,
+    )
+    .unwrap()
+    .with_completion_only_eos(vec![2]);
+    let previous = ProcessorContext::default();
+    let mut prepared = constraint.prepare_advance(&previous, &scope).unwrap();
+    assert!(
+        prepared.validate_context(&previous).is_err(),
+        "an unbound future proof cannot consume the old context"
+    );
+    let mut mask = scope
+        .allocate::<bool>(3, ProcessorAllocationRole::Scratch)
+        .unwrap();
+    assert_eq!(scope.memory_governor().used(Tier::Host), 7);
+    let invalid = ProcessorContext {
+        generated_tokens: &[0, 0],
+        step: 2,
+        ..Default::default()
+    };
+    assert!(prepared.bind_successor(&invalid).is_err());
+    let next = ProcessorContext {
+        generated_tokens: &[0],
+        step: 1,
+        ..Default::default()
+    };
+    prepared.bind_successor(&next).unwrap();
+    assert!(
+        prepared.bind_successor(&next).is_err(),
+        "binding is single use"
+    );
+    let candidates = TokenCandidateSource::vocabulary(&texts, &[2], 3).unwrap();
+    constraint
+        .allowed_next_tokens(&next, candidates, mask.as_mut_slice(), &mut prepared)
+        .unwrap();
+    assert!(mask[2]);
+    assert_eq!(
+        constraint.inner.lock().unwrap().committed_tokens.len(),
+        1,
+        "completion synchronizes one emitted token without reserving the next token's doubled capacity"
+    );
+    assert_eq!(scope.memory_governor().used(Tier::Host), 7);
+
+    let context = ProcessorContext {
+        generated_tokens: &[0],
+        step: 1,
+        ..Default::default()
+    };
+    let mut proof = crate::PreparedConstraint::empty(&context, &scope).for_successor(&context);
+    let changed_prefix = ProcessorContext {
+        generated_tokens: &[1],
+        step: 1,
+        ..Default::default()
+    };
+    assert!(proof.bind_successor(&changed_prefix).is_err());
+    let changed_text = ProcessorContext {
+        generated_text: "different",
+        ..context
+    };
+    assert!(proof.bind_successor(&changed_text).is_err());
+    proof.bind_successor(&context).unwrap();
+}

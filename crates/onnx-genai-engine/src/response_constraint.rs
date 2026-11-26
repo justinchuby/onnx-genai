@@ -815,12 +815,15 @@ impl ContentConstraint {
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<bool> {
         let mut prepared = self.prepare(context, scope)?;
-        self.allowed_next_tokens(
-            context,
-            TokenCandidateSource::empty(),
-            &mut [],
-            &mut prepared,
-        )?;
+        self.can_finish_prepared(context, &mut prepared)
+    }
+
+    pub(crate) fn can_finish_prepared(
+        &self,
+        context: &ProcessorContext,
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<bool> {
+        self.allowed_next_tokens(context, TokenCandidateSource::empty(), &mut [], prepared)?;
         let mut state = self.state.lock().map_err(|_| anyhow::anyhow!("response content constraint state is poisoned; restart generation with a fresh constraint"))?;
         if state.ended {
             return Ok(true);
