@@ -761,11 +761,11 @@ mod tests {
         std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
         for constraint in [
             crate::GenerateConstraint::Regex {
-                pattern: "(?:hello)+".into(),
+                pattern: "(?:hello){514}".into(),
                 prefix: String::new(),
             },
             crate::GenerateConstraint::RawLark {
-                grammar: "%llguidance {}\nstart: \"hello\"+".into(),
+                grammar: format!("%llguidance {{}}\nstart: {:?}", "hello".repeat(514)),
             },
         ] {
             let config = crate::EngineConfig {
@@ -905,6 +905,18 @@ mod tests {
                 session.grammar.as_ref().unwrap().history.tokens().len(),
                 default_tokens + 2
             );
+            let eos = session.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(
+                eos.tokens,
+                [3],
+                "exact514-token grammar must retain the entire pre/post-denial prefix before admitting EOS"
+            );
+            assert!(!eos.done);
+            assert!(session.grammar.as_ref().unwrap().text_ended);
             let cancelled = session.step(
                 RealtimeInput::Cancel,
                 RealtimeTokenBudget::Unlimited,
