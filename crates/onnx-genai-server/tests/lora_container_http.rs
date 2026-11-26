@@ -21,12 +21,12 @@ mod wire {
         "/../../tests/fixtures/build_gguf_lora.rs"
     ));
 }
-fn package(
+fn package_with_original(
     format: &str,
     storage: &str,
     embedding: bool,
     unity: Option<Option<f32>>,
-) -> tempfile::TempDir {
+) -> (tempfile::TempDir, Value) {
     let root = tempfile::tempdir().unwrap();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     if embedding {
@@ -187,7 +187,15 @@ fn package(
     }
     std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
     std::fs::remove_file(root.path().join("adapters/red/adapter.json")).unwrap();
-    root
+    (root, original)
+}
+fn package(
+    format: &str,
+    storage: &str,
+    embedding: bool,
+    unity: Option<Option<f32>>,
+) -> tempfile::TempDir {
+    package_with_original(format, storage, embedding, unity).0
 }
 async fn call(router: axum::Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let response = router
@@ -211,14 +219,10 @@ fn generation() -> Value {
 fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::TempDir {
     // The real fixture has 33 input features, so converter-style Q8_0 output
     // must keep A scalar and can pack B when its rank is a multiple of 32.
-    let root = package("gguf", "F16", embedding, unity);
+    let (root, original) = package_with_original("gguf", "F16", embedding, unity);
     let file = root.path().join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    let original: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("adapters/red/adapter.json")).unwrap(),
-    )
-    .unwrap();
     let values = original["targets"]["projection"]["a"].as_array().unwrap();
     let width = original["targets"]["projection"]["b"]
         .as_array()
