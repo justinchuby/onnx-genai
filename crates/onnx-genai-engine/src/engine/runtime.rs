@@ -1401,7 +1401,7 @@ impl Engine {
         self.native_sessions.insert(
             id,
             NativeSessionState {
-                tokens: NativeTokenHistory::default(),
+                tokens: TokenIds::default(),
                 last_access,
                 generation: 1,
                 poison: None,

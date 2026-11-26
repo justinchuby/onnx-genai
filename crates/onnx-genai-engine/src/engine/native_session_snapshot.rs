@@ -16,7 +16,7 @@ use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 pub struct NativeSessionSnapshot {
     pub(super) origin: SessionForkOrigin,
     pub(super) source: SessionId,
-    pub(super) tokens: NativeTokenHistory,
+    pub(super) tokens: TokenIds,
     pub(super) state: crate::native_decode::NativePastSnapshot,
     pub(super) _leases: Vec<MemoryLease>,
 }

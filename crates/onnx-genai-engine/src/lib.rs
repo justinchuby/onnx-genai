@@ -33,7 +33,12 @@ pub mod processor_memory;
 pub mod processor_workspace;
 pub use logits::PreparedProcessorChain;
 mod canonical_decode_bound;
+mod generation_payload;
 mod processor_history;
+pub use generation_payload::{
+    OwnedBytes, OwnedBytesBuilder, PreparedBytesAppend, PreparedTextAppend, PreparedTokenAppend,
+    TokenIds, TokenIdsBuilder, TokenIdsIntoIter, Utf8Text, Utf8TextBuilder,
+};
 pub use logits_batch::{LogitsBatch, LogitsRow};
 pub use processor_memory::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,
