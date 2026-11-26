@@ -1183,6 +1183,9 @@ impl WorkflowRuntime {
                         memory_strategy_plan.f32_weight_cache_admitted,
                     ),
                 ),
+                // Composite pipeline planning ownership is a separate profile;
+                // preserve its existing behavior until pre-admission is wired.
+                None,
             )?))
         } else {
             None

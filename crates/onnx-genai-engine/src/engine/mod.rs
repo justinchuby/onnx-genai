@@ -67,7 +67,7 @@ pub(crate) use crate::speculative::{
 mod decode_backend;
 mod execution_error;
 #[cfg(feature = "native-backend")]
-mod fixed_weights;
+pub(crate) mod fixed_weights;
 mod governor;
 mod ids;
 mod load;

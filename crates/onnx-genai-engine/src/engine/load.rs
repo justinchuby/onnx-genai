@@ -1288,7 +1288,7 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
-                    external_mapping_admission: fixed_mapping_admission,
+                    external_mapping_admission: fixed_mapping_admission.clone(),
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
                     #[cfg(feature = "native-cuda")]
                     cuda_offload_policy,
@@ -1588,6 +1588,7 @@ impl Engine {
                 metadata: &metadata,
                 directory: &model_directory,
                 graph_weights: &graph_weights,
+                mapping_admission: fixed_mapping_admission,
             },
             &native_device,
             governor.cpu_memory_resources(cache_retention.clone()),
@@ -2975,6 +2976,7 @@ fn build_mtp_model_from_resolved(
 /// creating an ORT environment or reference session.
 #[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
+    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     metadata: &'a InferenceMetadata,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
@@ -2990,6 +2992,7 @@ fn load_native_mtp_proposer(
     enabled: bool,
 ) -> anyhow::Result<Option<MtpModel>> {
     let NativeMtpPackage {
+        mapping_admission,
         metadata,
         directory: model_directory,
         graph_weights,
@@ -3034,6 +3037,7 @@ fn load_native_mtp_proposer(
             graph_weights,
             device,
             resources,
+            mapping_admission,
         )
         .context("load the metadata-declared Native MTP head")?,
     );

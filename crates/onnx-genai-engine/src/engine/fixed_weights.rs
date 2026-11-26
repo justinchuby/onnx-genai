@@ -81,7 +81,7 @@ impl Drop for FixedHostMappings {
     }
 }
 
-pub(super) fn fixed_host_mapping_admission(
+pub(crate) fn fixed_host_mapping_admission(
     manager: ProcessMemoryManager,
     governor: Arc<dyn MemoryGovernor + Send + Sync>,
 ) -> anyhow::Result<Arc<dyn ExternalMappingAdmission>> {
