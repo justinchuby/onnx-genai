@@ -1,6 +1,6 @@
 //! Minimal Hugging Face tokenizer adapter.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use crate::{OrtError, Result};
 use serde_json::Value;
@@ -24,10 +24,13 @@ impl Default for TokenizationOptions {
     }
 }
 
-/// Thin wrapper around `tokenizers::Tokenizer` for prompt/token id conversion.
+/// Shared immutable HuggingFace tokenizer and its cached source facts. Wrapper
+/// clones share the physical vocabulary/model; changing a per-request encode
+/// policy still explicitly forks the third-party tokenizer through Cow. This
+/// avoids repeated model copies, not a fully managed tokenizer-load/RSS claim.
 #[derive(Clone)]
 pub struct Tokenizer {
-    inner: tokenizers::Tokenizer,
+    inner: Arc<tokenizers::Tokenizer>,
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
@@ -69,7 +72,7 @@ impl Tokenizer {
         Ok(Self {
             maximum_stored_string_bytes,
             canonical_serialized_bytes,
-            inner,
+            inner: Arc::new(inner),
             legacy_eos_token_ids,
         })
     }
@@ -95,8 +98,11 @@ impl Tokenizer {
         content: &str,
         options: TokenizationOptions,
     ) -> Result<Vec<u32>> {
-        let mut tokenizer = std::borrow::Cow::Borrowed(&self.inner);
+        let mut tokenizer = std::borrow::Cow::Borrowed(self.inner.as_ref());
         let treat_special_as_text = !options.parse_special;
+        // Cow borrows the actual immutable tokenizer, never an Arc which could
+        // be shallow-cloned and then mutated. A differing policy deep-clones
+        // only this request's third-party workspace and leaves shared facts valid.
         if tokenizer.get_encode_special_tokens() != treat_special_as_text {
             tokenizer
                 .to_mut()
@@ -201,7 +207,7 @@ impl Tokenizer {
 
     /// Access the underlying tokenizer for advanced callers.
     pub fn inner(&self) -> &tokenizers::Tokenizer {
-        &self.inner
+        self.inner.as_ref()
     }
 }
 
@@ -279,6 +285,34 @@ fn push_unique_id(ids: &mut Vec<u32>, id: u32) {
 mod tokenization_policy_tests {
     use super::*;
     #[test]
+    fn wrapper_clones_share_physical_immutable_tokenizer_and_cached_facts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tokenizer = Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        ))?;
+        let expected = tokenizer.decode(&[4, 5])?;
+        let serialized = tokenizer.canonical_serialized_bytes();
+        let maximum = tokenizer.maximum_stored_string_bytes();
+        let clone = tokenizer.clone();
+        assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
+        assert!(
+            std::ptr::eq(tokenizer.inner().get_model(), clone.inner().get_model()),
+            "the actual model/vocabulary must be shared, not just a wrapper identity"
+        );
+        assert_eq!(clone.canonical_serialized_bytes(), serialized);
+        assert_eq!(clone.maximum_stored_string_bytes(), maximum);
+        assert_eq!(
+            clone.legacy_eos_token_ids(),
+            tokenizer.legacy_eos_token_ids()
+        );
+        drop(tokenizer);
+        assert_eq!(clone.decode(&[4, 5])?, expected);
+        assert_eq!(clone.canonical_serialized_bytes(), serialized);
+        Ok(())
+    }
+
+    #[test]
     fn cached_canonical_size_includes_defaults_escaping_and_survives_source_change()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
@@ -325,9 +359,23 @@ mod tokenization_policy_tests {
         let tokenizer = Tokenizer {
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
-            inner,
+            inner: Arc::new(inner),
             legacy_eos_token_ids: vec![3],
         };
+        let clone = tokenizer.clone();
+        assert!(
+            Arc::ptr_eq(&tokenizer.inner, &clone.inner),
+            "wrapper clones must share the physical immutable tokenizer/model"
+        );
+        assert!(std::ptr::eq(tokenizer.inner(), clone.inner()));
+        assert_eq!(
+            clone.canonical_serialized_bytes(),
+            tokenizer.canonical_serialized_bytes()
+        );
+        assert_eq!(
+            clone.maximum_stored_string_bytes(),
+            tokenizer.maximum_stored_string_bytes()
+        );
         let text = "hellotok31world";
         assert_eq!(
             tokenizer
@@ -358,6 +406,42 @@ mod tokenization_policy_tests {
                 )
                 .unwrap(),
             vec![2, 4, 31, 5, 3]
+        );
+        std::thread::scope(|threads| {
+            let literal = clone.clone();
+            threads.spawn(move || {
+                for _ in 0..16 {
+                    assert_eq!(
+                        literal
+                            .encode_with_options(
+                                text,
+                                TokenizationOptions {
+                                    parse_special: false,
+                                    ..Default::default()
+                                }
+                            )
+                            .unwrap(),
+                        [1]
+                    );
+                }
+            });
+            let recognized = clone.clone();
+            threads.spawn(move || {
+                for _ in 0..16 {
+                    assert_eq!(
+                        recognized
+                            .encode_with_options(text, TokenizationOptions::default())
+                            .unwrap(),
+                        [4, 31, 5]
+                    );
+                }
+            });
+        });
+        assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
+        assert!(!clone.inner.get_encode_special_tokens());
+        assert_eq!(
+            clone.decode(&[4, 31, 5]).unwrap(),
+            tokenizer.decode(&[4, 31, 5]).unwrap()
         );
         assert!(!tokenizer.inner.get_encode_special_tokens());
         assert_eq!(
