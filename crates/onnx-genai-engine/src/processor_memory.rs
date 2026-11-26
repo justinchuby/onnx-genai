@@ -6,7 +6,7 @@ use onnx_runtime_memory_governor::{
     ExternalCapacityReservation, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
     ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod sealed {
     pub trait Sealed {}
@@ -35,6 +35,7 @@ pub enum ProcessorAllocationRole {
     Scratch,
     History,
     Probabilities,
+    Output,
 }
 impl ProcessorAllocationRole {
     fn holder(self) -> crate::engine::memory_plan::Holder {
@@ -43,6 +44,7 @@ impl ProcessorAllocationRole {
             Self::Scratch => Holder::ProcessorScratch,
             Self::History => Holder::ProcessorHistory,
             Self::Probabilities => Holder::ProcessorProbabilities,
+            Self::Output => Holder::GenerationOutput,
         }
     }
 }
@@ -54,8 +56,10 @@ pub struct ProcessorAllocationScope {
 struct ScopeInner {
     memory: Arc<dyn MemoryGovernor + Send + Sync>,
     storage: ScopeStorage,
+    manager: Option<ProcessMemoryManager>,
     // Last: the canonical process domain outlives every allocation and grant.
-    fallback: Option<ProcessFallbackDomain>,
+    // Managed Native arrays need no extra grant; opaque backing still does.
+    external: Mutex<Option<Arc<ProcessFallbackDomain>>>,
 }
 /// Backing allocated outside managed Native allocators still participates in
 /// the exact Engine Host authority AND its shared process policy. This owns
@@ -132,7 +136,8 @@ impl ProcessorAllocationScope {
                     0,
                 ))),
                 storage: ScopeStorage::Reference,
-                fallback: None,
+                manager: None,
+                external: Mutex::new(None),
             }),
         }
     }
@@ -145,7 +150,8 @@ impl ProcessorAllocationScope {
             inner: Arc::new(ScopeInner {
                 memory,
                 storage: ScopeStorage::Reference,
-                fallback: Some(fallback),
+                manager: Some(manager.clone()),
+                external: Mutex::new(Some(Arc::new(fallback))),
             }),
         })
     }
@@ -176,10 +182,71 @@ impl ProcessorAllocationScope {
                     allocator,
                     already_funded,
                 },
-                fallback,
+                manager: Some(manager.clone()),
+                external: Mutex::new(fallback.map(Arc::new)),
             }),
         })
     }
+    /// Reserve a conservative capacity BEFORE an opaque owner allocates its
+    /// payload. Pair the returned token with the real backing, ensure capacity
+    /// never exceeds `bytes`, and drop the backing before this token. This is
+    /// not an allocator identity, measured residency, or a whole-RSS promise.
+    pub fn reserve_external(
+        &self,
+        bytes: u64,
+        role: ProcessorAllocationRole,
+    ) -> anyhow::Result<ProcessorExternalAdmission> {
+        Ok(ProcessorExternalAdmission {
+            bytes,
+            _grant: self.reserve_payload_capacity(bytes, role)?,
+            _scope: self.clone(),
+        })
+    }
+    fn reserve_payload_capacity(
+        &self,
+        bytes: u64,
+        role: ProcessorAllocationRole,
+    ) -> anyhow::Result<Option<ProcessorPayloadGrant>> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let grant = if let Some(manager) = &self.inner.manager {
+            let existing = self
+                .inner
+                .external
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let domain = if let Some(existing) = existing {
+                existing
+            } else {
+                // Canonical authority lookup and governor callbacks run outside
+                // the Scope mutex. Concurrent initializers share one winner;
+                // losing temporary holders retire after releasing every lock.
+                let candidate = Arc::new(ProcessFallbackDomain::new(
+                    Arc::clone(&self.inner.memory),
+                    manager,
+                )?);
+                let winner = {
+                    let mut external = self
+                        .inner
+                        .external
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    Arc::clone(external.get_or_insert_with(|| Arc::clone(&candidate)))
+                };
+                drop(candidate);
+                winner
+            };
+            domain.reserve(bytes, role)?
+        } else {
+            let holder = role.holder();
+            ProcessorPayloadGrant::Standalone {_lease:self.inner.memory.reserve(Tier::Host,bytes,holder.role(),holder.id())
+                .with_context(||format!("admit {role:?} standalone processor payload of {bytes} bytes before allocation; reduce payload size or increase its explicit budget"))?}
+        };
+        Ok(Some(grant))
+    }
+
     pub fn allocate<T: ProcessorElement>(
         &self,
         length: usize,
@@ -202,17 +269,12 @@ impl ProcessorAllocationScope {
             ScopeStorage::Host { already_funded, .. } => !already_funded,
         };
         let grant = if needs_grant {
-            let bytes = u64::try_from(bytes).context(
-                "processor payload bytes exceed the authority counter; reduce request limits",
-            )?;
-            Some(match &self.inner.fallback {
-                Some(domain) => domain.reserve(bytes, role)?,
-                None => {
-                    let holder = role.holder();
-                    ProcessorPayloadGrant::Standalone {_lease:self.inner.memory.reserve(Tier::Host,bytes,holder.role(),holder.id())
-                        .with_context(||format!("admit {role:?} standalone processor payload of {length} elements ({bytes} bytes) before allocation; reduce payload size or increase its explicit budget"))?}
-                }
-            })
+            self.reserve_payload_capacity(
+                u64::try_from(bytes).context(
+                    "processor payload bytes exceed the authority counter; reduce request limits",
+                )?,
+                role,
+            )?
         } else {
             None
         };
@@ -240,6 +302,28 @@ impl ProcessorAllocationScope {
             scope: self.clone(),
             role,
         })
+    }
+}
+
+/// Unique capacity owner for caller-managed opaque backing. Store the actual
+/// data before this field in a private owner so its allocation is destroyed
+/// before capacity is refunded. Cloning the Scope does not clone this token.
+pub struct ProcessorExternalAdmission {
+    bytes: u64,
+    _grant: Option<ProcessorPayloadGrant>,
+    // Last: registrations survive grant settlement, even beyond Engine drop.
+    _scope: ProcessorAllocationScope,
+}
+impl ProcessorExternalAdmission {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+impl std::fmt::Debug for ProcessorExternalAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessorExternalAdmission")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -424,6 +508,178 @@ mod tests {
             snapshot.allocations.is_empty(),
             "reference payload has capacity ownership without invented allocator identity"
         );
+    }
+
+    #[test]
+    fn opaque_standalone_owner_holds_real_string_capacity_until_data_drop() {
+        struct OwnedText {
+            data: String,
+            _admission: ProcessorExternalAdmission,
+        }
+        let scope = ProcessorAllocationScope::standalone(8);
+        let books = Arc::clone(&scope.inner.memory);
+        let admission = scope
+            .reserve_external(8, ProcessorAllocationRole::Output)
+            .unwrap();
+        let data = String::from("payload");
+        assert!(data.capacity() as u64 <= admission.bytes());
+        let owner = OwnedText {
+            data,
+            _admission: admission,
+        };
+        assert!(
+            scope
+                .reserve_external(1, ProcessorAllocationRole::Output)
+                .is_err()
+        );
+        drop(scope);
+        assert_eq!(owner.data, "payload");
+        assert_eq!(books.used(Tier::Host), 8);
+        drop(owner);
+        assert_eq!(books.used(Tier::Host), 0);
+        let zero = ProcessorAllocationScope::standalone(0)
+            .reserve_external(0, ProcessorAllocationRole::Output)
+            .unwrap();
+        assert_eq!(zero.bytes(), 0);
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn matching_native_scope_funds_opaque_output_beside_managed_arrays_once() {
+        struct OwnedText {
+            data: String,
+            _admission: ProcessorExternalAdmission,
+        }
+        let manager =
+            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+                host_bytes: 8,
+                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+            })
+            .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            32,
+            0,
+        )));
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            allocator(&manager, books.clone()),
+        )
+        .unwrap();
+        assert!(
+            scope.inner.external.lock().unwrap().is_none(),
+            "matching arrays need no external capacity domain"
+        );
+        let array = scope
+            .allocate::<u8>(4, ProcessorAllocationRole::Scratch)
+            .unwrap();
+        assert_eq!(books.used(Tier::Host), 4);
+        assert_eq!(manager.process_used(Tier::Host), 4);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+        assert!(
+            scope
+                .reserve_external(5, ProcessorAllocationRole::Output)
+                .is_err(),
+            "shared process ceiling must cover opaque backing too"
+        );
+        assert_eq!(books.used(Tier::Host), 4);
+        assert_eq!(manager.process_used(Tier::Host), 4);
+        let admission = scope
+            .reserve_external(4, ProcessorAllocationRole::Output)
+            .unwrap();
+        let data = String::from("text");
+        assert!(data.capacity() as u64 <= admission.bytes());
+        let output = OwnedText {
+            data,
+            _admission: admission,
+        };
+        let snapshot = manager.snapshot().unwrap();
+        assert_eq!(snapshot.authority_count, 1);
+        assert_eq!(snapshot.external_capacities.len(), 1);
+        assert_eq!(
+            snapshot.external_capacities[0].role,
+            onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false }
+        );
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        drop(scope);
+        drop(array);
+        assert_eq!(output.data, "text");
+        assert_eq!(books.used(Tier::Host), 4);
+        assert_eq!(manager.process_used(Tier::Host), 4);
+        drop(output);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn concurrent_opaque_admission_uses_one_canonical_scope_domain() {
+        let manager =
+            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+                host_bytes: 8,
+                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+            })
+            .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            16,
+            0,
+        )));
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            allocator(&manager, books.clone()),
+        )
+        .unwrap();
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut tasks = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let scope = scope.clone();
+            let start = Arc::clone(&start);
+            let ready = ready_tx.clone();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            releases.push(release_tx);
+            tasks.push(std::thread::spawn(move || {
+                start.wait();
+                let admission = scope.reserve_external(4, ProcessorAllocationRole::Output);
+                ready.send(admission.is_ok()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                admission
+            }));
+        }
+        start.wait();
+        let admitted = [
+            ready_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            ready_rx.recv_timeout(std::time::Duration::from_secs(5)),
+        ];
+        let snapshot = manager.snapshot().unwrap();
+        for release in releases {
+            let _ = release.send(());
+        }
+        let owners = tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+        assert!(admitted.iter().all(|result| matches!(result, Ok(true))));
+        assert_eq!(snapshot.authority_count, 1);
+        assert_eq!(snapshot.external_capacities.len(), 2);
+        assert_eq!(
+            snapshot.external_capacities[0].holder, snapshot.external_capacities[1].holder,
+            "lazy initialization must publish one shared owner domain"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        assert_eq!(books.used(Tier::Host), 8);
+        drop(owners);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 
     #[cfg(feature = "native-backend")]

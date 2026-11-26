@@ -33,6 +33,7 @@ pub mod processor_memory;
 pub use logits_batch::{LogitsBatch, LogitsRow};
 pub use processor_memory::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,
+    ProcessorExternalAdmission,
 };
 mod memory_authority;
 #[cfg(feature = "native-backend")]
