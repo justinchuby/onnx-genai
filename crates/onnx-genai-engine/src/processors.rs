@@ -47,12 +47,13 @@ pub(crate) fn build_processor_chain(
     tokenizer: Option<&Tokenizer>,
     has_custom_sampler: bool,
     decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    scope: crate::ProcessorAllocationScope,
 ) -> anyhow::Result<ProcessorChain> {
     anyhow::ensure!(
         options.minimum_indent == 0 || tokenizer.is_some(),
         "minimum_indent requires the model tokenizer; declare a tokenizer before requesting indentation stopping"
     );
-    let mut chain = ProcessorChain::new();
+    let mut chain = ProcessorChain::new(scope);
     chain.bind_publication_decoder(decoder.clone());
     // A temperature-zero stage still runs at its requested position. Only an
     // explicit greedy policy bypasses stochastic warpers before terminal selection.
@@ -754,10 +755,20 @@ pub(crate) fn select_next_token(
     chain: &ProcessorChain,
     rng_value: f32,
 ) -> anyhow::Result<TokenId> {
-    let mut sampler = default_sampler_for_options(options, rng_value);
-    select_next_token_with_sampler(logits, context, chain, &mut sampler)
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared(logits, context, options, chain, rng_value, &mut prepared)
 }
-
+pub(crate) fn select_next_token_prepared(
+    logits: &mut [f32],
+    context: &ProcessorContext,
+    options: &GenerateOptions,
+    chain: &ProcessorChain,
+    rng_value: f32,
+    prepared: &mut crate::PreparedProcessorChain,
+) -> anyhow::Result<TokenId> {
+    let mut sampler = default_sampler_for_options(options, rng_value);
+    select_next_token_prepared_with_sampler(logits, context, chain, &mut sampler, prepared)
+}
 pub(crate) fn select_next_token_with_rng(
     logits: &mut [f32],
     context: &ProcessorContext,
@@ -765,17 +776,36 @@ pub(crate) fn select_next_token_with_rng(
     chain: &ProcessorChain,
     rng: &mut crate::sampling::SamplingRng,
 ) -> anyhow::Result<TokenId> {
-    select_next_token(logits, context, options, chain, rng.value_for(options))
+    // Admission must precede the semantic RNG draw, even when a later stage
+    // will need a persistent probability or selection-history replacement.
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared(
+        logits,
+        context,
+        options,
+        chain,
+        rng.value_for(options),
+        &mut prepared,
+    )
 }
-
 pub(crate) fn select_next_token_with_sampler(
     logits: &mut [f32],
     context: &ProcessorContext,
     chain: &ProcessorChain,
     sampler: &mut dyn Sampler,
 ) -> anyhow::Result<TokenId> {
-    chain.process(logits, context)?;
-    let token = sampler.sample(logits, context);
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared_with_sampler(logits, context, chain, sampler, &mut prepared)
+}
+pub(crate) fn select_next_token_prepared_with_sampler(
+    logits: &mut [f32],
+    context: &ProcessorContext,
+    chain: &ProcessorChain,
+    sampler: &mut dyn Sampler,
+    prepared: &mut crate::PreparedProcessorChain,
+) -> anyhow::Result<TokenId> {
+    chain.process_prepared(logits, context, prepared)?;
+    let token = sampler.sample(logits, context, chain.allocation_scope());
     chain.on_selected(token, context)?;
     Ok(token)
 }

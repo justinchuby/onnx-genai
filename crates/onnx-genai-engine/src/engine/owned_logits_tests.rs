@@ -277,3 +277,86 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
     assert_eq!(manager.process_used(Tier::Host), local);
     Ok(())
 }
+
+#[test]
+fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_keeps_seed_and_probability_sources()
+-> anyhow::Result<()> {
+    let (mut engine, context) = managed_engine()?;
+    let session = engine.create_session()?;
+    let memory = engine.governor.memory().clone();
+    let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let mut configured = request(crate::LogprobSource::Processed);
+    configured.options.mirostat = Some(crate::MirostatConfig {
+        tau: 5.,
+        eta: 0.1,
+        version: crate::MirostatVersion::V2,
+    });
+    let control = crate::GenerationControl::new().with_checkpoint({
+        let blocker = blocker.clone();
+        let context = context.clone();
+        let forwards = forwards.clone();
+        move |boundary| {
+            if boundary == crate::GenerationBoundary::AfterDecoderForward
+                && forwards.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                let available = memory.available(Tier::Host);
+                anyhow::ensure!(
+                    available > 4,
+                    "fixture must reach sampler admission with useful Host headroom"
+                );
+                *blocker.lock().unwrap() =
+                    Some(context.array::<u8>(usize::try_from(available - 4)?)?);
+            }
+            Ok(())
+        }
+    });
+    let mut published = Vec::new();
+    let mut callback = |token: crate::GenerateToken| {
+        published.push(token);
+        Ok(())
+    };
+    let error = engine
+        .generate_in_session_with_control_callbacks(
+            session,
+            configured.clone(),
+            control,
+            None,
+            Some(&mut callback),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("prepare sampling stage 'mirostat_v2'"),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("processor payload"),
+        "{error:#}"
+    );
+    assert!(forwards.load(Ordering::Relaxed) > 0);
+    assert!(published.is_empty());
+    assert_eq!(engine.session_token_count(session)?, 0);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    drop(blocker.lock().unwrap().take());
+    let retried = engine.generate_in_session(session, configured.clone())?;
+    let (mut cold, _) = managed_engine()?;
+    let cold_session = cold.create_session()?;
+    let expected = cold.generate_in_session(cold_session, configured.clone())?;
+    assert_eq!(retried.token_ids, expected.token_ids);
+    assert_eq!(retried.logprobs, expected.logprobs);
+    assert_eq!(retried.token_ids.len(), 1);
+    let normalizer = (1.0_f64 + 1.0_f64.exp()).ln();
+    let expected_probability = if retried.token_ids[0] == 1 {
+        (1.0 - normalizer) as f32
+    } else {
+        -normalizer as f32
+    };
+    assert!((retried.logprobs.as_ref().unwrap()[0].logprob - expected_probability).abs() < 1e-6);
+    configured.options.logprob_source = crate::LogprobSource::Model;
+    let (mut model, _) = managed_engine()?;
+    let model_session = model.create_session()?;
+    let raw = model.generate_in_session(model_session, configured)?;
+    assert_eq!(raw.token_ids, retried.token_ids);
+    assert!((raw.logprobs.as_ref().unwrap()[0].logprob + std::f32::consts::LN_2).abs() < 1e-6);
+    Ok(())
+}

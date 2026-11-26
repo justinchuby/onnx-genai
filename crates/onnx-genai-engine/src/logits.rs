@@ -5,8 +5,11 @@
 //! its own temperature/selector mode. Device shortcuts require a cached typed
 //! transform proof, including actual parameters and equivalent stage order.
 
+use crate::{
+    ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorWorkspace,
+};
 use anyhow::Context as _;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -128,44 +131,81 @@ fn compare_candidate_logits(a: usize, b: usize, logits: &[f32]) -> std::cmp::Ord
 /// Logical candidate identities, allocated only for identity-sensitive stages.
 /// Numeric masks alone do not remove a candidate from this set.
 pub struct SamplingCandidates {
-    indices: Vec<usize>,
-    hard_allowed: Vec<bool>,
+    indices: ProcessorArray<usize>,
+    length: usize,
+    hard_allowed: ProcessorArray<bool>,
 }
 impl SamplingCandidates {
-    fn new(logits: &[f32]) -> Self {
-        Self {
-            indices: (0..logits.len()).collect(),
-            hard_allowed: logits
-                .iter()
-                .map(|v| !v.is_nan() && *v != f32::NEG_INFINITY)
-                .collect(),
+    fn prepare(length: usize, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+        Ok(Self {
+            indices: scope.allocate(length, ProcessorAllocationRole::Scratch)?,
+            length,
+            hard_allowed: scope.allocate(length, ProcessorAllocationRole::Scratch)?,
+        })
+    }
+    fn reset(&mut self, logits: &[f32]) {
+        self.length = logits.len();
+        for (index, target) in self.indices.as_mut_slice().iter_mut().enumerate() {
+            *target = index;
         }
+        for (target, value) in self.hard_allowed.as_mut_slice().iter_mut().zip(logits) {
+            *target = !value.is_nan() && *value != f32::NEG_INFINITY;
+        }
+    }
+    #[cfg(test)]
+    fn new(logits: &[f32], scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+        let mut candidates = Self::prepare(logits.len(), scope)?;
+        candidates.reset(logits);
+        Ok(candidates)
     }
     pub fn indices(&self) -> &[usize] {
-        &self.indices
+        &self.indices.as_slice()[..self.length]
     }
     pub fn len(&self) -> usize {
-        self.indices.len()
+        self.length
     }
     pub fn is_empty(&self) -> bool {
-        self.indices.is_empty()
+        self.length == 0
     }
     pub fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
-        self.indices.retain(|&id| keep(id));
+        let indices = self.indices.as_mut_slice();
+        let mut kept = 0;
+        for position in 0..self.length {
+            let id = indices[position];
+            if keep(id) {
+                indices[kept] = id;
+                kept += 1;
+            }
+        }
+        self.length = kept;
     }
     fn top_k(&mut self, logits: &[f32], k: usize) {
-        if k == 0 || k >= self.len() {
+        if k == 0 || k >= self.length {
             return;
         }
-        self.indices
+        self.indices.as_mut_slice()[..self.length]
             .sort_unstable_by(|&a, &b| compare_candidate_logits(a, b, logits));
-        self.indices.truncate(k);
+        self.length = k;
     }
 }
 
 /// A logit processor modifies the logit distribution before sampling.
 pub trait LogitProcessor: Send + Sync {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()>;
+    fn prepare(
+        &self,
+        _logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        Ok(ProcessorWorkspace::empty(scope))
+    }
+
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()>;
     fn name(&self) -> &str;
 
     /// Whether selected tokens update request-local sampler state.
@@ -175,7 +215,12 @@ pub trait LogitProcessor: Send + Sync {
 
     /// Stage a selected token. A later process call may rewind this choice
     /// using its generated-token prefix before retrying a branch.
-    fn on_selected(&self, _token: TokenId, _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn on_selected(
+        &self,
+        _token: TokenId,
+        _context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -188,8 +233,10 @@ pub trait LogitProcessor: Send + Sync {
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
-        let count = self.process_with_candidate_count(logits, context, candidates.len())?;
+        let count =
+            self.process_with_candidate_count(logits, context, candidates.len(), _workspace)?;
         anyhow::ensure!(
             count == candidates.len(),
             "sampling stage '{}' changed candidate count from {} to {count} without an identity contract; implement process_with_candidates for this stage",
@@ -211,8 +258,9 @@ pub trait LogitProcessor: Send + Sync {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         Ok(count)
     }
 
@@ -247,8 +295,24 @@ pub trait LogitProcessor: Send + Sync {
     }
 }
 
+/// Per-step prepared ownership proof. Numeric payloads cannot be reused for
+/// another geometry or consumed twice.
+pub struct PreparedProcessorChain {
+    identity: std::sync::Arc<ProcessorChainIdentity>,
+    stages: Vec<ProcessorWorkspace>,
+    candidates: Option<SamplingCandidates>,
+    logits_len: usize,
+    prompt_len: usize,
+    generated_len: usize,
+    step: usize,
+    consumed: bool,
+}
+
 /// Ordered chain of logit processors.
+struct ProcessorChainIdentity;
 pub struct ProcessorChain {
+    identity: std::sync::Arc<ProcessorChainIdentity>,
+    allocation_scope: ProcessorAllocationScope,
     publication_decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
     processors: Vec<Box<dyn LogitProcessor>>,
     device_transforms: Option<Vec<DeviceSamplingTransform>>,
@@ -258,13 +322,11 @@ pub struct ProcessorChain {
     selection_feedback: bool,
     _decoder_workspace: Option<std::sync::Arc<onnx_runtime_memory_governor::MemoryLease>>,
 }
-impl Default for ProcessorChain {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl ProcessorChain {
+    pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
+        &self.allocation_scope
+    }
     pub(crate) fn bind_publication_decoder(
         &mut self,
         decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
@@ -287,8 +349,10 @@ impl ProcessorChain {
     ) {
         self._decoder_workspace = lease.map(std::sync::Arc::new);
     }
-    pub fn new() -> Self {
+    pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
+            identity: std::sync::Arc::new(ProcessorChainIdentity),
+            allocation_scope,
             _decoder_workspace: None,
             publication_decoder: None,
             processors: Vec::new(),
@@ -300,11 +364,12 @@ impl ProcessorChain {
         }
     }
 
-    pub fn builder() -> ProcessorChainBuilder {
-        ProcessorChainBuilder::new()
+    pub fn builder(scope: ProcessorAllocationScope) -> ProcessorChainBuilder {
+        ProcessorChainBuilder::new(scope)
     }
 
     pub fn add(&mut self, processor: Box<dyn LogitProcessor>) {
+        self.identity = std::sync::Arc::new(ProcessorChainIdentity);
         self.track_candidates |= processor.needs_candidate_count();
         self.track_candidate_ids |= processor.needs_candidate_identity();
         self.selection_feedback |= processor.needs_selection_feedback();
@@ -322,6 +387,7 @@ impl ProcessorChain {
     }
 
     pub(crate) fn begin_optional_stages(&mut self) {
+        self.identity = std::sync::Arc::new(ProcessorChainIdentity);
         self.optional_start = Some(self.processors.len());
     }
 
@@ -337,6 +403,7 @@ impl ProcessorChain {
         else {
             return false;
         };
+        self.identity = std::sync::Arc::new(ProcessorChainIdentity);
         self.processors.pop();
         self.processors
             .push(Box::new(TopKTopPProcessor { top_k, top_p }));
@@ -396,19 +463,86 @@ impl ProcessorChain {
         )));
     }
 
-    /// Apply processors in insertion order.
-    pub fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
-        if self.track_candidate_ids {
-            let (mandatory, optional) = self.processors.split_at(self.optional_start.unwrap_or(0));
-            for processor in mandatory {
+    /// Admit every stage's geometry-bound numeric owners before any stage
+    /// mutates logits, semantic state, or RNG. A failed preparation drops the
+    /// entire new candidate while leaving prior state unchanged.
+    pub fn prepare(
+        &self,
+        logits_len: usize,
+        context: &ProcessorContext,
+    ) -> anyhow::Result<PreparedProcessorChain> {
+        let mut stages = Vec::new();
+        stages
+            .try_reserve_exact(self.processors.len())
+            .context("prepare processor-stage descriptors; release memory")?;
+        for processor in &self.processors {
+            stages.push(
                 processor
-                    .process(logits, context)
+                    .prepare(logits_len, context, &self.allocation_scope)
+                    .with_context(|| {
+                        format!(
+                            "prepare sampling stage '{}' before mutation",
+                            processor.name()
+                        )
+                    })?,
+            );
+        }
+        let candidates = self
+            .track_candidate_ids
+            .then(|| SamplingCandidates::prepare(logits_len, &self.allocation_scope))
+            .transpose()?;
+        Ok(PreparedProcessorChain {
+            identity: self.identity.clone(),
+            stages,
+            candidates,
+            logits_len,
+            prompt_len: context.prompt_tokens.len(),
+            generated_len: context.generated_tokens.len(),
+            step: context.step,
+            consumed: false,
+        })
+    }
+    pub fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+        let mut prepared = self.prepare(logits.len(), context)?;
+        self.process_prepared(logits, context, &mut prepared)
+    }
+    pub fn process_prepared(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        prepared: &mut PreparedProcessorChain,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::sync::Arc::ptr_eq(&self.identity, &prepared.identity)
+                && !prepared.consumed
+                && prepared.logits_len == logits.len()
+                && prepared.stages.len() == self.processors.len()
+                && prepared.prompt_len == context.prompt_tokens.len()
+                && prepared.generated_len == context.generated_tokens.len()
+                && prepared.step == context.step,
+            "prepared processor chain geometry/history differs or was already consumed; prepare this exact step before sampling"
+        );
+        prepared.consumed = true;
+        if self.track_candidate_ids {
+            let split = self.optional_start.unwrap_or(0);
+            for (processor, workspace) in self.processors[..split]
+                .iter()
+                .zip(&mut prepared.stages[..split])
+            {
+                processor
+                    .process(logits, context, workspace)
                     .with_context(|| format!("mandatory stage '{}' failed", processor.name()))?;
             }
-            let mut candidates = SamplingCandidates::new(logits);
-            for processor in optional {
+            let candidates = prepared.candidates.as_mut().context(
+                "prepared candidate identities are missing; prepare this chain before execution",
+            )?;
+            candidates.reset(logits);
+            for (processor, workspace) in self.processors[split..]
+                .iter()
+                .zip(&mut prepared.stages[split..])
+            {
                 processor
-                    .process_with_candidates(logits, context, &mut candidates)
+                    .process_with_candidates(logits, context, candidates, workspace)
                     .with_context(|| {
                         format!(
                             "sampling stage '{}' failed at generated token {}",
@@ -418,10 +552,10 @@ impl ProcessorChain {
                     })?;
             }
         } else if self.track_candidates {
-            let mut candidates = logits.len();
-            for processor in &self.processors {
-                candidates = processor
-                    .process_with_candidate_count(logits, context, candidates)
+            let mut count = logits.len();
+            for (processor, workspace) in self.processors.iter().zip(&mut prepared.stages) {
+                count = processor
+                    .process_with_candidate_count(logits, context, count, workspace)
                     .with_context(|| {
                         format!(
                             "sampling stage '{}' failed at generated token {}",
@@ -431,14 +565,16 @@ impl ProcessorChain {
                     })?;
             }
         } else {
-            for processor in &self.processors {
-                processor.process(logits, context).with_context(|| {
-                    format!(
-                        "sampling stage '{}' failed at generated token {}",
-                        processor.name(),
-                        context.generated_tokens.len()
-                    )
-                })?;
+            for (processor, workspace) in self.processors.iter().zip(&mut prepared.stages) {
+                processor
+                    .process(logits, context, workspace)
+                    .with_context(|| {
+                        format!(
+                            "sampling stage '{}' failed at generated token {}",
+                            processor.name(),
+                            context.generated_tokens.len()
+                        )
+                    })?;
             }
         }
         Ok(())
@@ -449,7 +585,7 @@ impl ProcessorChain {
     pub fn on_selected(&self, token: TokenId, context: &ProcessorContext) -> anyhow::Result<()> {
         if self.selection_feedback {
             for processor in &self.processors {
-                processor.on_selected(token, context).with_context(|| format!(
+                processor.on_selected(token, context, &self.allocation_scope).with_context(|| format!(
                     "sampling stage '{}' could not stage selected token {token} at generated token {}",
                     processor.name(), context.generated_tokens.len()
                 ))?;
@@ -475,15 +611,14 @@ impl ProcessorChain {
 }
 
 /// Builder/registry for assembling custom processor chains.
-#[derive(Default)]
 pub struct ProcessorChainBuilder {
     chain: ProcessorChain,
 }
 
 impl ProcessorChainBuilder {
-    pub fn new() -> Self {
+    pub fn new(scope: ProcessorAllocationScope) -> Self {
         Self {
-            chain: ProcessorChain::new(),
+            chain: ProcessorChain::new(scope),
         }
     }
 
@@ -533,7 +668,12 @@ impl ConstraintProcessor {
 }
 
 impl LogitProcessor for ConstraintProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         let candidates: Vec<_> = (0..logits.len())
             .map(|idx| {
                 let token_id = idx as TokenId;
@@ -583,7 +723,12 @@ impl LogitProcessor for ConstraintProcessor {
         self.constraint.needs_selection_feedback()
     }
 
-    fn on_selected(&self, token: TokenId, context: &ProcessorContext) -> anyhow::Result<()> {
+    fn on_selected(
+        &self,
+        token: TokenId,
+        context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
         self.constraint.on_selected(token, context)
     }
 
@@ -1314,15 +1459,20 @@ pub struct TemperatureProcessor {
 }
 
 impl TemperatureProcessor {
-    fn resolved_temperature(&self, logits: &[f32], candidates: usize) -> f32 {
+    fn resolved_temperature(
+        &self,
+        logits: &[f32],
+        candidates: usize,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<f32> {
         let Some(dynamic) = self.dynamic.filter(|config| config.range > 0.0) else {
-            return self.temperature;
+            return Ok(self.temperature);
         };
         if candidates <= 1 {
-            return 1.0;
+            return Ok(1.0);
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
-            return self.temperature;
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
+            return Ok(self.temperature);
         };
         let entropy: f32 = probabilities
             .iter()
@@ -1332,11 +1482,29 @@ impl TemperatureProcessor {
         let normalized = (entropy / (candidates as f32).ln()).clamp(0.0, 1.0);
         let minimum = (self.temperature - dynamic.range).max(0.0);
         let maximum = self.temperature + dynamic.range;
-        minimum + (maximum - minimum) * normalized.powf(dynamic.exponent)
+        Ok(minimum + (maximum - minimum) * normalized.powf(dynamic.exponent))
     }
 }
 
 impl LogitProcessor for TemperatureProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.dynamic.is_some_and(|config| config.range > 0.0) || logits_len == 0 {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[],
+            &[],
+        )
+    }
+
     fn preserves_argmax(&self) -> bool {
         self.temperature == 0.0 && self.dynamic.is_none_or(|config| config.range == 0.0)
     }
@@ -1355,8 +1523,13 @@ impl LogitProcessor for TemperatureProcessor {
     fn needs_candidate_count(&self) -> bool {
         self.dynamic.is_some_and(|config| config.range > 0.0)
     }
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
-        self.process_with_candidate_count(logits, context, logits.len())?;
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
+        self.process_with_candidate_count(logits, context, logits.len(), _workspace)?;
         Ok(())
     }
     fn process_with_candidate_count(
@@ -1364,8 +1537,9 @@ impl LogitProcessor for TemperatureProcessor {
         logits: &mut [f32],
         _context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        let temperature = self.resolved_temperature(logits, count);
+        let temperature = self.resolved_temperature(logits, count, _workspace)?;
         if temperature == 0.0 {
             // A collapsed interval is a point mass on the first maximum, as
             // in llama.cpp's temperature sampler. Preserve exclusions and never
@@ -1414,7 +1588,12 @@ pub struct LogitBiasProcessor {
     pub biases: std::collections::BTreeMap<TokenId, LogitBias>,
 }
 impl LogitProcessor for LogitBiasProcessor {
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         for (id, bias) in &self.biases {
             if let Some(logit) = usize::try_from(*id).ok().and_then(|id| logits.get_mut(id)) {
                 match bias {
@@ -1452,7 +1631,28 @@ impl Default for PenaltiesProcessor {
 }
 
 impl LogitProcessor for PenaltiesProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if self.window == Some(0)
+            || (self.repetition_penalty == 1.0
+                && self.frequency_penalty == 0.0
+                && self.presence_penalty == 0.0)
+        {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(scope, &[], &[logits_len], &[], &[])
+    }
+
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if self.window == Some(0)
             || (self.repetition_penalty == 1.0
                 && self.frequency_penalty == 0.0
@@ -1465,24 +1665,30 @@ impl LogitProcessor for PenaltiesProcessor {
             .len()
             .saturating_add(context.generated_tokens.len());
         let skip = self.window.map_or(0, |window| total.saturating_sub(window));
-        let mut counts: HashMap<TokenId, usize> = HashMap::new();
+        let mut counts = _workspace.take_indices(0)?;
         for &token in context
             .prompt_tokens
             .iter()
             .chain(context.generated_tokens.iter())
             .skip(skip)
         {
-            *counts.entry(token).or_default() += 1;
-        }
-        for (token, count) in counts {
-            if let Some(logit) = logits.get_mut(token as usize) {
-                if *logit <= 0.0 {
-                    *logit *= self.repetition_penalty;
-                } else {
-                    *logit /= self.repetition_penalty;
-                }
-                *logit -= count as f32 * self.frequency_penalty + self.presence_penalty;
+            if let Some(count) = counts.as_mut_slice().get_mut(token as usize) {
+                *count += 1;
             }
+        }
+        for (token, &count) in counts
+            .as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+        {
+            let logit = &mut logits[token];
+            if *logit <= 0.0 {
+                *logit *= self.repetition_penalty;
+            } else {
+                *logit /= self.repetition_penalty;
+            }
+            *logit -= count as f32 * self.frequency_penalty + self.presence_penalty;
         }
         Ok(())
     }
@@ -1507,7 +1713,44 @@ pub struct DryProcessor {
 }
 
 impl LogitProcessor for DryProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.multiplier.is_finite()
+            || self.multiplier <= 0.0
+            || !self.base.is_finite()
+            || self.base < 1.0
+            || self.allowed_length == 0
+        {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        let total = context
+            .prompt_tokens
+            .len()
+            .checked_add(context.generated_tokens.len())
+            .context("DRY history length overflows; shorten the request")?;
+        if total <= self.allowed_length {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        let length = total.min(self.window.unwrap_or(total));
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[length, logits_len],
+            &[],
+        )
+    }
+
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.multiplier.is_finite()
             || self.multiplier <= 0.0
             || !self.base.is_finite()
@@ -1517,47 +1760,57 @@ impl LogitProcessor for DryProcessor {
             return Ok(());
         }
 
-        let tokens: Vec<_> = context
+        let total = context
             .prompt_tokens
-            .iter()
-            .chain(&context.generated_tokens)
-            .copied()
-            .collect();
-        if tokens.len() <= self.allowed_length {
+            .len()
+            .checked_add(context.generated_tokens.len())
+            .context("DRY history length overflows; shorten the request")?;
+        if total <= self.allowed_length {
             return Ok(());
         }
-
-        let tokens = &tokens[tokens
-            .len()
-            .saturating_sub(self.window.unwrap_or(tokens.len()))..];
-        let mut boundary = vec![false; tokens.len()];
+        let length = total.min(self.window.unwrap_or(total));
+        let start = total - length;
+        let token_at = |index: usize| {
+            let index = start + index;
+            if index < context.prompt_tokens.len() {
+                context.prompt_tokens[index]
+            } else {
+                context.generated_tokens[index - context.prompt_tokens.len()]
+            }
+        };
+        let mut boundary = _workspace.take_flags(0)?;
+        let mut seen = _workspace.take_flags(1)?;
+        let mut penalties = _workspace.take_floats(0)?;
         for breaker in self
             .sequence_breakers
             .iter()
             .filter(|breaker| !breaker.is_empty())
         {
-            for (start, window) in tokens.windows(breaker.len()).enumerate() {
-                if window == breaker {
-                    boundary[start..start + breaker.len()].fill(true);
+            if breaker.len() > length {
+                continue;
+            }
+            for offset in 0..=length - breaker.len() {
+                if breaker
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &token)| token_at(offset + index) == token)
+                {
+                    boundary.as_mut_slice()[offset..offset + breaker.len()].fill(true);
                 }
             }
         }
-        let mut penalties: HashMap<TokenId, f32> = HashMap::new();
-        for continuation_index in 1..tokens.len() {
-            let continuation = tokens[continuation_index];
-            if boundary[continuation_index] {
+        for continuation_index in 1..length {
+            let continuation = token_at(continuation_index) as usize;
+            if boundary.as_slice()[continuation_index] {
                 continue;
             }
-
             let mut matched_length = 0;
             let mut historical_index = continuation_index;
-            let mut recent_index = tokens.len();
+            let mut recent_index = length;
             while historical_index > 0 && recent_index > 0 {
-                let historical = tokens[historical_index - 1];
-                let recent = tokens[recent_index - 1];
-                if historical != recent
-                    || boundary[historical_index - 1]
-                    || boundary[recent_index - 1]
+                if token_at(historical_index - 1) != token_at(recent_index - 1)
+                    || boundary.as_slice()[historical_index - 1]
+                    || boundary.as_slice()[recent_index - 1]
                 {
                     break;
                 }
@@ -1565,22 +1818,23 @@ impl LogitProcessor for DryProcessor {
                 historical_index -= 1;
                 recent_index -= 1;
             }
-
-            if matched_length >= self.allowed_length {
+            if matched_length >= self.allowed_length && continuation < logits.len() {
                 let penalty = self.multiplier
                     * self
                         .base
                         .powi((matched_length - self.allowed_length) as i32);
-                penalties
-                    .entry(continuation)
-                    .and_modify(|current| *current = current.max(penalty))
-                    .or_insert(penalty);
+                let current = &mut penalties.as_mut_slice()[continuation];
+                if seen.as_slice()[continuation] {
+                    *current = current.max(penalty);
+                } else {
+                    *current = penalty;
+                    seen.as_mut_slice()[continuation] = true;
+                }
             }
         }
-
-        for (token_id, penalty) in penalties {
-            if let Some(logit) = logits.get_mut(token_id as usize) {
-                *logit -= penalty;
+        for (index, logit) in logits.iter_mut().enumerate() {
+            if seen.as_slice()[index] {
+                *logit -= penalties.as_slice()[index];
             }
         }
         Ok(())
@@ -1674,7 +1928,12 @@ pub fn text_stop_boundary<'a>(
 }
 
 impl LogitProcessor for StopSequenceProcessor {
-    fn process(&self, _logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        _logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -1745,7 +2004,12 @@ impl LogitProcessor for TopNSigmaProcessor {
         true
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if self.n <= 0.0 {
             return Ok(());
         }
@@ -1780,34 +2044,36 @@ pub struct TopKProcessor {
     pub top_k: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TopKLogit(f32);
-
-impl Eq for TopKLogit {}
-
-impl Ord for TopKLogit {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }
-}
-
-impl PartialOrd for TopKLogit {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 impl LogitProcessor for TopKProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        let length = if self.top_k > 256 && self.top_k < logits_len {
+            logits_len
+        } else {
+            0
+        };
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(length, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         candidates.top_k(logits, self.top_k);
-        self.process(logits, context)
+        self.process(logits, context, _workspace)
     }
 
     fn preserves_argmax(&self) -> bool {
@@ -1819,8 +2085,9 @@ impl LogitProcessor for TopKProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
 
         Ok(if self.top_k > 0 {
             count.min(self.top_k)
@@ -1833,8 +2100,13 @@ impl LogitProcessor for TopKProcessor {
         Some(DeviceSamplingTransform::TopK(self.top_k))
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
-        let Some(mut boundary) = top_k_boundary(logits, self.top_k) else {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
+        let Some(mut boundary) = top_k_boundary(logits, self.top_k, _workspace)? else {
             return Ok(());
         };
 
@@ -1872,11 +2144,42 @@ pub struct TopKTopPProcessor {
 }
 
 impl LogitProcessor for TopKTopPProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        let bounded = self.top_k > 0 && self.top_k < logits_len;
+        let boundary = if bounded && self.top_k > 256 {
+            logits_len
+        } else {
+            0
+        };
+        let probability = if self.top_p.is_finite() && self.top_p < 1.0 {
+            if bounded { self.top_k } else { logits_len }
+        } else {
+            0
+        };
+        let ranks = if bounded { probability } else { 0 };
+        ProcessorWorkspace::allocate(
+            scope,
+            &[
+                (boundary, ProcessorAllocationRole::Scratch),
+                (probability, ProcessorAllocationRole::Scratch),
+            ],
+            &[probability, ranks],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         candidates.top_k(logits, self.top_k);
         let compact = self.top_p < 1.0
@@ -1885,7 +2188,7 @@ impl LogitProcessor for TopKTopPProcessor {
                 .copied()
                 .fold(f32::NEG_INFINITY, f32::max)
                 .is_finite();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         if compact {
             candidates.retain(|id| logits[id].is_finite());
         }
@@ -1901,8 +2204,9 @@ impl LogitProcessor for TopKTopPProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let live = logits.iter().filter(|value| value.is_finite()).count();
         let limited = if self.top_k > 0 {
             count.min(self.top_k)
@@ -1923,70 +2227,90 @@ impl LogitProcessor for TopKTopPProcessor {
         })
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
-        let Some(mut boundary) = top_k_boundary(logits, self.top_k) else {
-            // No top-k pruning applies, so this degenerates to plain top-p.
-            TopPProcessor { top_p: self.top_p }.process(logits, _context)?;
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
+        let boundary = top_k_boundary(logits, self.top_k, _workspace)?;
+        let active = self.top_p.is_finite() && self.top_p < 1.0 && !logits.is_empty();
+        let Some(mut boundary) = boundary else {
+            if active {
+                return apply_top_p(
+                    logits,
+                    self.top_p,
+                    _workspace.take_floats(1)?,
+                    _workspace.take_indices(0)?,
+                );
+            }
             return Ok(());
         };
-
-        // Keep exactly k ranked candidates, resolving threshold ties by token
-        // id just like the independent top-k stage. The shared boundary carries
-        // the remaining tie quota, so fusion cannot admit extra tied tokens.
-        let mut survivors: Vec<(usize, f32)> = Vec::with_capacity(self.top_k);
-        let mut maximum_logit = f32::NEG_INFINITY;
+        if !active {
+            for logit in logits.iter_mut() {
+                if !boundary.keeps(*logit) {
+                    *logit = f32::NEG_INFINITY;
+                }
+            }
+            return Ok(());
+        }
+        let mut weights = _workspace.take_floats(1)?;
+        let mut tokens = _workspace.take_indices(0)?;
+        let mut ranks = _workspace.take_indices(1)?;
+        let mut length = 0;
+        let mut maximum = f32::NEG_INFINITY;
         for (index, logit) in logits.iter_mut().enumerate() {
             if !boundary.keeps(*logit) {
                 *logit = f32::NEG_INFINITY;
                 continue;
             }
-            if *logit > maximum_logit {
-                maximum_logit = *logit;
+            if *logit > maximum {
+                maximum = *logit;
             }
-            survivors.push((index, *logit));
+            tokens.as_mut_slice()[length] = index;
+            weights.as_mut_slice()[length] = *logit;
+            length += 1;
         }
-
-        if !self.top_p.is_finite() || self.top_p >= 1.0 || survivors.is_empty() {
+        if length == 0 || !maximum.is_finite() {
             return Ok(());
         }
-        if !maximum_logit.is_finite() {
-            return Ok(());
-        }
-
-        // Softmax over the survivors only.
         let mut total = 0.0_f32;
-        for (_, value) in &mut survivors {
-            let weight = (*value - maximum_logit).exp();
-            *value = weight;
-            total += weight;
+        for weight in &mut weights.as_mut_slice()[..length] {
+            *weight = (*weight - maximum).exp();
+            total += *weight;
         }
         if !total.is_finite() || total <= 0.0 {
             return Ok(());
         }
         let inverse_total = 1.0_f32 / total;
-        let mut zero_probability: Vec<usize> = Vec::new();
-        let mut probabilities: Vec<(usize, f32)> = Vec::with_capacity(survivors.len());
-        for (index, weight) in survivors {
-            let probability = weight * inverse_total;
+        let mut kept = 0;
+        for position in 0..length {
+            let token = tokens[position];
+            let probability = weights[position] * inverse_total;
             if probability > 0.0 {
-                probabilities.push((index, probability));
+                tokens.as_mut_slice()[kept] = token;
+                weights.as_mut_slice()[kept] = probability;
+                ranks.as_mut_slice()[kept] = kept;
+                kept += 1;
             } else {
-                zero_probability.push(index);
+                logits[token] = f32::NEG_INFINITY;
             }
         }
-
-        for index in zero_probability {
-            logits[index] = f32::NEG_INFINITY;
-        }
-        if probabilities.is_empty() {
+        if kept == 0 {
             return Ok(());
         }
-
-        let cutoff = self.top_p.max(0.0);
-        let keep_count = top_p_keep_count(&mut probabilities, cutoff);
-        for &(index, _) in probabilities.iter().skip(keep_count) {
-            logits[index] = f32::NEG_INFINITY;
+        let ranks = &mut ranks.as_mut_slice()[..kept];
+        let tokens = &tokens.as_slice()[..kept];
+        let keep = top_p_keep_count(
+            ranks,
+            &weights.as_slice()[..kept],
+            Some(tokens),
+            self.top_p.max(0.0),
+        );
+        for &position in ranks.iter().skip(keep) {
+            logits[tokens[position]] = f32::NEG_INFINITY;
         }
+
         Ok(())
     }
 
@@ -2000,11 +2324,30 @@ pub struct TopPProcessor {
 }
 
 impl LogitProcessor for TopPProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.top_p.is_finite() || self.top_p >= 1.0 || logits_len == 0 {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[logits_len],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         let compact = self.top_p < 1.0
             && logits
@@ -2012,7 +2355,7 @@ impl LogitProcessor for TopPProcessor {
                 .copied()
                 .fold(f32::NEG_INFINITY, f32::max)
                 .is_finite();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         if compact {
             candidates.retain(|id| logits[id].is_finite());
         }
@@ -2028,8 +2371,9 @@ impl LogitProcessor for TopPProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let live = logits.iter().filter(|value| value.is_finite()).count();
         Ok(if self.top_p < 1.0 {
             if live > 0 { live.min(count) } else { count }
@@ -2042,30 +2386,22 @@ impl LogitProcessor for TopPProcessor {
         Some(DeviceSamplingTransform::TopP(self.top_p))
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.top_p.is_finite() || self.top_p >= 1.0 || logits.is_empty() {
             return Ok(());
         }
 
-        let Some((mut probabilities, zero_probability_indices)) =
-            nonzero_softmax_probabilities(logits)
-        else {
-            return Ok(());
-        };
-        if probabilities.is_empty() {
-            return Ok(());
-        }
-
-        let cutoff = self.top_p.max(0.0);
-        let keep_count = top_p_keep_count(&mut probabilities, cutoff);
-
-        for idx in zero_probability_indices {
-            logits[idx] = f32::NEG_INFINITY;
-        }
-        for &(idx, _) in probabilities.iter().skip(keep_count) {
-            logits[idx] = f32::NEG_INFINITY;
-        }
-        Ok(())
+        apply_top_p(
+            logits,
+            self.top_p,
+            _workspace.take_floats(0)?,
+            _workspace.take_indices(0)?,
+        )
     }
 
     fn name(&self) -> &str {
@@ -2078,11 +2414,30 @@ pub struct MinPProcessor {
 }
 
 impl LogitProcessor for MinPProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.min_p.is_finite() || self.min_p <= 0.0 || logits_len == 0 {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         let compact = self.min_p > 0.0
             && logits
@@ -2090,7 +2445,7 @@ impl LogitProcessor for MinPProcessor {
                 .copied()
                 .fold(f32::NEG_INFINITY, f32::max)
                 .is_finite();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         if compact {
             candidates.retain(|id| logits[id].is_finite());
         }
@@ -2106,8 +2461,9 @@ impl LogitProcessor for MinPProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let live = logits.iter().filter(|value| value.is_finite()).count();
         Ok(if self.min_p > 0.0 {
             if live > 0 { live.min(count) } else { count }
@@ -2120,18 +2476,23 @@ impl LogitProcessor for MinPProcessor {
         Some(DeviceSamplingTransform::MinP(self.min_p))
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.min_p.is_finite() || self.min_p <= 0.0 || logits.is_empty() {
             return Ok(());
         }
 
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
             return Ok(());
         };
 
         let top_prob = probabilities.iter().copied().fold(0.0, f32::max);
         let threshold = self.min_p.min(1.0) * top_prob;
-        for (logit, prob) in logits.iter_mut().zip(probabilities) {
+        for (logit, prob) in logits.iter_mut().zip(probabilities.iter().copied()) {
             if !prob.is_finite() || prob < threshold {
                 *logit = f32::NEG_INFINITY;
             }
@@ -2150,11 +2511,30 @@ pub struct TopAProcessor {
 }
 
 impl LogitProcessor for TopAProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.top_a.is_finite() || self.top_a <= 0.0 || logits_len == 0 {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         let compact = self.top_a > 0.0
             && logits
@@ -2162,7 +2542,7 @@ impl LogitProcessor for TopAProcessor {
                 .copied()
                 .fold(f32::NEG_INFINITY, f32::max)
                 .is_finite();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         if compact {
             candidates.retain(|id| logits[id].is_finite());
         }
@@ -2178,8 +2558,9 @@ impl LogitProcessor for TopAProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let live = logits.iter().filter(|value| value.is_finite()).count();
         Ok(if self.top_a > 0.0 {
             if live > 0 { live.min(count) } else { count }
@@ -2188,16 +2569,21 @@ impl LogitProcessor for TopAProcessor {
         })
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.top_a.is_finite() || self.top_a <= 0.0 || logits.is_empty() {
             return Ok(());
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
             return Ok(());
         };
         let maximum_probability = probabilities.iter().copied().fold(0.0, f32::max);
         let threshold = self.top_a.min(1.0) * maximum_probability * maximum_probability;
-        for (logit, probability) in logits.iter_mut().zip(probabilities) {
+        for (logit, probability) in logits.iter_mut().zip(probabilities.iter().copied()) {
             if probability < threshold {
                 *logit = f32::NEG_INFINITY;
             }
@@ -2216,11 +2602,33 @@ pub struct TypicalPProcessor {
 }
 
 impl LogitProcessor for TypicalPProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.typical_p.is_finite() || self.typical_p >= 1.0 || logits_len == 0 {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[
+                (logits_len, ProcessorAllocationRole::Scratch),
+                (logits_len, ProcessorAllocationRole::Scratch),
+            ],
+            &[logits_len],
+            &[],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         let compact = self.typical_p < 1.0
             && logits
@@ -2228,7 +2636,7 @@ impl LogitProcessor for TypicalPProcessor {
                 .copied()
                 .fold(f32::NEG_INFINITY, f32::max)
                 .is_finite();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         if compact {
             candidates.retain(|id| logits[id].is_finite());
         }
@@ -2240,8 +2648,9 @@ impl LogitProcessor for TypicalPProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let live = logits.iter().filter(|value| value.is_finite()).count();
         Ok(if self.typical_p < 1.0 {
             if live > 0 { live.min(count) } else { count }
@@ -2250,11 +2659,16 @@ impl LogitProcessor for TypicalPProcessor {
         })
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.typical_p.is_finite() || self.typical_p >= 1.0 || logits.is_empty() {
             return Ok(());
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
             return Ok(());
         };
         let entropy: f32 = probabilities
@@ -2263,33 +2677,39 @@ impl LogitProcessor for TypicalPProcessor {
             .filter(|probability| *probability > 0.0)
             .map(|probability| -probability * probability.ln())
             .sum();
-        let mut ranked: Vec<_> = probabilities
+        let mut scores = _workspace.take_floats(1)?;
+        let mut ranked = _workspace.take_indices(0)?;
+        let mut length = 0;
+        for (index, &probability) in probabilities
             .iter()
-            .copied()
             .enumerate()
-            .filter(|(_, probability)| *probability > 0.0)
-            .map(|(index, probability)| (index, probability, (-probability.ln() - entropy).abs()))
-            .collect();
-        ranked.sort_unstable_by(|left, right| {
-            left.2
-                .total_cmp(&right.2)
-                .then_with(|| right.1.total_cmp(&left.1))
-                .then_with(|| left.0.cmp(&right.0))
+            .filter(|(_, probability)| **probability > 0.0)
+        {
+            scores.as_mut_slice()[index] = (-probability.ln() - entropy).abs();
+            ranked.as_mut_slice()[length] = index;
+            length += 1;
+        }
+        let ranked = &mut ranked.as_mut_slice()[..length];
+        ranked.sort_unstable_by(|&a, &b| {
+            scores[a]
+                .total_cmp(&scores[b])
+                .then_with(|| probabilities[b].total_cmp(&probabilities[a]))
+                .then_with(|| a.cmp(&b))
         });
-
         let cutoff = self.typical_p.max(0.0);
         let mut cumulative = 0.0;
         let mut keep_count = 0;
-        for &(_, probability, _) in &ranked {
+        for &index in ranked.iter() {
             keep_count += 1;
-            cumulative += probability;
+            cumulative += probabilities[index];
             if cumulative >= cutoff {
                 break;
             }
         }
-        for &(index, _, _) in ranked.iter().skip(keep_count) {
+        for &index in ranked.iter().skip(keep_count) {
             logits[index] = f32::NEG_INFINITY;
         }
+
         Ok(())
     }
 
@@ -2301,7 +2721,7 @@ impl LogitProcessor for TypicalPProcessor {
 #[derive(Debug)]
 struct MirostatPreviousStep {
     generated_length: usize,
-    probabilities: Vec<f32>,
+    probabilities: ProcessorArray<f32>,
 }
 
 #[derive(Debug)]
@@ -2341,21 +2761,20 @@ impl MirostatProcessor {
         self.state.lock().expect("mirostat state").mu
     }
 
-    fn v1_keep_count(probabilities: &[f32], mu: f32) -> usize {
-        let ranked: Vec<_> = ranked_probabilities(probabilities)
-            .into_iter()
+    fn v1_keep_count(ranked: &RankedProbabilities<'_>, mu: f32) -> usize {
+        let positive = ranked
+            .iter()
             .filter(|(_, probability)| *probability > 0.0)
-            .collect();
-        let estimate_count = ranked.len().min(100);
+            .count();
+        let estimate_count = positive.min(100);
         if estimate_count < 2 {
-            return ranked.len().min(1);
+            return positive.min(1);
         }
-
         let mut numerator = 0.0_f32;
         let mut denominator = 0.0_f32;
         for rank in 0..estimate_count - 1 {
-            let probability = ranked[rank].1;
-            let next_probability = ranked[rank + 1].1;
+            let probability = ranked.get(rank).expect("ranked positive entry").1;
+            let next_probability = ranked.get(rank + 1).expect("ranked positive successor").1;
             if probability <= 0.0 || next_probability <= 0.0 {
                 break;
             }
@@ -2366,18 +2785,46 @@ impl MirostatProcessor {
         }
         let slope = numerator / denominator;
         let epsilon = slope - 1.0;
-        let vocabulary = ranked.len() as f32;
+        let vocabulary = positive as f32;
         let keep =
             ((epsilon * 2.0_f32.powf(mu)) / (1.0 - vocabulary.powf(-epsilon))).powf(1.0 / slope);
         if !keep.is_finite() || slope <= 1.0 || epsilon <= 0.0 {
-            return mirostat_v2_keep_count(&ranked, mu);
+            return mirostat_v2_keep_count_prefix(ranked, positive, mu);
         }
-        (keep.round() as usize).clamp(1, ranked.len())
+        (keep.round() as usize).clamp(1, positive)
     }
 }
 
 impl LogitProcessor for MirostatProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.tau.is_finite()
+            || self.tau <= 0.0
+            || !self.eta.is_finite()
+            || self.eta <= 0.0
+            || logits_len == 0
+        {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Probabilities)],
+            &[logits_len],
+            &[],
+            &[],
+        )
+    }
+
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.tau.is_finite()
             || self.tau <= 0.0
             || !self.eta.is_finite()
@@ -2386,9 +2833,10 @@ impl LogitProcessor for MirostatProcessor {
         {
             return Ok(());
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
             return Ok(());
         };
+        let ranked = ranked_probabilities(&probabilities, _workspace.take_indices(0)?);
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("Mirostat request state is poisoned; restart this generation")
         })?;
@@ -2405,14 +2853,14 @@ impl LogitProcessor for MirostatProcessor {
             }
         }
 
-        let ranked = ranked_probabilities(&probabilities);
         let keep_count = match self.version {
-            MirostatVersion::V1 => Self::v1_keep_count(&probabilities, state.mu),
+            MirostatVersion::V1 => Self::v1_keep_count(&ranked, state.mu),
             MirostatVersion::V2 => mirostat_v2_keep_count(&ranked, state.mu),
         };
-        for &(index, _) in ranked.iter().skip(keep_count) {
+        for (index, _) in ranked.iter().skip(keep_count) {
             logits[index] = f32::NEG_INFINITY;
         }
+        drop(ranked);
         state.previous_step = Some(MirostatPreviousStep {
             generated_length: context.generated_tokens.len(),
             probabilities,
@@ -2428,11 +2876,19 @@ impl LogitProcessor for MirostatProcessor {
     }
 }
 
-fn mirostat_v2_keep_count(ranked: &[(usize, f32)], mu: f32) -> usize {
+fn mirostat_v2_keep_count(ranked: &RankedProbabilities<'_>, mu: f32) -> usize {
+    mirostat_v2_keep_count_prefix(ranked, ranked.len(), mu)
+}
+fn mirostat_v2_keep_count_prefix(
+    ranked: &RankedProbabilities<'_>,
+    length: usize,
+    mu: f32,
+) -> usize {
     ranked
         .iter()
-        .position(|(_, probability)| *probability <= 0.0 || -probability.log2() > mu)
-        .unwrap_or(ranked.len())
+        .take(length)
+        .position(|(_, probability)| probability <= 0.0 || -probability.log2() > mu)
+        .unwrap_or(length)
         .max(1)
 }
 
@@ -2516,15 +2972,27 @@ impl InfillContract {
     }
 }
 
+fn retain_indices(indices: &mut [usize], length: &mut usize, mut keep: impl FnMut(usize) -> bool) {
+    let mut retained = 0;
+    for position in 0..*length {
+        let id = indices[position];
+        if keep(id) {
+            indices[retained] = id;
+            retained += 1;
+        }
+    }
+    *length = retained;
+}
+
 /// Range minimum over live candidate ranks in lexicographic byte-piece order.
 /// Each merge removes a candidate, so indexed prefix traversal performs at most
 /// O(V) merges and O(V log V) work, retaining upstream's probability-rank order.
 struct LivePrefixRanks {
     base: usize,
-    nodes: Vec<usize>,
+    nodes: ProcessorArray<usize>,
 }
 impl LivePrefixRanks {
-    fn new(size: usize) -> anyhow::Result<Self> {
+    fn new(size: usize, mut nodes: ProcessorArray<usize>) -> anyhow::Result<Self> {
         let base = size
             .max(1)
             .checked_next_power_of_two()
@@ -2532,17 +3000,20 @@ impl LivePrefixRanks {
         let size = base
             .checked_mul(2)
             .context("infill prefix index size overflows the host address space")?;
-        Ok(Self {
-            base,
-            nodes: vec![usize::MAX; size],
-        })
+        anyhow::ensure!(
+            nodes.len() == size,
+            "infill prepared prefix index has {} entries, expected {size}; prepare this vocabulary geometry",
+            nodes.len()
+        );
+        nodes.as_mut_slice().fill(usize::MAX);
+        Ok(Self { base, nodes })
     }
     fn set(&mut self, position: usize, rank: usize) {
         let mut at = self.base + position;
-        self.nodes[at] = rank;
+        self.nodes.as_mut_slice()[at] = rank;
         while at > 1 {
             at /= 2;
-            self.nodes[at] = self.nodes[2 * at].min(self.nodes[2 * at + 1]);
+            self.nodes.as_mut_slice()[at] = self.nodes[2 * at].min(self.nodes[2 * at + 1]);
         }
     }
     fn first(&self, range: std::ops::Range<usize>) -> Option<usize> {
@@ -2569,25 +3040,68 @@ pub(crate) struct InfillProcessor {
     pub(crate) contract: std::sync::Arc<InfillContract>,
 }
 impl LogitProcessor for InfillProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        let tree = self
+            .contract
+            .pieces
+            .len()
+            .max(1)
+            .checked_next_power_of_two()
+            .and_then(|base| base.checked_mul(2))
+            .context("infill prefix geometry overflows; reduce vocabulary")?;
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[logits_len, tree, logits_len, logits_len],
+            &[logits_len],
+            &[],
+        )
+    }
+
     fn needs_candidate_identity(&self) -> bool {
         true
     }
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
-        let mut candidates = SamplingCandidates::new(logits);
-        self.process_with_candidates(logits, context, &mut candidates)
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
+        let indices = _workspace.take_indices(3)?;
+        let hard_allowed = _workspace.take_flags(0)?;
+        let mut candidates = SamplingCandidates {
+            indices,
+            hard_allowed,
+            length: logits.len(),
+        };
+        candidates.reset(logits);
+        self.process_with_candidates(logits, context, &mut candidates, _workspace)
     }
     fn process_with_candidate_count(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
         anyhow::ensure!(
             count == logits.len(),
             "infill requires candidate identities after truncation; execute it through ProcessorChain"
         );
-        let mut candidates = SamplingCandidates::new(logits);
-        self.process_with_candidates(logits, context, &mut candidates)?;
+        let indices = _workspace.take_indices(3)?;
+        let hard_allowed = _workspace.take_flags(0)?;
+        let mut candidates = SamplingCandidates {
+            indices,
+            hard_allowed,
+            length: logits.len(),
+        };
+        candidates.reset(logits);
+        self.process_with_candidates(logits, context, &mut candidates, _workspace)?;
         Ok(candidates.len())
     }
     fn process_with_candidates(
@@ -2595,14 +3109,19 @@ impl LogitProcessor for InfillProcessor {
         logits: &mut [f32],
         _context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
         let contract = &self.contract;
-        let mut ranked = candidates.indices.clone();
+        let mut ranked_owner = _workspace.take_indices(0)?;
+        let mut ranked_length = candidates.len();
+        ranked_owner.as_mut_slice()[..ranked_length].copy_from_slice(candidates.indices());
+        let ranked = &mut ranked_owner.as_mut_slice()[..ranked_length];
         ranked.sort_unstable_by(|&a, &b| compare_candidate_logits(a, b, logits));
         let maximum=ranked.first().map(|&id|logits[id]).filter(|v|v.is_finite()).context("infill has no finite candidate to normalize; reduce penalties/token bans or inspect model logits")?;
-        let mut weights = vec![0.0_f32; logits.len()];
+        let mut weights_owner = _workspace.take_floats(0)?;
+        let weights = weights_owner.as_mut_slice();
         let mut total = 0.0_f32;
-        for &id in &ranked {
+        for &id in ranked.iter() {
             let weight = if logits[id].is_nan() {
                 0.0
             } else {
@@ -2617,7 +3136,7 @@ impl LogitProcessor for InfillProcessor {
         );
         let mut text_mass = 0.0;
         let mut ending_mass = 0.0;
-        for &id in &ranked {
+        for &id in ranked.iter() {
             weights[id] /= total;
             if contract.endings.contains(&id) {
                 ending_mass += weights[id];
@@ -2626,31 +3145,33 @@ impl LogitProcessor for InfillProcessor {
             }
         }
         if 3.0 * ending_mass * ranked.len() as f32 > text_mass {
-            candidates
-                .indices
-                .retain(|id| contract.endings.contains(id));
-            for &id in &ranked {
+            candidates.retain(|id| contract.endings.contains(&id));
+            for &id in ranked.iter() {
                 if !contract.endings.contains(&id) {
                     logits[id] = f32::NEG_INFINITY;
                 }
             }
             return Ok(());
         }
-        let mut tree = LivePrefixRanks::new(contract.pieces.len())?;
-        let mut leaves = vec![None; ranked.len()];
+        let mut tree = LivePrefixRanks::new(contract.pieces.len(), _workspace.take_indices(1)?)?;
+        let mut leaves_owner = _workspace.take_indices(2)?;
+        let leaves = leaves_owner.as_mut_slice();
+        leaves.fill(usize::MAX);
         for (rank, &id) in ranked.iter().enumerate() {
             if logits[id].is_nan() || logits[id] == f32::NEG_INFINITY {
                 continue;
             }
             let leaf=*contract.positions.get(&id).with_context(||format!("infill candidate token {id} has no tokenizer byte piece; repair the tokenizer/model vocabulary contract"))?;
-            leaves[rank] = Some(leaf);
+            leaves[rank] = leaf;
             tree.set(leaf, rank);
         }
         for (rank, &id) in ranked.iter().enumerate() {
             if logits[id] == f32::NEG_INFINITY || logits[id].is_nan() {
                 continue;
             }
-            let leaf = leaves[rank].context("infill live candidate lost its byte-piece index")?;
+            let leaf = (leaves[rank] != usize::MAX)
+                .then_some(leaves[rank])
+                .context("infill live candidate lost its byte-piece index")?;
             if contract.pieces[leaf].is_empty() {
                 continue;
             }
@@ -2667,7 +3188,8 @@ impl LogitProcessor for InfillProcessor {
                     weights[other] = 0.0;
                     logits[other] = f32::NEG_INFINITY;
                     tree.set(
-                        leaves[other_rank]
+                        (leaves[other_rank] != usize::MAX)
+                            .then_some(leaves[other_rank])
                             .context("infill merged candidate lost its byte-piece index")?,
                         usize::MAX,
                     );
@@ -2679,7 +3201,7 @@ impl LogitProcessor for InfillProcessor {
         }
         let mut non_endings = 0;
         let mut retained_mass = 0.0;
-        ranked.retain(|&id| {
+        retain_indices(ranked, &mut ranked_length, |id| {
             let end = contract.endings.contains(&id);
             let keep = end || weights[id] >= 0.2;
             if keep {
@@ -2705,11 +3227,12 @@ impl LogitProcessor for InfillProcessor {
             );
             logits.fill(f32::NEG_INFINITY);
             logits[contract.fallback] = 1.0;
-            candidates.indices = vec![contract.fallback];
+            candidates.indices.as_mut_slice()[0] = contract.fallback;
+            candidates.length = 1;
             return Ok(());
         }
         let threshold = 1.0 / (non_endings + 1) as f32;
-        ranked.retain(|&id| {
+        retain_indices(ranked, &mut ranked_length, |id| {
             weights[id] /= retained_mass;
             let keep = contract.endings.contains(&id) || weights[id] >= threshold;
             if !keep {
@@ -2717,7 +3240,8 @@ impl LogitProcessor for InfillProcessor {
             }
             keep
         });
-        candidates.indices = ranked;
+        candidates.indices = ranked_owner;
+        candidates.length = ranked_length;
         Ok(())
     }
     fn name(&self) -> &str {
@@ -2736,17 +3260,68 @@ struct AdaptivePStats {
     weighted_sum: f32,
     total_weight: f32,
 }
+#[derive(Clone, Copy)]
 struct AdaptivePSelection {
     token: TokenId,
     before: AdaptivePStats,
 }
+#[derive(Default)]
+struct AdaptivePSelections {
+    tokens: Option<ProcessorArray<u32>>,
+    weighted: Option<ProcessorArray<f32>>,
+    total: Option<ProcessorArray<f32>>,
+    length: usize,
+}
+impl AdaptivePSelections {
+    fn prepared(workspace: &mut ProcessorWorkspace) -> anyhow::Result<Self> {
+        Ok(Self {
+            tokens: Some(workspace.take_tokens(0)?),
+            weighted: Some(workspace.take_floats(1)?),
+            total: Some(workspace.take_floats(2)?),
+            length: 0,
+        })
+    }
+    fn len(&self) -> usize {
+        self.length
+    }
+    fn before(&self, index: usize) -> AdaptivePStats {
+        AdaptivePStats {
+            weighted_sum: self.weighted.as_ref().expect("prepared selection weights")[index],
+            total_weight: self.total.as_ref().expect("prepared selection totals")[index],
+        }
+    }
+    fn iter(&self) -> impl ExactSizeIterator<Item = AdaptivePSelection> + '_ {
+        (0..self.length).map(|index| AdaptivePSelection {
+            token: self.tokens.as_ref().expect("prepared selection tokens")[index],
+            before: self.before(index),
+        })
+    }
+    fn truncate(&mut self, length: usize) {
+        self.length = self.length.min(length);
+    }
+    fn push(&mut self, selection: AdaptivePSelection) -> anyhow::Result<()> {
+        let tokens=self.tokens.as_mut().context("adaptive_p selection token capacity was not prepared; prepare this step before selection")?;
+        let weighted=self.weighted.as_mut().context("adaptive_p selection weight capacity was not prepared; prepare this step before selection")?;
+        let total=self.total.as_mut().context("adaptive_p selection total capacity was not prepared; prepare this step before selection")?;
+        anyhow::ensure!(
+            self.length < tokens.len() && self.length < weighted.len() && self.length < total.len(),
+            "adaptive_p selected beyond prepared history capacity; prepare the same generated-history geometry before selection"
+        );
+        tokens.as_mut_slice()[self.length] = selection.token;
+        weighted.as_mut_slice()[self.length] = selection.before.weighted_sum;
+        total.as_mut_slice()[self.length] = selection.before.total_weight;
+        self.length += 1;
+        Ok(())
+    }
+}
 struct AdaptivePPending {
     generated_len: usize,
-    original_probabilities: Vec<f32>,
+    original_probabilities: ProcessorArray<f32>,
+    next_selections: AdaptivePSelections,
 }
 struct AdaptivePState {
     stats: AdaptivePStats,
-    selections: Vec<AdaptivePSelection>,
+    selections: AdaptivePSelections,
     pending: Option<AdaptivePPending>,
 }
 impl AdaptivePProcessor {
@@ -2763,14 +3338,45 @@ impl AdaptivePProcessor {
                     weighted_sum: config.target / (1.0 - config.decay),
                     total_weight: 1.0 / (1.0 - config.decay),
                 },
-                selections: Vec::new(),
+                selections: AdaptivePSelections::default(),
                 pending: None,
             }),
         })
     }
 }
 impl LogitProcessor for AdaptivePProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        let length = context
+            .generated_tokens
+            .len()
+            .checked_add(1)
+            .context("adaptive_p selection history length overflows; shorten generation")?;
+        ProcessorWorkspace::allocate(
+            scope,
+            &[
+                (logits_len, ProcessorAllocationRole::Probabilities),
+                (length, ProcessorAllocationRole::History),
+                (length, ProcessorAllocationRole::History),
+            ],
+            &[],
+            &[],
+            &[length],
+        )
+    }
+
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
+        let mut next_selections = AdaptivePSelections::prepared(_workspace)?;
+        let probabilities = softmax_probabilities(logits,_workspace.take_floats(0)?).ok_or_else(|| anyhow::anyhow!("adaptive_p could not normalize model logits; leave a finite unmasked candidate by reducing penalties/token bans, or inspect non-finite model outputs"))?;
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("adaptive_p request state is poisoned; restart this generation")
         })?;
@@ -2781,7 +3387,7 @@ impl LogitProcessor for AdaptivePProcessor {
             .take_while(|(selection, token)| selection.token == **token)
             .count();
         if common < state.selections.len() {
-            state.stats = state.selections[common].before;
+            state.stats = state.selections.before(common);
             state.selections.truncate(common);
         }
         anyhow::ensure!(
@@ -2789,9 +3395,9 @@ impl LogitProcessor for AdaptivePProcessor {
             "adaptive_p history contains tokens without selection feedback at offset {common}; restart generation or use the engine's token-selection pipeline"
         );
         state.pending = None;
-        let probabilities = softmax_probabilities(logits).ok_or_else(|| anyhow::anyhow!(
-            "adaptive_p could not normalize model logits; leave a finite unmasked candidate by reducing penalties/token bans, or inspect non-finite model outputs"
-        ))?;
+        for selection in state.selections.iter() {
+            next_selections.push(selection)?;
+        }
         let target = (2.0 * self.config.target
             - state.stats.weighted_sum / state.stats.total_weight)
             .clamp(0.0, 1.0);
@@ -2806,17 +3412,23 @@ impl LogitProcessor for AdaptivePProcessor {
         state.pending = Some(AdaptivePPending {
             generated_len: context.generated_tokens.len(),
             original_probabilities: probabilities,
+            next_selections,
         });
         Ok(())
     }
     fn needs_selection_feedback(&self) -> bool {
         true
     }
-    fn on_selected(&self, token: TokenId, context: &ProcessorContext) -> anyhow::Result<()> {
+    fn on_selected(
+        &self,
+        token: TokenId,
+        context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("adaptive_p request state is poisoned; restart this generation")
         })?;
-        let pending = state.pending.take().ok_or_else(|| anyhow::anyhow!("adaptive_p selection has no pending probability distribution; process logits before staging a token"))?;
+        let mut pending = state.pending.take().ok_or_else(|| anyhow::anyhow!("adaptive_p selection has no pending probability distribution; process logits before staging a token"))?;
         anyhow::ensure!(
             pending.generated_len == context.generated_tokens.len()
                 && state.selections.len() == pending.generated_len
@@ -2831,11 +3443,14 @@ impl LogitProcessor for AdaptivePProcessor {
             "adaptive_p selected token {token} is outside the processed vocabulary; select a token from the model logits"
         ))?;
         let before = state.stats;
+        pending
+            .next_selections
+            .push(AdaptivePSelection { token, before })?;
         state.stats = AdaptivePStats {
             weighted_sum: probability + self.config.decay * before.weighted_sum,
             total_weight: 1.0 + self.config.decay * before.total_weight,
         };
-        state.selections.push(AdaptivePSelection { token, before });
+        state.selections = pending.next_selections;
         Ok(())
     }
     fn name(&self) -> &str {
@@ -2862,17 +3477,47 @@ impl XtcProcessor {
 }
 
 impl LogitProcessor for XtcProcessor {
+    fn prepare(
+        &self,
+        logits_len: usize,
+        _context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorWorkspace> {
+        if !self.probability.is_finite()
+            || self.probability <= 0.0
+            || !self.threshold.is_finite()
+            || logits_len == 0
+        {
+            return Ok(ProcessorWorkspace::empty(scope));
+        }
+        ProcessorWorkspace::allocate(
+            scope,
+            &[(logits_len, ProcessorAllocationRole::Scratch)],
+            &[],
+            &[logits_len],
+            &[],
+        )
+    }
+
     fn process_with_candidates(
         &self,
         logits: &mut [f32],
         context: &ProcessorContext,
         candidates: &mut SamplingCandidates,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
-        let masked: Vec<bool> = logits
-            .iter()
-            .map(|v| *v == f32::NEG_INFINITY || v.is_nan())
-            .collect();
-        self.process(logits, context)?;
+        if !self.probability.is_finite()
+            || self.probability <= 0.0
+            || !self.threshold.is_finite()
+            || logits.is_empty()
+        {
+            return Ok(());
+        }
+        let mut masked = _workspace.take_flags(0)?;
+        for (target, value) in masked.as_mut_slice().iter_mut().zip(logits.iter()) {
+            *target = *value == f32::NEG_INFINITY || value.is_nan();
+        }
+        self.process(logits, context, _workspace)?;
         candidates.retain(|id| masked[id] || logits[id] != f32::NEG_INFINITY);
         Ok(())
     }
@@ -2882,14 +3527,20 @@ impl LogitProcessor for XtcProcessor {
         logits: &mut [f32],
         context: &ProcessorContext,
         count: usize,
+        _workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<usize> {
         let before = logits.iter().filter(|value| value.is_finite()).count();
-        self.process(logits, context)?;
+        self.process(logits, context, _workspace)?;
         let after = logits.iter().filter(|value| value.is_finite()).count();
         Ok(count.saturating_sub(before.saturating_sub(after)))
     }
 
-    fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        _context: &ProcessorContext,
+        _workspace: &mut ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         if !self.probability.is_finite()
             || self.probability <= 0.0
             || !self.threshold.is_finite()
@@ -2904,32 +3555,35 @@ impl LogitProcessor for XtcProcessor {
         if !should_apply {
             return Ok(());
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = softmax_probabilities(logits, _workspace.take_floats(0)?) else {
             return Ok(());
         };
-        let candidates: Vec<_> = probabilities
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, probability)| *probability > 0.0 && *probability > self.threshold.max(0.0))
-            .collect();
-        if candidates.len() < 2 {
+        let qualifies =
+            |probability: f32| probability > 0.0 && probability > self.threshold.max(0.0);
+        let candidates = || {
+            probabilities
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, probability)| qualifies(*probability))
+        };
+        if candidates().count() < 2 {
             return Ok(());
         }
-        let keep_index = candidates
-            .iter()
+        let keep_index = candidates()
             .min_by(|left, right| {
                 left.1
                     .total_cmp(&right.1)
                     .then_with(|| left.0.cmp(&right.0))
             })
-            .map(|(index, _)| *index)
-            .expect("XTC candidates are non-empty");
-        for (index, _) in candidates {
+            .map(|(index, _)| index)
+            .expect("XTC candidates are nonempty");
+        for (index, _) in candidates() {
             if index != keep_index {
                 logits[index] = f32::NEG_INFINITY;
             }
         }
+
         Ok(())
     }
 
@@ -2938,7 +3592,10 @@ impl LogitProcessor for XtcProcessor {
     }
 }
 
-fn softmax_probabilities(logits: &[f32]) -> Option<Vec<f32>> {
+fn softmax_probabilities(
+    logits: &[f32],
+    mut weights: ProcessorArray<f32>,
+) -> Option<ProcessorArray<f32>> {
     let maximum_logit = logits
         .iter()
         .copied()
@@ -2947,97 +3604,89 @@ fn softmax_probabilities(logits: &[f32]) -> Option<Vec<f32>> {
     if !maximum_logit.is_finite() {
         return None;
     }
-    let weights: Vec<_> = logits
-        .iter()
-        .map(|&logit| {
-            if logit.is_nan() {
-                0.0
-            } else {
-                (logit - maximum_logit).exp()
-            }
-        })
-        .collect();
+    for (weight, &logit) in weights.as_mut_slice().iter_mut().zip(logits) {
+        *weight = if logit.is_nan() {
+            0.0
+        } else {
+            (logit - maximum_logit).exp()
+        };
+    }
     let total: f32 = weights.iter().sum();
     if !total.is_finite() || total <= 0.0 {
         return None;
     }
-    Some(weights.into_iter().map(|weight| weight / total).collect())
+    for weight in weights.as_mut_slice() {
+        *weight /= total;
+    }
+    Some(weights)
 }
 
 /// Surviving `(index, probability)` pairs together with the indices whose
 /// probability is forced to zero. Named to keep the sampler helpers readable
 /// and satisfy `clippy::type_complexity`.
-type NonzeroProbabilities = (Vec<(usize, f32)>, Vec<usize>);
-
-/// Softmax the finite logits, returning the surviving `(index, probability)`
-/// pairs and the indices forced to zero.
-///
-/// This runs once per generated token, so its allocation behaviour is part of
-/// the decode cost rather than a detail. Two things matter here:
-///
-/// - **No staging vector.** An earlier version collected `(index, logit)` pairs
-///   just to find the maximum, then consumed that vector to build the weights.
-///   On a 151k-entry vocabulary that is an extra 1.2 MB allocation, filled and
-///   thrown away, every token. The maximum is now found in a scan that keeps
-///   nothing.
-/// - **Capacity is known.** `weights` can hold at most one entry per logit, so
-///   it is reserved once instead of growing through ~18 reallocations. The
-///   zero list usually stays empty -- most vocabularies have no NaN and no
-///   `-inf` at this point -- so it does not allocate at all unless it must.
-///
-/// Measured on this shape (one dominant mode, long tail), this is ~2.7x faster
-/// at a 151k vocabulary and ~2.2x at 128k than the staging-vector version.
-fn nonzero_softmax_probabilities(logits: &[f32]) -> Option<NonzeroProbabilities> {
+fn nonzero_softmax_probabilities(
+    logits: &[f32],
+    weights: &mut [f32],
+    indices: &mut [usize],
+) -> Option<usize> {
     let mut maximum_logit = f32::NEG_INFINITY;
-    let mut has_zero_probability = false;
     for &logit in logits {
-        if logit.is_nan() {
-            has_zero_probability = true;
-        } else if logit != f32::NEG_INFINITY && logit > maximum_logit {
+        if !logit.is_nan() && logit != f32::NEG_INFINITY && logit > maximum_logit {
             maximum_logit = logit;
         }
     }
     if !maximum_logit.is_finite() {
         return None;
     }
-
-    let mut weights: Vec<(usize, f32)> = Vec::with_capacity(logits.len());
-    // Only pay for this when the first pass proved something needs it. A logit
-    // can also underflow to a zero weight below, which pushes here and grows
-    // from empty -- rare enough that reserving for it would cost more than it
-    // saves.
-    let mut zero_probability_indices: Vec<usize> = if has_zero_probability {
-        Vec::with_capacity(16)
-    } else {
-        Vec::new()
-    };
+    weights.fill(0.0);
+    let mut length = 0;
     let mut total = 0.0_f32;
     for (index, &logit) in logits.iter().enumerate() {
-        if logit.is_nan() {
-            zero_probability_indices.push(index);
-            continue;
-        }
-        if logit == f32::NEG_INFINITY {
+        if logit.is_nan() || logit == f32::NEG_INFINITY {
             continue;
         }
         let weight = (logit - maximum_logit).exp();
         total += weight;
         if weight > 0.0 {
-            weights.push((index, weight));
-        } else {
-            zero_probability_indices.push(index);
+            weights[index] = weight;
+            indices[length] = index;
+            length += 1;
         }
     }
     if !total.is_finite() || total <= 0.0 {
         return None;
     }
-
-    // One reciprocal and a multiply per entry rather than a divide per entry.
     let inverse_total = 1.0_f32 / total;
-    for (_, weight) in &mut weights {
-        *weight *= inverse_total;
+    for &index in &indices[..length] {
+        weights[index] *= inverse_total;
     }
-    Some((weights, zero_probability_indices))
+    Some(length)
+}
+fn apply_top_p(
+    logits: &mut [f32],
+    top_p: f32,
+    mut weights: ProcessorArray<f32>,
+    mut indices: ProcessorArray<usize>,
+) -> anyhow::Result<()> {
+    let Some(length) =
+        nonzero_softmax_probabilities(logits, weights.as_mut_slice(), indices.as_mut_slice())
+    else {
+        return Ok(());
+    };
+    if length == 0 {
+        return Ok(());
+    }
+    let indices = &mut indices.as_mut_slice()[..length];
+    let keep = top_p_keep_count(indices, weights.as_slice(), None, top_p.max(0.0));
+    for (index, logit) in logits.iter_mut().enumerate() {
+        if logit.is_nan() || (weights[index] == 0.0 && *logit != f32::NEG_INFINITY) {
+            *logit = f32::NEG_INFINITY;
+        }
+    }
+    for &index in indices.iter().skip(keep) {
+        logits[index] = f32::NEG_INFINITY;
+    }
+    Ok(())
 }
 
 /// Exactly-k boundary. Equal logits consume the quota in ascending token order.
@@ -3059,126 +3708,212 @@ impl TopKBoundary {
     }
 }
 
-fn top_k_boundary(logits: &[f32], top_k: usize) -> Option<TopKBoundary> {
+fn top_k_boundary(
+    logits: &[f32],
+    top_k: usize,
+    workspace: &mut ProcessorWorkspace,
+) -> anyhow::Result<Option<TopKBoundary>> {
     if top_k == 0 || top_k >= logits.len() {
-        return None;
+        return Ok(None);
     }
-
     if top_k <= 256 {
-        return top_k_boundary_bounded_heap(logits, top_k);
+        return Ok(top_k_boundary_bounded_heap(logits, top_k));
     }
-
-    let mut candidates: Vec<f32> = logits
-        .iter()
-        .copied()
-        .filter(|value| !value.is_nan())
-        .collect();
-    if candidates.is_empty() {
-        return None;
+    let mut candidates = workspace.take_floats(0)?;
+    let mut length = 0;
+    for &value in logits.iter().filter(|value| !value.is_nan()) {
+        candidates.as_mut_slice()[length] = value;
+        length += 1;
     }
-
-    let rank = top_k.saturating_sub(1).min(candidates.len() - 1);
+    if length == 0 {
+        return Ok(None);
+    }
+    let candidates = &mut candidates.as_mut_slice()[..length];
+    let rank = top_k.saturating_sub(1).min(length - 1);
     let (above, threshold, _) = candidates.select_nth_unstable_by(rank, |left, right| {
         right.partial_cmp(left).unwrap_or(std::cmp::Ordering::Equal)
     });
-    Some(TopKBoundary {
+    Ok(Some(TopKBoundary {
         threshold: *threshold,
         remaining_ties: rank + 1 - above.iter().filter(|&&value| value > *threshold).count(),
-    })
+    }))
 }
-
 fn top_k_boundary_bounded_heap(logits: &[f32], top_k: usize) -> Option<TopKBoundary> {
-    let mut heap = BinaryHeap::with_capacity(top_k);
+    // The existing <=256 algorithm boundary permits a fixed stack min-heap;
+    // no vocabulary-sized or hidden BinaryHeap allocation is required.
+    let mut heap = [0.0_f32; 256];
+    let mut length = 0;
     for value in logits.iter().copied().filter(|value| !value.is_nan()) {
-        if heap.len() < top_k {
-            heap.push(std::cmp::Reverse(TopKLogit(value)));
-        } else if let Some(mut threshold) = heap.peek_mut()
-            && value > threshold.0.0
-        {
-            *threshold = std::cmp::Reverse(TopKLogit(value));
+        if length < top_k {
+            let mut at = length;
+            length += 1;
+            heap[at] = value;
+            while at > 0 {
+                let parent = (at - 1) / 2;
+                if heap[parent] <= heap[at] {
+                    break;
+                }
+                heap.swap(parent, at);
+                at = parent;
+            }
+        } else if value > heap[0] {
+            heap[0] = value;
+            let mut at = 0;
+            loop {
+                let left = at * 2 + 1;
+                if left >= length {
+                    break;
+                }
+                let right = left + 1;
+                let child = if right < length && heap[right] < heap[left] {
+                    right
+                } else {
+                    left
+                };
+                if heap[at] <= heap[child] {
+                    break;
+                }
+                heap.swap(at, child);
+                at = child;
+            }
         }
     }
-    let threshold = heap.peek()?.0.0;
+    if length == 0 {
+        return None;
+    }
+    let threshold = heap[0];
     Some(TopKBoundary {
         threshold,
-        remaining_ties: heap.iter().filter(|value| value.0.0 == threshold).count(),
+        remaining_ties: heap[..length]
+            .iter()
+            .filter(|&&value| value == threshold)
+            .count(),
     })
 }
 
-fn compare_ranked_probability(left: &(usize, f32), right: &(usize, f32)) -> std::cmp::Ordering {
-    right
-        .1
-        .total_cmp(&left.1)
-        .then_with(|| left.0.cmp(&right.0))
+fn compare_probability_indices(
+    a: usize,
+    b: usize,
+    probabilities: &[f32],
+    identities: Option<&[usize]>,
+) -> std::cmp::Ordering {
+    probabilities[b].total_cmp(&probabilities[a]).then_with(|| {
+        identities
+            .map_or(a, |ids| ids[a])
+            .cmp(&identities.map_or(b, |ids| ids[b]))
+    })
 }
-
-/// Cumulative sum in strict descending order, the reference behaviour.
-///
-/// Accumulates in `f64` even though the probabilities are `f32`. Floating-point
-/// addition is not associative, so a `f32` running total makes the boundary
-/// sensitive to summation order -- which is what let the partitioned fast path
-/// below disagree with this one by a token. Widening only the accumulator costs
-/// four bytes on the stack and removes that entire class of difference.
-fn sorted_top_p_keep_count(probabilities: &mut [(usize, f32)], cutoff: f64) -> usize {
-    probabilities.sort_unstable_by(compare_ranked_probability);
+fn sorted_top_p_keep_count(
+    indices: &mut [usize],
+    probabilities: &[f32],
+    identities: Option<&[usize]>,
+    cutoff: f64,
+) -> usize {
+    indices.sort_unstable_by(|&a, &b| compare_probability_indices(a, b, probabilities, identities));
     let mut cumulative = 0.0_f64;
-    for (offset, &(_, probability)) in probabilities.iter().enumerate() {
-        cumulative += f64::from(probability);
+    for (offset, &index) in indices.iter().enumerate() {
+        cumulative += f64::from(probabilities[index]);
         if cumulative >= cutoff {
             return offset + 1;
         }
     }
-    probabilities.len()
+    indices.len()
 }
-
-fn top_p_keep_count(probabilities: &mut [(usize, f32)], cutoff: f32) -> usize {
-    if probabilities.is_empty() {
+fn top_p_keep_count(
+    indices: &mut [usize],
+    probabilities: &[f32],
+    identities: Option<&[usize]>,
+    cutoff: f32,
+) -> usize {
+    if indices.is_empty() {
         return 0;
     }
     if cutoff <= 0.0 {
-        probabilities.select_nth_unstable_by(0, compare_ranked_probability);
+        indices.select_nth_unstable_by(0, |&a, &b| {
+            compare_probability_indices(a, b, probabilities, identities)
+        });
         return 1;
     }
     let cutoff = f64::from(cutoff);
-    if probabilities.len() <= 64 {
-        return sorted_top_p_keep_count(probabilities, cutoff);
+    if indices.len() <= 64 {
+        return sorted_top_p_keep_count(indices, probabilities, identities, cutoff);
     }
-
-    partition_top_p_keep_count(probabilities, cutoff)
+    partition_top_p_keep_count(indices, probabilities, identities, cutoff)
 }
-
-/// Locate the nucleus boundary by halving instead of fully sorting.
-///
-/// Sums each half's mass and recurses into whichever half contains the cutoff,
-/// so only the region around the boundary is ever ordered. The mass is
-/// accumulated in `f64` for the reason given on [`sorted_top_p_keep_count`]:
-/// with an `f32` total this produced a keep count one token away from the
-/// strict descending sum on roughly 0.2% of realistic distributions, which
-/// changed the sampled token for a narrow band of RNG values. In `f64` the two
-/// agree exactly across a 120,000-case fuzz of random softmax distributions.
-fn partition_top_p_keep_count(probabilities: &mut [(usize, f32)], cutoff: f64) -> usize {
-    if probabilities.len() <= 64 {
-        return sorted_top_p_keep_count(probabilities, cutoff);
+fn partition_top_p_keep_count(
+    indices: &mut [usize],
+    probabilities: &[f32],
+    identities: Option<&[usize]>,
+    cutoff: f64,
+) -> usize {
+    if indices.len() <= 64 {
+        return sorted_top_p_keep_count(indices, probabilities, identities, cutoff);
     }
-
-    let prefix_len = probabilities.len() / 2;
-    probabilities.select_nth_unstable_by(prefix_len - 1, compare_ranked_probability);
-    let prefix_mass: f64 = probabilities[..prefix_len]
+    let prefix_len = indices.len() / 2;
+    indices.select_nth_unstable_by(prefix_len - 1, |&a, &b| {
+        compare_probability_indices(a, b, probabilities, identities)
+    });
+    let prefix_mass: f64 = indices[..prefix_len]
         .iter()
-        .map(|&(_, probability)| f64::from(probability))
+        .map(|&index| f64::from(probabilities[index]))
         .sum();
     if prefix_mass >= cutoff {
-        partition_top_p_keep_count(&mut probabilities[..prefix_len], cutoff)
+        partition_top_p_keep_count(
+            &mut indices[..prefix_len],
+            probabilities,
+            identities,
+            cutoff,
+        )
     } else {
         prefix_len
-            + partition_top_p_keep_count(&mut probabilities[prefix_len..], cutoff - prefix_mass)
+            + partition_top_p_keep_count(
+                &mut indices[prefix_len..],
+                probabilities,
+                identities,
+                cutoff - prefix_mass,
+            )
     }
 }
 
-fn ranked_probabilities(probabilities: &[f32]) -> Vec<(usize, f32)> {
-    let mut ranked: Vec<_> = probabilities.iter().copied().enumerate().collect();
-    ranked.sort_unstable_by(compare_ranked_probability);
-    ranked
+struct RankedProbabilities<'a> {
+    probabilities: &'a [f32],
+    indices: ProcessorArray<usize>,
+    length: usize,
+}
+impl RankedProbabilities<'_> {
+    fn len(&self) -> usize {
+        self.length
+    }
+    fn get(&self, index: usize) -> Option<(usize, f32)> {
+        self.indices
+            .as_slice()
+            .get(index)
+            .filter(|_| index < self.length)
+            .map(|&id| (id, self.probabilities[id]))
+    }
+    fn iter(&self) -> impl ExactSizeIterator<Item = (usize, f32)> + DoubleEndedIterator + '_ {
+        self.indices.as_slice()[..self.length]
+            .iter()
+            .map(|&id| (id, self.probabilities[id]))
+    }
+}
+fn ranked_probabilities(
+    probabilities: &[f32],
+    mut indices: ProcessorArray<usize>,
+) -> RankedProbabilities<'_> {
+    for (index, target) in indices.as_mut_slice().iter_mut().enumerate() {
+        *target = index;
+    }
+    indices.as_mut_slice().sort_unstable_by(|&a, &b| {
+        probabilities[b]
+            .total_cmp(&probabilities[a])
+            .then_with(|| a.cmp(&b))
+    });
+    RankedProbabilities {
+        probabilities,
+        indices,
+        length: probabilities.len(),
+    }
 }
 
 #[cfg(test)]
@@ -3186,6 +3921,42 @@ mod tests {
     use super::*;
     use crate::sampling::{sample_categorical, sample_greedy};
 
+    fn test_scope() -> ProcessorAllocationScope {
+        ProcessorAllocationScope::standalone(64 * 1024 * 1024)
+    }
+    fn reference_probabilities(logits: &[f32]) -> Option<Vec<f32>> {
+        let maximum = logits
+            .iter()
+            .copied()
+            .filter(|value| !value.is_nan())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !maximum.is_finite() {
+            return None;
+        }
+        let values: Vec<f32> = logits
+            .iter()
+            .map(|&value| {
+                if value.is_nan() {
+                    0.0
+                } else {
+                    (value - maximum).exp()
+                }
+            })
+            .collect();
+        let total: f32 = values.iter().sum();
+        if !total.is_finite() || total <= 0.0 {
+            return None;
+        }
+        Some(values.into_iter().map(|value| value / total).collect())
+    }
+    fn reference_compare_probabilities(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    }
+    fn reference_ranked_probabilities(values: &[f32]) -> Vec<(usize, f32)> {
+        let mut ranked: Vec<_> = values.iter().copied().enumerate().collect();
+        ranked.sort_unstable_by(reference_compare_probabilities);
+        ranked
+    }
     fn deterministic_logits(len: usize) -> Vec<f32> {
         let mut state = 0x5EBA_571A_CAFE_F00D_u64;
         (0..len)
@@ -3253,10 +4024,10 @@ mod tests {
         if !top_p.is_finite() || top_p >= 1.0 || logits.is_empty() {
             return;
         }
-        let Some(probabilities) = softmax_probabilities(logits) else {
+        let Some(probabilities) = reference_probabilities(logits) else {
             return;
         };
-        let probs = ranked_probabilities(&probabilities);
+        let probs = reference_ranked_probabilities(&probabilities);
         let mut cumulative = 0.0;
         let mut keep_count = 0;
         let cutoff = top_p.max(0.0);
@@ -3303,7 +4074,7 @@ mod tests {
         logits: &mut [f32],
         candidates: &mut SamplingCandidates,
     ) -> anyhow::Result<()> {
-        let mut ids = candidates.indices.clone();
+        let mut ids = candidates.indices().to_vec();
         ids.sort_unstable_by(|&a, &b| {
             logits[b]
                 .partial_cmp(&logits[a])
@@ -3330,12 +4101,13 @@ mod tests {
         }
         if 3.0 * end * ids.len() as f32 > text {
             ids.retain(|id| contract.endings.contains(id));
-            for id in &candidates.indices {
+            for id in candidates.indices() {
                 if !contract.endings.contains(id) {
                     logits[*id] = f32::NEG_INFINITY;
                 }
             }
-            candidates.indices = ids;
+            candidates.length = ids.len();
+            candidates.indices.as_mut_slice()[..ids.len()].copy_from_slice(&ids);
             return Ok(());
         }
         for &a in &ids {
@@ -3369,12 +4141,13 @@ mod tests {
             .count();
         if n == 0 {
             anyhow::ensure!(
-                candidates.hard_allowed[contract.fallback],
+                candidates.hard_allowed.as_slice()[contract.fallback],
                 "mandatory exclusion"
             );
             logits.fill(f32::NEG_INFINITY);
             logits[contract.fallback] = 1.0;
-            candidates.indices = vec![contract.fallback];
+            candidates.indices.as_mut_slice()[0] = contract.fallback;
+            candidates.length = 1;
             return Ok(());
         }
         let total: f32 = ids.iter().map(|id| p[*id]).sum();
@@ -3385,7 +4158,8 @@ mod tests {
             }
             keep
         });
-        candidates.indices = ids;
+        candidates.length = ids.len();
+        candidates.indices.as_mut_slice()[..ids.len()].copy_from_slice(&ids);
         Ok(())
     }
 
@@ -3404,11 +4178,11 @@ mod tests {
     fn infill_ordinary_ending_bytes_participate_in_prefix_merging() {
         let contract = infill_fixture(&[b"ab", b"a"], vec![1], 1);
         let mut logits = vec![0.99_f32.ln(), 0.01_f32.ln()];
-        let mut set = SamplingCandidates::new(&logits);
+        let mut set = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         InfillProcessor { contract }
             .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut set)
             .unwrap();
-        assert_eq!(set.indices, [0, 1]);
+        assert_eq!(set.indices(), [0, 1]);
         assert_eq!(
             logits[1],
             f32::NEG_INFINITY,
@@ -3446,7 +4220,7 @@ mod tests {
             let expected = counted
                 .process_with_candidate_count(&mut old, &ProcessorContext::default(), 4)
                 .unwrap();
-            let mut set = SamplingCandidates::new(&original);
+            let mut set = SamplingCandidates::new(&original, &test_scope()).unwrap();
             identified
                 .process_with_candidates(&mut new, &ProcessorContext::default(), &mut set)
                 .unwrap();
@@ -3455,7 +4229,12 @@ mod tests {
         }
         struct MissingIdentity;
         impl LogitProcessor for MissingIdentity {
-            fn process(&self, _: &mut [f32], _: &ProcessorContext) -> anyhow::Result<()> {
+            fn process(
+                &self,
+                _: &mut [f32],
+                _: &ProcessorContext,
+                _workspace: &mut ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
                 Ok(())
             }
             fn name(&self) -> &str {
@@ -3469,6 +4248,7 @@ mod tests {
                 _: &mut [f32],
                 _: &ProcessorContext,
                 count: usize,
+                _workspace: &mut ProcessorWorkspace,
             ) -> anyhow::Result<usize> {
                 Ok(count - 1)
             }
@@ -3518,17 +4298,17 @@ mod tests {
             }
             let mut expected = original.clone();
             let mut actual = original.clone();
-            let mut expected_set = SamplingCandidates::new(&original);
-            let mut actual_set = SamplingCandidates::new(&original);
+            let mut expected_set = SamplingCandidates::new(&original, &test_scope()).unwrap();
+            let mut actual_set = SamplingCandidates::new(&original, &test_scope()).unwrap();
             reference_infill(&contract, &mut expected, &mut expected_set).unwrap();
             InfillProcessor {
                 contract: contract.clone(),
             }
             .process_with_candidates(&mut actual, &ProcessorContext::default(), &mut actual_set)
             .unwrap();
-            expected_set.indices.sort_unstable();
-            actual_set.indices.sort_unstable();
-            assert_eq!(actual_set.indices, expected_set.indices, "case {case}");
+            expected_set.indices.as_mut_slice()[..expected_set.length].sort_unstable();
+            actual_set.indices.as_mut_slice()[..actual_set.length].sort_unstable();
+            assert_eq!(actual_set.indices(), expected_set.indices(), "case {case}");
             assert_eq!(actual, expected, "case {case}");
         }
     }
@@ -3541,23 +4321,23 @@ mod tests {
             7,
         );
         let original = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -20.0, -20.0];
-        let mut candidates = SamplingCandidates::new(&original);
+        let mut candidates = SamplingCandidates::new(&original, &test_scope()).unwrap();
         let mut logits = original.clone();
         TopKProcessor { top_k: 6 }
             .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
             .unwrap();
-        assert!(!candidates.indices.contains(&7));
+        assert!(!candidates.indices().contains(&7));
         InfillProcessor {
             contract: contract.clone(),
         }
         .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
         .unwrap();
-        assert_eq!(candidates.indices, [7]);
+        assert_eq!(candidates.indices(), [7]);
         assert_eq!(logits[7], 1.0);
         assert!(logits[..7].iter().all(|v| *v == f32::NEG_INFINITY));
         let mut logits = original;
         logits[7] = f32::NEG_INFINITY;
-        let mut candidates = SamplingCandidates::new(&logits);
+        let mut candidates = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         TopKProcessor { top_k: 6 }
             .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
             .unwrap();
@@ -3623,11 +4403,11 @@ mod tests {
         );
         let mut logits = vec![0.0; 4097];
         logits[4096] = -100.0;
-        let mut candidates = SamplingCandidates::new(&logits);
+        let mut candidates = SamplingCandidates::new(&logits, &test_scope()).unwrap();
         InfillProcessor { contract }
             .process_with_candidates(&mut logits, &ProcessorContext::default(), &mut candidates)
             .unwrap();
-        assert_eq!(candidates.indices, [0, 4096]);
+        assert_eq!(candidates.indices(), [0, 4096]);
         assert_eq!(logits[0], 0.0);
         assert_eq!(logits[4096], -100.0);
     }
@@ -3963,7 +4743,13 @@ mod tests {
         let logits = deterministic_logits(10_000);
         for top_k in [1, 2, 20, 128, 1_024, 9_999] {
             let expected = full_sort_top_k_threshold(&logits, top_k);
-            let actual = top_k_boundary(&logits, top_k).map(|boundary| boundary.threshold);
+            let processor = TopKProcessor { top_k };
+            let mut workspace = processor
+                .prepare(logits.len(), &ProcessorContext::default(), &test_scope())
+                .unwrap();
+            let actual = top_k_boundary(&logits, top_k, &mut workspace)
+                .unwrap()
+                .map(|boundary| boundary.threshold);
             assert_eq!(actual, expected, "top_k={top_k}");
 
             let mut expected_logits = logits.clone();
@@ -4079,57 +4865,47 @@ mod tests {
         }
     }
 
-    /// The softmax helper must not allocate more than the result it returns.
-    ///
-    /// This runs once per generated token, so a staging vector here is paid on
-    /// every step of every request. An earlier version collected `(index,
-    /// logit)` pairs purely to find the maximum and then consumed them, which
-    /// on a 151k vocabulary is an extra ~1.2 MB filled and discarded per token.
-    ///
-    /// Capacity is the observable proxy for that: `weights` must be reserved
-    /// once for the whole vocabulary rather than grown, and the zero list must
-    /// not allocate when there is nothing to put in it.
+    /// Nonzero normalization consumes only the admitted value/index slices;
+    /// no temporary candidate or zero-index allocation is required.
     #[test]
     fn the_softmax_helper_reserves_once_and_does_not_allocate_an_empty_zero_list() {
         let logits: Vec<f32> = (0..4096).map(|i| (i % 97) as f32 * 0.1 - 4.0).collect();
-        let (weights, zeros) =
-            nonzero_softmax_probabilities(&logits).expect("finite logits produce a distribution");
-
-        assert_eq!(
-            weights.capacity(),
-            logits.len(),
-            "weights must be reserved once for the whole vocabulary, not grown"
-        );
-        assert!(
-            zeros.is_empty() && zeros.capacity() == 0,
-            "no NaN and no -inf means the zero list must never allocate, got \
-             len={} capacity={}",
-            zeros.len(),
-            zeros.capacity()
-        );
-        assert_eq!(weights.len(), logits.len(), "every finite logit survives");
-
-        let total: f32 = weights.iter().map(|&(_, p)| p).sum();
-        assert!(
-            (total - 1.0).abs() < 1e-4,
-            "probabilities must be normalised, got {total}"
-        );
+        let scope = test_scope();
+        let mut weights = scope
+            .allocate::<f32>(logits.len(), ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let mut indices = scope
+            .allocate::<usize>(logits.len(), ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let pointers = (weights.as_ptr(), indices.as_ptr());
+        let length =
+            nonzero_softmax_probabilities(&logits, weights.as_mut_slice(), indices.as_mut_slice())
+                .expect("finite distribution");
+        assert_eq!(length, logits.len());
+        assert_eq!((weights.as_ptr(), indices.as_ptr()), pointers);
+        assert_eq!(weights.len(), logits.len());
+        assert_eq!(indices.len(), logits.len());
+        let total: f32 = weights.iter().sum();
+        assert!((total - 1.0).abs() < 1e-4, "{total}");
     }
-
-    /// Excluded logits still reach the caller so it can zero them.
     #[test]
     fn the_softmax_helper_reports_nan_and_neg_infinity_correctly() {
-        let logits = vec![1.0, f32::NAN, 2.0, f32::NEG_INFINITY, 0.5];
-        let (weights, zeros) = nonzero_softmax_probabilities(&logits).expect("some logits finite");
-
-        // NaN is reported for zeroing; -inf already has zero probability and is
-        // simply absent from the weights.
-        assert_eq!(zeros, vec![1], "NaN indices must be reported");
-        let kept: Vec<usize> = weights.iter().map(|&(index, _)| index).collect();
-        assert_eq!(kept, vec![0, 2, 4], "-inf must be dropped, order preserved");
-
-        let total: f32 = weights.iter().map(|&(_, p)| p).sum();
-        assert!((total - 1.0).abs() < 1e-5, "got {total}");
+        let logits = [1.0, f32::NAN, 2.0, f32::NEG_INFINITY, 0.5];
+        let scope = test_scope();
+        let mut weights = scope
+            .allocate::<f32>(logits.len(), ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let mut indices = scope
+            .allocate::<usize>(logits.len(), ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let length =
+            nonzero_softmax_probabilities(&logits, weights.as_mut_slice(), indices.as_mut_slice())
+                .expect("finite candidates");
+        assert_eq!(&indices.as_slice()[..length], &[0, 2, 4]);
+        assert_eq!(weights[1], 0.0);
+        assert_eq!(weights[3], 0.0);
+        let total: f32 = weights.iter().sum();
+        assert!((total - 1.0).abs() < 1e-5, "{total}");
     }
     /// across many distributions, not just the one this file happens to build.
     ///
@@ -4155,7 +4931,7 @@ mod tests {
         /// first index whose running total reaches the cutoff.
         fn descending_nucleus(probabilities: &[(usize, f32)], cutoff: f64) -> usize {
             let mut sorted = probabilities.to_vec();
-            sorted.sort_unstable_by(compare_ranked_probability);
+            sorted.sort_unstable_by(reference_compare_probabilities);
             let mut cumulative = 0.0_f64;
             for (offset, &(_, probability)) in sorted.iter().enumerate() {
                 cumulative += f64::from(probability);
@@ -4199,8 +4975,10 @@ mod tests {
             for cutoff in [0.1_f32, 0.5, 0.8, 0.9, 0.95, 0.99, 0.999] {
                 let expected = descending_nucleus(&probabilities, f64::from(cutoff));
 
-                let mut candidate = probabilities.clone();
-                let actual = top_p_keep_count(&mut candidate, cutoff);
+                let candidate = probabilities.clone();
+                let values: Vec<_> = candidate.iter().map(|entry| entry.1).collect();
+                let mut indices: Vec<_> = (0..values.len()).collect();
+                let actual = top_p_keep_count(&mut indices, &values, None, cutoff);
 
                 assert_eq!(
                     actual, expected,
@@ -4240,11 +5018,13 @@ mod tests {
                 .collect();
 
             for cutoff in [0.5_f32, 0.9, 0.99] {
-                let mut candidate = probabilities.clone();
-                let keep = top_p_keep_count(&mut candidate, cutoff);
+                let candidate = probabilities.clone();
+                let values: Vec<_> = candidate.iter().map(|entry| entry.1).collect();
+                let mut indices: Vec<_> = (0..values.len()).collect();
+                let keep = top_p_keep_count(&mut indices, &values, None, cutoff);
 
                 let mut descending = probabilities.clone();
-                descending.sort_unstable_by(compare_ranked_probability);
+                descending.sort_unstable_by(reference_compare_probabilities);
                 let mass_at: Vec<f64> = descending
                     .iter()
                     .scan(0.0_f64, |acc, &(_, p)| {
@@ -4668,7 +5448,7 @@ mod tests {
     #[test]
     fn xtc_excludes_probability_exactly_at_threshold() {
         let processor_logits = vec![0.4_f32.ln(), 0.3_f32.ln(), 0.2_f32.ln(), 0.1_f32.ln()];
-        let threshold = softmax_probabilities(&processor_logits).expect("valid distribution")[2];
+        let threshold = reference_probabilities(&processor_logits).expect("valid distribution")[2];
         let processor = XtcProcessor::new(1.0, threshold, Some(7));
         let mut logits = processor_logits;
         processor
@@ -5847,7 +6627,12 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
     }
 
     impl LogitProcessor for ForceTokenProcessor {
-        fn process(&self, logits: &mut [f32], _context: &ProcessorContext) -> anyhow::Result<()> {
+        fn process(
+            &self,
+            logits: &mut [f32],
+            _context: &ProcessorContext,
+            _workspace: &mut ProcessorWorkspace,
+        ) -> anyhow::Result<()> {
             for (idx, logit) in logits.iter_mut().enumerate() {
                 *logit = if idx as TokenId == self.token_id {
                     0.0
@@ -5909,3 +6694,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         assert_eq!(chain.names(), vec!["force_token", "even_token_constraint"]);
     }
 }
+
+#[cfg(test)]
+#[path = "processor_workspace_tests.rs"]
+mod prepared_workspace_tests;

@@ -124,6 +124,9 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
+        self.inner.memory.as_ref()
+    }
     /// A low-level caller must select a finite explicit payload budget. Engine
     /// paths instead construct a scope from their existing actual authority.
     pub fn standalone(max_bytes: u64) -> Self {
@@ -791,5 +794,19 @@ mod tests {
             assert_eq!(local.process_used(Tier::Host), 0);
             assert!(local.snapshot().unwrap().external_capacities.is_empty());
         }
+    }
+}
+
+impl<T: ProcessorElement> std::ops::Deref for ProcessorArray<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+impl<'a, T: ProcessorElement> IntoIterator for &'a ProcessorArray<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
     }
 }

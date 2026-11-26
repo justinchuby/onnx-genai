@@ -30,11 +30,14 @@ pub(crate) mod kv_sizing;
 pub mod logits;
 pub mod logits_batch;
 pub mod processor_memory;
+pub mod processor_workspace;
+pub use logits::PreparedProcessorChain;
 pub use logits_batch::{LogitsBatch, LogitsRow};
 pub use processor_memory::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,
     ProcessorExternalAdmission,
 };
+pub use processor_workspace::ProcessorWorkspace;
 mod memory_authority;
 #[cfg(feature = "native-backend")]
 pub mod native_decode;
