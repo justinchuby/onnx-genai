@@ -906,7 +906,7 @@ pub(crate) fn cuda_policy_from_memory_strategy_plan(
     }
 }
 
-fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
+pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
     let order = match graph.topological_order() {
         Ok(order) => order,
         Err(error) => {

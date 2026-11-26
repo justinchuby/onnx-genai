@@ -9,6 +9,47 @@ use onnx_runtime_memory_governor::{
     MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
 };
 
+/// A best-effort planning result keeps the canonical store while predictions
+/// borrow its graph. Unsupported graph analysis remains nonfatal; external
+/// admission refusal is mandatory and can never fall back to an unfunded load.
+pub(super) struct CpuPlanningGraph {
+    loaded: Result<
+        (
+            onnx_runtime_ir::Graph,
+            Arc<onnx_runtime_loader::WeightStore>,
+        ),
+        onnx_runtime_loader::LoaderError,
+    >,
+}
+impl CpuPlanningGraph {
+    pub(super) fn load(
+        path: &Path,
+        files: &[onnx_runtime_loader::KeyedWeightFile],
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
+        let loaded = onnx_runtime_loader::read_model_binary(path).and_then(|bytes| {
+            onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+                &bytes,
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                files,
+                &|_, _, _| false,
+                Some(admission),
+            )
+        });
+        match loaded {
+            Err(error @ onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }) => {
+                Err(error)
+            }
+            loaded => Ok(Self { loaded }),
+        }
+    }
+    pub(super) fn graph(
+        &self,
+    ) -> Result<&onnx_runtime_ir::Graph, &onnx_runtime_loader::LoaderError> {
+        self.loaded.as_ref().map(|(graph, _weights)| graph)
+    }
+}
+
 #[derive(Debug)]
 struct FixedHostMappings {
     manager: ProcessMemoryManager,
@@ -63,6 +104,88 @@ mod tests {
     use super::*;
     use onnx_runtime_loader::WeightStore;
     use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryLimits};
+
+    #[test]
+    fn cpu_planning_retains_real_graph_error_for_final_ep_validation() -> anyhow::Result<()> {
+        use onnx_runtime_loader::proto::onnx;
+        use prost::Message;
+        let root = tempfile::tempdir()?;
+        let input = onnx::ValueInfoProto {
+            name: "x".into(),
+            r#type: Some(onnx::TypeProto {
+                value: Some(onnx::type_proto::Value::TensorType(
+                    onnx::type_proto::Tensor {
+                        elem_type: 1,
+                        shape: Some(onnx::TensorShapeProto {
+                            dim: vec![onnx::tensor_shape_proto::Dimension {
+                                value: Some(onnx::tensor_shape_proto::dimension::Value::DimValue(
+                                    1,
+                                )),
+                                ..Default::default()
+                            }],
+                        }),
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut output = input.clone();
+        output.name = "y".into();
+        let model = onnx::ModelProto {
+            ir_version: 9,
+            graph: Some(onnx::GraphProto {
+                name: "best effort planning error".into(),
+                input: vec![input],
+                output: vec![output],
+                node: vec![onnx::NodeProto {
+                    op_type: "Identity".into(),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            // The missing import is a real canonical loader error. Planning
+            // preserves this evidence; final EP loading still rejects the model.
+            opset_import: vec![],
+            ..Default::default()
+        };
+        let path = root.path().join("model.onnx");
+        std::fs::write(&path, model.encode_to_vec())?;
+        let baseline = onnx_runtime_loader::load_model(&path)
+            .expect_err("canonical loader must reject missing node domain import");
+        assert!(
+            matches!(
+                &baseline,
+                onnx_runtime_loader::LoaderError::MissingOpsetImport { .. }
+            ),
+            "{baseline}"
+        );
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            8,
+            0,
+        )));
+        let planning = CpuPlanningGraph::load(
+            &path,
+            &[],
+            fixed_host_mapping_admission(manager.clone(), books.clone())?,
+        )?;
+        assert!(
+            matches!(
+                planning.graph(),
+                Err(onnx_runtime_loader::LoaderError::MissingOpsetImport { .. })
+            ),
+            "ordinary planning failure must remain evidence for final EP validation, not become a new early refusal"
+        );
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.external_capacities.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn external_fixed_mapping_uses_actual_host_quota_and_shared_store_lifetime() {

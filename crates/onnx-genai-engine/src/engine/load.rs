@@ -1024,11 +1024,52 @@ impl Engine {
             crate::keyed_weights::GraphWeightFiles::resolve(&model_directory.root, &metadata)?;
         let graph_files = graph_weights.for_graph(&model_directory.model_path)?;
         let keyed_weight_files = graph_files.map_or(&[][..], |files| files.containers.as_slice());
+        // No external decoder payload may be opened by CPU planning before
+        // its final Engine Host authority and process manager exist.
+        let host_planning =
+            if matches!(native_device, crate::native_decode::NativeDecodeDevice::Cpu) {
+                Some(
+                    super::governor::HostPlanningDomain::resolve(
+                        &config.limits,
+                        native_device.cuda_index(),
+                        authority_provider,
+                    )
+                    .context("resolve Native Host domain before decoder weight planning")?,
+                )
+            } else {
+                None
+            };
+        let fixed_mapping_admission = host_planning
+            .as_ref()
+            .map(|planning| planning.mapping_admission())
+            .transpose()
+            .context("register Native fixed Host mappings before decoder planning")?;
         let model_weight_bytes = device_weight_package_bytes(&model_directory.model_path);
-        let graph_memory = analyze_model_memory_with_keyed_weights(
-            &model_directory.model_path,
-            keyed_weight_files,
-        );
+        let cpu_planning = fixed_mapping_admission
+            .as_ref()
+            .map(|admission| {
+                super::fixed_weights::CpuPlanningGraph::load(
+                    &model_directory.model_path,
+                    keyed_weight_files,
+                    Arc::clone(admission),
+                )
+                .context("load Native CPU planning graph with pre-admitted external Host backing")
+            })
+            .transpose()?;
+        let graph_memory = match &cpu_planning {
+            Some(planning) => match planning.graph() {
+                Ok(graph) => analyze_graph_memory(graph),
+                Err(error) => GraphMemoryEvidence {
+                    access_pattern: WeightAccessPattern::Unknown,
+                    per_layer_weight_bytes: Vec::new(),
+                    reason: format!("ONNX graph/keyed-weight analysis was unavailable: {error}"),
+                },
+            },
+            None => analyze_model_memory_with_keyed_weights(
+                &model_directory.model_path,
+                keyed_weight_files,
+            ),
+        };
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
             .iter()
@@ -1102,23 +1143,28 @@ impl Engine {
         // Apple also by `MatMul`). We ask the CPU EP to predict its bytes from
         // the same graph and fold them into the resident total, so the single
         // admission verdict below governs it alongside the other two.
+        let retained_bytes = |graph: &onnx_runtime_ir::Graph| {
+            onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
+                .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
+                    graph,
+                ))
+                .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
+                    graph,
+                ))
+                .saturating_add(onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(graph))
+        };
         let resident_f32_cache_bytes = if native_cuda_load {
             0
+        } else if let Some(planning) = &cpu_planning {
+            planning.graph().map_or(0, retained_bytes)
         } else {
-            match onnx_runtime_loader::load_model(&model_directory.model_path) {
-                Ok(graph) => onnx_runtime_ep_cpu::planned_nbits_retained_bytes(&graph)
-                    .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
-                        &graph,
-                    ))
-                    .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
-                        &graph,
-                    ))
-                    .saturating_add(onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(
-                        &graph,
-                    )),
-                Err(_) => 0,
-            }
+            // Preserve the existing plugin/non-CPU best-effort boundary.
+            onnx_runtime_loader::load_model(&model_directory.model_path)
+                .map_or(0, |graph| retained_bytes(&graph))
         };
+        // These borrowed descriptors are planning-only. Release their actual
+        // backing before final SessionBuilder opens its own admitted store.
+        drop(cpu_planning);
         let explicit_vram_bytes = matches!(config.limits.vram_limit, ResourceLimit::Bytes(_));
         // #755: managed no-spill VMM is the default on the native CUDA path
         // (unless the legacy allocator opt-out is set). On other backends the
@@ -1217,6 +1263,7 @@ impl Engine {
                 native_device.cuda_index(),
                 authority_provider,
                 Some(authority_domain),
+                host_planning,
             )
             .map_err(|error| anyhow::anyhow!("Failed to initialize Resource Governor: {error}"))?
         });
@@ -1241,21 +1288,7 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
-                    // Final CPU mappings are funded and own their grants. Early
-                    // planning loads still need this pre-resolved Host domain;
-                    // do not remove legacy Device estimates on this evidence.
-                    external_mapping_admission: if matches!(
-                        native_device,
-                        crate::native_decode::NativeDecodeDevice::Cpu
-                    ) {
-                        Some(super::fixed_weights::fixed_host_mapping_admission(
-                            governor.process_memory_manager(),
-                            std::sync::Arc::new(governor.memory().clone()),
-                        )?)
-                    } else {
-                        None
-                    },
-                    keyed_weight_files,
+                    external_mapping_admission: fixed_mapping_admission,
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
                     #[cfg(feature = "native-cuda")]
                     cuda_offload_policy,

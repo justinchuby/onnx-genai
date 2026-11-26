@@ -197,10 +197,58 @@ pub struct EngineResourceGovernor {
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
 }
 
+/// Real Host/Disk books created before weight-planning payloads can be opened.
+/// The final governor consumes this domain instead of constructing new books.
+pub(crate) struct HostPlanningDomain {
+    capacities: CapacityProviders,
+    resolved: onnx_genai_scheduler::ResolvedLimits,
+    local: onnx_runtime_memory_governor::LedgerGovernor,
+    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+}
+impl HostPlanningDomain {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn resolve(
+        limits: &ResourceLimits,
+        cuda_device_index: Option<u32>,
+        provider: Option<&SharedMemoryAuthorityProvider>,
+    ) -> anyhow::Result<Self> {
+        let capacities = capacity_providers_for_device(limits, cuda_device_index);
+        let resolved = limits.resolve(&capacities)?;
+        let local = onnx_runtime_memory_governor::LedgerGovernor::new(
+            onnx_runtime_memory_governor::LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                resolved.host_ram_bytes,
+                resolved.disk_spill_bytes.unwrap_or(0),
+            ),
+        );
+        let manager = match provider {
+            Some(provider) => provider.process_memory_manager(),
+            None => onnx_runtime_memory_governor::ProcessMemoryManager::new()?,
+        };
+        Ok(Self {
+            capacities,
+            resolved,
+            local,
+            manager,
+        })
+    }
+    #[cfg(feature = "native-backend")]
+    pub(super) fn mapping_admission(
+        &self,
+    ) -> anyhow::Result<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>> {
+        super::fixed_weights::fixed_host_mapping_admission(
+            self.manager.clone(),
+            Arc::new(self.local.clone()),
+        )
+    }
+}
+
 enum GovernorMemorySource<'a> {
     Resolve {
         provider: Option<&'a SharedMemoryAuthorityProvider>,
         domain: Option<&'a DeviceCompatibilityDomain>,
+        host_planning: Option<HostPlanningDomain>,
     },
     Shared {
         memory: EngineMemoryGovernor,
@@ -243,6 +291,7 @@ impl EngineResourceGovernor {
             GovernorMemorySource::Resolve {
                 provider: None,
                 domain: None,
+                host_planning: None,
             },
         )
     }
@@ -263,7 +312,11 @@ impl EngineResourceGovernor {
             capacities,
             kv_config,
             (model_weights_bytes, model_weights_bytes),
-            GovernorMemorySource::Resolve { provider, domain },
+            GovernorMemorySource::Resolve {
+                provider,
+                domain,
+                host_planning: None,
+            },
         )
     }
 
@@ -294,12 +347,9 @@ impl EngineResourceGovernor {
         )
     }
 
-    // Eight parameters (one over the lint's threshold) because this is
-    // `new_with_authority` plus an explicit reservation: #840 added
-    // `cuda_device_index` to fix a VRAM-capacity portability bug and pushed it
-    // over. Grouping them into a struct would buy nothing here — this is a
-    // crate-private constructor with exactly one caller (`engine::load`), and
-    // every argument is already a distinct type carrying its own meaning.
+    // Budget/device inputs and an optional already-funded planning domain
+    // are separate capabilities. Component callers without early payloads
+    // resolve fresh local books; Native CPU consumes its original domain.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_authority_and_reservation(
         limits: ResourceLimits,
@@ -310,15 +360,23 @@ impl EngineResourceGovernor {
         cuda_device_index: Option<u32>,
         provider: Option<&SharedMemoryAuthorityProvider>,
         domain: Option<&DeviceCompatibilityDomain>,
+        host_planning: Option<HostPlanningDomain>,
     ) -> Result<Self, ResourceError> {
-        let capacities = capacity_providers_for_device(&limits, cuda_device_index);
+        let capacities = host_planning.as_ref().map_or_else(
+            || capacity_providers_for_device(&limits, cuda_device_index),
+            |planning| planning.capacities.clone(),
+        );
         Self::new_with_capacities_and_authority(
             limits,
             allow_runtime_override,
             capacities,
             kv_config,
             (model_weights_bytes, reservation_bytes),
-            GovernorMemorySource::Resolve { provider, domain },
+            GovernorMemorySource::Resolve {
+                provider,
+                domain,
+                host_planning,
+            },
         )
     }
 
@@ -437,7 +495,11 @@ impl EngineResourceGovernor {
         );
         let (memory, process_memory_manager) = match source {
             GovernorMemorySource::Shared { memory, manager } => (memory, manager),
-            GovernorMemorySource::Resolve { provider, domain } => {
+            GovernorMemorySource::Resolve {
+                provider,
+                domain,
+                host_planning,
+            } => {
                 let device = match (provider, domain) {
                     (Some(provider), Some(domain)) => provider
                         .authority(domain, device_ceiling_bytes)
@@ -456,21 +518,37 @@ impl EngineResourceGovernor {
                         device_ceiling_bytes,
                     ),
                 };
-                let memory = EngineMemoryGovernor::new(
-                    device,
-                    snapshot.resolved_limits.host_ram_bytes,
-                    snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
-                );
-                let process_memory_manager = match provider {
-                    Some(provider) => provider.process_memory_manager(),
-                    None => onnx_runtime_memory_governor::ProcessMemoryManager::new().map_err(
-                        |error| ResourceError::BudgetArithmeticOverflow {
-                            operation: "constructing the local process memory manager",
-                            reason: error.to_string(),
-                        },
-                    )?,
-                };
-                (memory, process_memory_manager)
+                if let Some(planning) = host_planning {
+                    if planning.resolved.host_ram_bytes != snapshot.resolved_limits.host_ram_bytes
+                        || planning.resolved.disk_spill_bytes
+                            != snapshot.resolved_limits.disk_spill_bytes
+                    {
+                        return Err(ResourceError::BudgetArithmeticOverflow {
+                            operation:"preserving pre-admitted Host planning domain",
+                            reason:"resolved Host/Disk limits changed after planning; construct the model with one immutable limit configuration".into(),
+                        });
+                    }
+                    (
+                        EngineMemoryGovernor::with_local(device, planning.local),
+                        planning.manager,
+                    )
+                } else {
+                    let memory = EngineMemoryGovernor::new(
+                        device,
+                        snapshot.resolved_limits.host_ram_bytes,
+                        snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
+                    );
+                    let process_memory_manager = match provider {
+                        Some(provider) => provider.process_memory_manager(),
+                        None => onnx_runtime_memory_governor::ProcessMemoryManager::new().map_err(
+                            |error| ResourceError::BudgetArithmeticOverflow {
+                                operation: "constructing the local process memory manager",
+                                reason: error.to_string(),
+                            },
+                        )?,
+                    };
+                    (memory, process_memory_manager)
+                }
             }
         };
         // A reservation that "does not fit under the resolved ceiling" is only a
@@ -1169,12 +1247,72 @@ pub(crate) fn component_governor(
         cuda_device_index,
         provider,
         Some(domain),
+        None,
     )
     .context("failed to resolve the engine memory budget for decoder fixed state")
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn preplanning_mapping_and_final_governor_use_identical_host_books_and_manager()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let limits = ResourceLimits {
+            host_ram_limit: ResourceLimit::Bytes(32),
+            vram_limit: ResourceLimit::Bytes(1024),
+            ..ResourceLimits::default()
+        };
+        let planning = HostPlanningDomain::resolve(&limits, None, None)?;
+        let books = planning.local.clone();
+        let manager = planning.manager.clone();
+        let policy = planning.mapping_admission()?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("payload.bin");
+        std::fs::write(&path, [1_u8; 16])?;
+        let mut store = onnx_runtime_loader::WeightStore::with_mapping_admission(policy);
+        store.map_external(&path)?;
+        assert_eq!(books.used(Tier::Host), 16);
+        assert_eq!(manager.process_used(Tier::Host), 16);
+        let governor = EngineResourceGovernor::new_with_authority_and_reservation(
+            limits,
+            false,
+            ModelKvConfig::known(1, 1),
+            0,
+            0,
+            None,
+            None,
+            Some(&DeviceCompatibilityDomain::Host),
+            Some(planning),
+        )?;
+        assert_eq!(
+            governor.memory().authority_id(Tier::Host),
+            books.authority_id(Tier::Host)
+        );
+        assert!(governor.process_memory_manager().is_same_instance(&manager));
+        assert_eq!(governor.memory().used(Tier::Host), 16);
+        let extra = governor.memory().reserve(
+            Tier::Host,
+            1,
+            MemoryRole::Weights,
+            onnx_runtime_memory_governor::HolderId::new(986),
+        )?;
+        assert_eq!(books.used(Tier::Host), 17);
+        drop(extra);
+        drop(governor);
+        assert_eq!(
+            books.used(Tier::Host),
+            16,
+            "mapping owns its Host grant beyond the final governor"
+        );
+        drop(store);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+
     use super::*;
 
     #[cfg(feature = "native-backend")]
@@ -1408,6 +1546,7 @@ mod tests {
             GovernorMemorySource::Resolve {
                 provider: None,
                 domain: Some(&domain),
+                host_planning: None,
             },
         )
         .expect("governor construction with a measured device capacity");
