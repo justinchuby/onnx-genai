@@ -1002,11 +1002,9 @@ mod tests {
             let bytes = vec![0u8; weight_floats * std::mem::size_of::<f32>()];
             graph.set_initializer(
                 weight,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![weight_floats],
-                    bytes,
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![weight_floats], bytes).into(),
+                ),
             );
         }
 

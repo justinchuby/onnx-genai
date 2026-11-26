@@ -196,19 +196,15 @@ fn layernorm_graph() -> Graph {
     g.value_mut(two).shape = vec![];
     g.set_initializer(
         two,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            2.0f32.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 2.0f32.to_le_bytes().to_vec()).into(),
+        ),
     );
     g.set_initializer(
         eps,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            EPS.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], EPS.to_le_bytes().to_vec()).into(),
+        ),
     );
     g.add_input(scale);
     g.add_input(bias);
@@ -368,19 +364,15 @@ fn layernorm_split_graph(reverse_num_sub: bool) -> Graph {
     g.value_mut(two).shape = vec![];
     g.set_initializer(
         two,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            2.0f32.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 2.0f32.to_le_bytes().to_vec()).into(),
+        ),
     );
     g.set_initializer(
         eps,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            EPS.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], EPS.to_le_bytes().to_vec()).into(),
+        ),
     );
     g.add_input(scale);
     g.add_input(bias);
@@ -610,11 +602,7 @@ fn convert_reduce_to_axes_input(g: &mut Graph, out_name: &str, init_name: &str, 
     let data: Vec<u8> = axes.iter().flat_map(|a| a.to_le_bytes()).collect();
     g.set_initializer(
         axes_in,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![axes.len()],
-            data,
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![axes.len()], data).into()),
     );
     let input_index = g.node(rm).inputs.len();
     g.node_mut(rm).inputs.push(None);
@@ -854,11 +842,9 @@ fn read_i64_vector_constant_producer_rules() {
     let axes3 = g3.create_named_value("axes3", DataType::Int64, static_shape([1]));
     g3.set_initializer(
         axes3,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            (-1i64).to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec()).into(),
+        ),
     );
     assert_eq!(
         read_i64_vector(&g3, axes3, &PassContext::new()),
@@ -1056,11 +1042,9 @@ fn scalar_init(g: &mut Graph, name: &str, v: f32) -> ValueId {
     let vid = g.create_named_value(name, DataType::Float32, Vec::new());
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            v.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], v.to_le_bytes().to_vec()).into(),
+        ),
     );
     vid
 }
@@ -1539,11 +1523,9 @@ fn declines_gelu_wrong_half_constant() {
         .unwrap();
     g.set_initializer(
         ch,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            0.4f32.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 0.4f32.to_le_bytes().to_vec()).into(),
+        ),
     );
     let before = g.num_nodes();
     OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
@@ -1803,11 +1785,10 @@ impl DifferentialGraphBuilder {
         let id = self.value(prefix, &[]);
         self.graph.set_initializer(
             id,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![],
-                value.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
         id
     }
@@ -2522,7 +2503,7 @@ fn layernorm_requires_square_and_scalar_rank_preserving_coefficients() {
             graph.value_mut(value).shape = dims.iter().copied().map(Into::into).collect();
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, data)),
+                WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, data).into()),
             );
         }
         OpFusion::new()
@@ -2557,7 +2538,7 @@ fn scalar_coefficients_keep_singleton_broadcasts_without_expanding_rank() {
         let WeightRef::Inline(tensor) = graph.initializers.get_mut(&value).unwrap() else {
             unreachable!()
         };
-        tensor.dims = vec![1];
+        std::sync::Arc::make_mut(tensor).dims = vec![1];
         graph.value_mut(value).shape = vec![1.into()];
     }
     OpFusion::new()

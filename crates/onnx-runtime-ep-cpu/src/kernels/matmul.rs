@@ -5319,11 +5319,14 @@ mod tests {
             );
             graph.initializers.insert(
                 b_id,
-                onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                    DataType::Float32,
-                    shape.clone(),
-                    vec![0; bytes as usize],
-                )),
+                onnx_runtime_ir::WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Float32,
+                        shape.clone(),
+                        vec![0; bytes as usize],
+                    )
+                    .into(),
+                ),
             );
             let mut forecast_node = node.clone();
             forecast_node.inputs = vec![Some(a_id), Some(b_id)];
@@ -7000,11 +7003,9 @@ mod tests {
             let elem = dtype.byte_size();
             graph.set_initializer(
                 b,
-                WeightRef::Inline(TensorData::from_raw(
-                    dtype,
-                    vec![k, n],
-                    vec![0u8; k * n * elem],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(dtype, vec![k, n], vec![0u8; k * n * elem]).into(),
+                ),
             );
         }
         graph
@@ -7073,11 +7074,9 @@ mod tests {
         graph.add_output(y);
         graph.set_initializer(
             b,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![k, n],
-                vec![0u8; k * n * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![k, n], vec![0u8; k * n * 2]).into(),
+            ),
         );
 
         let fused_bytes = matmul_dense_cache_predicted_bytes(&graph);
@@ -10226,11 +10225,7 @@ mod tests {
         graph.add_output(y);
         graph.set_initializer(
             b,
-            WeightRef::Inline(TensorData::from_raw(
-                dtype,
-                vec![k, n],
-                vec![0u8; k * n * 2],
-            )),
+            WeightRef::Inline(TensorData::from_raw(dtype, vec![k, n], vec![0u8; k * n * 2]).into()),
         );
         (node, graph)
     }
@@ -12707,7 +12702,9 @@ mod weight_cache_accounting {
             inputs.push(Some(bias));
             graph.set_initializer(
                 bias,
-                WeightRef::Inline(TensorData::from_raw(dtype, vec![n], vec![0u8; n * width])),
+                WeightRef::Inline(
+                    TensorData::from_raw(dtype, vec![n], vec![0u8; n * width]).into(),
+                ),
             );
         }
         let mut node = Node::new(NodeId(0), op_type, inputs, vec![y]);
@@ -12716,11 +12713,9 @@ mod weight_cache_accounting {
         graph.add_output(y);
         graph.set_initializer(
             b,
-            WeightRef::Inline(TensorData::from_raw(
-                dtype,
-                vec![k, n],
-                vec![0u8; k * n * width],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(dtype, vec![k, n], vec![0u8; k * n * width]).into(),
+            ),
         );
         graph
     }

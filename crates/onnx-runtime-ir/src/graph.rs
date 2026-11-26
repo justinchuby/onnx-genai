@@ -1521,11 +1521,10 @@ mod tests {
         ));
         graph.set_initializer(
             initializer,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![1],
-                0.0f32.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![1], 0.0f32.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
 
         graph.remove_nodes(&[output_node, initializer_node]);
@@ -1970,11 +1969,9 @@ mod effective_opset_tests {
         graph.mark_value_shape_unknown(value);
         graph.set_initializer(
             value,
-            WeightRef::Inline(crate::TensorData::from_raw(
-                DataType::Float32,
-                vec![2],
-                vec![0; 8],
-            )),
+            WeightRef::Inline(
+                crate::TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into(),
+            ),
         );
         assert_eq!(graph.value(value).tensor_dtype(), Some(DataType::Float32));
         assert_eq!(
@@ -1988,11 +1985,9 @@ mod effective_opset_tests {
         let value = graph.create_value(DataType::Int64, crate::static_shape([3]));
         graph.set_initializer(
             value,
-            WeightRef::Inline(crate::TensorData::from_raw(
-                DataType::Float32,
-                vec![2],
-                vec![0; 8],
-            )),
+            WeightRef::Inline(
+                crate::TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into(),
+            ),
         );
         assert_eq!(graph.value(value).tensor_dtype(), Some(DataType::Int64));
         assert_eq!(
@@ -2010,11 +2005,9 @@ mod effective_opset_tests {
         graph.add_input(value);
         graph.set_initializer(
             value,
-            WeightRef::Inline(crate::TensorData::from_raw(
-                DataType::Float32,
-                vec![2],
-                vec![0; 8],
-            )),
+            WeightRef::Inline(
+                crate::TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into(),
+            ),
         );
         assert!(graph.value(value).tensor_dtype().is_none());
         assert!(graph.value(value).tensor_shape().is_none());

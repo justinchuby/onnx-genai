@@ -4672,11 +4672,14 @@ mod tests {
             );
             graph.set_initializer(
                 b,
-                onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                    DataType::Uint8,
-                    shape.clone(),
-                    fixture.b.bytes.clone(),
-                )),
+                onnx_runtime_ir::WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Uint8,
+                        shape.clone(),
+                        fixture.b.bytes.clone(),
+                    )
+                    .into(),
+                ),
             );
             let mut node = Node::new(
                 onnx_runtime_ir::NodeId(0),

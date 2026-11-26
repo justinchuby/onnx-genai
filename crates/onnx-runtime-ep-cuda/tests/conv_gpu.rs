@@ -54,11 +54,9 @@ fn initializer(
     let value = g.create_named_value(name, dtype, static_shape(shape.iter().copied()));
     g.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(
-            dtype,
-            shape.to_vec(),
-            tensor_bytes(dtype, values),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(dtype, shape.to_vec(), tensor_bytes(dtype, values)).into(),
+        ),
     );
     value
 }

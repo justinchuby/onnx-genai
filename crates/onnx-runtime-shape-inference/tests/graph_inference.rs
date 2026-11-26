@@ -147,7 +147,7 @@ fn nonzero_branch() -> Graph {
     let input = branch.create_named_value("local", DataType::Float32, vec![Dim::Static(2)]);
     branch.set_initializer(
         input,
-        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8])),
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into()),
     );
     let output = branch.create_named_value("branch_output", DataType::Int64, Shape::new());
     branch.insert_node(node(0, "NonZero", vec![Some(input)], vec![output]));
@@ -640,33 +640,28 @@ fn symbolic_batch_survives_matmul_add_reshape() {
     );
     g.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![768, 768],
-            vec![0u8; 768 * 768 * 4],
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![768, 768], vec![0u8; 768 * 768 * 4])
+                .into(),
+        ),
     );
 
     // bias: [768] initializer.
     let bias = g.create_named_value("bias", DataType::Float32, vec![Dim::Static(768)]);
     g.set_initializer(
         bias,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![768],
-            vec![0u8; 768 * 4],
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![768], vec![0u8; 768 * 4]).into(),
+        ),
     );
 
     // reshape target [0, 0, 12, -1] as an int64 initializer -> shape-data source.
     let target = g.create_named_value("target", DataType::Int64, vec![Dim::Static(4)]);
     g.set_initializer(
         target,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![4],
-            i64_bytes(&[0, 0, 12, -1]),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![4], i64_bytes(&[0, 0, 12, -1])).into(),
+        ),
     );
 
     // Interior values (shapes intentionally left blank; inference fills them).
@@ -741,22 +736,14 @@ fn shape_data_chain_drives_reshape() {
     let idx = g.create_named_value("idx", DataType::Int64, vec![Dim::Static(1)]);
     g.set_initializer(
         idx,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[0]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[0])).into()),
     );
 
     // tail = [512] initializer (8*64 flattened) to concat after the batch dim.
     let tail = g.create_named_value("tail", DataType::Int64, vec![Dim::Static(1)]);
     g.set_initializer(
         tail,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[512]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[512])).into()),
     );
 
     let shp = g.create_named_value("shp", DataType::Int64, Shape::new());
@@ -810,39 +797,23 @@ fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
     let starts = graph.create_named_value("starts", DataType::Int64, vec![Dim::Static(1)]);
     graph.set_initializer(
         starts,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[0]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[0])).into()),
     );
     let slice_axes = graph.create_named_value("slice_axes", DataType::Int64, vec![Dim::Static(1)]);
     graph.set_initializer(
         slice_axes,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[1]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[1])).into()),
     );
     let steps = graph.create_named_value("steps", DataType::Int64, vec![Dim::Static(1)]);
     graph.set_initializer(
         steps,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[1]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[1])).into()),
     );
     let unsqueeze_axes =
         graph.create_named_value("unsqueeze_axes", DataType::Int64, vec![Dim::Static(1)]);
     graph.set_initializer(
         unsqueeze_axes,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            i64_bytes(&[-1]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], i64_bytes(&[-1])).into()),
     );
     let thresholds = graph.create_named_value(
         "thresholds",
@@ -1092,11 +1063,9 @@ fn build_loop(trip_count: Option<i64>, carried_shape: Shape) -> (Graph, ValueId,
     match trip_count {
         Some(value) => graph.set_initializer(
             m,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![],
-                i64_bytes(&[value]),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![], i64_bytes(&[value])).into(),
+            ),
         ),
         None => graph.add_input(m),
     }
@@ -1183,11 +1152,7 @@ fn loop_preserves_symbolic_carried_dimension_through_the_body() {
     let m = graph.create_named_value("M", DataType::Int64, Shape::new());
     graph.set_initializer(
         m,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            i64_bytes(&[4]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![], i64_bytes(&[4])).into()),
     );
     let cond = graph.create_named_value("cond", DataType::Bool, Shape::new());
     graph.add_input(cond);
@@ -1618,11 +1583,7 @@ fn loop_body_with_nested_if_resolves_through_both_subgraph_levels() {
     let m = graph.create_named_value("M", DataType::Int64, Shape::new());
     graph.set_initializer(
         m,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            i64_bytes(&[3]),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![], i64_bytes(&[3])).into()),
     );
     let cond = graph.create_named_value("cond", DataType::Bool, Shape::new());
     graph.add_input(cond);
@@ -1901,11 +1862,7 @@ fn sequence_accumulator_loop_body(element_type: DataType, shape: Vec<Dim>) -> Gr
     let ins = body.create_named_value("ins", element_type, shape);
     body.set_initializer(
         ins,
-        WeightRef::Inline(TensorData::from_raw(
-            element_type,
-            dims,
-            vec![0u8; byte_len],
-        )),
+        WeightRef::Inline(TensorData::from_raw(element_type, dims, vec![0u8; byte_len]).into()),
     );
 
     let seq_out = body.create_named_value("seq_out", element_type, Shape::new());

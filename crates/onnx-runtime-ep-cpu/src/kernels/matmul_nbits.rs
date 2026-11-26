@@ -23237,11 +23237,14 @@ mod tests {
             .expect("MatMulNBits B input");
         graph.set_initializer(
             b_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n, blocks, block_size / 2],
-                vec![0u8; n * blocks * (block_size / 2)],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![n, blocks, block_size / 2],
+                    vec![0u8; n * blocks * (block_size / 2)],
+                )
+                .into(),
+            ),
         );
         assert_eq!(
             planned_nbits_retained_bytes(&graph),

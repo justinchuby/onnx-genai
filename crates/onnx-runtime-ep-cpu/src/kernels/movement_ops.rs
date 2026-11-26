@@ -277,11 +277,9 @@ mod tests {
                 graph.create_named_value("k", DataType::Int64, static_shape(std::iter::empty()));
             graph.set_initializer(
                 k_input,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Int64,
-                    vec![],
-                    i64_bytes(&[k]),
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![], i64_bytes(&[k])).into(),
+                ),
             );
             inputs.push(Some(k_input));
         }

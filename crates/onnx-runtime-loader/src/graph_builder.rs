@@ -292,9 +292,9 @@ fn build_graph_proto(
                     std::path::Path::new(""),
                 )?
             } else {
-                onnx_runtime_ir::WeightRef::Inline(crate::weights::tensor_data_from_proto(
-                    init, dtype, &dims_vec,
-                )?)
+                onnx_runtime_ir::WeightRef::Inline(
+                    crate::weights::tensor_data_from_proto(init, dtype, &dims_vec)?.into(),
+                )
             };
             graph.set_initializer(vid, weight);
         }

@@ -150,7 +150,7 @@ impl OptimizationPass for ConstantFolding {
                 let v = graph.value_mut(out);
                 v.dtype = dtype;
                 v.shape = static_shape(dims);
-                graph.set_initializer(out, WeightRef::Inline(tensor));
+                graph.set_initializer(out, WeightRef::Inline(tensor.into()));
 
                 for consumer in dependents.remove(&out).unwrap_or_default() {
                     let Some(count) = unresolved.get_mut(&consumer) else {
@@ -606,7 +606,7 @@ mod tests {
     fn const_init(graph: &mut Graph, name: &str, dims: Vec<usize>, vals: &[i64]) -> ValueId {
         let shape = static_shape(dims.clone());
         let v = graph.create_named_value(name, DataType::Int64, shape);
-        graph.set_initializer(v, WeightRef::Inline(int64_tensor(dims, vals)));
+        graph.set_initializer(v, WeightRef::Inline(int64_tensor(dims, vals).into()));
         v
     }
 
@@ -646,7 +646,7 @@ mod tests {
                     let v = graph.value_mut(out);
                     v.dtype = dtype;
                     v.shape = static_shape(dims);
-                    graph.set_initializer(out, WeightRef::Inline(tensor));
+                    graph.set_initializer(out, WeightRef::Inline(tensor.into()));
                     changed = true;
                 }
             }
@@ -1100,11 +1100,9 @@ mod tests {
             let v = g.create_named_value(name, DataType::Float32, static_shape([2]));
             g.set_initializer(
                 v,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![2],
-                    vec![0u8; 8],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![2], vec![0u8; 8]).into(),
+                ),
             );
             v
         };
@@ -1134,7 +1132,7 @@ mod tests {
         let v = graph.create_named_value(name, dtype, shape);
         graph.set_initializer(
             v,
-            WeightRef::Inline(TensorData::from_raw(dtype, dims, data)),
+            WeightRef::Inline(TensorData::from_raw(dtype, dims, data).into()),
         );
         v
     }

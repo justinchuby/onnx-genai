@@ -25,11 +25,9 @@ fn init(graph: &mut Graph, name: &str, dims: &[usize], data: &[f32]) -> ValueId 
         graph.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            dims.to_vec(),
-            f32_bytes(data),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, dims.to_vec(), f32_bytes(data)).into(),
+        ),
     );
     value
 }

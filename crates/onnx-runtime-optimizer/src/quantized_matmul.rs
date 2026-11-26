@@ -141,7 +141,7 @@ fn lower_gguf(
         source.clone()
     };
     match &mut weight {
-        WeightRef::Inline(t) => t.dims = p.packed_shape.to_vec(),
+        WeightRef::Inline(t) => std::sync::Arc::make_mut(t).dims = p.packed_shape.to_vec(),
         WeightRef::External { dims, .. } => *dims = p.packed_shape.to_vec(),
     }
     let packed = graph.create_value(DataType::Uint8, static_shape(p.packed_shape));
@@ -313,7 +313,7 @@ impl Repacked {
             let value = graph.create_value(dtype, static_shape(shape.iter().copied()));
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(dtype, shape, raw)),
+                WeightRef::Inline(TensorData::from_raw(dtype, shape, raw).into()),
             );
             Some(value)
         };
@@ -324,5 +324,93 @@ impl Repacked {
             self.zero_points
                 .and_then(|z| make(DataType::Uint8, vec![p.n, blocks.div_ceil(2)], z)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn packed_rewrite_preserves_original_shared_inline_initializer() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 32]));
+        let weight = graph.create_named_value("packed", DataType::Uint8, static_shape([68]));
+        let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 32]));
+        let rhs = graph.create_named_value("rhs", DataType::Float32, static_shape([32, 2]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut payload = vec![0_u8; 68];
+        payload[1] = 0x3c;
+        payload[35] = 0x3c; // two valid Q8_0 unit-scale blocks
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![68], payload.clone()).into(),
+            ),
+        );
+        let mut dq = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(weight)],
+            vec![decoded],
+        );
+        dq.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        dq.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+        graph.insert_node(dq);
+        let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(decoded)], vec![rhs]);
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+        graph.insert_node(transpose);
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(input), Some(rhs)],
+            vec![output],
+        ));
+        let original = graph.clone();
+        let WeightRef::Inline(source) = original.initializers.get(&weight).unwrap() else {
+            panic!("inline fixture");
+        };
+        let WeightRef::Inline(before) = graph.initializers.get(&weight).unwrap() else {
+            panic!("inline fixture");
+        };
+        assert!(
+            Arc::ptr_eq(source, before),
+            "graph clone must share the actual immutable source"
+        );
+        AffineMatMulFusion {
+            single_row_only: false,
+            max_columns: usize::MAX,
+            gguf_layout: |name| {
+                onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
+            },
+        }
+        .run(&mut graph, &PassContext::new())
+        .unwrap();
+        assert_eq!(
+            graph.node(node).op_type,
+            "BlockQuantizedMatMul",
+            "the real recognizer must select the packed rewrite"
+        );
+        let rewritten = graph.node(node).inputs[1].unwrap();
+        let WeightRef::Inline(changed) = graph.initializers.get(&rewritten).unwrap() else {
+            panic!("inline rewrite");
+        };
+        assert_eq!(source.dims, vec![68]);
+        assert_eq!(source.data, payload);
+        assert_eq!(changed.dims, vec![2, 1, 34]);
+        assert_eq!(changed.data, source.data);
+        assert!(
+            !Arc::ptr_eq(source, changed),
+            "descriptor mutation must COW instead of altering the original source"
+        );
+        assert_eq!(original.node(node).op_type, "MatMul");
     }
 }

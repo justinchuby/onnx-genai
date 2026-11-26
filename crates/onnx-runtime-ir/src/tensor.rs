@@ -185,8 +185,9 @@ pub struct SparseTensorData {
 /// *reference*; the loader/`onnx-runtime-memory` crate performs the mmap.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WeightRef {
-    /// Weight bytes stored inline in the model.
-    Inline(TensorData),
+    /// Immutable inline bytes shared by graph/source clones. This owner
+    /// preserves payload lifetime; it does not prove pre-allocation admission.
+    Inline(Arc<TensorData>),
     /// Weight bytes located in an external file at `[offset, offset+length)`.
     External {
         path: PathBuf,
@@ -233,7 +234,7 @@ mod tests {
             "publishing a constant must adopt its payload allocation"
         );
         let numeric_lifetime = Arc::downgrade(&numeric.data);
-        graph.set_initializer(value, WeightRef::Inline(numeric));
+        graph.set_initializer(value, WeightRef::Inline(numeric.into()));
         let mut text = TensorData::from_raw(DataType::String, vec![2], vec![]);
         let strings = vec![b"a\0b".to_vec(), vec![0xff; 1024]];
         let original_string_table = strings.as_ptr();
@@ -267,6 +268,32 @@ mod tests {
         drop(cloned);
         assert!(numeric_lifetime.upgrade().is_none());
         assert!(text_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn inline_weight_clone_retains_one_payload_until_the_last_owner() {
+        let original = WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        )));
+        let WeightRef::Inline(first) = &original else {
+            unreachable!()
+        };
+        let weak = Arc::downgrade(first);
+        let pointer = first.data.as_ptr();
+        let copy = original.clone();
+        let WeightRef::Inline(retained) = &copy else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(first, retained));
+        assert_eq!(pointer, retained.data.as_ptr());
+        drop(original);
+        assert_eq!(retained.data.as_ptr(), pointer);
+        assert_eq!(retained.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(weak.upgrade().is_some());
+        drop(copy);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

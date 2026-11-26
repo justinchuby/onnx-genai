@@ -31,11 +31,9 @@ fn f32_init(g: &mut Graph, name: &str, dims: &[usize], data: &[f32]) -> ValueId 
     let vid = g.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            dims.to_vec(),
-            f32_bytes(data),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, dims.to_vec(), f32_bytes(data)).into(),
+        ),
     );
     vid
 }
@@ -44,11 +42,9 @@ fn i64_init(g: &mut Graph, name: &str, dims: &[usize], data: &[i64]) -> ValueId 
     let vid = g.create_named_value(name, DataType::Int64, static_shape(dims.iter().copied()));
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            dims.to_vec(),
-            i64_bytes(data),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, dims.to_vec(), i64_bytes(data)).into(),
+        ),
     );
     vid
 }

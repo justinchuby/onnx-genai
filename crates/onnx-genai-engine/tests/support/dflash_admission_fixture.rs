@@ -60,7 +60,7 @@ fn initializer(graph: &mut Graph, name: &str, tensor: TensorData) -> ValueId {
         tensor.dtype,
         tensor.dims.iter().copied().map(Into::into).collect(),
     );
-    graph.set_initializer(value, WeightRef::Inline(tensor));
+    graph.set_initializer(value, WeightRef::Inline(tensor.into()));
     value
 }
 

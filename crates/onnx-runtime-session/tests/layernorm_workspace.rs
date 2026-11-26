@@ -349,11 +349,10 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
     for (id, value) in [(two, 2.0f32), (eps, 1e-5)] {
         graph.set_initializer(
             id,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![],
-                value.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
     }
     let mean = graph.create_named_value("mean", DataType::Float32, static_shape([2, 1, 1]));

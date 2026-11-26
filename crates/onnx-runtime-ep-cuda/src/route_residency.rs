@@ -1421,7 +1421,7 @@ mod binding_tests {
         let value = graph.create_named_value(name, DataType::Uint8, shape1(4));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4])),
+            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4]).into()),
         );
         value
     }

@@ -107,7 +107,7 @@ fn convert_graph_fp32_to_fp16(graph: &mut Graph, weights: &WeightStore) {
         let dims = weight.dims().to_vec();
         graph.set_initializer(
             id,
-            WeightRef::Inline(TensorData::from_raw(DataType::Float16, dims, fp16)),
+            WeightRef::Inline(TensorData::from_raw(DataType::Float16, dims, fp16).into()),
         );
     }
 

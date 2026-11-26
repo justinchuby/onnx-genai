@@ -700,11 +700,14 @@ fn build_quantized_draft_lm_head(
                 };
                 f32_bytes.extend_from_slice(&value.to_le_bytes());
             }
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                IrDataType::Float32,
-                scales_dims.to_vec(),
-                f32_bytes,
-            ))
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    IrDataType::Float32,
+                    scales_dims.to_vec(),
+                    f32_bytes,
+                )
+                .into(),
+            )
         }
         other => anyhow::bail!(
             "quantised LM-head scales '{scales_name}' has unsupported dtype {other:?}; \
@@ -2680,11 +2683,9 @@ mod tests {
         );
         graph.set_initializer(
             weight_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n, k_blocks, blob],
-                weight,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![n, k_blocks, blob], weight).into(),
+            ),
         );
         let scales_value = graph.create_named_value(
             "lm_head.scales",
@@ -2693,11 +2694,14 @@ mod tests {
         );
         graph.set_initializer(
             scales_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![n, k_blocks],
-                scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![n, k_blocks],
+                    scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+                .into(),
+            ),
         );
         let logits_value =
             graph.create_named_value("logits", DataType::Float32, static_shape([1, n]));

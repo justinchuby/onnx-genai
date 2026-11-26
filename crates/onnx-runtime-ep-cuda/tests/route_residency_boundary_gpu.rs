@@ -1074,7 +1074,7 @@ fn inline_bank_initializer(graph: &mut Graph, name: &str) -> ValueId {
     let value = graph.create_named_value(name, DataType::Uint8, static_shape([4]));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4])),
+        WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4]).into()),
     );
     value
 }

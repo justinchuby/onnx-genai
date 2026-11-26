@@ -2517,11 +2517,14 @@ mod tests {
             graph.add_output(value);
             graph.set_initializer(
                 value,
-                onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    2f32.to_le_bytes().to_vec(),
-                )),
+                onnx_runtime_ir::WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Float32,
+                        vec![1],
+                        2f32.to_le_bytes().to_vec(),
+                    )
+                    .into(),
+                ),
             );
             let host = HostGraph::new(&graph).unwrap();
             let mut constant = !expected;

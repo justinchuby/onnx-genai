@@ -170,11 +170,14 @@ fn qmoe_context_graph() -> Graph {
         let w = graph.create_named_value(name, DataType::Uint8, static_shape([E, n, k / 2]));
         graph.set_initializer(
             w,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![E, n, k / 2],
-                vec![0x99; E * n * k / 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![E, n, k / 2],
+                    vec![0x99; E * n * k / 2],
+                )
+                .into(),
+            ),
         );
         let scale = graph.create_named_value(
             format!("{name}_scale"),
@@ -183,11 +186,14 @@ fn qmoe_context_graph() -> Graph {
         );
         graph.set_initializer(
             scale,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![E, n, k / 16],
-                [1f32.to_le_bytes(); E].repeat(n * k / 16).concat(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![E, n, k / 16],
+                    [1f32.to_le_bytes(); E].repeat(n * k / 16).concat(),
+                )
+                .into(),
+            ),
         );
         (w, scale)
     };
@@ -362,7 +368,7 @@ fn block_context_graph(experts: bool) -> Graph {
         let w = graph.create_named_value(name, DataType::Uint8, static_shape(dims.iter().copied()));
         graph.set_initializer(
             w,
-            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, dims, bytes)),
+            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, dims, bytes).into()),
         );
         w
     };
@@ -551,11 +557,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     }
     graph.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            vec![32, 1, 34],
-            bytes,
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![32, 1, 34], bytes).into()),
     );
     let mut previous = x;
     for index in 0..3 {

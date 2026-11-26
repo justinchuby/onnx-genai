@@ -48,11 +48,9 @@ struct Hybrid {
 /// A zero-filled inline f32 initializer of the given dims.
 fn zero_weight(dims: &[usize]) -> WeightRef {
     let numel: usize = dims.iter().product();
-    WeightRef::Inline(TensorData::from_raw(
-        DataType::Float32,
-        dims.to_vec(),
-        vec![0u8; numel * 4],
-    ))
+    WeightRef::Inline(
+        TensorData::from_raw(DataType::Float32, dims.to_vec(), vec![0u8; numel * 4]).into(),
+    )
 }
 
 /// Build the straight-line LinearAttention-like body:

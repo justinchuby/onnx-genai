@@ -1034,7 +1034,7 @@ fn resolve_initializer(
         Ok(weight)
     } else {
         let data = tensor_data_from_proto(init, dtype, &dims)?;
-        Ok(WeightRef::Inline(data))
+        Ok(WeightRef::Inline(data.into()))
     }
 }
 
@@ -2042,11 +2042,9 @@ mod tests {
 
     #[test]
     fn qmoe_expert_tensor_layout_rejects_inline_tensor_with_reason() {
-        let inline = WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            vec![2, 4, 8],
-            vec![0u8; 2 * 4 * 8],
-        ));
+        let inline = WeightRef::Inline(
+            TensorData::from_raw(DataType::Uint8, vec![2, 4, 8], vec![0u8; 2 * 4 * 8]).into(),
+        );
         let layout = qmoe_expert_tensor_layout(4, 32, 1, inline.dims())
             .expect("rank-3 dims must derive a layout");
         let catalog = WeightRegionCatalog::classify(&inline, layout);

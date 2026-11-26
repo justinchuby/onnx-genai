@@ -1782,7 +1782,7 @@ fn constant_equal(
     }
     let tensor = if let Some(weight) = value.graph.initializers.get(&value.id) {
         match weight {
-            WeightRef::Inline(tensor) => tensor,
+            WeightRef::Inline(tensor) => tensor.as_ref(),
             WeightRef::External { .. } => {
                 return Err(PatternError::new(
                     PatternErrorKind::MissingMetadata,

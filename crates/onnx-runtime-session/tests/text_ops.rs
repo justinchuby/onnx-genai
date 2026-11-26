@@ -373,13 +373,16 @@ fn control_flow_declines_managed_string_outputs_without_panicking() {
     let literal = branch.create_named_value("text", DataType::String, static_shape([]));
     branch.set_initializer(
         literal,
-        WeightRef::Inline(TensorData {
-            name: Some("text".into()),
-            dtype: DataType::String,
-            dims: vec![],
-            data: Vec::new().into(),
-            strings: vec![b"text".to_vec()].into(),
-        }),
+        WeightRef::Inline(
+            TensorData {
+                name: Some("text".into()),
+                dtype: DataType::String,
+                dims: vec![],
+                data: Vec::new().into(),
+                strings: vec![b"text".to_vec()].into(),
+            }
+            .into(),
+        ),
     );
     let result = branch.create_named_value("result", DataType::String, static_shape([]));
     node(
@@ -470,13 +473,16 @@ fn text_split_reads_onnx_string_initializer_and_declines_raw_binding() {
     graph.value_mut(input).is_graph_input = false;
     graph.set_initializer(
         input,
-        WeightRef::Inline(TensorData {
-            name: Some("X".into()),
-            dtype: DataType::String,
-            dims: vec![2],
-            data: Vec::new().into(),
-            strings: vec![b"abc.com".to_vec(), b"\0.net".to_vec()].into(),
-        }),
+        WeightRef::Inline(
+            TensorData {
+                name: Some("X".into()),
+                dtype: DataType::String,
+                dims: vec![2],
+                data: Vec::new().into(),
+                strings: vec![b"abc.com".to_vec(), b"\0.net".to_vec()].into(),
+            }
+            .into(),
+        ),
     );
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
