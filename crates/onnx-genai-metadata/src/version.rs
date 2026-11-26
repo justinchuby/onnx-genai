@@ -653,7 +653,22 @@ mod tests {
             gate(Some("1.16")).expect("1.16"),
             AUDIO_FEATURE_INPUT_SCHEMA_VERSION
         );
-        assert_eq!(gate(Some("1.19")).expect("1.19"), SUPPORTED_SCHEMA_VERSION);
+        assert_eq!(
+            gate(Some("1.19")).expect("1.19"),
+            GGUF_ADAPTER_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.20")).expect("1.20"),
+            GGUF_FACTOR_STORAGE_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.21")).expect("1.21"),
+            SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.21")).expect("latest supported minor"),
+            SUPPORTED_SCHEMA_VERSION
+        );
     }
 
     #[test]
