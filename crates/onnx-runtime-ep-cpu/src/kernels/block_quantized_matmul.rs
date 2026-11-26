@@ -1642,141 +1642,49 @@ fn decode_iq1_m_block(block: &[u8], output: &mut [f32]) {
 }
 
 fn decode_q2_k_block(block: &[u8], output: &mut [f32]) {
-    debug_assert_eq!(block.len(), Q2_K_BLOCK_BYTES);
-    debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let scales = &block[..16];
-    let quants = &block[16..80];
-    let d = half::f16::from_le_bytes([block[80], block[81]]).to_f32();
-    let dmin = half::f16::from_le_bytes([block[82], block[83]]).to_f32();
-
-    for half in 0..2 {
-        for lane in 0..32 {
-            let quant = quants[half * 32 + lane];
-            let scale_base = 8 * half + lane / 16;
-            for quarter in 0..4 {
-                let scale = scales[scale_base + 2 * quarter];
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(scale & 0x0f) * f32::from((quant >> (2 * quarter)) & 3)
-                        - dmin * f32::from(scale >> 4);
-            }
-        }
-    }
-}
-
-fn q3_k_scale(scales: &[u8], index: usize) -> i8 {
-    let unpacked = if index < 4 {
-        (scales[index] & 0x0f) | ((scales[index + 8] & 3) << 4)
-    } else if index < 8 {
-        (scales[index] & 0x0f) | (((scales[index + 4] >> 2) & 3) << 4)
-    } else if index < 12 {
-        (scales[index - 8] >> 4) | (((scales[index] >> 4) & 3) << 4)
-    } else {
-        (scales[index - 8] >> 4) | (((scales[index - 4] >> 6) & 3) << 4)
-    };
-    unpacked as i8 - 32
+    onnx_runtime_quantization::dequantize_gguf_block(
+        onnx_runtime_ir::dequantize_packed::Format::Q2K,
+        block,
+        output,
+    )
+    .expect("validated canonical K-format block and output widths");
 }
 
 fn decode_q3_k_block(block: &[u8], output: &mut [f32]) {
-    debug_assert_eq!(block.len(), Q3_K_BLOCK_BYTES);
-    debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let high_mask = &block[..32];
-    let quants = &block[32..96];
-    let scales = &block[96..108];
-    let d = half::f16::from_le_bytes([block[108], block[109]]).to_f32();
-
-    for half in 0..2 {
-        for quarter in 0..4 {
-            for lane in 0..32 {
-                let scale_index = 8 * half + 2 * quarter + lane / 16;
-                let low = ((quants[32 * half + lane] >> (2 * quarter)) & 3) as i8;
-                let high = high_mask[lane] & (1 << (4 * half + quarter)) != 0;
-                let quant = if high { low } else { low - 4 };
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(q3_k_scale(scales, scale_index)) * f32::from(quant);
-            }
-        }
-    }
-}
-
-fn q4_k_scale_min(scales: &[u8], index: usize) -> (u8, u8) {
-    if index < 4 {
-        (scales[index] & 63, scales[index + 4] & 63)
-    } else {
-        (
-            (scales[index + 4] & 0x0f) | ((scales[index - 4] >> 6) << 4),
-            (scales[index + 4] >> 4) | ((scales[index] >> 6) << 4),
-        )
-    }
+    onnx_runtime_quantization::dequantize_gguf_block(
+        onnx_runtime_ir::dequantize_packed::Format::Q3K,
+        block,
+        output,
+    )
+    .expect("validated canonical K-format block and output widths");
 }
 
 fn decode_q5_k_block(block: &[u8], output: &mut [f32]) {
-    debug_assert_eq!(block.len(), Q5_K_BLOCK_BYTES);
-    debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-    let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
-    let scales = &block[4..16];
-    let high_bits = &block[16..48];
-    let quants = &block[48..176];
-
-    for quarter in 0..4 {
-        let (scale0, min0) = q4_k_scale_min(scales, 2 * quarter);
-        let (scale1, min1) = q4_k_scale_min(scales, 2 * quarter + 1);
-        for lane in 0..32 {
-            let packed = quants[32 * quarter + lane];
-            let high = high_bits[lane];
-            let low_quant = (packed & 0x0f)
-                + if high & (1 << (2 * quarter)) != 0 {
-                    16
-                } else {
-                    0
-                };
-            let high_quant = (packed >> 4)
-                + if high & (1 << (2 * quarter + 1)) != 0 {
-                    16
-                } else {
-                    0
-                };
-            output[64 * quarter + lane] =
-                d * f32::from(scale0) * f32::from(low_quant) - dmin * f32::from(min0);
-            output[64 * quarter + 32 + lane] =
-                d * f32::from(scale1) * f32::from(high_quant) - dmin * f32::from(min1);
-        }
-    }
+    onnx_runtime_quantization::dequantize_gguf_block(
+        onnx_runtime_ir::dequantize_packed::Format::Q5K,
+        block,
+        output,
+    )
+    .expect("validated canonical K-format block and output widths");
 }
 
 fn decode_q6_k_block(block: &[u8], output: &mut [f32]) {
-    debug_assert_eq!(block.len(), Q6_K_BLOCK_BYTES);
-    debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let low_bits = &block[..128];
-    let high_bits = &block[128..192];
-    let scales = &block[192..208];
-    let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
-
-    for half in 0..2 {
-        for lane in 0..32 {
-            let low = &low_bits[64 * half..][..64];
-            let high = high_bits[32 * half + lane];
-            let scale_base = 8 * half + lane / 16;
-            for quarter in 0..4 {
-                let packed = low[32 * (quarter & 1) + lane];
-                let packed_low = if quarter < 2 {
-                    packed & 0x0f
-                } else {
-                    packed >> 4
-                };
-                let quant = (packed_low | (((high >> (2 * quarter)) & 3) << 4)) as i8 - 32;
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(scales[scale_base + 2 * quarter] as i8) * f32::from(quant);
-            }
-        }
-    }
+    onnx_runtime_quantization::dequantize_gguf_block(
+        onnx_runtime_ir::dequantize_packed::Format::Q6K,
+        block,
+        output,
+    )
+    .expect("validated canonical K-format block and output widths");
 }
 
 fn decode_q8_0_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), Q8_0_BLOCK_BYTES);
     debug_assert_eq!(output.len(), Q8_0_QK);
     let source = block.try_into().expect("validated Q8_0 block byte width");
-    output.copy_from_slice(&onnx_runtime_quantization::dequantize_q8_0_block(source));
+    onnx_runtime_quantization::dequantize_q8_0_block(
+        source,
+        output.try_into().expect("validated Q8_0 output width"),
+    );
 }
 
 fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {

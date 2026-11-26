@@ -155,7 +155,7 @@ Prepared-token FIM execution can carry the already rendered context.
 
 Schema `v1.20` adds `adapters.artifacts.<name>.bindings[].factor_storage`.
 An authored pair names both A and B saved encodings (`float32`, `float16`,
-`bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, or `gguf:q8_0`); absence keeps the artifact's uniform storage dtype.
+`bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence keeps the artifact's uniform storage dtype.
 The field is supported only for GGUF-only artifacts under the one canonical
 `onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
 encodings are checked before normalization; packed UINT8 byte shape is not a

@@ -153,7 +153,12 @@ fn decode_factor(
         | AdapterFactorStorage::GgufQ4_1
         | AdapterFactorStorage::GgufQ5_0
         | AdapterFactorStorage::GgufQ5_1
-        | AdapterFactorStorage::GgufQ8_0 => None,
+        | AdapterFactorStorage::GgufQ8_0
+        | AdapterFactorStorage::GgufQ2K
+        | AdapterFactorStorage::GgufQ3K
+        | AdapterFactorStorage::GgufQ4K
+        | AdapterFactorStorage::GgufQ5K
+        | AdapterFactorStorage::GgufQ6K => None,
     };
     let packed = match encoding {
         AdapterFactorStorage::GgufQ4_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0),
@@ -161,6 +166,11 @@ fn decode_factor(
         AdapterFactorStorage::GgufQ5_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_0),
         AdapterFactorStorage::GgufQ5_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_1),
         AdapterFactorStorage::GgufQ8_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q8_0),
+        AdapterFactorStorage::GgufQ2K => Some(onnx_runtime_ir::dequantize_packed::Format::Q2K),
+        AdapterFactorStorage::GgufQ3K => Some(onnx_runtime_ir::dequantize_packed::Format::Q3K),
+        AdapterFactorStorage::GgufQ4K => Some(onnx_runtime_ir::dequantize_packed::Format::Q4K),
+        AdapterFactorStorage::GgufQ5K => Some(onnx_runtime_ir::dequantize_packed::Format::Q5K),
+        AdapterFactorStorage::GgufQ6K => Some(onnx_runtime_ir::dequantize_packed::Format::Q6K),
         _ => None,
     };
     if let Some(storage) = scalar {

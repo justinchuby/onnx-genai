@@ -382,6 +382,7 @@ fn gguf_factor_storage_has_core_obligations_and_one_canonical_loader() {
     for required in [
         "A/B storage",
         "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0",
+        "Q2_K/Q3_K/Q4_K/Q5_K/Q6_K",
         "decoded geometry",
         "source integrity",
     ] {

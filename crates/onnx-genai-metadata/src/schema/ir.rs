@@ -713,6 +713,16 @@ pub enum AdapterFactorStorage {
     GgufQ5_0,
     #[serde(rename = "gguf:q5_1")]
     GgufQ5_1,
+    #[serde(rename = "gguf:q2_k")]
+    GgufQ2K,
+    #[serde(rename = "gguf:q3_k")]
+    GgufQ3K,
+    #[serde(rename = "gguf:q4_k")]
+    GgufQ4K,
+    #[serde(rename = "gguf:q5_k")]
+    GgufQ5K,
+    #[serde(rename = "gguf:q6_k")]
+    GgufQ6K,
     #[serde(rename = "gguf:q8_0")]
     GgufQ8_0,
 }

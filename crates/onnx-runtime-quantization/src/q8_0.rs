@@ -4,11 +4,18 @@
 pub const Q8_0_BLOCK_ELEMENTS: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// Decode one exact block without allocations. NaN/Inf behavior is preserved;
+/// Decode one exact block directly into its caller-owned destination. No
+/// temporary decoded array or allocation. NaN/Inf behavior is preserved;
 /// consumers requiring finite values must enforce that separate contract.
-pub fn dequantize_q8_0_block(block: &[u8; Q8_0_BLOCK_BYTES]) -> [f32; Q8_0_BLOCK_ELEMENTS] {
+#[inline]
+pub fn dequantize_q8_0_block(
+    block: &[u8; Q8_0_BLOCK_BYTES],
+    output: &mut [f32; Q8_0_BLOCK_ELEMENTS],
+) {
     let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-    std::array::from_fn(|lane| scale * f32::from(block[lane + 2] as i8))
+    for (value, &quant) in output.iter_mut().zip(&block[2..]) {
+        *value = scale * f32::from(quant as i8);
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +68,8 @@ mod tests {
         let mut block = [0_u8; 34];
         block[..2].copy_from_slice(&0x7c00_u16.to_le_bytes());
         block[2] = 1;
-        let values = dequantize_q8_0_block(&block);
+        let mut values = [0_f32; 32];
+        dequantize_q8_0_block(&block, &mut values);
         assert_eq!(values[0], f32::INFINITY);
         assert!(values[1].is_nan());
     }

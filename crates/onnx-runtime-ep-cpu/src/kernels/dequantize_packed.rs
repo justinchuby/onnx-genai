@@ -142,6 +142,7 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
         3 => Some(Format::Q4_1),
         6 => Some(Format::Q5_0),
         7 => Some(Format::Q5_1),
+        12 => Some(Format::Q4K),
         _ => None,
     } {
         onnx_runtime_quantization::dequantize_gguf_block(format, b, values)
@@ -152,20 +153,6 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
     for (j, value) in values.iter_mut().enumerate() {
         *value = match FORMAT {
             9 => fp16(b, 0) * f32::from(b[4 + j] as i8),
-            12 => {
-                let s = &b[4..16];
-                let k = j / 32;
-                let (a, m) = if k < 4 {
-                    (s[k] & 63, s[k + 4] & 63)
-                } else {
-                    (
-                        (s[k + 4] & 15) | ((s[k - 4] >> 6) << 4),
-                        (s[k + 4] >> 4) | ((s[k] >> 6) << 4),
-                    )
-                };
-                fp16(b, 0) * f32::from(a) * plane(&b[16..], j, 4, 32) as f32
-                    - fp16(b, 2) * f32::from(m)
-            }
             15 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * f32::from(b[4 + j] as i8),
             34 => {
                 let (start, width, offset) = if j < 160 {

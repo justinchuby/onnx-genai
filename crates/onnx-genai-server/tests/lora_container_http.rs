@@ -222,22 +222,37 @@ mod q45_wire {
         "/../../tests/fixtures/gguf_q4_q5_blocks.rs"
     ));
 }
+mod k_wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_k_blocks.rs"
+    ));
+}
 #[derive(Clone, Copy)]
 enum HttpPackedEncoding {
     Q8_0,
     Q45(q45_wire::Encoding),
+    K(k_wire::Encoding),
 }
 impl HttpPackedEncoding {
+    fn rank(self) -> usize {
+        match self {
+            Self::Q8_0 | Self::Q45(_) => 32,
+            Self::K(_) => 256,
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Q8_0 => "gguf:q8_0",
             Self::Q45(encoding) => encoding.name(),
+            Self::K(encoding) => encoding.name(),
         }
     }
     fn tag(self) -> u32 {
         match self {
             Self::Q8_0 => 8,
             Self::Q45(encoding) => encoding.tag(),
+            Self::K(encoding) => encoding.tag(),
         }
     }
 }
@@ -246,8 +261,8 @@ fn packed_http_package(
     unity: Option<Option<f32>>,
     encoding: HttpPackedEncoding,
 ) -> tempfile::TempDir {
-    // The real fixture has 33 input features, so converter-style Q8_0 output
-    // must keep A scalar and can pack B when its rank is a multiple of 32.
+    // The fixture has 33 input features, so preserve A as scalar and give B
+    // a rank equal to its explicitly selected wire format's block width.
     let (root, original) = package_with_original("gguf", "F16", embedding, unity);
     let file = root.path().join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
@@ -257,8 +272,8 @@ fn packed_http_package(
         .as_array()
         .unwrap()
         .len();
-    let rank = 32;
-    let alpha = if unity.is_some() { 4.0 } else { 32.0 };
+    let rank = encoding.rank();
+    let alpha = if unity.is_some() { 4.0 } else { rank as f32 };
     doc["schema_version"] = serde_yaml::to_value("1.20").unwrap();
     doc["adapters"]["artifacts"]["red"]["rank"] = serde_yaml::to_value(rank).unwrap();
     doc["adapters"]["artifacts"]["red"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
@@ -316,6 +331,19 @@ fn packed_http_package(
                     };
                 b.extend(format.block_with_scale(0x6800, minimum, lanes));
             }
+            HttpPackedEncoding::K(format) => {
+                // Exact half scale8192 and signed +/-1, with affine minimum
+                // equal to scale, independently imply +/-8192 raw factors.
+                let mut lanes = [0_i8; 256];
+                lanes[0] = if output == 4 {
+                    1
+                } else if output == 6 {
+                    -1
+                } else {
+                    0
+                };
+                b.extend(format.block(0x7000, lanes));
+            }
         }
     }
     let mut facts = vec![
@@ -331,7 +359,7 @@ fn packed_http_package(
         None => facts.push((
             "adapter.lora.alpha".into(),
             6,
-            32_f32.to_le_bytes().to_vec(),
+            (rank as f32).to_le_bytes().to_vec(),
         )),
         Some(Some(alpha)) => {
             facts.push(("adapter.lora.alpha".into(), 6, alpha.to_le_bytes().to_vec()))
@@ -555,6 +583,16 @@ async fn native_http_gguf_mixed_f16_q4_q5_factors_preserve_generation_and_raw_em
                 Some(HttpPackedEncoding::Q45(encoding)),
             )
             .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_http_gguf_mixed_f16_k_factors_preserve_selection_generation_and_raw_embedding_goldens()
+ {
+    for encoding in k_wire::Encoding::ALL {
+        for unity in [None, Some(Some(0.0)), Some(None)] {
+            exercise("gguf", "F16", unity, Some(HttpPackedEncoding::K(encoding))).await;
         }
     }
 }

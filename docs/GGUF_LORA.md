@@ -11,7 +11,7 @@ output slice. It supplies rank and input/output geometry. There is no model,
 architecture, layer-name or target discovery from GGUF names.
 
 This implementation admits little-endian GGUF v2/v3, GGML F32, F16
-(wire type 1), BF16 (wire type 30), and explicitly declared Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 factors.
+(wire type 1), BF16 (wire type 30), and explicitly declared Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 and Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors.
 Without a binding storage override, both factors must exactly match the uniform
 artifact storage dtype. Schema v1.20 adds explicit per-factor storage pairs for
 GGUF-only artifacts; other formats reject this declaration.
@@ -105,7 +105,7 @@ bindings:
 ```
 
 Both `a` and `b` must be authored. Supported values are exactly `float32`,
-`float16`, `bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, or `gguf:q8_0`; absent pairs keep `artifact.dtype` as the
+`float16`, `bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`; absent pairs keep `artifact.dtype` as the
 uniform saved-storage default. Every saved type must match the declared factor
 encoding. Mixed storage is explicit, never inferred from a filename, model
 identity, byte count or a failed conversion. Overrides require GGUF-only source
@@ -163,3 +163,34 @@ in the server LoRA container suite. These are synthetic Native CPU fixture
 contracts, not a claim of fresh full-matrix, device-fused or installed-artifact
 acceptance. Existing cache integrity and admission-before-normalization guards
 apply to all admitted formats.
+
+### K-format superblocks
+
+Explicit `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k` and
+`gguf:q6_k` saved factors share the same schema1.20 storage-pair contract and
+single `onnx-genai.adapters.gguf@1` loader. Each contiguous row must contain a
+multiple of 256 values; exact block sizes are 84, 110, 144, 176, 210 bytes respectively.
+Per-subgroup scales, packed bitplanes and affine minima are decoded by the same
+neutral scalar implementation used by CPU packed kernels. Matrix axes remain
+authoritative: packing A constrains input_features; packing B constrains rank.
+Mixed scalar/packed pairs avoid imposing a 256-wide rank on every adapter.
+
+The [pinned upstream CPU traits and matrix path](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/ggml/src/ggml-cpu/ggml-cpu.c)
+provide actual weight dot kernels for these five encodings, with Q8_K activation
+partners. Q8_K/Q8_1 activation conversion or parser support still does not admit
+them as weight factor formats. Native normalization executes F32 computation;
+no claim of bitwise equivalence to quantized GGML activation arithmetic follows.
+
+The Q8_0 exact-block primitive now writes directly to the already-admitted
+caller destination, including CPU and shared row-decoder paths. It returns no
+intermediate array for a subsequent copy; this is an ownership/interface change,
+not a measured throughput claim.
+
+New `gguf_blocks::tests::` K-bitplane/scale/minimum cases and engine
+`native_gguf_k_` cases define analytical mixed/both-packed matrix outputs,
+cache integrity, exact geometry/encoding/version/span, nonfinite rejection and
+real staging denial/retry. The Native HTTP K-factor case preserves catalogue,
+selection, generation and independent raw embedding goldens. These definitions
+require actual final-revision execution; other executable packed encodings,
+device-fused computation, automatic target discovery and broader source/model
+acceptance remain open.

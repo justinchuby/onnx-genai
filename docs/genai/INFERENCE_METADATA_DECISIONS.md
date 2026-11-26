@@ -634,7 +634,7 @@ conventions. If a parameter is adaptable, the manifest says so.
 
 Schema v1.20 adds optional per-binding `factor_storage: {a, b}` for GGUF-only
 artifacts. Both encodings are explicit (`float32`, `float16`, `bfloat16`,
-`gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, or `gguf:q8_0`); absence preserves the uniform artifact storage dtype. The single
+`gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence preserves the uniform artifact storage dtype. The single
 canonical loader remains `onnx-genai.adapters.gguf@1`. This generation's reader
 validates original decoded matrix geometry separately from the packed UINT8
 initializer layout, exact saved encodings, complete block spans and finite F32
