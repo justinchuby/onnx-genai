@@ -8,9 +8,39 @@ use std::{collections::HashSet, sync::Arc};
 
 type NodeId = usize;
 
+/// Scalar bounds have no tuple casts or padding-dependent representation.
+/// Inline Unicode constants need no heap; compiled class arrays retain their
+/// exact scope/process funding through the final shared program owner.
+#[derive(Clone)]
+enum ScalarRanges {
+    Inline { bounds: [u32; 4], length: usize },
+    Shared(Arc<crate::ProcessorArray<u32>>),
+}
+impl ScalarRanges {
+    fn single(scalar: u32) -> Self {
+        Self::Inline {
+            bounds: [scalar, scalar, 0, 0],
+            length: 2,
+        }
+    }
+    fn any() -> Self {
+        Self::Inline {
+            bounds: [0, 0xd7ff, 0xe000, 0x10ffff],
+            length: 4,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let bounds = match self {
+            Self::Inline { bounds, length } => &bounds[..*length],
+            Self::Shared(bounds) => bounds.as_slice(),
+        };
+        bounds.chunks_exact(2).map(|pair| (pair[0], pair[1]))
+    }
+}
+
 #[derive(Clone)]
 enum Node {
-    Scalar(Vec<(u32, u32)>),
+    Scalar(ScalarRanges),
     Token {
         id: u32,
         negate: bool,
@@ -47,10 +77,11 @@ pub struct GbnfReplay {
     max_bytes: usize,
 }
 
-struct Compiler {
+struct Compiler<'scope> {
     nodes: Vec<Node>,
+    scope: &'scope crate::ProcessorAllocationScope,
 }
-impl Compiler {
+impl Compiler<'_> {
     fn push(&mut self, node: Node) -> Result<NodeId> {
         ensure!(
             self.nodes.len() < MAX_ITEMS,
@@ -74,12 +105,14 @@ impl Compiler {
                     Atom::Literal(text) => {
                         let scalars = text
                             .chars()
-                            .map(|c| self.push(Node::Scalar(vec![(c as u32, c as u32)])))
+                            .map(|c| self.push(Node::Scalar(ScalarRanges::single(c as u32))))
                             .collect::<Result<Vec<_>>>()?;
                         self.push(Node::Sequence(scalars))?
                     }
-                    Atom::Class(class) => self.push(Node::Scalar(class_ranges(class)?))?,
-                    Atom::Any => self.push(Node::Scalar(vec![(0, 0xd7ff), (0xe000, 0x10ffff)]))?,
+                    Atom::Class(class) => {
+                        self.push(Node::Scalar(class_ranges(class, self.scope)?))?
+                    }
+                    Atom::Any => self.push(Node::Scalar(ScalarRanges::any()))?,
                     Atom::Token { spelling, negate } => self.push(Node::Token {
                         id: resolve(spelling)
                             .with_context(|| format!("resolve GBNF replay token {spelling}"))?,
@@ -102,17 +135,27 @@ impl Compiler {
     }
 }
 
-fn class_ranges(class: &str) -> Result<Vec<(u32, u32)>> {
+fn class_ranges(class: &str, scope: &crate::ProcessorAllocationScope) -> Result<ScalarRanges> {
     use regex_syntax::hir::{Class, HirKind};
     let hir = regex_syntax::Parser::new()
         .parse(class)
         .context("compile GBNF replay character class")?;
     match hir.kind() {
-        HirKind::Class(Class::Unicode(class)) => Ok(class
-            .ranges()
-            .iter()
-            .map(|r| (r.start() as u32, r.end() as u32))
-            .collect()),
+        HirKind::Class(Class::Unicode(class)) => {
+            let count = class.ranges().len();
+            let length = count.checked_mul(2).context("GBNF Unicode class bound count overflows address space; simplify the character class")?;
+            let mut bounds = scope.allocate::<u32>(length, crate::ProcessorAllocationRole::Program)
+                .with_context(|| format!("admit compiled GBNF Unicode class with {count} scalar intervals ({length} u32 bounds) before populating its immutable owner; release retained programs or increase Host/process headroom"))?;
+            for (range, pair) in class
+                .ranges()
+                .iter()
+                .zip(bounds.as_mut_slice().chunks_exact_mut(2))
+            {
+                pair[0] = range.start() as u32;
+                pair[1] = range.end() as u32;
+            }
+            Ok(ScalarRanges::Shared(Arc::new(bounds)))
+        }
         // regex-syntax simplifies singleton classes to literals.
         HirKind::Literal(literal) => {
             let text = std::str::from_utf8(&literal.0).context("decode GBNF singleton class")?;
@@ -122,7 +165,7 @@ fn class_ranges(class: &str) -> Result<Vec<(u32, u32)>> {
                 chars.next().is_none(),
                 "GBNF class compiled to multiple scalars; use a character class"
             );
-            Ok(vec![(scalar, scalar)])
+            Ok(ScalarRanges::single(scalar))
         }
         _ => anyhow::bail!(
             "GBNF replay class did not compile to Unicode ranges; use scalar character classes"
@@ -146,14 +189,19 @@ fn enqueue(queue: &mut Vec<Stack>, queued: &mut usize, visited: usize, stack: St
 impl GbnfReplay {
     /// Resolve token spellings through the model's actual vocabulary. The byte
     /// budget covers the authored grammar and, separately, accepted replay data.
+    /// Scope governs compiled Unicode bound arrays. Parsed AST, node/edge
+    /// descriptors, replay stacks and UTF-8 work remain separate ownership work;
+    /// this does not assert complete program or inference heap accounting.
     pub fn compile(
         source: &str,
         max_bytes: usize,
         mut resolve: impl FnMut(&str) -> Result<u32>,
+        scope: &crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         let parsed = parse(source, max_bytes)?;
         let mut compiler = Compiler {
             nodes: vec![Node::Sequence(Vec::new()); parsed.rules.len()],
+            scope,
         };
         for (id, rule) in parsed.rules.iter().enumerate() {
             let body = compiler.expression(
@@ -309,7 +357,7 @@ impl GbnfReplay {
                     && let Node::Scalar(ranges) = &self.nodes[*id]
                     && ranges
                         .iter()
-                        .any(|&(lo, hi)| (lo..=hi).contains(&(scalar as u32)))
+                        .any(|(lo, hi)| (lo..=hi).contains(&(scalar as u32)))
                 {
                     stack.pop();
                     next.push(stack);
@@ -321,7 +369,7 @@ impl GbnfReplay {
             let Some((lo, hi)) = utf8_extent(pending) else {
                 return Ok(false);
             };
-            text_stacks.retain(|stack| matches!(stack.last(), Some(Frame::Node(id)) if matches!(&self.nodes[*id], Node::Scalar(ranges) if ranges.iter().any(|&(a,b)| a <= hi && lo <= b))));
+            text_stacks.retain(|stack| matches!(stack.last(), Some(Frame::Node(id)) if matches!(&self.nodes[*id], Node::Scalar(ranges) if ranges.iter().any(|(a,b)| a <= hi && lo <= b))));
         }
         accepted.extend(text_stacks);
         let stacks = self.close(accepted)?;
@@ -363,11 +411,224 @@ mod tests {
     use super::*;
     use crate::token_candidate::ConstraintMaskTestExt as _;
     fn grammar(source: &str) -> GbnfReplay {
-        GbnfReplay::compile(source, 4096, |spelling| {
-            Ok(if spelling == "<[7]>" { 7 } else { 8 })
-        })
+        GbnfReplay::compile(
+            source,
+            4096,
+            |spelling| Ok(if spelling == "<[7]>" { 7 } else { 8 }),
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+        )
         .unwrap()
     }
+    fn process_scope(
+        limit: u64,
+    ) -> (
+        crate::ProcessorAllocationScope,
+        onnx_runtime_memory_governor::ProcessMemoryManager,
+        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    ) {
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: limit,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        (scope, manager, books)
+    }
+    fn shared_bounds(cursor: &GbnfReplay) -> &crate::ProcessorArray<u32> {
+        cursor
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                Node::Scalar(ScalarRanges::Shared(bounds)) => Some(bounds.as_ref()),
+                _ => None,
+            })
+            .expect("fixture must compile a nonliteral Unicode class")
+    }
+    #[test]
+    fn compiled_unicode_bounds_enforce_actual_process_quota_and_share_last_owner_lifetime() {
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let (scope, manager, books) = process_scope(24);
+        let blocker = scope
+            .allocate::<u8>(12, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope)
+            .err()
+            .expect(
+                "the real shared process has only twelve bytes left for sixteen bytes of bounds",
+            );
+        assert!(
+            format!("{failure:#}").contains("compiled GBNF Unicode class with 2 scalar intervals"),
+            "{failure:#}"
+        );
+        assert_eq!(books.used(Tier::Host), 12);
+        assert_eq!(manager.process_used(Tier::Host), 12);
+        drop(blocker);
+        let cursor =
+            GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(shared_bounds(&cursor).as_slice(), &[97, 99, 120, 122]);
+        let pointer = shared_bounds(&cursor).as_slice().as_ptr();
+        let mut retained = cursor.clone();
+        assert!(Arc::ptr_eq(&cursor.nodes, &retained.nodes));
+        assert_eq!(shared_bounds(&retained).as_slice().as_ptr(), pointer);
+        assert_eq!(
+            books.used(Tier::Host),
+            16,
+            "cursor cloning cannot duplicate immutable range payloads"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 16);
+        let snapshot = manager.snapshot().unwrap();
+        assert_eq!(snapshot.external_capacities.len(), 1);
+        assert_eq!(
+            snapshot.external_capacities[0].role,
+            MemoryRole::Workspace { step_scoped: false }
+        );
+        drop(snapshot);
+        drop(scope);
+        drop(cursor);
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            16,
+            "the last cursor retains exact authority and process funding after the source scope drops"
+        );
+        assert!(retained.consume(0, b"z").unwrap());
+        assert!(retained.is_accepting());
+        drop(retained);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+    }
+    #[test]
+    fn failed_later_unicode_class_compile_refunds_partial_program_and_preserves_retry() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let (scope, manager, books) = process_scope(24);
+        let failure = GbnfReplay::compile(
+            "root ::= [a-cx-z] [d-fq-s]",
+            4096,
+            |_| unreachable!(),
+            &scope,
+        )
+        .err()
+        .expect(
+            "the second sixteen-byte class must be denied, after the first was actually admitted",
+        );
+        assert!(format!("{failure:#}").contains("compiled GBNF Unicode class"));
+        assert_eq!(
+            books.used(Tier::Host),
+            0,
+            "failed constructor releases its earlier initialized range owner"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        let mut retry =
+            GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 16);
+        assert!(
+            GbnfReplay::compile("root ::= [d-fq-s]", 4096, |_| unreachable!(), &scope).is_err()
+        );
+        assert_eq!(books.used(Tier::Host), 16);
+        assert!(retry.consume(0, b"a").unwrap());
+        assert!(retry.is_accepting());
+        drop(retry);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
+    fn compiled_unicode_bound_values_preserve_positive_negated_singleton_and_split_utf8_semantics()
+    {
+        for (source, values) in [
+            (
+                "root ::= [a-cx-z]",
+                &[
+                    ("a", true),
+                    ("b", true),
+                    ("c", true),
+                    ("x", true),
+                    ("z", true),
+                    ("d", false),
+                ][..],
+            ),
+            (
+                "root ::= [^a-c]",
+                &[("b", false), ("d", true), ("é", true), ("😀", true)][..],
+            ),
+            (
+                "root ::= [é-ê😀-🙏]",
+                &[
+                    ("é", true),
+                    ("ê", true),
+                    ("😀", true),
+                    ("🙏", true),
+                    ("ë", false),
+                    ("🦀", false),
+                    ("a", false),
+                ][..],
+            ),
+            ("root ::= [x]", &[("x", true), ("y", false)][..]),
+            ("root ::= .", &[("a", true), ("é", true), ("😀", true)][..]),
+        ] {
+            let initial = grammar(source);
+            for &(text, expected) in values {
+                let mut cursor = initial.clone();
+                assert_eq!(
+                    cursor.consume(0, text.as_bytes()).unwrap(),
+                    expected,
+                    "{source}: {text}"
+                );
+                if expected {
+                    assert!(cursor.is_accepting(), "{source}: {text}");
+                }
+                if expected && text.len() > 1 {
+                    for split in 1..text.len() {
+                        let mut cursor = initial.clone();
+                        assert!(
+                            cursor.consume(0, &text.as_bytes()[..split]).unwrap(),
+                            "{source}: {text}, split={split}"
+                        );
+                        assert!(!cursor.is_accepting());
+                        assert!(cursor.consume(1, &text.as_bytes()[split..]).unwrap());
+                        assert!(cursor.is_accepting());
+                    }
+                }
+            }
+            let mut invalid = initial.clone();
+            assert!(
+                !invalid.consume(0, b"\xff").unwrap(),
+                "a scalar class must reject invalid UTF-8 without consuming its state"
+            );
+            assert_eq!(invalid.bytes, 0);
+        }
+    }
+    #[test]
+    fn inline_singleton_literal_and_unicode_any_bounds_need_no_heap_range_payload() {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(0);
+        for source in ["root ::= [x]", "root ::= \"x\"", "root ::= ."] {
+            let mut cursor = GbnfReplay::compile(source, 4096, |_| unreachable!(), &scope).unwrap();
+            assert!(
+                cursor
+                    .nodes
+                    .iter()
+                    .all(|node| !matches!(node, Node::Scalar(ScalarRanges::Shared(_))))
+            );
+            assert_eq!(
+                scope.memory_governor().used(Tier::Host),
+                0,
+                "only range payloads are governed by this bounded profile; AST/stack metadata is not claimed here"
+            );
+            assert!(cursor.consume(0, b"x").unwrap());
+            assert!(cursor.is_accepting());
+        }
+    }
+
     #[test]
     fn replay_preserves_identity_of_truncated_and_negated_token_pieces() {
         for source in [r#"root ::= <[7]> "x""#, r#"root ::= !<[8]> "x""#] {
@@ -430,7 +691,13 @@ mod tests {
     }
     #[test]
     fn replay_byte_budget_failure_does_not_change_state() {
-        let mut cursor = GbnfReplay::compile("root ::= .+", 16, |_| unreachable!()).unwrap();
+        let mut cursor = GbnfReplay::compile(
+            "root ::= .+",
+            16,
+            |_| unreachable!(),
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(cursor.consume(1, b"a").unwrap());
         assert!(
             cursor
@@ -477,7 +744,12 @@ mod tests {
             r#"root ::= !<[2]> "b""#,
         ] {
             let resolve = |_: &str| Ok(2);
-            let initial = GbnfReplay::compile(source, 4096, resolve)?;
+            let initial = GbnfReplay::compile(
+                source,
+                4096,
+                resolve,
+                &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            )?;
             let lark = super::super::render_rules(&parse(source, 4096)?, &mut |_: &str| Ok(2))?;
             let reference = LlguidanceConstraint::from_token_bytes(
                 GrammarConstraintKind::Lark,

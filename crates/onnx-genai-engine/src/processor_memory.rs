@@ -36,6 +36,8 @@ pub enum ProcessorAllocationRole {
     History,
     Probabilities,
     Output,
+    /// Immutable request-compiled grammar payloads shared by cursor clones.
+    Program,
 }
 impl ProcessorAllocationRole {
     fn holder(self) -> crate::engine::memory_plan::Holder {
@@ -45,6 +47,7 @@ impl ProcessorAllocationRole {
             Self::History => Holder::ProcessorHistory,
             Self::Probabilities => Holder::ProcessorProbabilities,
             Self::Output => Holder::GenerationOutput,
+            Self::Program => Holder::ConstraintProgram,
         }
     }
 }

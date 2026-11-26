@@ -198,6 +198,7 @@ impl LazyGrammarConstraint {
             grammar,
             options.max_constraint_bytes,
             token_resolver(tokenizer),
+            &scope,
         )?);
         let gate = options
             .reasoning_budget
