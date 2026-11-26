@@ -2,11 +2,11 @@
 //! Bounds follow tokenizers 0.23.2 DecoderWrapper implementations, not model
 //! identities. Third-party regex/alignment/allocator bookkeeping remains an
 //! explicit opaque boundary; these are UTF-8, token-ID and String-slot payloads.
-use crate::{ProcessorAllocationScope, TokenId};
+use crate::{
+    ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission, TokenId,
+};
 use anyhow::Context as _;
 use onnx_genai_ort::Tokenizer;
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::MemoryLease;
 use tokenizers::decoders::DecoderWrapper;
 
 fn add(a: usize, b: usize) -> anyhow::Result<usize> {
@@ -15,10 +15,13 @@ fn add(a: usize, b: usize) -> anyhow::Result<usize> {
 fn mul(a: usize, b: usize) -> anyhow::Result<usize> {
     a.checked_mul(b).context("canonical decoder payload bound overflow; shorten speculative history or decoder replacement content")
 }
-fn grant(scope: &ProcessorAllocationScope, bytes: usize) -> anyhow::Result<MemoryLease> {
-    let holder = crate::engine::memory_plan::Holder::ProcessorScratch;
-    scope.memory_governor().reserve(Tier::Host,u64::try_from(bytes)?,holder.role(),holder.id()).with_context(||format!("admit {bytes} bytes for canonical speculative tokenizer input/output before allocation; release retained state or increase Host headroom"))
+fn grant(
+    scope: &ProcessorAllocationScope,
+    bytes: usize,
+) -> anyhow::Result<ProcessorExternalAdmission> {
+    scope.reserve_external(u64::try_from(bytes)?,ProcessorAllocationRole::Scratch).with_context(||format!("admit {bytes} bytes for canonical speculative tokenizer input/output before allocation; release retained state or increase Host/process headroom"))
 }
+
 fn stage(
     decoder: &DecoderWrapper,
     bytes: usize,
@@ -68,7 +71,7 @@ fn stage(
 /// No unleased String can escape this decode/copy scope.
 pub(crate) struct CanonicalDecoded {
     text: String,
-    _lease: MemoryLease,
+    _lease: ProcessorExternalAdmission,
 }
 impl CanonicalDecoded {
     pub(crate) fn as_str(&self) -> &str {
@@ -81,7 +84,11 @@ pub(crate) fn decode(
     preserved: &std::collections::BTreeSet<TokenId>,
     scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<CanonicalDecoded> {
-    let lookup = grant(scope, tokenizer.maximum_stored_string_bytes())?;
+    let lookup = if ids.is_empty() {
+        None
+    } else {
+        Some(grant(scope, tokenizer.maximum_stored_string_bytes())?)
+    };
     let mut raw_bytes = 0;
     for &id in ids {
         if let Some(token) = tokenizer.inner().id_to_token(id) {
@@ -212,6 +219,29 @@ mod tests {
             all.len(),
             4096,
             "lookup, denied decode and successful decoded owner must release every grant"
+        );
+        Ok(())
+    }
+    #[test]
+    fn empty_prefix_skips_vocabulary_clone_admission_but_funds_decoder_created_output()
+    -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("tokenizer.json");
+        let token = "z".repeat(16384);
+        let config = serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"X"}]},"model":{"type":"BPE","vocab":{(token):0},"merges":[]}});
+        std::fs::write(&path, serde_json::to_vec(&config)?)?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        assert!(tokenizer.maximum_stored_string_bytes() >= 16384);
+        let scope = ProcessorAllocationScope::standalone(2048);
+        let decoded = decode(&tokenizer, &[], &Default::default(), &scope)?;
+        assert_eq!(decoded.as_str(), "X");
+        assert_eq!(decoded.as_str(), tokenizer.decode(&[])?);
+        drop(decoded);
+        assert_eq!(
+            scope
+                .allocate::<u8>(2048, ProcessorAllocationRole::Scratch)?
+                .len(),
+            2048
         );
         Ok(())
     }
