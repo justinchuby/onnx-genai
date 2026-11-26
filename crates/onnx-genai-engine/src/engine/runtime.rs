@@ -3919,6 +3919,7 @@ impl Engine {
         active: &mut ActiveGenerate,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let mut loop_state = DecodeLoopState {
+            allocation_scope: active.chain.allocation_scope().clone(),
             clock: active.clock.clone(),
             generated_tokens: std::mem::take(&mut active.generated_tokens),
             generated_text: std::mem::take(&mut active.generated_text),
