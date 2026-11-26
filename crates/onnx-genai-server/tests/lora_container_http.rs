@@ -216,7 +216,36 @@ async fn call(router: axum::Router, method: &str, path: &str, body: Value) -> (S
 fn generation() -> Value {
     json!({"prompt":[2,4],"n_predict":2,"temperature":0,"ignore_eos":true,"return_tokens":true,"cache_prompt":false})
 }
-fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::TempDir {
+mod q45_wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_q4_q5_blocks.rs"
+    ));
+}
+#[derive(Clone, Copy)]
+enum HttpPackedEncoding {
+    Q8_0,
+    Q45(q45_wire::Encoding),
+}
+impl HttpPackedEncoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Q8_0 => "gguf:q8_0",
+            Self::Q45(encoding) => encoding.name(),
+        }
+    }
+    fn tag(self) -> u32 {
+        match self {
+            Self::Q8_0 => 8,
+            Self::Q45(encoding) => encoding.tag(),
+        }
+    }
+}
+fn packed_http_package(
+    embedding: bool,
+    unity: Option<Option<f32>>,
+    encoding: HttpPackedEncoding,
+) -> tempfile::TempDir {
     // The real fixture has 33 input features, so converter-style Q8_0 output
     // must keep A scalar and can pack B when its rank is a multiple of 32.
     let (root, original) = package_with_original("gguf", "F16", embedding, unity);
@@ -236,7 +265,7 @@ fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::Tem
     doc["adapters"]["artifacts"]["red"]["weights"][0]["loader_capability"] =
         serde_yaml::to_value("onnx-genai.adapters.gguf@1").unwrap();
     doc["adapters"]["artifacts"]["red"]["bindings"][0]["factor_storage"] =
-        serde_yaml::to_value(json!({"a":"float16","b":"gguf:q8_0"})).unwrap();
+        serde_yaml::to_value(json!({"a":"float16","b":encoding.name()})).unwrap();
     doc["adapters"]["target_manifest"]["targets"][0]["rank"] = serde_yaml::to_value(rank).unwrap();
     doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
@@ -255,16 +284,39 @@ fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::Tem
     }
     let mut b = Vec::new();
     for output in 0..width {
-        b.extend(0x5800_u16.to_le_bytes()); // independent fp16 scale128
-        let mut lanes = [0_u8; 32];
-        lanes[0] = if output == 4 {
-            64
-        } else if output == 6 {
-            192
-        } else {
-            0
-        };
-        b.extend(lanes);
+        match encoding {
+            HttpPackedEncoding::Q8_0 => {
+                b.extend(0x5800_u16.to_le_bytes()); // independent fp16 scale128
+                let mut lanes = [0_u8; 32];
+                lanes[0] = if output == 4 {
+                    64
+                } else if output == 6 {
+                    192
+                } else {
+                    0
+                };
+                b.extend(lanes);
+            }
+            HttpPackedEncoding::Q45(format) => {
+                // scale2048 * signed4 = +/-8192, with nonzero affine
+                // minima -16384(Q4) / -32768(Q5), all exact fp16 constants.
+                let mut lanes = [0_i8; 32];
+                lanes[0] = if output == 4 {
+                    4
+                } else if output == 6 {
+                    -4
+                } else {
+                    0
+                };
+                let minimum =
+                    if matches!(format, q45_wire::Encoding::Q5_0 | q45_wire::Encoding::Q5_1) {
+                        0xf800
+                    } else {
+                        0xf400
+                    };
+                b.extend(format.block_with_scale(0x6800, minimum, lanes));
+            }
+        }
     }
     let mut facts = vec![
         ("general.type".into(), 8, wire::string("adapter")),
@@ -295,7 +347,7 @@ fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::Tem
         ),
         (
             "exported.projection.lora_b".into(),
-            8,
+            encoding.tag(),
             vec![width as u64, rank as u64],
             b,
         ),
@@ -307,9 +359,14 @@ fn q8_http_package(embedding: bool, unity: Option<Option<f32>>) -> tempfile::Tem
     .unwrap();
     root
 }
-async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>, q8: bool) {
-    let root = if q8 {
-        q8_http_package(false, unity)
+async fn exercise(
+    format: &str,
+    storage: &str,
+    unity: Option<Option<f32>>,
+    packed: Option<HttpPackedEncoding>,
+) {
+    let root = if let Some(encoding) = packed {
+        packed_http_package(false, unity, encoding)
     } else {
         package(format, storage, false, unity)
     };
@@ -400,8 +457,8 @@ async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>, q8: b
         json!([4, 4]),
         "invalid selection cannot corrupt active default"
     );
-    let embeddings = if q8 {
-        q8_http_package(true, unity)
+    let embeddings = if let Some(encoding) = packed {
+        packed_http_package(true, unity, encoding)
     } else {
         package(format, storage, true, unity)
     };
@@ -461,13 +518,13 @@ async fn exercise(format: &str, storage: &str, unity: Option<Option<f32>>, q8: b
 #[tokio::test]
 async fn native_http_hf_peft_only_catalogue_defaults_and_request_scales_use_actual_factors() {
     for storage in ["F32", "F16", "BF16"] {
-        exercise("hf_peft", storage, None, false).await;
+        exercise("hf_peft", storage, None, None).await;
     }
 }
 #[tokio::test]
 async fn native_http_gguf_only_catalogue_defaults_and_request_scales_use_actual_factors() {
     for storage in ["F32", "F16", "BF16"] {
-        exercise("gguf", storage, None, false).await;
+        exercise("gguf", storage, None, None).await;
     }
 }
 
@@ -475,7 +532,7 @@ async fn native_http_gguf_only_catalogue_defaults_and_request_scales_use_actual_
 async fn native_http_gguf_baked_zero_and_missing_alpha_drive_generation_and_raw_embeddings() {
     for storage in ["F32", "F16", "BF16"] {
         for alpha in [Some(0.0), None] {
-            exercise("gguf", storage, Some(alpha), false).await;
+            exercise("gguf", storage, Some(alpha), None).await;
         }
     }
 }
@@ -483,6 +540,21 @@ async fn native_http_gguf_baked_zero_and_missing_alpha_drive_generation_and_raw_
 #[tokio::test]
 async fn native_http_gguf_mixed_f16_q8_factors_drive_generation_and_raw_embeddings() {
     for unity in [None, Some(Some(0.0)), Some(None)] {
-        exercise("gguf", "F16", unity, true).await;
+        exercise("gguf", "F16", unity, Some(HttpPackedEncoding::Q8_0)).await;
+    }
+}
+
+#[tokio::test]
+async fn native_http_gguf_mixed_f16_q4_q5_factors_preserve_generation_and_raw_embedding_goldens() {
+    for encoding in q45_wire::Encoding::ALL {
+        for unity in [None, Some(Some(0.0)), Some(None)] {
+            exercise(
+                "gguf",
+                "F16",
+                unity,
+                Some(HttpPackedEncoding::Q45(encoding)),
+            )
+            .await;
+        }
     }
 }

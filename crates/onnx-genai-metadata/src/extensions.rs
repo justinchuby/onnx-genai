@@ -576,7 +576,7 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
     ),
     (
         crate::version::GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
-        "Per-binding GGUF A/B storage is explicit, including mixed Q8_0/scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative.",
+        "Per-binding GGUF A/B storage is explicit, including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 and scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative.",
     ),
 ];
 

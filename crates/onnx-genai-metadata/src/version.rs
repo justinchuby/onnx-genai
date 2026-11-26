@@ -280,7 +280,7 @@ impl SchemaFeature {
             Self::DecisionAudio => "typed mixed decision media and spoken instructions",
             Self::InfillContext => "explicit FIM control tokens and caller-supplied file context",
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
-            Self::GgufFactorStorage => "per-binding GGUF factor storage and Q8_0 encoding",
+            Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
             Self::GraphWeights => "graph-scoped GGUF and SafeTensors initializer bindings",
             Self::AudioFeatureInputs => {
                 "externally executed audio programs bound to feature media inputs"

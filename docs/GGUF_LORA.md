@@ -11,7 +11,7 @@ output slice. It supplies rank and input/output geometry. There is no model,
 architecture, layer-name or target discovery from GGUF names.
 
 This implementation admits little-endian GGUF v2/v3, GGML F32, F16
-(wire type 1), BF16 (wire type 30), and explicitly declared Q8_0 factors.
+(wire type 1), BF16 (wire type 30), and explicitly declared Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 factors.
 Without a binding storage override, both factors must exactly match the uniform
 artifact storage dtype. Schema v1.20 adds explicit per-factor storage pairs for
 GGUF-only artifacts; other formats reject this declaration.
@@ -87,7 +87,7 @@ are executable test definitions, not a fresh passing result or full GPU/model/
 streaming acceptance claim. Cache-hit scratch-denial under external host pressure
 is a separate acceptance case from initial container staging denial.
 
-## Explicit mixed scalar/Q8_0 factors
+## Explicit mixed scalar/packed factors
 
 The canonical loader remains `onnx-genai.adapters.gguf@1`. Schema `v1.20`
 gates a binding's optional `factor_storage` pair; this is not another version
@@ -105,13 +105,14 @@ bindings:
 ```
 
 Both `a` and `b` must be authored. Supported values are exactly `float32`,
-`float16`, `bfloat16` and `gguf:q8_0`; absent pairs keep `artifact.dtype` as the
+`float16`, `bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, or `gguf:q8_0`; absent pairs keep `artifact.dtype` as the
 uniform saved-storage default. Every saved type must match the declared factor
 encoding. Mixed storage is explicit, never inferred from a filename, model
 identity, byte count or a failed conversion. Overrides require GGUF-only source
 artifacts; they cannot silently change JSON, PEFT or ORT adapter semantics.
 
-Q8_0 requires `general.quantization_version: UINT32 = 2`. Each contiguous
+Every admitted packed format requires `general.quantization_version: UINT32 = 2`.
+For Q8_0, each contiguous
 row has a multiple of 32 values, encoded as a little-endian F16 scale followed
 by 32 signed i8 lanes per 34-byte block. A uses the binding's input feature
 width; B uses its rank as contiguous width. Thus ordinary converter output may
@@ -139,3 +140,26 @@ all-quant-format or bare-GGUF base-model support.
 Upstream source contracts: [LoRA converter output choices](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/convert_lora_to_gguf.py#L290),
 [per-tensor F16 fallback](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/conversion/base.py#L1647),
 and [Q8_0 scalar decoding](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c#L518).
+
+### Q4/Q5 factor encodings
+
+The same schema1.20 per-binding storage contract additionally admits ordinary
+GGML Q4_0, Q4_1, Q5_0 and Q5_1 factors. Each contiguous row has a multiple of 32
+values. Exact block sizes are 18, 20, 22, 24 bytes respectively: half scale, an
+additional half minimum for affine `_1`, four high-bit bytes for Q5, and 16
+low-nibble bytes. These are exact saved encodings, not automatic quantization.
+The shared neutral scalar decoder is also used by the existing CPU
+`DequantizePacked` path; CPU NaN/Inf semantics remain unchanged, while LoRA
+normalization rejects nonfinite decoded values. A and B can independently be
+scalar or supported packed factors. Other upstream-executable packed formats
+remain required work; Q8_1/Q8_K storage or activation usage does not prove weight
+matmul support.
+
+Source-linked regression definitions include `gguf_blocks::tests::` in
+`crates/onnx-runtime-quantization/src/gguf_blocks.rs`,
+`native_gguf_q4_q5_` in the engine GGUF suite and
+`native_http_gguf_mixed_f16_q4_q5_factors_preserve_generation_and_raw_embedding_goldens`
+in the server LoRA container suite. These are synthetic Native CPU fixture
+contracts, not a claim of fresh full-matrix, device-fused or installed-artifact
+acceptance. Existing cache integrity and admission-before-normalization guards
+apply to all admitted formats.

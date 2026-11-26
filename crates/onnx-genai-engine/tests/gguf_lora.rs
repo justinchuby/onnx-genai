@@ -785,3 +785,185 @@ fn native_gguf_q8_bad_geometry_encoding_spans_versions_nonfinite_and_staging_rec
         assert_eq!(run_q8(&mut native, &[Some(0.5)]).unwrap(), [17.0, 13.5]);
     }
 }
+
+mod q45_wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_q4_q5_blocks.rs"
+    ));
+}
+fn q45_tensors(encoding: q45_wire::Encoding, both: bool) -> Vec<wire::Tensor> {
+    let rank = if both { 32 } else { 2 };
+    let mut a = Vec::new();
+    for row in 0..rank {
+        let mut lanes = [0_i8; 32];
+        if row == 0 {
+            lanes[..3].copy_from_slice(&[1, -1, 2]);
+        }
+        if row == 1 {
+            lanes[..3].copy_from_slice(&[1, 4, -2]);
+        }
+        a.extend(encoding.block(row == 1, lanes));
+    }
+    let mut tensors = q8_tensors(both);
+    tensors[0].1 = encoding.tag();
+    tensors[0].3 = a;
+    if both {
+        let mut b = Vec::new();
+        for values in [[2_i8, 1], [-1, 2]] {
+            let mut lanes = [0_i8; 32];
+            lanes[..2].copy_from_slice(&values);
+            let minimum = if matches!(
+                encoding,
+                q45_wire::Encoding::Q5_0 | q45_wire::Encoding::Q5_1
+            ) {
+                0xc800
+            } else {
+                0xc400
+            };
+            b.extend(encoding.block_with_scale(0x3800, minimum, lanes));
+        }
+        tensors[1].1 = encoding.tag();
+        tensors[1].3 = b;
+    }
+    tensors
+}
+fn q45_package(encoding: q45_wire::Encoding, both: bool, baked: bool) -> tempfile::TempDir {
+    let root = q8_package(both, baked);
+    let file = root.path().join("inference_metadata.yaml");
+    let mut document: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    document["adapters"]["artifacts"]["gguf"]["bindings"][0]["factor_storage"] =
+        serde_yaml::to_value(
+            json!({"a":encoding.name(),"b":if both {encoding.name()}else{"float16"}}),
+        )
+        .unwrap();
+    std::fs::write(file, serde_yaml::to_string(&document).unwrap()).unwrap();
+    std::fs::write(
+        path(root.path()),
+        wire::container(&q8_facts(both, baked), &q45_tensors(encoding, both)),
+    )
+    .unwrap();
+    root
+}
+#[test]
+fn native_gguf_q4_q5_mixed_and_both_packed_preserve_independent_rows_scales_and_cache_integrity() {
+    for encoding in q45_wire::Encoding::ALL {
+        for both in [false, true] {
+            for baked in [false, true] {
+                let root = q45_package(encoding, both, baked);
+                let mut native = engine(root.path());
+                assert_eq!(
+                    run_q8(&mut native, &[Some(0.5), Some(-0.25)]).unwrap(),
+                    if baked {
+                        [10.5, 14.25, 6.9375, 32.625]
+                    } else {
+                        [17.0, 13.5, -0.125, 32.25]
+                    },
+                    "{encoding:?}/{both}/{baked}"
+                );
+                assert_eq!(
+                    run_q8(&mut native, &[Some(0.0), None]).unwrap(),
+                    [4.0, 15.0, 14.0, 33.0]
+                );
+                let original = std::fs::read(path(root.path())).unwrap();
+                let mut tensors = q45_tensors(encoding, both);
+                *tensors[0].3.last_mut().unwrap() ^= 1;
+                let changed = wire::container(&q8_facts(both, baked), &tensors);
+                assert_eq!(changed.len(), original.len());
+                std::fs::write(path(root.path()), changed).unwrap();
+                let error = run_q8(&mut native, &[Some(0.5)]).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("changed after loading"),
+                    "{error:#}"
+                );
+                assert_eq!(run_q8(&mut native, &[None]).unwrap(), [4.0, 15.0]);
+                std::fs::write(path(root.path()), original).unwrap();
+                assert_eq!(
+                    run_q8(&mut native, &[Some(0.5)]).unwrap(),
+                    if baked { [10.5, 14.25] } else { [17.0, 13.5] }
+                );
+            }
+        }
+    }
+}
+#[test]
+fn native_gguf_q4_q5_geometry_storage_versions_nonfinite_and_quota_failures_recover() {
+    for encoding in q45_wire::Encoding::ALL {
+        let valid = q45_tensors(encoding, false);
+        let facts = q8_facts(false, false);
+        let mut cases = Vec::new();
+        let mut wrong = valid.clone();
+        wrong[0].2 = vec![1, 64];
+        cases.push((wire::container(&facts, &wrong), "decoded shape"));
+        let mut wrong = valid.clone();
+        wrong[0] = q8_tensors(false)[0].clone();
+        cases.push((wire::container(&facts, &wrong), "explicitly declared"));
+        let mut wrong = valid.clone();
+        wrong[0].2 = vec![2, 31];
+        cases.push((wire::container(&facts, &wrong), "GGUF"));
+        // Put the packed factor last, then truncate the actual container. A
+        // short nonterminal payload can otherwise be completed by alignment
+        // padding and is not a genuinely truncated canonical byte span.
+        let mut wrong = valid.clone();
+        wrong.swap(0, 1);
+        let mut truncated = wire::container(&facts, &wrong);
+        truncated.pop();
+        cases.push((truncated, "GGUF"));
+        let mut wrong = facts.clone();
+        wrong.pop();
+        cases.push((wire::container(&wrong, &valid), "version-2"));
+        let mut wrong = facts.clone();
+        wrong.last_mut().unwrap().2 = 1_u32.to_le_bytes().to_vec();
+        cases.push((wire::container(&wrong, &valid), "version-2"));
+        for bits in [0x7c00_u16, 0x7e00] {
+            let mut wrong = valid.clone();
+            wrong[0].3[..2].copy_from_slice(&bits.to_le_bytes());
+            cases.push((wire::container(&facts, &wrong), "nonfinite"));
+        }
+        if matches!(
+            encoding,
+            q45_wire::Encoding::Q4_1 | q45_wire::Encoding::Q5_1
+        ) {
+            let mut wrong = valid.clone();
+            wrong[0].3[2..4].copy_from_slice(&0x7e00_u16.to_le_bytes());
+            cases.push((wire::container(&facts, &wrong), "nonfinite"));
+        }
+        let mut huge = facts.clone();
+        huge.push((
+            "general.description".into(),
+            8,
+            wire::string(&"x".repeat(8 * 1024 * 1024)),
+        ));
+        cases.push((
+            wire::container(&huge, &valid),
+            "reserve adapter container parsing memory",
+        ));
+        for (bytes, message) in cases {
+            let root = q45_package(encoding, false, false);
+            let original = std::fs::read(path(root.path())).unwrap();
+            std::fs::write(path(root.path()), bytes).unwrap();
+            let mut native = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    limits: onnx_genai_engine::ResourceLimits {
+                        host_ram_limit: onnx_genai_engine::ResourceLimit::Bytes(64 * 1024 * 1024),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let error = run_q8(&mut native, &[Some(0.5)]).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(message),
+                "{encoding:?}/{message}: {error:#}"
+            );
+            assert_eq!(run_q8(&mut native, &[None]).unwrap(), [4.0, 15.0]);
+            std::fs::write(path(root.path()), original).unwrap();
+            assert_eq!(run_q8(&mut native, &[Some(0.5)]).unwrap(), [17.0, 13.5]);
+        }
+    }
+}

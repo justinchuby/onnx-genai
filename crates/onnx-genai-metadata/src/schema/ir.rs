@@ -705,6 +705,14 @@ pub enum AdapterFactorStorage {
     Float16,
     #[serde(rename = "bfloat16")]
     Bfloat16,
+    #[serde(rename = "gguf:q4_0")]
+    GgufQ4_0,
+    #[serde(rename = "gguf:q4_1")]
+    GgufQ4_1,
+    #[serde(rename = "gguf:q5_0")]
+    GgufQ5_0,
+    #[serde(rename = "gguf:q5_1")]
+    GgufQ5_1,
     #[serde(rename = "gguf:q8_0")]
     GgufQ8_0,
 }

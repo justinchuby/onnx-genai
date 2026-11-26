@@ -1,4 +1,4 @@
-//! Canonical, explicitly mapped GGUF scalar/Q8_0 LoRA factors normalized to F32.
+//! Canonical, explicitly mapped GGUF scalar/packed LoRA factors normalized to F32.
 use super::{Holder, JsonTarget, MemoryGovernor, factor_storage::FactorStorage};
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::{
@@ -149,7 +149,19 @@ fn decode_factor(
         AdapterFactorStorage::Float32 => Some(FactorStorage::F32),
         AdapterFactorStorage::Float16 => Some(FactorStorage::F16),
         AdapterFactorStorage::Bfloat16 => Some(FactorStorage::Bf16),
-        AdapterFactorStorage::GgufQ8_0 => None,
+        AdapterFactorStorage::GgufQ4_0
+        | AdapterFactorStorage::GgufQ4_1
+        | AdapterFactorStorage::GgufQ5_0
+        | AdapterFactorStorage::GgufQ5_1
+        | AdapterFactorStorage::GgufQ8_0 => None,
+    };
+    let packed = match encoding {
+        AdapterFactorStorage::GgufQ4_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0),
+        AdapterFactorStorage::GgufQ4_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_1),
+        AdapterFactorStorage::GgufQ5_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_0),
+        AdapterFactorStorage::GgufQ5_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_1),
+        AdapterFactorStorage::GgufQ8_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q8_0),
+        _ => None,
     };
     if let Some(storage) = scalar {
         ensure!(
@@ -177,10 +189,11 @@ fn decode_factor(
     } else {
         ensure!(
             view.dtype == onnx_runtime_ir::DataType::Uint8
-                && view.packed_format == Some("gguf:q8_0"),
-            "saved dtype {:?}/packing {:?} must be the explicitly declared gguf:q8_0; other quantized formats are unsupported",
+                && view.packed_format == packed.map(|format| format.name()),
+            "saved dtype {:?}/packing {:?} must exactly match explicitly declared {:?}; declare the actual supported factor encoding",
             view.dtype,
-            view.packed_format
+            view.packed_format,
+            packed.map(|format| format.name())
         );
         ensure!(
             view.decoded_shape.as_deref() == Some(shape.as_slice()),
@@ -208,7 +221,8 @@ fn decode_factor(
         // The factor cache lease is held before parsing/conversion. Initialize
         // the exact destination directly; never allocate an uncharged decoded copy.
         factor.resize(elements, 0.0);
-        onnx_runtime_quantization::dequantize_q8_0_rows(
+        onnx_runtime_quantization::dequantize_gguf_rows(
+            packed.expect("packed encoding selected by the exhaustive storage classification"),
             view.data,
             shape[0],
             shape[1],

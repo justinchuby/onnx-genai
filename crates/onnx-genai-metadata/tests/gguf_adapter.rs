@@ -112,7 +112,7 @@ fn per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source() {
     );
     let mut wrong = doc.clone();
     wrong["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"]["a"] =
-        json!("gguf:q4_0");
+        json!("gguf:q6_k");
     assert!(
         parse_metadata_json(&wrong)
             .unwrap_err()
@@ -128,4 +128,44 @@ fn per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source() {
             .to_string()
             .contains("factor_storage")
     );
+}
+
+#[test]
+fn q4_q5_factor_storage_retains_explicit_pair_floor_and_exact_loader_contract() {
+    for storage in ["gguf:q4_0", "gguf:q4_1", "gguf:q5_0", "gguf:q5_1"] {
+        let mut doc = document();
+        doc["schema_version"] = json!("1.20");
+        doc["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
+            json!({"a":storage,"b":"float16"});
+        let metadata = parse_metadata_json(&doc).unwrap();
+        validate_metadata(&metadata).unwrap();
+        let mut old = doc.clone();
+        old["schema_version"] = json!("1.19");
+        let error = parse_metadata_json(&old).unwrap_err().to_string();
+        assert!(
+            error.contains("factor_storage") && error.contains("1.20"),
+            "{storage}: {error}"
+        );
+        let mut old = metadata;
+        old.schema_version = Some("1.19".into());
+        assert!(
+            validate_metadata(&old)
+                .unwrap_err()
+                .join("\n")
+                .contains("factor_storage")
+        );
+        let mut wrong = doc.clone();
+        wrong["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"]["a"] =
+            json!("gguf:q8_1");
+        assert!(parse_metadata_json(&wrong).is_err());
+        let mut wrong = doc;
+        wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
+            json!("onnx-genai.adapters.gguf@2");
+        assert!(
+            validate_metadata(&parse_metadata_json(&wrong).unwrap())
+                .unwrap_err()
+                .join("\n")
+                .contains("gguf@1")
+        );
+    }
 }
