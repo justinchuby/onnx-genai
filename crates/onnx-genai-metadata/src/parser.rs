@@ -305,12 +305,74 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         )
         .map_err(crate::MetadataError::Parse)?;
     }
+    // Gate each signed semantic declaration before typed deserialization, just
+    // as typed admission does for callers constructing metadata directly.
+    if let Some(adapters) = document.get("adapters") {
+        let gate = |value: &serde_yaml::Value, path: &str| -> Result<(), crate::MetadataError> {
+            if let Some(alpha) = value.get("alpha").and_then(serde_yaml::Value::as_f64) {
+                crate::version::gate_signed_adapter_alpha(version, alpha, &format!("{path}.alpha"))
+                    .map_err(crate::MetadataError::Parse)?;
+            }
+            Ok(())
+        };
+        if let Some(targets) = adapters
+            .get("target_manifest")
+            .and_then(|v| v.get("targets"))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for (index, target) in targets.iter().enumerate() {
+                let path = format!("adapters.target_manifest.targets[{index}]");
+                gate(target, &path)?;
+                if let Some(slice) = target.get("output_slice") {
+                    gate(slice, &format!("{path}.output_slice"))?;
+                }
+            }
+        }
+        if let Some(artifacts) = adapters
+            .get("artifacts")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (name, artifact) in artifacts {
+                let path = format!(
+                    "adapters.artifacts.{}",
+                    name.as_str().unwrap_or("<invalid-name>")
+                );
+                gate(artifact, &path)?;
+                if let Some(bindings) = artifact
+                    .get("bindings")
+                    .and_then(serde_yaml::Value::as_sequence)
+                {
+                    for (index, binding) in bindings.iter().enumerate() {
+                        gate(binding, &format!("{path}.bindings[{index}]"))?;
+                    }
+                }
+            }
+        }
+    }
     if let Some(artifacts) = document
         .get("adapters")
         .and_then(|v| v.get("artifacts"))
         .and_then(serde_yaml::Value::as_mapping)
     {
         for (name, artifact) in artifacts {
+            if let Some(bindings) = artifact
+                .get("bindings")
+                .and_then(serde_yaml::Value::as_sequence)
+            {
+                for (index, binding) in bindings.iter().enumerate() {
+                    if binding.get("factor_storage").is_some() {
+                        crate::version::gate_feature_use(
+                            version,
+                            crate::version::SchemaFeature::GgufFactorStorage,
+                            &format!(
+                                "adapters.artifacts.{}.bindings[{index}].factor_storage",
+                                name.as_str().unwrap_or("<invalid-name>")
+                            ),
+                        )
+                        .map_err(crate::MetadataError::Parse)?;
+                    }
+                }
+            }
             if let Some(weights) = artifact
                 .get("weights")
                 .and_then(serde_yaml::Value::as_sequence)

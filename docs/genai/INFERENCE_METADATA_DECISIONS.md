@@ -632,6 +632,26 @@ scheduler identity, has no meaning outside the invocation that produced it, and
 Runtime execution **MUST NOT** discover adapter targets from model-family
 conventions. If a parameter is adaptable, the manifest says so.
 
+Schema v1.21 adds signed nonzero alpha semantics across the single artifact,
+binding, target and output-slice alpha fields. Finite negative values **MUST**
+be gated in raw parsing and typed admission; old positive declarations remain
+valid. AlphaOverRank **MUST** preserve `request_scale * alpha / rank` and match
+saved-source facts without rewriting factors. Zero/nonfinite manifest alpha
+remains invalid. GGUF zero/missing source-header alpha **MUST** use explicit
+Baked unity; HF PEFT ordinary saved factors use finite nonzero signed alpha/rank.
+This is a reader semantic floor, not a second loader version or compatibility
+alias.
+
+Schema v1.20 adds optional per-binding `factor_storage: {a, b}` for GGUF-only
+artifacts. Both encodings are explicit (`float32`, `float16`, `bfloat16`,
+`gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence preserves the uniform artifact storage dtype. The single
+canonical loader remains `onnx-genai.adapters.gguf@1`. This generation's reader
+validates original decoded matrix geometry separately from the packed UINT8
+initializer layout, exact saved encodings, complete block spans and finite F32
+normalization. Other quantized formats require their own supported execution
+semantics rather than being admitted because the container parser recognizes a
+tag. External GGUF binary/quantization versions are independent wire facts.
+
 ### 9.2 What the runtime owns
 
 Loading, caching, budgeting, eviction, residency, and the concrete application

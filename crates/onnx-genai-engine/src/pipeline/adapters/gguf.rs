@@ -1,8 +1,9 @@
-//! Canonical, explicitly mapped and scaled unquantized GGUF LoRA factors.
+//! Canonical, explicitly mapped GGUF scalar/packed LoRA factors normalized to F32.
 use super::{Holder, JsonTarget, MemoryGovernor, factor_storage::FactorStorage};
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::{
-    AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
+    AdapterArtifact, AdapterFactorStorage, AdapterScaleEncoding, AdapterServiceContract,
+    AdapterWeightArtifact,
 };
 use onnx_runtime_loader::{GgufMetadataValue, GgufViews};
 use serde::Serialize;
@@ -64,17 +65,17 @@ pub(super) fn load(
     };
     match weight.scale_encoding {
         AdapterScaleEncoding::AlphaOverRank => {
-            let alpha=alpha.with_context(||format!("GGUF adapter {}@{} adapter.lora.alpha is missing; alpha_over_rank requires explicit positive FLOAT32 alpha, or declare baked for an upstream unity-scale source",artifact.identity,artifact.version))?;
+            let alpha=alpha.with_context(||format!("GGUF adapter {}@{} adapter.lora.alpha is missing; alpha_over_rank requires explicit finite nonzero FLOAT32 alpha, or declare baked for an upstream unity-scale source",artifact.identity,artifact.version))?;
             ensure!(
-                alpha.is_finite() && alpha > 0.0,
-                "GGUF adapter {}@{} adapter.lora.alpha must be finite and positive for alpha_over_rank, got {alpha}; use baked only for zero/missing source alpha",
+                alpha.is_finite() && alpha != 0.0,
+                "GGUF adapter {}@{} adapter.lora.alpha must be finite and nonzero for alpha_over_rank, got {alpha}; use baked only for zero/missing source alpha",
                 artifact.identity,
                 artifact.version
             );
         }
         AdapterScaleEncoding::Baked => ensure!(
             alpha.is_none_or(|a| a.is_finite() && a == 0.0),
-            "GGUF adapter {}@{} baked scaling requires zero or missing adapter.lora.alpha, got {alpha:?}; use alpha_over_rank with matching positive manifest alpha for nonzero source alpha",
+            "GGUF adapter {}@{} baked scaling requires zero or missing adapter.lora.alpha, got {alpha:?}; use alpha_over_rank with matching signed manifest alpha for finite nonzero source alpha",
             artifact.identity,
             artifact.version
         ),
@@ -104,40 +105,25 @@ pub(super) fn load(
             .as_ref()
             .map_or(target.output_features, |slice| slice.width);
         let mut factors = Vec::new();
-        for (suffix, shape) in [
-            ("lora_a", [rank, target.input_features]),
-            ("lora_b", [width, rank]),
+        let default = match storage {
+            FactorStorage::F32 => AdapterFactorStorage::Float32,
+            FactorStorage::F16 => AdapterFactorStorage::Float16,
+            FactorStorage::Bf16 => AdapterFactorStorage::Bfloat16,
+        };
+        let (a_storage, b_storage) = binding
+            .factor_storage
+            .map_or((default, default), |pair| (pair.a, pair.b));
+        for (suffix, shape, encoding) in [
+            ("lora_a", [rank, target.input_features], a_storage),
+            ("lora_b", [width, rank], b_storage),
         ] {
             let name = format!("{}.{}", binding.weight_key, suffix);
             ensure!(
                 used.insert(name.clone()),
                 "GGUF saved tensor {name:?} is bound more than once; provide unique exact source prefixes"
             );
-            let view=views.tensors.get(&name).with_context(||format!("GGUF factor {name:?} is missing; binding.weight_key must be the exact saved parameter prefix for the standard .lora_a/.lora_b pair"))?;
-            ensure!(
-                view.dtype == storage.dtype() && view.packed_format.is_none(),
-                "GGUF adapter {}@{} factor {name:?} dtype {:?}/packing {:?} is unsupported; saved A/B factors must exactly match the declared storage dtype {:?}; correct the manifest or export matching unquantized factors; quantized blocks are unsupported",
-                artifact.identity,
-                artifact.version,
-                view.dtype,
-                view.packed_format,
-                storage.dtype()
-            );
-            ensure!(
-                view.shape == shape,
-                "GGUF factor {name:?} canonical row-major shape {:?} must be {shape:?}; correct rank/features/slice in the explicit target binding (GGML dimensions are already reversed by the container loader)",
-                view.shape
-            );
-            let mut factor = Vec::new();
-            factor.try_reserve_exact(view.data.len()/storage.width()).with_context(||format!("allocate governed F32 GGUF factor {name:?} from {:?}; free host memory or export smaller factor tensors",weight.location))?;
-            for value in view.data.chunks_exact(storage.width()) {
-                let value = storage.decode(value);
-                ensure!(
-                    value.is_finite(),
-                    "GGUF factor {name:?} contains nonfinite saved values; export finite ordinary LoRA factors"
-                );
-                factor.push(value);
-            }
+            let view = views.tensors.get(&name).with_context(|| format!("GGUF factor {name:?} is missing; binding.weight_key must be the exact saved parameter prefix for the standard .lora_a/.lora_b pair"))?;
+            let factor = decode_factor(view, shape, encoding).with_context(|| format!("decode GGUF adapter {}@{} factor {name:?} from {:?}; correct factor_storage and exact rank/features in the binding", artifact.identity, artifact.version, weight.location))?;
             factors.push(factor);
         }
         let b = factors.pop().unwrap();
@@ -149,6 +135,115 @@ pub(super) fn load(
         "GGUF LoRA contains tensors without exact manifest bindings; map every linear factor pair and reject embedding/norm/unknown tensor semantics"
     );
     Ok(targets)
+}
+
+fn decode_factor(
+    view: &onnx_runtime_loader::KeyedTensorView<'_>,
+    shape: [usize; 2],
+    encoding: AdapterFactorStorage,
+) -> anyhow::Result<Vec<f32>> {
+    let elements = shape[0]
+        .checked_mul(shape[1])
+        .context("GGUF factor logical element count overflow; reduce rank/features")?;
+    let scalar = match encoding {
+        AdapterFactorStorage::Float32 => Some(FactorStorage::F32),
+        AdapterFactorStorage::Float16 => Some(FactorStorage::F16),
+        AdapterFactorStorage::Bfloat16 => Some(FactorStorage::Bf16),
+        AdapterFactorStorage::GgufQ4_0
+        | AdapterFactorStorage::GgufQ4_1
+        | AdapterFactorStorage::GgufQ5_0
+        | AdapterFactorStorage::GgufQ5_1
+        | AdapterFactorStorage::GgufQ8_0
+        | AdapterFactorStorage::GgufQ2K
+        | AdapterFactorStorage::GgufQ3K
+        | AdapterFactorStorage::GgufQ4K
+        | AdapterFactorStorage::GgufQ5K
+        | AdapterFactorStorage::GgufQ6K => None,
+    };
+    let packed = match encoding {
+        AdapterFactorStorage::GgufQ4_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0),
+        AdapterFactorStorage::GgufQ4_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_1),
+        AdapterFactorStorage::GgufQ5_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_0),
+        AdapterFactorStorage::GgufQ5_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_1),
+        AdapterFactorStorage::GgufQ8_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q8_0),
+        AdapterFactorStorage::GgufQ2K => Some(onnx_runtime_ir::dequantize_packed::Format::Q2K),
+        AdapterFactorStorage::GgufQ3K => Some(onnx_runtime_ir::dequantize_packed::Format::Q3K),
+        AdapterFactorStorage::GgufQ4K => Some(onnx_runtime_ir::dequantize_packed::Format::Q4K),
+        AdapterFactorStorage::GgufQ5K => Some(onnx_runtime_ir::dequantize_packed::Format::Q5K),
+        AdapterFactorStorage::GgufQ6K => Some(onnx_runtime_ir::dequantize_packed::Format::Q6K),
+        _ => None,
+    };
+    if let Some(storage) = scalar {
+        ensure!(
+            view.dtype == storage.dtype()
+                && view.packed_format.is_none()
+                && view.decoded_shape.is_none(),
+            "saved dtype {:?}/packing {:?} must exactly match the declared storage dtype {:?}; declare the actual scalar/packed factor storage instead of casting",
+            view.dtype,
+            view.packed_format,
+            encoding
+        );
+        ensure!(
+            view.shape == shape,
+            "canonical row-major shape {:?} must be {shape:?}; correct the exact binding geometry",
+            view.shape
+        );
+        let bytes = elements
+            .checked_mul(storage.width())
+            .context("GGUF scalar factor byte count overflow")?;
+        ensure!(
+            view.data.len() == bytes,
+            "GGUF scalar span has {} bytes, expected {bytes}; provide the complete factor",
+            view.data.len()
+        );
+    } else {
+        ensure!(
+            view.dtype == onnx_runtime_ir::DataType::Uint8
+                && view.packed_format == packed.map(|format| format.name()),
+            "saved dtype {:?}/packing {:?} must exactly match explicitly declared {:?}; declare the actual supported factor encoding",
+            view.dtype,
+            view.packed_format,
+            packed.map(|format| format.name())
+        );
+        ensure!(
+            view.decoded_shape.as_deref() == Some(shape.as_slice()),
+            "packed canonical decoded shape {:?} must be {shape:?}; byte count alone does not prove matrix geometry",
+            view.decoded_shape
+        );
+        ensure!(
+            view.shape.as_slice() == [view.data.len()],
+            "packed physical initializer shape {:?} must match its {}-byte span",
+            view.shape,
+            view.data.len()
+        );
+    }
+    let mut factor = Vec::new();
+    factor.try_reserve_exact(elements).context(
+        "allocate already-admitted F32 GGUF factor; free host memory or reduce rank/features",
+    )?;
+    if let Some(storage) = scalar {
+        factor.extend(
+            view.data
+                .chunks_exact(storage.width())
+                .map(|bytes| storage.decode(bytes)),
+        );
+    } else {
+        // The factor cache lease is held before parsing/conversion. Initialize
+        // the exact destination directly; never allocate an uncharged decoded copy.
+        factor.resize(elements, 0.0);
+        onnx_runtime_quantization::dequantize_gguf_rows(
+            packed.expect("packed encoding selected by the exhaustive storage classification"),
+            view.data,
+            shape[0],
+            shape[1],
+            &mut factor,
+        )?;
+    }
+    ensure!(
+        factor.iter().all(|value| value.is_finite()),
+        "GGUF factor contains nonfinite saved values; export finite ordinary LoRA factors"
+    );
+    Ok(factor)
 }
 
 /// Recheck embedded metadata and factors without allocating another container

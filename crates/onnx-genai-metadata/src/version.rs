@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 21);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -215,6 +215,11 @@ pub const AUDIO_FEATURE_INPUT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new
 /// The version introducing graph-scoped keyed weight container declarations.
 pub const GRAPH_WEIGHTS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 17);
 
+/// The version introducing explicit per-factor GGUF storage, including Q8_0.
+pub const GGUF_FACTOR_STORAGE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 20);
+/// Signed nonzero adapter alpha retains its sign in ordinary alpha/rank scaling.
+pub const SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 21);
+
 /// The version introducing explicitly bound GGUF LoRA adapters.
 pub const GGUF_ADAPTER_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
 
@@ -238,6 +243,8 @@ pub enum SchemaFeature {
     GraphWeights,
     InfillContext,
     GgufAdapter,
+    GgufFactorStorage,
+    SignedAdapterAlpha,
 }
 
 impl SchemaFeature {
@@ -257,6 +264,8 @@ impl SchemaFeature {
             Self::GraphWeights => GRAPH_WEIGHTS_SCHEMA_VERSION,
             Self::InfillContext => INFILL_CONTEXT_SCHEMA_VERSION,
             Self::GgufAdapter => GGUF_ADAPTER_SCHEMA_VERSION,
+            Self::GgufFactorStorage => GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
+            Self::SignedAdapterAlpha => SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
         }
     }
 
@@ -275,6 +284,8 @@ impl SchemaFeature {
             Self::DecisionAudio => "typed mixed decision media and spoken instructions",
             Self::InfillContext => "explicit FIM control tokens and caller-supplied file context",
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
+            Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
+            Self::SignedAdapterAlpha => "signed nonzero ordinary adapter alpha/rank scaling",
             Self::GraphWeights => "graph-scoped GGUF and SafeTensors initializer bindings",
             Self::AudioFeatureInputs => {
                 "externally executed audio programs bound to feature media inputs"
@@ -300,6 +311,12 @@ impl SchemaFeature {
             Self::DecisionProfiles => "Declare decision prompting and answer policies explicitly",
             Self::GgufAdapter => {
                 "Declare exact GGUF adapter source prefixes and ONNX target bindings"
+            }
+            Self::SignedAdapterAlpha => {
+                "Declare the signed nonzero alpha explicitly and retain its original source sign"
+            }
+            Self::GgufFactorStorage => {
+                "Declare both factor_storage.a and factor_storage.b and the canonical GGUF loader capability"
             }
             Self::InfillContext => {
                 "Declare package.infill control tokens and extra-context template explicitly"
@@ -332,6 +349,20 @@ impl SchemaFeature {
     }
 }
 
+/// Numeric validation is separate: only finite negative values invoke the
+/// new semantic floor; zero/nonfinite values retain their own field errors.
+pub(crate) fn gate_signed_adapter_alpha(
+    version: SchemaVersion,
+    alpha: f64,
+    path: &str,
+) -> Result<(), String> {
+    if alpha.is_finite() && alpha < 0.0 {
+        gate_feature_use(version, SchemaFeature::SignedAdapterAlpha, path)
+    } else {
+        Ok(())
+    }
+}
+
 /// Enforce a feature use against the document's authored schema version.
 ///
 /// Parser tree checks and typed validation/admission call this same gate so a
@@ -359,6 +390,12 @@ pub fn gate_feature_use(
              {required}. Remove `pipeline.workflow.publication_mode` to keep a pre-{required} \
              document, or upgrade `schema_version` to \"{required}\" and author a valid mode \
              (`commit_only` or `provisional_revisions`)"
+        )),
+        SchemaFeature::SignedAdapterAlpha => Err(format!(
+            "{path} uses negative adapter alpha and requires minimum schema version {required}; re-emit with schema_version '{required}' and retain the signed source alpha instead of rewriting saved factors"
+        )),
+        SchemaFeature::GgufFactorStorage => Err(format!(
+            "{path} requires minimum schema version {required}; re-emit with schema_version '{required}', explicit A/B factor_storage and onnx-genai.adapters.gguf@1, or omit the storage override"
         )),
         SchemaFeature::GgufAdapter => Err(format!(
             "{path} requires minimum schema version {required}; re-emit the package with schema_version '{required}' and explicit GGUF LoRA target bindings, or choose a supported adapter format"
@@ -511,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_canonical_version_prints_the_way_a_document_should_write_it() {
-        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.19");
+        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.21");
         assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
     }
 
@@ -550,10 +587,10 @@ mod tests {
 
     #[test]
     fn a_newer_minor_is_refused_by_number_rather_than_by_field_name() {
-        let error = gate(Some("1.20")).expect_err("1.20 is newer than this build");
+        let error = gate(Some("1.22")).expect_err("1.22 is newer than this build");
         let error = error.to_string();
         assert!(
-            error.contains("declares unsupported schema version v1.20"),
+            error.contains("declares unsupported schema version v1.22"),
             "{error}"
         );
         assert!(
@@ -616,7 +653,22 @@ mod tests {
             gate(Some("1.16")).expect("1.16"),
             AUDIO_FEATURE_INPUT_SCHEMA_VERSION
         );
-        assert_eq!(gate(Some("1.19")).expect("1.19"), SUPPORTED_SCHEMA_VERSION);
+        assert_eq!(
+            gate(Some("1.19")).expect("1.19"),
+            GGUF_ADAPTER_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.20")).expect("1.20"),
+            GGUF_FACTOR_STORAGE_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.21")).expect("1.21"),
+            SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION
+        );
+        assert_eq!(
+            gate(Some("1.21")).expect("latest supported minor"),
+            SUPPORTED_SCHEMA_VERSION
+        );
     }
 
     #[test]

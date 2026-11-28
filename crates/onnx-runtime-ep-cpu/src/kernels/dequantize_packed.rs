@@ -137,41 +137,22 @@ fn plane(data: &[u8], j: usize, bits: usize, group: usize) -> i32 {
 }
 
 fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
+    if let Some(format) = match FORMAT {
+        2 => Some(Format::Q4_0),
+        3 => Some(Format::Q4_1),
+        6 => Some(Format::Q5_0),
+        7 => Some(Format::Q5_1),
+        12 => Some(Format::Q4K),
+        _ => None,
+    } {
+        onnx_runtime_quantization::dequantize_gguf_block(format, b, values)
+            .expect("validated canonical GGUF block and output widths");
+        return;
+    }
     const E2M1: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
     for (j, value) in values.iter_mut().enumerate() {
         *value = match FORMAT {
-            2 | 3 | 6 | 7 => {
-                let affine = FORMAT == 3 || FORMAT == 7;
-                let five = FORMAT == 6 || FORMAT == 7;
-                let h = if affine { 4 } else { 2 };
-                let q = plane(&b[h + if five { 4 } else { 0 }..], j, 4, 16)
-                    + if five {
-                        16 * plane(&b[h..], j, 1, 1)
-                    } else {
-                        0
-                    };
-                let d = fp16(b, 0);
-                if affine {
-                    d * q as f32 + fp16(b, 2)
-                } else {
-                    d * (q - if five { 16 } else { 8 }) as f32
-                }
-            }
             9 => fp16(b, 0) * f32::from(b[4 + j] as i8),
-            12 => {
-                let s = &b[4..16];
-                let k = j / 32;
-                let (a, m) = if k < 4 {
-                    (s[k] & 63, s[k + 4] & 63)
-                } else {
-                    (
-                        (s[k + 4] & 15) | ((s[k - 4] >> 6) << 4),
-                        (s[k + 4] >> 4) | ((s[k] >> 6) << 4),
-                    )
-                };
-                fp16(b, 0) * f32::from(a) * plane(&b[16..], j, 4, 32) as f32
-                    - fp16(b, 2) * f32::from(m)
-            }
             15 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * f32::from(b[4 + j] as i8),
             34 => {
                 let (start, width, offset) = if j < 160 {

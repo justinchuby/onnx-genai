@@ -164,10 +164,33 @@
         "gguf_native_unity",
         "gguf_native_unity_rejection",
         "gguf_unity_metadata",
-        "gguf_http_unity"
+        "gguf_http_unity",
+        "gguf_q8_decoded_geometry",
+        "gguf_factor_storage_floor",
+        "gguf_factor_storage_registry",
+        "gguf_q8_native_scale",
+        "gguf_q8_native_rejection",
+        "gguf_q8_http",
+        "gguf_q4_q5_metadata",
+        "gguf_q4_q5_native",
+        "gguf_q4_q5_rejection",
+        "gguf_q4_q5_http",
+        "gguf_k_metadata",
+        "gguf_k_native",
+        "gguf_k_rejection",
+        "gguf_k_http",
+        "signed_alpha_floor",
+        "signed_alpha_invalid",
+        "signed_alpha_registry",
+        "signed_gguf_native",
+        "signed_gguf_rejection",
+        "signed_gguf_baked",
+        "signed_peft_native",
+        "signed_peft_rejection",
+        "signed_alpha_http"
       ],
       "remaining": [
-        "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT F32/F16/BF16 and unquantized F32/F16/BF16 GGUF factors with positive-alpha or explicitly Baked unity scaling have bounded Native CPU source-linked evidence, including HTTP generation/embedding; this is not general model import or fresh full-matrix execution. Negative source alpha, GGUF quantized factors, automatic target discovery, composite/nonordinary adapter semantics, broader storage/computation combinations and device-fused LoRA remain unsupported or unverified."
+        "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work."
       ]
     },
     {
@@ -1255,7 +1278,7 @@
       "target": "test:gguf_adapter",
       "test": "gguf_baked_is_explicit_while_manifest_alpha_policies_stay_positive",
       "execution_contract": "Metadata parsing/validation only; no container read, inference or HTTP execution",
-      "assertions": "Explicit GGUF Baked declaration validates while zero manifest alpha still fails the existing positive finite-alpha policy; source-header unity semantics are tested by separate Native cases.",
+      "assertions": "The authored legacy schema1.19 floor admits explicit GGUF Baked declarations and rejects zero manifest alpha; schema1.21 signed nonzero semantics are defined by separate cases.",
       "source_markers": []
     },
     "gguf_http_unity": {
@@ -1273,7 +1296,7 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/byte_stream.rs",
       "target": "lib",
-      "test": "byte_stream::tests::fused_literal_replace_matches_canonical_decoder_at_every_byte_split",
+      "test": "byte_stream::tests::fused_literal_replace_matches_tokenizer_decoder_at_every_byte_split",
       "execution_contract": "Pure bounded decoder state with independent canonical tokenizers oracle; no Native inference or HTTP claim",
       "assertions": "Nonempty literal replacements match canonical decoding across split Unicode, overlap, deletion and EOF.",
       "source_markers": [],
@@ -1510,6 +1533,259 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_q8_decoded_geometry": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/tests/gguf_views.rs",
+      "target": "test:gguf_views",
+      "test": "gguf_packed_views_keep_original_decoded_matrix_geometry_and_physical_byte_shape",
+      "execution_contract": "Borrowed independently authored GGUF bytes; container geometry validation only",
+      "assertions": "Keeps original decoded matrix geometry separate from physical UINT8 storage; same-size shape mismatch, missing version, wrong row width and truncation are observable.",
+      "source_markers": []
+    },
+    "gguf_factor_storage_floor": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/gguf_adapter.rs",
+      "target": "test:gguf_adapter",
+      "test": "per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Raw/typed schema1.20 gate requires an explicit complete A/B storage pair and exact gguf@1; unknown encodings and non-GGUF declarations reject.",
+      "source_markers": []
+    },
+    "gguf_factor_storage_registry": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/extension_registry.rs",
+      "target": "test:extension_registry",
+      "test": "gguf_factor_storage_has_core_obligations_and_one_canonical_loader",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Core1.20 storage obligations include the declared encodings while retaining one canonical gguf@1 loader contract.",
+      "source_markers": []
+    },
+    "gguf_q8_native_scale": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_q8_mixed_and_both_packed_preserve_analytical_rows_and_scale_modes",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Mixed Q8/F16 and Q8/Q8 factors preserve analytical independent rows, alpha/rank and Baked scaling, signed/zero request scales and whole-container cache identity.",
+      "source_markers": []
+    },
+    "gguf_q8_native_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_q8_bad_geometry_encoding_spans_versions_nonfinite_and_staging_recover",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Wrong geometry, encoding, version, span, nonfinite data and real Host staging refusal preserve base execution and corrected retry.",
+      "source_markers": []
+    },
+    "gguf_q8_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/lora_container_http.rs",
+      "target": "test:lora_container_http",
+      "test": "native_http_gguf_mixed_f16_q8_factors_drive_generation_and_raw_embeddings",
+      "execution_contract": "Actual synthetic Native CPU generation and raw embeddings through an in-process HTTP router; no browser, installed binary or device-fused claim",
+      "assertions": "Independent Q8 wire factors drive catalogue/default/request selection, actual generation and signed raw embeddings, including explicit zero/missing-alpha Baked unity and recovery.",
+      "source_markers": []
+    },
+    "gguf_q4_q5_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/gguf_adapter.rs",
+      "target": "test:gguf_adapter",
+      "test": "q4_q5_factor_storage_retains_explicit_pair_floor_and_exact_loader_contract",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Explicit paired storage retains schema1.20 semantics and exact gguf@1; unknown encodings, incomplete pairs and invalid source declarations reject.",
+      "source_markers": []
+    },
+    "gguf_q4_q5_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_q4_q5_mixed_and_both_packed_preserve_independent_rows_scales_and_cache_integrity",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Mixed and both-packed factors preserve independent wire goldens, rectangular row geometry, request scales, alpha/rank and Baked semantics; same-length source mutation invalidates cached activation.",
+      "source_markers": []
+    },
+    "gguf_q4_q5_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_q4_q5_geometry_storage_versions_nonfinite_and_quota_failures_recover",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Geometry, storage, truncation/version, nonfinite values and real staging quota refusals preserve the usable base and corrected-source retry.",
+      "source_markers": []
+    },
+    "gguf_q4_q5_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/lora_container_http.rs",
+      "target": "test:lora_container_http",
+      "test": "native_http_gguf_mixed_f16_q4_q5_factors_preserve_generation_and_raw_embedding_goldens",
+      "execution_contract": "Actual synthetic Native CPU generation and raw embeddings through an in-process HTTP router; no browser, installed binary or device-fused claim",
+      "assertions": "Independent packed wire factors preserve selection, actual generation and raw embedding goldens across alpha/Baked modes, signed request scales and invalid-selection recovery.",
+      "source_markers": []
+    },
+    "gguf_k_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/gguf_adapter.rs",
+      "target": "test:gguf_adapter",
+      "test": "k_factor_storage_requires_explicit_pair_schema_floor_and_exact_loader",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Explicit paired storage retains schema1.20 semantics and exact gguf@1; unknown encodings, incomplete pairs and invalid source declarations reject.",
+      "source_markers": []
+    },
+    "gguf_k_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_k_mixed_and_both_packed_preserve_analytical_rows_scaling_and_cache_identity",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Mixed and both-packed factors preserve independent wire goldens, rectangular row geometry, request scales, alpha/rank and Baked semantics; same-length source mutation invalidates cached activation.",
+      "source_markers": []
+    },
+    "gguf_k_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_k_geometry_storage_span_version_finite_and_quota_errors_preserve_retry",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Geometry, storage, truncation/version, nonfinite values and real staging quota refusals preserve the usable base and corrected-source retry.",
+      "source_markers": []
+    },
+    "gguf_k_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/lora_container_http.rs",
+      "target": "test:lora_container_http",
+      "test": "native_http_gguf_mixed_f16_k_factors_preserve_selection_generation_and_raw_embedding_goldens",
+      "execution_contract": "Actual synthetic Native CPU generation and raw embeddings through an in-process HTTP router; no browser, installed binary or device-fused claim",
+      "assertions": "Independent packed wire factors preserve selection, actual generation and raw embedding goldens across alpha/Baked modes, signed request scales and invalid-selection recovery.",
+      "source_markers": []
+    },
+    "signed_alpha_floor": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/gguf_adapter.rs",
+      "target": "test:gguf_adapter",
+      "test": "signed_alpha_semantics_gate_all_raw_and_typed_policy_locations_without_changing_source_identity",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Negative finite nonzero alpha requires schema1.21 in all four raw/typed policy locations; positive legacy semantics and existing loader identities remain valid.",
+      "source_markers": []
+    },
+    "signed_alpha_invalid": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/gguf_adapter.rs",
+      "target": "test:gguf_adapter",
+      "test": "signed_alpha_zero_and_nonfinite_typed_values_are_rejected_in_every_policy",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "Zero, negative zero and nonfinite typed alpha reject in every policy location.",
+      "source_markers": []
+    },
+    "signed_alpha_registry": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/extension_registry.rs",
+      "target": "test:extension_registry",
+      "test": "signed_alpha_core_floor_has_valid_fixture_and_explicit_semantic_obligations",
+      "execution_contract": "Metadata parsing and typed validation only; no container read, inference or HTTP execution",
+      "assertions": "A valid core1.21 fixture and explicit SignedAdapterAlpha obligations are registered.",
+      "source_markers": []
+    },
+    "signed_gguf_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_signed_source_alpha_preserves_request_signs_and_independent_rank_goldens",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Scalar and packed rank2/32/256 factors preserve independent sign-times-request-times-alpha/rank goldens and zero request-scale base execution.",
+      "source_markers": []
+    },
+    "signed_gguf_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_negative_gguf_alpha_bad_wire_zero_nonfinite_and_mismatch_preserve_base_and_retry",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Wrong alpha wire types, zero/nonfinite source values and source/manifest mismatch refuse without poisoning base execution or corrected retry.",
+      "source_markers": []
+    },
+    "signed_gguf_baked": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/gguf_lora.rs",
+      "target": "test:gguf_lora",
+      "test": "native_gguf_baked_unity_preserves_zero_missing_source_with_signed_manifest_markers",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Explicit Baked zero/missing GGUF source alpha remains unity with a signed nonzero manifest marker.",
+      "source_markers": []
+    },
+    "signed_peft_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_signed_source_alpha_uses_common_metadata_and_request_scale_mathematics",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "HF PEFT saved signed source alpha uses the common metadata policy and independent request-scale/alpha/rank numerical goldens.",
+      "source_markers": []
+    },
+    "signed_peft_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_signed_alpha_bad_configuration_preserves_base_and_corrected_retry",
+      "execution_contract": "Independently authored saved factors with explicit mapping through synthetic Native CPU MatMul; F32 live factors/computation, no device-fused or general model-import claim",
+      "assertions": "Malformed HF alpha configuration preserves the usable base and corrected-source retry.",
+      "source_markers": []
+    },
+    "signed_alpha_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/lora_container_http.rs",
+      "target": "test:lora_container_http",
+      "test": "native_http_signed_source_alpha_preserves_catalogue_selection_generation_and_ranked_raw_embeddings",
+      "execution_contract": "Actual synthetic Native CPU generation and raw embeddings through an in-process HTTP router; no browser, installed binary or device-fused claim",
+      "assertions": "Scalar HF/GGUF, Q8 and K factor variants preserve signed-source catalogue/default/request selection, generation and independent ranked raw embeddings.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -1569,11 +1845,15 @@
       "evidence": [
         "lora",
         "peft_http_storage",
-        "gguf_http_storage"
+        "gguf_http_storage",
+        "gguf_q8_http",
+        "gguf_q4_q5_http",
+        "gguf_k_http",
+        "signed_alpha_http"
       ],
-      "assertions": "Declared HF PEFT (F32/F16/BF16) and GGUF (F32/F16/BF16)-only catalogues/defaults/request scales drive actual Native generation and raw embedding; invalid selection preserves valid defaults.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults.",
       "remaining": [
-        "GGUF quantized/zero-or-missing-alpha and nonordinary/composite adapter semantics; automatic target discovery, device-fused LoRA and broader state/cache/model combinations."
+        "Additional GGUF encodings, automatic target discovery, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {
@@ -1851,11 +2131,15 @@
         "lora",
         "lora_atomic",
         "peft_http_storage",
-        "gguf_http_storage"
+        "gguf_http_storage",
+        "gguf_q8_http",
+        "gguf_q4_q5_http",
+        "gguf_k_http",
+        "signed_alpha_http"
       ],
-      "assertions": "Declared HF PEFT (F32/F16/BF16) and GGUF (F32/F16/BF16)-only catalogues/defaults/request scales drive actual Native generation and raw embedding; invalid selection preserves valid defaults.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults.",
       "remaining": [
-        "GGUF quantized/zero-or-missing-alpha and nonordinary/composite adapter semantics; automatic target discovery, device-fused LoRA and broader state/cache/model combinations."
+        "Additional GGUF encodings, automatic target discovery, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {

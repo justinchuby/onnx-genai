@@ -643,6 +643,7 @@ pub struct AdapterArtifact {
     pub identity: String,
     pub version: String,
     pub rank: usize,
+    /// Finite nonzero alpha; negative values require schema v1.21.
     pub alpha: f64,
     #[schemars(with = "schema_vocabulary::TensorDType")]
     pub dtype: String,
@@ -696,6 +697,45 @@ pub enum AdapterScaleEncoding {
     Baked,
 }
 
+/// Exact saved A/B factor encodings. Quantization is a wire layout, not a model dtype guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum AdapterFactorStorage {
+    #[serde(rename = "float32")]
+    Float32,
+    #[serde(rename = "float16")]
+    Float16,
+    #[serde(rename = "bfloat16")]
+    Bfloat16,
+    #[serde(rename = "gguf:q4_0")]
+    GgufQ4_0,
+    #[serde(rename = "gguf:q4_1")]
+    GgufQ4_1,
+    #[serde(rename = "gguf:q5_0")]
+    GgufQ5_0,
+    #[serde(rename = "gguf:q5_1")]
+    GgufQ5_1,
+    #[serde(rename = "gguf:q2_k")]
+    GgufQ2K,
+    #[serde(rename = "gguf:q3_k")]
+    GgufQ3K,
+    #[serde(rename = "gguf:q4_k")]
+    GgufQ4K,
+    #[serde(rename = "gguf:q5_k")]
+    GgufQ5K,
+    #[serde(rename = "gguf:q6_k")]
+    GgufQ6K,
+    #[serde(rename = "gguf:q8_0")]
+    GgufQ8_0,
+}
+
+/// Per-binding GGUF saved storage; absent uses the uniform artifact dtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterFactorStoragePair {
+    pub a: AdapterFactorStorage,
+    pub b: AdapterFactorStorage,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterTargetBinding {
@@ -703,10 +743,14 @@ pub struct AdapterTargetBinding {
     pub target: String,
     /// Key used to find this target's A/B tensors in the adapter bundle.
     pub weight_key: String,
+    /// Exact A/B saved factor encodings, available only for GGUF sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor_storage: Option<AdapterFactorStoragePair>,
     /// Per-target rank override; absent uses the artifact rank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
-    /// Per-target alpha override; absent uses the artifact alpha.
+    /// Finite nonzero per-target alpha; negative values require v1.21.
+    /// Absent uses the artifact alpha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
 }
@@ -742,7 +786,7 @@ pub struct LoraTargetDescriptor {
     /// Optional rank policy for artifacts binding this target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
-    /// Optional alpha policy for artifacts binding this target.
+    /// Optional exact finite nonzero alpha policy; negative values require v1.21.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
     /// Resolved child range within a fused output; producer/import tooling owns discovery.
@@ -763,6 +807,7 @@ pub struct LoraTargetSlice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional exact finite nonzero slice alpha; negative values require v1.21.
     pub alpha: Option<f64>,
 }
 

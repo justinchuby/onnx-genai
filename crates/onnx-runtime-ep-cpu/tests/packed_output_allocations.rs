@@ -20,17 +20,18 @@ const BIAS_BYTES: usize = N * 4;
 
 #[test]
 fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
-    // A positive control must detect the exact payload sizes removed below.
-    let (_, control) = watched([OUTPUT_BYTES, BIAS_BYTES], || {
-        black_box(vec![0.0f32; black_box(M * N)]);
-        black_box(vec![0.0f32; black_box(N)]);
-    });
-    assert_eq!(control, [1, 1]);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
     pool.install(|| {
+        // Exercise the thread-local allocation witness on the same worker as
+        // the kernel, for both exact payload sizes checked below.
+        let (_, control) = watched([OUTPUT_BYTES, BIAS_BYTES], || {
+            black_box(vec![0.0f32; black_box(M * N)]);
+            black_box(vec![0.0f32; black_box(N)]);
+        });
+        assert_eq!(control, [1, 1]);
         let cpu = CpuExecutionProvider::new();
         let mut packed = vec![1u8; N * 2 * 34];
         for block in packed.chunks_exact_mut(34) {
@@ -71,7 +72,7 @@ fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
                     result.unwrap();
                     assert_eq!(counts[0], 0, "{dtype:?}/{arithmetic}/stream={streamed}: output payload allocated");
                     assert_eq!(counts[1], 0,
-                        "{dtype:?}/{arithmetic}/stream={streamed}: bias widening must use admitted workspace");
+                        "{dtype:?}/{arithmetic}/stream={streamed}: bias widening must reuse the admitted operation workspace");
                     assert!(y.to_f32().iter().all(|value| *value == expected));
                 }
             }

@@ -115,8 +115,8 @@ pub(super) fn load(
     let alpha = config
         .get("lora_alpha")
         .and_then(Value::as_f64)
-        .filter(|a| a.is_finite() && *a > 0.0)
-        .context("PEFT lora_alpha must be finite and positive")?;
+        .filter(|a| a.is_finite() && *a != 0.0)
+        .context("PEFT lora_alpha must be finite and nonzero; declare the exact signed source alpha and use zero request scale to disable an adapter")?;
     let modules=config.get("target_modules").and_then(Value::as_array).context("PEFT target_modules must be an explicit module-name list; regex/all-linear discovery is not supported")?;
     ensure!(
         !modules.is_empty()

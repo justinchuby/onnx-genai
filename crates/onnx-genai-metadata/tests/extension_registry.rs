@@ -371,3 +371,56 @@ fn gguf_adapter_bindings_have_mandatory_core_obligations_and_a_valid_fixture() {
         onnx_genai_metadata::AdapterWeightFormat::Gguf
     );
 }
+
+#[test]
+fn gguf_factor_storage_has_core_obligations_and_one_canonical_loader() {
+    let floor = onnx_genai_metadata::GGUF_FACTOR_STORAGE_SCHEMA_VERSION;
+    let row = CORE_CONFORMANCE
+        .iter()
+        .find_map(|(version, row)| (*version == floor).then_some(*row))
+        .unwrap();
+    for required in [
+        "A/B storage",
+        "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0",
+        "Q2_K/Q3_K/Q4_K/Q5_K/Q6_K",
+        "decoded geometry",
+        "source integrity",
+    ] {
+        assert!(row.contains(required), "missing {required}: {row}");
+    }
+    assert_eq!(
+        find("onnx-genai.adapters.gguf", "1").unwrap().schema_floor,
+        onnx_genai_metadata::GGUF_ADAPTER_SCHEMA_VERSION
+    );
+    assert!(find("onnx-genai.adapters.gguf", "2").is_none());
+    let metadata = parse_metadata(
+        include_str!("fixtures/gguf_factor_storage_v1_20.json"),
+        Some("json"),
+    )
+    .unwrap();
+    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
+}
+
+#[test]
+fn signed_alpha_core_floor_has_valid_fixture_and_explicit_semantic_obligations() {
+    let floor = onnx_genai_metadata::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION;
+    let row = CORE_CONFORMANCE
+        .iter()
+        .find_map(|(version, row)| (*version == floor).then_some(*row))
+        .unwrap();
+    for obligation in [
+        "source signs",
+        "artifact, binding, target and slice",
+        "v1.21",
+        "Baked unity",
+        "nonfinite",
+    ] {
+        assert!(row.contains(obligation), "{obligation}: {row}");
+    }
+    let metadata = parse_metadata(
+        include_str!("fixtures/signed_adapter_alpha_v1_21.json"),
+        Some("json"),
+    )
+    .unwrap();
+    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
+}

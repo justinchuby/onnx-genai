@@ -78,3 +78,53 @@ fn gguf_views_distinguish_missing_and_wrong_type_and_reject_duplicates_and_trunc
         "{error}"
     );
 }
+
+#[test]
+fn gguf_packed_views_keep_original_decoded_matrix_geometry_and_physical_byte_shape() {
+    let mut f = facts();
+    f.push((
+        "general.quantization_version".into(),
+        4,
+        2u32.to_le_bytes().to_vec(),
+    ));
+    let a = ("encoded.lora_a".into(), 8, vec![2, 32], vec![0; 68]);
+    let bytes = wire::container(&f, &[a]);
+    let views = gguf_views(&bytes).unwrap();
+    let a = &views.tensors["encoded.lora_a"];
+    assert_eq!(a.dtype, onnx_runtime_ir::DataType::Uint8);
+    assert_eq!(a.shape, [68]);
+    assert_eq!(a.decoded_shape.as_deref(), Some(&[2, 32][..]));
+    assert_eq!(a.packed_format, Some("gguf:q8_0"));
+    let start = bytes.as_ptr() as usize;
+    assert!((start..start + bytes.len()).contains(&(a.data.as_ptr() as usize)));
+    assert!((a.data.as_ptr() as usize) + a.data.len() <= start + bytes.len());
+    let wrong = ("encoded.lora_a".into(), 8, vec![1, 64], vec![0; 68]);
+    let wrong_bytes = wire::container(&f, &[wrong]);
+    let changed = gguf_views(&wrong_bytes).unwrap();
+    assert_eq!(changed.tensors["encoded.lora_a"].shape, [68]);
+    assert_eq!(
+        changed.tensors["encoded.lora_a"].decoded_shape.as_deref(),
+        Some(&[1, 64][..])
+    );
+    assert!(
+        gguf_views(&wire::container(
+            &facts(),
+            &[("encoded".into(), 8, vec![2, 32], vec![0; 68])]
+        ))
+        .is_err()
+    );
+    assert!(
+        gguf_views(&wire::container(
+            &f,
+            &[("encoded".into(), 8, vec![2, 31], vec![0; 68])]
+        ))
+        .is_err()
+    );
+    assert!(
+        gguf_views(&wire::container(
+            &f,
+            &[("encoded".into(), 8, vec![2, 32], vec![0; 67])]
+        ))
+        .is_err()
+    );
+}

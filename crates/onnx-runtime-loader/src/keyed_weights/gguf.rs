@@ -161,8 +161,11 @@ pub(super) fn parse_with_metadata(
         dims.reverse(); // GGML's first dimension is the contiguous axis.
         let encoding = reader.u32()?;
         let offset = reader.size()?;
-        let (dtype, packed_format, len) = if let Some((format, block_elements, block_bytes)) =
-            packed_layout(encoding)
+        let (dtype, packed_format, len, decoded_dims) = if let Some((
+            format,
+            block_elements,
+            block_bytes,
+        )) = packed_layout(encoding)
         {
             if quantization_version != Some(2) {
                 return Err(format!(
@@ -184,8 +187,8 @@ pub(super) fn parse_with_metadata(
                     .and_then(|bytes| bytes.checked_mul(row / block_elements))
                     .ok_or_else(|| format!("GGUF tensor {key:?}: packed tensor size overflows"))?
             };
-            dims = vec![len];
-            (DataType::Uint8, Some(format), len)
+            let decoded_dims = std::mem::replace(&mut dims, vec![len]);
+            (DataType::Uint8, Some(format), len, Some(decoded_dims))
         } else {
             let dtype = match encoding {
                 0 => DataType::Float32,
@@ -203,7 +206,7 @@ pub(super) fn parse_with_metadata(
                 }
             };
             let len = byte_len(dtype, &dims).map_err(|e| format!("GGUF tensor {key:?}: {e}"))?;
-            (dtype, None, len)
+            (dtype, None, len, None)
         };
         insert(
             &mut entries,
@@ -211,6 +214,7 @@ pub(super) fn parse_with_metadata(
             Entry {
                 dtype,
                 packed_format,
+                decoded_dims,
                 dims,
                 offset,
                 len,

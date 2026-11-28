@@ -55,6 +55,9 @@ pub struct KeyedTensorView<'a> {
     pub shape: Vec<usize>,
     /// GGML block encoding when the bytes are packed rather than native scalars.
     pub packed_format: Option<&'static str>,
+    /// Original canonical row-major logical dimensions for packed GGML data.
+    /// `shape` remains the physical UINT8 initializer shape; no decoding occurs.
+    pub decoded_shape: Option<Vec<usize>>,
     pub data: &'a [u8],
 }
 
@@ -77,6 +80,7 @@ pub fn safetensors_views(
                     dtype: entry.dtype,
                     shape: entry.dims,
                     packed_format: entry.packed_format,
+                    decoded_shape: entry.decoded_dims,
                     data: &data[entry.offset..entry.offset + entry.len],
                 },
             )
@@ -113,6 +117,7 @@ pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
                     dtype: entry.dtype,
                     shape: entry.dims,
                     packed_format: entry.packed_format,
+                    decoded_shape: entry.decoded_dims,
                     data: &data[entry.offset..entry.offset + entry.len],
                 },
             )
@@ -127,6 +132,7 @@ pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
 struct Entry {
     dtype: DataType,
     packed_format: Option<&'static str>,
+    decoded_dims: Option<Vec<usize>>,
     dims: Vec<usize>,
     offset: usize,
     len: usize,
@@ -237,6 +243,7 @@ impl KeyedWeights {
         let Entry {
             dtype: file_dtype,
             packed_format,
+            decoded_dims: _,
             dims: file_dims,
             offset,
             len,

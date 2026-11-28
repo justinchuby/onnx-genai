@@ -150,3 +150,24 @@ such as file separators have no implicit stopping meaning in this declaration.
 including an empty list. OpenAI completion `suffix` and engine FIM convenience
 methods use the declared control roles without this wire-specific template.
 Prepared-token FIM execution can carry the already rendered context.
+
+## Per-factor GGUF adapter storage
+
+Schema `v1.20` adds `adapters.artifacts.<name>.bindings[].factor_storage`.
+An authored pair names both A and B saved encodings (`float32`, `float16`,
+`bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence keeps the artifact's uniform storage dtype.
+The field is supported only for GGUF-only artifacts under the one canonical
+`onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
+encodings are checked before normalization; packed UINT8 byte shape is not a
+logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
+storage, scale rules, limits and the remaining quantized-format gaps.
+
+
+Schema v1.21 introduces signed nonzero adapter alpha semantics. Negative values
+in artifact `alpha`, binding overrides, target policies or output-slice policies
+require that explicit reader floor in both raw parsing and typed validation.
+All alpha policies remain finite and nonzero; ordinary application preserves
+`request_scale * alpha / rank`, without source-factor rewriting. Positive
+legacy declarations still work. GGUF zero/missing header alpha still requires
+explicit `scale_encoding: baked` unity; it never makes a zero manifest marker
+valid. GGUF and HF PEFT retain their existing loader identities.
