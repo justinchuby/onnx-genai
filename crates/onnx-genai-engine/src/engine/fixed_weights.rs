@@ -140,15 +140,19 @@ mod tests {
                 output: vec![output],
                 node: vec![onnx::NodeProto {
                     op_type: "Identity".into(),
+                    domain: "missing.test.domain".into(),
                     input: vec!["x".into()],
                     output: vec!["y".into()],
                     ..Default::default()
                 }],
                 ..Default::default()
             }),
-            // The missing import is a real canonical loader error. Planning
+            // The node domain lacks an import, despite a valid IR import list. Planning
             // preserves this evidence; final EP loading still rejects the model.
-            opset_import: vec![],
+            opset_import: vec![onnx::OperatorSetIdProto {
+                domain: String::new(),
+                version: 21,
+            }],
             ..Default::default()
         };
         let path = root.path().join("model.onnx");

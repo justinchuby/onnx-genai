@@ -24,7 +24,7 @@ pub struct CpuBufferMemory(Arc<BufferDomain>);
 /// requires exclusive ownership; physical backing and grants drop before the
 /// retained domain registration. No Clone or ungoverned growth is exposed.
 pub struct CpuOwnedBytes {
-    backing: DeviceBuffer,
+    backing: Option<DeviceBuffer>,
     length: usize,
     _domain: CpuBufferMemory,
 }
@@ -32,11 +32,64 @@ impl CpuOwnedBytes {
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: owned_bytes initialized the complete Host allocation and no
         // other object can mutate this private backing.
-        unsafe { std::slice::from_raw_parts(self.backing.as_ptr().cast(), self.length) }
+        unsafe {
+            std::slice::from_raw_parts(
+                self.backing
+                    .as_ref()
+                    .expect("live CPU owned bytes")
+                    .as_ptr()
+                    .cast(),
+                self.length,
+            )
+        }
     }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: unique self/backing ownership and initialized bounded bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.backing.as_mut_ptr().cast(), self.length) }
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.backing
+                    .as_mut()
+                    .expect("live CPU owned bytes")
+                    .as_mut_ptr()
+                    .cast(),
+                self.length,
+            )
+        }
+    }
+}
+impl Drop for CpuOwnedBytes {
+    fn drop(&mut self) {
+        let Some(backing) = self.backing.take() else {
+            return;
+        };
+        // DeviceBuffer deliberately quarantines an owner dropped without a
+        // structured release. Consume our private managed owner while its
+        // domain registration is still retained by self.
+        match backing.into_bound_ownership() {
+            Ok(onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)) => {
+                match owner.release_now() {
+                    Ok(outcome) if outcome.is_complete() => {}
+                    Ok(outcome) => eprintln!(
+                        "CPU owned Host bytes release retained funded ownership: {outcome:?}; inspect process memory quarantine"
+                    ),
+                    Err(error) => eprintln!(
+                        "CPU owned Host bytes release failed: {error}; inspect process memory quarantine"
+                    ),
+                }
+            }
+            Ok(onnx_runtime_ep_api::BoundBufferOwnership::Binding(owner)) => {
+                drop(owner);
+                eprintln!(
+                    "CPU owned Host bytes lost managed ownership; retained unresolved binding for diagnosis"
+                );
+            }
+            Err(backing) => {
+                drop(backing);
+                eprintln!(
+                    "CPU owned Host bytes lacked binding-issued ownership; inspect allocator invariants"
+                );
+            }
+        }
     }
 }
 impl std::fmt::Debug for CpuOwnedBytes {
@@ -171,7 +224,7 @@ impl CpuBufferMemory {
             std::ptr::write_bytes(backing.as_mut_ptr().cast::<u8>(), 0, backing.len());
         }
         Ok(CpuOwnedBytes {
-            backing,
+            backing: Some(backing),
             length: size,
             _domain: self.clone(),
         })

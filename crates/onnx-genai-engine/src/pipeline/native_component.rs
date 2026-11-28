@@ -1063,7 +1063,10 @@ mod mtp_execution_tests {
             &source,
             &crate::keyed_weights::GraphWeightFiles::default(),
             &NativeDecodeDevice::Cpu,
-            onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            // Compare storage policies under the same numerical execution
+            // policy: retained prepacking may select a different GEMM route.
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),
             None,
         )?;
         let mut reference = MtpDecodeSession::from_executor(
