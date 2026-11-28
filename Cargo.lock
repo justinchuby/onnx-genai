@@ -2628,8 +2628,10 @@ dependencies = [
  "onnx-runtime-ir",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-optimizer",
  "onnx-runtime-ort-testkit",
  "onnx-runtime-shape-inference",
+ "onnx-runtime-tracer",
  "smallvec",
  "windows-sys 0.61.2",
 ]

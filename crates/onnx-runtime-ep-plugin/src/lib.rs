@@ -27,6 +27,7 @@
 
 use onnx_genai_ort_sys as ort;
 
+mod compile_optimizer;
 pub mod compute;
 pub mod device;
 pub(crate) mod dim_vec;

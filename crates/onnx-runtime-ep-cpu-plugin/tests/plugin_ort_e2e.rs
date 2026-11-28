@@ -7502,6 +7502,96 @@ opset_import: [{{ version: 17 }}]
     }
 }
 
+#[test]
+fn compile_runs_provider_silu_fusion_without_changing_ort_boundary() {
+    let _lock = lock_ort_ep();
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "compile fusion: plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen plugin");
+    for (opset, expose_sigmoid, name) in [
+        (17, false, "compile_silu17"),
+        (24, false, "compile_silu24"),
+        (17, true, "compile_silu17_exposed"),
+        (24, true, "compile_silu24_exposed"),
+    ] {
+        let mut outputs = textproto_value_info("Y", ELEM_F32, &[5]);
+        if expose_sigmoid {
+            outputs.push_str(&format!(", {}", textproto_value_info("S", ELEM_F32, &[5])));
+        }
+        let model = format!(
+            r#"ir_version: 10
+opset_import: [{{ version: {opset} }}]
+graph {{
+ name: "{name}"
+ node: [
+  {{ input: ["X"] output: ["S"] op_type: "Sigmoid" }},
+  {{ input: ["S", "X"] output: ["Y"] op_type: "Mul" }}
+ ]
+ input: [{}]
+ output: [{outputs}]
+}}
+"#,
+            textproto_value_info("X", ELEM_F32, &[5])
+        );
+        let mut case = MatmulFamilyCase {
+            name,
+            op: "Mul",
+            model,
+            inputs: vec![GeneratedInput {
+                name: "X",
+                elem: ELEM_F32,
+                dims: vec![5],
+                data: vec![],
+            }],
+            output: "Y",
+            output_elem: ELEM_F32,
+            ort_can_build: true,
+            tolerance: 1e-6,
+            expected_ep_nodes: 2,
+        };
+        let path = write_generated_model(name, &case.model);
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        let (_library, api, env, options, session) = skip_if_missing!(
+            unsafe { conformance_setup(name, &path, true) },
+            "compile fusion: ORT unavailable"
+        );
+        let kernels = if expose_sigmoid { 2 } else { 1 };
+        unsafe {
+            assert_ops_assigned_to_our_ep(api, session, &["Sigmoid", "Mul"], name);
+            assert_eq!(
+                read_ep_counter(&ep_lib, b"nxrt_ep_compiled_node_count"),
+                kernels,
+                "Compile must apply the EP fusion only when the sigmoid result is internal"
+            );
+            for shift in [0., 0.25] {
+                let values = [-5., -1., 0., 1., 5.].map(|x| x + shift);
+                case.inputs[0].data = f32_slice_to_bytes(&values);
+                for output in if expose_sigmoid {
+                    &["Y", "S"][..]
+                } else {
+                    &["Y"][..]
+                } {
+                    case.output = output;
+                    reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+                    let result = run_generated_case(api, session, &case, name);
+                    assert_eq!(
+                        read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"),
+                        kernels
+                    );
+                    for (got, x) in result.into_iter().zip(values) {
+                        let sigmoid = 1. / (1. + (-x).exp());
+                        let expected = if *output == "S" { sigmoid } else { x * sigmoid };
+                        assert!(
+                            (got - expected).abs() <= 1e-6,
+                            "{name}/{output}: {got} != {expected}"
+                        );
+                    }
+                }
+            }
+            conformance_teardown(api, env, options, session, name);
+        }
+    }
+}
+
 /// The documented edge of `MatMulNBits` support, pinned so it cannot become a
 /// crash again.
 ///
