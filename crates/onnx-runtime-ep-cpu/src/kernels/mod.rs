@@ -326,6 +326,15 @@ pub fn input_dtype_constraints_for_op(
         ("CumProd", "") => onnx_runtime_ir::opset26::CUM_PROD_INPUT_TYPES,
         ("NonMaxSuppression", "") => NMS_SLOTS,
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_SLOTS,
+        (onnx_runtime_ir::routed_moe::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::routed_moe::INPUT_DTYPES
+        }
+        (onnx_runtime_ir::quantized_grouped::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::quantized_grouped::INPUT_DTYPES
+        }
+        (onnx_runtime_ir::quantized_grouped::PACKED_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::quantized_grouped::PACKED_INPUT_DTYPES
+        }
         ("RegexFullMatch", "") | ("StringSplit", "") => TEXT_STRING_INPUT,
         ("StringConcat", "") => STRING_CONCAT_INPUTS,
         _ => &[],
@@ -348,6 +357,13 @@ pub fn output_dtype_constraints_for_op(
         ("DFT", "") => DFT_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_OUTPUTS,
+        (onnx_runtime_ir::routed_moe::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::routed_moe::OUTPUT_DTYPES
+        }
+        (
+            onnx_runtime_ir::quantized_grouped::OP | onnx_runtime_ir::quantized_grouped::PACKED_OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+        ) => onnx_runtime_ir::quantized_grouped::OUTPUT_DTYPES,
         ("RegexFullMatch", "") => REGEX_OUTPUTS,
         ("StringSplit", "") => STRING_SPLIT_OUTPUTS,
         (onnx_runtime_ep_api::negative_log_likelihood_loss::OP, "") => {
@@ -1230,6 +1246,15 @@ pub(crate) fn build_cpu_registry_with_resources(
     let dense_weight_cache_bytes = resources.weight_cache_limits().dense_bytes;
     let retain_caches = resources.cache_retention().is_admitted();
     let mut rec = OpRegistry::new();
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::routed_moe::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(routed_moe::Factory),
+    );
     rec.register(
         OpKey::new(
             onnx_runtime_ir::quantized_grouped::OP,
@@ -3874,7 +3899,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 149
+                + 150
                 + mlas_registrations
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
@@ -4203,11 +4228,6 @@ mod tests {
                 onnx_runtime_ir::qlinear_matmul::HALF_SCALE_SINCE_VERSION,
             ),
             ("Celu", "", 28),
-            (
-                onnx_runtime_ir::routed_moe::OP,
-                onnx_runtime_ir::RUNTIME_DOMAIN,
-                1,
-            ),
         ]
         .into_iter()
         .chain(

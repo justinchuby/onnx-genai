@@ -114,17 +114,7 @@ impl CpuExecutionProvider {
 
     /// Construct all CPU factories with the same immutable session resources.
     pub fn with_resources(resources: CpuMemoryResources) -> Self {
-        let mut ep = Self::shared_kernels(resources, true);
-        ep.registry.register(
-            onnx_runtime_ep_api::OpKey::new(
-                onnx_runtime_ir::routed_moe::OP,
-                onnx_runtime_ir::RUNTIME_DOMAIN,
-                1,
-            ),
-            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-            Box::new(crate::kernels::routed_moe::Factory),
-        );
-        ep
+        Self::shared_kernels(resources, true)
     }
 
     /// CPU provider for ORT: retain legacy Celu and omit standalone-only kernels and passes.
