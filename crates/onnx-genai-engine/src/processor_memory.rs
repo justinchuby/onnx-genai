@@ -513,7 +513,7 @@ pipeline:
     -> anyhow::Result<()> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
-        let mut engine = crate::Engine::from_dir(root, crate::fixture_engine_config())?;
+        let mut engine = crate::Engine::from_dir(&root, crate::fixture_engine_config())?;
         assert_eq!(engine.decode_backend, crate::EngineDecodeBackend::Native);
         assert!(engine.native_session.is_none());
         {
