@@ -1296,7 +1296,7 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/byte_stream.rs",
       "target": "lib",
-      "test": "byte_stream::tests::fused_literal_replace_matches_canonical_decoder_at_every_byte_split",
+      "test": "byte_stream::tests::fused_literal_replace_matches_tokenizer_decoder_at_every_byte_split",
       "execution_contract": "Pure bounded decoder state with independent canonical tokenizers oracle; no Native inference or HTTP claim",
       "assertions": "Nonempty literal replacements match canonical decoding across split Unicode, overlap, deletion and EOF.",
       "source_markers": [],
