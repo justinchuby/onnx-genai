@@ -95,6 +95,11 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     let opset = node.local_opset()?;
     let op = node.op_type.as_str();
     if node.is_default_domain() {
+        // Constant axes remain metadata-only in the legacy rule. Dynamic axes
+        // use the canonical native validator through the host-value adapter.
+        if op == "Unsqueeze" && opset >= 13 && node.attr("axes").is_none() {
+            return Some(&[1]);
+        }
         match (op, opset) {
             ("Det", 11)
             | ("NegativeLogLikelihoodLoss", 12 | 13 | 22)

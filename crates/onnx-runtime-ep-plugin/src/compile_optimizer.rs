@@ -4,9 +4,10 @@
 //! using the original boundary. Rejection leaves the already claimed graph
 //! intact; it never changes placement or requests a fallback provider.
 
-#[cfg(test)]
-use std::collections::HashMap;
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
 use onnx_runtime_ir::{Graph, GraphView, GraphViewCache};
@@ -18,11 +19,13 @@ use crate::ep::{self, KernelRegistryEntry, OperatorExclusions};
 
 pub(crate) fn optimize<'a>(
     original: &'a Graph,
+    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Cow<'a, Graph>, String> {
-    let mut graph = Cow::Borrowed(original);
+    let mut graph = seed_metadata(original, metadata);
+    let mut accepted = false;
     let context = PassContext::new();
     for pass in provider.custom_passes() {
         // IR clones share immutable payload owners, including expert banks.
@@ -57,9 +60,54 @@ pub(crate) fn optimize<'a>(
         }
         if admission.is_ok() {
             graph = Cow::Owned(candidate);
+            accepted = true;
         }
     }
-    Ok(graph)
+    Ok(if accepted {
+        graph
+    } else {
+        Cow::Borrowed(original)
+    })
+}
+
+/// Give copied immutable metadata an internal initializer identity. Keep ORT's
+/// original boundary IDs/order and lexical names, including unused inputs.
+fn seed_metadata<'a>(
+    original: &'a Graph,
+    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
+) -> Cow<'a, Graph> {
+    let mut graph = Cow::Borrowed(original);
+    for (value, info) in original.values.iter() {
+        if info.producer.is_some() {
+            continue;
+        }
+        let Some(tensor) = info.name.as_ref().and_then(|name| metadata.get(name)) else {
+            continue;
+        };
+        if info.dtype != tensor.dtype
+            || onnx_runtime_ir::as_static_shape(&info.shape).as_deref()
+                != Some(tensor.dims.as_slice())
+        {
+            continue;
+        }
+        let uses = original.uses(value);
+        if uses.is_empty() {
+            continue;
+        }
+        let graph = graph.to_mut();
+        let initializer = graph.create_value(
+            tensor.dtype,
+            onnx_runtime_ir::static_shape(tensor.dims.iter().copied()),
+        );
+        graph.set_initializer(
+            initializer,
+            onnx_runtime_ir::WeightRef::Inline(tensor.clone()),
+        );
+        for (node, slot) in uses {
+            graph.replace_input(node, slot as usize, Some(initializer));
+        }
+    }
+    graph
 }
 
 fn admit(
@@ -190,10 +238,82 @@ mod tests {
     }
 
     #[test]
+    fn immutable_metadata_gets_an_internal_identity_without_changing_boundaries() {
+        let mut graph = silu_graph(false);
+        let x = graph.inputs[1];
+        let condition = graph.create_value(DataType::Bool, static_shape([]));
+        graph.add_input(condition);
+        let observed = graph.create_value(DataType::Float32, static_shape([3]));
+        let owner = graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![observed],
+        ));
+        graph.add_output(observed);
+        let mut body = Graph::new();
+        let captured = body.create_named_value("x", DataType::Float32, static_shape([3]));
+        let output = body.create_value(DataType::Float32, static_shape([3]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(captured)],
+            vec![output],
+        ));
+        body.add_output(output);
+        graph
+            .subgraphs
+            .insert((owner, "then_branch".into()), body.clone());
+        graph.subgraphs.insert((owner, "else_branch".into()), body);
+        let tensor = TensorData::from_raw(
+            DataType::Float32,
+            vec![3],
+            [1f32, 2., 3.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        );
+        let metadata = HashMap::from([("x".into(), tensor)]);
+        let seeded = seed_metadata(&graph, &metadata);
+        assert_eq!(seeded.inputs, graph.inputs);
+        assert_eq!(seeded.outputs, graph.outputs);
+        assert!(!seeded.is_constant_initializer(x));
+        let (&alias, weight) = seeded.initializers.iter().next().unwrap();
+        assert_ne!(alias, x);
+        assert!(seeded.is_constant_initializer(alias));
+        let WeightRef::Inline(weight) = weight else {
+            panic!("owned metadata")
+        };
+        assert!(std::sync::Arc::ptr_eq(&weight.data, &metadata["x"].data));
+        assert!(seeded.uses(x).is_empty());
+        assert_eq!(
+            seeded.captured_inputs_by_node()[&owner],
+            [x],
+            "lexical capture names must retain the original boundary identity"
+        );
+        assert!(!graph.uses(x).is_empty(), "the ORT graph is immutable");
+        assert!(seeded.validate().is_ok());
+    }
+
+    #[test]
+    fn rejected_passes_do_not_publish_unadmitted_metadata_bindings() {
+        let mut graph = silu_graph(false);
+        for id in graph.nodes.keys().collect::<Vec<_>>() {
+            graph.node_mut(id).op_type = "NotRegistered".into();
+        }
+        let tensor = TensorData::from_raw(DataType::Float32, vec![3], vec![0; 12]);
+        let metadata = HashMap::from([("x".into(), tensor)]);
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
+        assert!(matches!(optimized, Cow::Borrowed(_)));
+        assert!(optimized.initializers.is_empty());
+    }
+
+    #[test]
     fn provider_passes_fuse_inside_the_committed_boundary() {
         let graph = silu_graph(false);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
-        let optimized = optimize(&graph, &provider, &[], &[]).unwrap();
+        let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(graph.num_nodes(), 2, "the original partition is immutable");
         assert_eq!(optimized.num_nodes(), 1);
         assert_eq!(optimized.nodes.iter().next().unwrap().1.op_type, "Swish");
@@ -265,7 +385,7 @@ mod tests {
         graph.insert_node(bn);
         graph.add_output(y);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
-        let optimized = optimize(&graph, &provider, &[], &[]).unwrap();
+        let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 1);
         assert_eq!(optimized.outputs, [y]);
         assert_eq!(optimized.value(y).name.as_deref(), Some("Y"));
@@ -331,7 +451,7 @@ mod tests {
     fn externally_visible_intermediates_remain_available() {
         let graph = silu_graph(true);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
-        let optimized = optimize(&graph, &provider, &[], &[]).unwrap();
+        let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 2);
         assert_eq!(optimized.outputs, graph.outputs);
     }

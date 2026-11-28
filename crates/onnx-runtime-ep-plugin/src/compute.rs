@@ -8534,6 +8534,52 @@ fn after() {}
     }
 
     #[test]
+    fn unsqueeze_opset13_runtime_axes_use_native_validation() {
+        use onnx_runtime_ir::{Node, NodeId, ValueId};
+        let mut node = Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        node.version = Some(13);
+        let strategy = ShapeInference::for_node(&node, &[vec![Some(2)], vec![Some(1)]], 1);
+        assert!(matches!(
+            strategy,
+            ShapeInference::NativeRegistry {
+                shape_operands: &[1],
+                ..
+            }
+        ));
+        let data = [0f32; 2];
+        let input = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[2],
+            &[1],
+            DeviceId::cpu(),
+        );
+        for (axes, expected) in [
+            (vec![0], vec![1, 2]),
+            (vec![1], vec![2, 1]),
+            (vec![-1], vec![2, 1]),
+        ] {
+            let count = [axes.len()];
+            assert_eq!(
+                infer(&strategy, &[input, i64_view(&axes, &count, &[1])]).unwrap(),
+                vec![expected]
+            );
+        }
+        let error = infer(&strategy, &[input, i64_view(&[0, 0], &[2], &[1])]).unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+        assert!(
+            infer(&strategy, &[input, i64_view(&[3], &[1], &[1])])
+                .unwrap_err()
+                .contains("range")
+        );
+    }
+
+    #[test]
     fn squeeze_opset13_present_axes_are_read_from_input() {
         use onnx_runtime_ir::{Node, NodeId, ValueId};
 

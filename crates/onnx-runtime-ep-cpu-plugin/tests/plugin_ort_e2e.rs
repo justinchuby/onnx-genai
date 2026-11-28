@@ -924,6 +924,7 @@ unsafe fn conformance_setup_with_session_status(
     disable_fallback: bool,
     custom_schema: Option<ConformanceSchema>,
     session_config: &[(&std::ffi::CStr, &std::ffi::CStr)],
+    optimization: Option<ort::GraphOptimizationLevel>,
 ) -> Option<(
     &'static libloading::Library,
     *const ort::OrtApi,
@@ -1019,6 +1020,14 @@ unsafe fn conformance_setup_with_session_status(
     let status = unsafe { ((*api).CreateSessionOptions.unwrap())(&mut session_options) };
     unsafe { check_status(api, status, "CreateSessionOptions") };
     unsafe { pin_intra_op_threads(api, session_options) };
+    if let Some(level) = optimization {
+        let status = unsafe {
+            ((*api)
+                .SetSessionGraphOptimizationLevel
+                .expect("SetSessionGraphOptimizationLevel"))(session_options, level)
+        };
+        unsafe { check_status(api, status, "SetSessionGraphOptimizationLevel") };
+    }
     for &(key, value) in session_config {
         let status = unsafe {
             ((*api).AddSessionConfigEntry.expect("AddSessionConfigEntry"))(
@@ -1129,7 +1138,14 @@ unsafe fn conformance_setup(
     *mut ort::OrtSession,
 )> {
     let (lib, api, env, session_options, session, domain, custom_op, status) = unsafe {
-        conformance_setup_with_session_status(reg_name, model_path, disable_fallback, None, &[])?
+        conformance_setup_with_session_status(
+            reg_name,
+            model_path,
+            disable_fallback,
+            None,
+            &[],
+            None,
+        )?
     };
     debug_assert!(domain.is_null());
     debug_assert!(custom_op.is_none());
@@ -2794,6 +2810,7 @@ fn conformance_einsum12_bfloat16_is_rejected_before_execution() {
             true,
             None,
             &[],
+            None,
         )
     }) else {
         eprintln!(
@@ -4019,6 +4036,7 @@ fn conformance_conv_bfloat16_follows_ort_schema_and_descriptor_boundary() {
             true,
             None,
             &[],
+            None,
         )
     }) else {
         eprintln!(
@@ -5124,6 +5142,7 @@ fn dsa_index_select_later_opset_import_assigns_and_runs_v1() {
                 ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             )),
             &[],
+            None,
         )
     }) else {
         eprintln!(
@@ -5246,6 +5265,7 @@ fn dsa_index_select_non_int64_output_is_declined_before_compile_or_compute() {
                 ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             )),
             &[],
+            None,
         )
     }) else {
         eprintln!(
@@ -5477,6 +5497,7 @@ fn pinned_ort_assigns_schema_legal_lp_normalization_boundaries() {
             false,
             None,
             &[],
+            None,
         )
     }) else {
         eprintln!(
@@ -7589,6 +7610,201 @@ graph {{
             }
             conformance_teardown(api, env, options, session, name);
         }
+    }
+}
+
+#[test]
+fn immutable_initializer_metadata_enables_conv_bn_fusion_without_freezing_overrides() {
+    let _lock = lock_ort_ep();
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "constant metadata: plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen plugin");
+    for overridable in [false, true] {
+        let name = if overridable {
+            "conv_bn_overridable_metadata"
+        } else {
+            "conv_bn_immutable_metadata"
+        };
+        let mut inputs = textproto_value_info("X", ELEM_F32, &[1, 1, 1, 2]);
+        if overridable {
+            inputs.push_str(&format!(
+                ", {}",
+                textproto_value_info("scale", ELEM_F32, &[1])
+            ));
+        }
+        let model = format!(
+            r#"ir_version: 10
+opset_import: [{{version:17}}]
+graph {{
+ name:"{name}"
+ node: [
+  {{op_type:"Conv" input:["X","W"] output:["C"]}},
+  {{op_type:"BatchNormalization" input:["C","scale","bias","mean","variance"] output:["Y"] attribute:[{{name:"epsilon" type:FLOAT f:0}}]}}
+ ]
+ initializer: [
+  {{name:"W" data_type:1 dims:[1,1,1,1] float_data:[3]}},
+  {{name:"scale" data_type:1 dims:[1] float_data:[2]}},
+  {{name:"bias" data_type:1 dims:[1] float_data:[1]}},
+  {{name:"mean" data_type:1 dims:[1] float_data:[0]}},
+  {{name:"variance" data_type:1 dims:[1] float_data:[1]}}
+ ]
+ input:[{inputs}]
+ output:[{}]
+}}
+"#,
+            textproto_value_info("Y", ELEM_F32, &[1, 1, 1, 2])
+        );
+        let path = write_generated_model(name, &model);
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        let (_library, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+            unsafe {
+                conformance_setup_with_session_status(
+                    name,
+                    &path,
+                    true,
+                    None,
+                    &[],
+                    Some(ort::ORT_DISABLE_ALL),
+                )
+            },
+            "constant metadata: ORT unavailable"
+        );
+        assert!(domain.is_null() && custom_op.is_none());
+        let mut case = MatmulFamilyCase {
+            name,
+            op: "Conv",
+            model,
+            inputs: vec![],
+            output: "Y",
+            output_elem: ELEM_F32,
+            ort_can_build: true,
+            tolerance: 1e-6,
+            expected_ep_nodes: 2,
+        };
+        unsafe {
+            check_status(api, status, "CreateSession(constant metadata)");
+            assert_ops_assigned_to_our_ep(api, session, &["Conv", "BatchNormalization"], name);
+            let kernels = if overridable { 2 } else { 1 };
+            assert_eq!(
+                read_ep_counter(&ep_lib, b"nxrt_ep_compiled_node_count"),
+                kernels,
+                "only immutable parameters may fold into Conv weights"
+            );
+            for (values, scale) in [([-2f32, 3.], 3f32), ([4., -1.], 5.)] {
+                case.inputs = vec![GeneratedInput {
+                    name: "X",
+                    elem: ELEM_F32,
+                    dims: vec![1, 1, 1, 2],
+                    data: f32_slice_to_bytes(&values),
+                }];
+                if overridable {
+                    case.inputs.push(GeneratedInput {
+                        name: "scale",
+                        elem: ELEM_F32,
+                        dims: vec![1],
+                        data: f32_slice_to_bytes(&[scale]),
+                    });
+                }
+                reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+                let actual = run_generated_case(api, session, &case, name);
+                let scale = if overridable { scale } else { 2. };
+                assert_eq!(actual, values.map(|x| 3. * x * scale + 1.));
+                assert_eq!(
+                    read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"),
+                    kernels
+                );
+            }
+            conformance_teardown(api, env, options, session, name);
+        }
+    }
+}
+
+#[test]
+fn overridable_axes_initializer_is_not_frozen_into_shape_metadata() {
+    let _lock = lock_ort_ep();
+    let name = "overridable_unsqueeze_axes";
+    let model = r#"ir_version:10
+opset_import:[{version:17}]
+graph {
+ name:"overridable_unsqueeze_axes"
+ node:[{op_type:"Unsqueeze" input:["X","axes"] output:["Y"]}]
+ initializer:[{name:"axes" data_type:7 dims:[1] int64_data:[0]}]
+ input:[
+  {name:"X" type {tensor_type {elem_type:1 shape {dim:[{dim_value:2}]}}}},
+  {name:"axes" type {tensor_type {elem_type:7 shape {dim:[{dim_value:1}]}}}}
+ ]
+ output:[{name:"Y" type {tensor_type {elem_type:1 shape {dim:[{dim_param:"r"},{dim_param:"c"}]}}}}]
+}
+"#;
+    let path = write_generated_model(name, model);
+    let (_library, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+        unsafe {
+            conformance_setup_with_session_status(
+                name,
+                &path,
+                true,
+                None,
+                &[],
+                Some(ort::ORT_DISABLE_ALL),
+            )
+        },
+        "overridable axes: ORT/plugin unavailable"
+    );
+    assert!(domain.is_null() && custom_op.is_none());
+    unsafe {
+        check_status(api, status, "CreateSession(overridable axes)");
+        assert_ops_assigned_to_our_ep(api, session, &["Unsqueeze"], name);
+        for axis in [None, Some(1i64), Some(0)] {
+            let mut values = [2f32, 3.];
+            let x = make_float_tensor(api, &mut values, &[2]);
+            let mut axes = [axis.unwrap_or(0)];
+            let axes_value = if axis.is_some() {
+                make_typed_tensor(
+                    api,
+                    &mut axes,
+                    &[1],
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    name,
+                )
+            } else {
+                ptr::null_mut()
+            };
+            let names = [c"X".as_ptr(), c"axes".as_ptr()];
+            let inputs = [x.cast_const(), axes_value.cast_const()];
+            let mut output = ptr::null_mut();
+            check_status(
+                api,
+                ((*api).Run.unwrap())(
+                    session,
+                    ptr::null(),
+                    names.as_ptr(),
+                    inputs.as_ptr(),
+                    if axis.is_some() { 2 } else { 1 },
+                    [c"Y".as_ptr()].as_ptr(),
+                    1,
+                    &mut output,
+                ),
+                "Run(overridable axes)",
+            );
+            assert_output_shape(
+                api,
+                output,
+                if axis == Some(1) { &[2, 1] } else { &[1, 2] },
+                name,
+            );
+            let mut data = ptr::null_mut();
+            check_status(
+                api,
+                ((*api).GetTensorMutableData.unwrap())(output, &mut data),
+                "GetTensorMutableData(Unsqueeze)",
+            );
+            assert_eq!(std::slice::from_raw_parts(data.cast::<f32>(), 2), values);
+            ((*api).ReleaseValue.unwrap())(output);
+            ((*api).ReleaseValue.unwrap())(x);
+            if !axes_value.is_null() {
+                ((*api).ReleaseValue.unwrap())(axes_value);
+            }
+        }
+        conformance_teardown(api, env, options, session, name);
     }
 }
 
@@ -10920,6 +11136,7 @@ graph {
                 true,
                 Some(ConformanceSchema::MeanVarianceNormalization29),
                 &[(c"session.allow_released_opsets_only", c"0")],
+                None,
             )
         },
         "MeanVarianceNormalization workspace: ORT/plugin unavailable"
