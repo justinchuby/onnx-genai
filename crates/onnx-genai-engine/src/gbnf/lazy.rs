@@ -576,7 +576,7 @@ impl Constraint for LazyGrammarConstraint {
             .transpose()?;
         let view = gate
             .as_mut()
-            .map(|gate| gate.synchronize(&context.generated_tokens, MAX_ITEMS))
+            .map(|gate| gate.synchronize(context.generated_tokens, MAX_ITEMS))
             .transpose()?;
         let history = view
             .as_ref()

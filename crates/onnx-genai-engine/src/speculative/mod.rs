@@ -2494,7 +2494,7 @@ impl Engine {
                 options.max_constraint_bytes,
             );
             history.append_tokens(generated_tokens)?;
-            history.append_tokens(&draft_tokens[..])?;
+            history.append_tokens(draft_tokens)?;
             let decoded = crate::canonical_decode_bound::decode(
                 self.require_tokenizer()?,
                 history.tokens(),

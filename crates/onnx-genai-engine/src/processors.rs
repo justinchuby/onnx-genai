@@ -75,7 +75,10 @@ pub(crate) fn build_processor_chain(
 
     if options.constraint.is_some() {
         let tokenizer = tokenizer.context("constrained decoding requires a tokenizer")?;
-        let (grammar, token_texts) = build_constraint(
+        let CompiledConstraint {
+            constraint: grammar,
+            token_texts,
+        } = build_constraint(
             options,
             tokenizer,
             decoder.clone(),
@@ -146,12 +149,17 @@ pub(crate) fn build_processor_chain(
 /// Canonical constraint compiler shared by ordinary sampling and authored
 /// realtime. Realtime supplies its own Native token selection and therefore
 /// consumes this exact constraint without numeric sampler stages.
+pub(crate) struct CompiledConstraint {
+    pub(crate) constraint: Box<dyn crate::logits::Constraint>,
+    pub(crate) token_texts: Vec<Option<String>>,
+}
+
 pub(crate) fn build_constraint(
     options: &GenerateOptions,
     tokenizer: &Tokenizer,
     decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
     scope: &crate::ProcessorAllocationScope,
-) -> anyhow::Result<(Box<dyn crate::logits::Constraint>, Vec<Option<String>>)> {
+) -> anyhow::Result<CompiledConstraint> {
     let constraint = options.constraint.as_ref().context("constraint compiler requires an explicit request constraint; install one before building its cursor")?;
     if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some() {
         options.validate_preserved_tokens(tokenizer)?;
@@ -324,17 +332,17 @@ pub(crate) fn build_constraint(
                     ),
                 )?)
             } else {
-                build_llguidance_constraint(
-                    GrammarConstraintKind::Regex,
-                    pattern,
-                    plain,
+                build_llguidance_constraint(LlguidanceInputs {
+                    kind: GrammarConstraintKind::Regex,
+                    grammar: pattern,
+                    prefix: plain,
                     tokenizer,
-                    &token_texts,
-                    options.eos_token_id,
-                    &terminal_token_ids(options),
+                    token_texts: &token_texts,
+                    eos_token_id: options.eos_token_id,
+                    endings: &terminal_token_ids(options),
                     scope,
-                    options.max_new_tokens,
-                )?
+                    max_history_tokens: options.max_new_tokens,
+                })?
             }
         }
         GenerateConstraint::XmlToolCall {
@@ -388,21 +396,24 @@ pub(crate) fn build_constraint(
                     ),
                 )?)
             } else {
-                build_llguidance_constraint(
-                    GrammarConstraintKind::Lark,
+                build_llguidance_constraint(LlguidanceInputs {
+                    kind: GrammarConstraintKind::Lark,
                     grammar,
-                    plain,
+                    prefix: plain,
                     tokenizer,
-                    &token_texts,
-                    options.eos_token_id,
-                    &terminal_token_ids(options),
+                    token_texts: &token_texts,
+                    eos_token_id: options.eos_token_id,
+                    endings: &terminal_token_ids(options),
                     scope,
-                    options.max_new_tokens,
-                )?
+                    max_history_tokens: options.max_new_tokens,
+                })?
             }
         }
     };
-    Ok((grammar, token_texts))
+    Ok(CompiledConstraint {
+        constraint: grammar,
+        token_texts,
+    })
 }
 
 fn append_sampler_stage(
@@ -706,17 +717,31 @@ pub(crate) fn push_unique_stop_sequence(
     }
 }
 
-fn build_llguidance_constraint(
+struct LlguidanceInputs<'a> {
     kind: GrammarConstraintKind,
-    grammar: &str,
-    prefix: &str,
-    tokenizer: &Tokenizer,
-    token_texts: &[Option<String>],
+    grammar: &'a str,
+    prefix: &'a str,
+    tokenizer: &'a Tokenizer,
+    token_texts: &'a [Option<String>],
     eos_token_id: Option<TokenId>,
-    endings: &[TokenId],
-    scope: &crate::ProcessorAllocationScope,
+    endings: &'a [TokenId],
+    scope: &'a crate::ProcessorAllocationScope,
     max_history_tokens: usize,
+}
+fn build_llguidance_constraint(
+    inputs: LlguidanceInputs<'_>,
 ) -> anyhow::Result<Box<dyn crate::logits::Constraint>> {
+    let LlguidanceInputs {
+        kind,
+        grammar,
+        prefix,
+        tokenizer,
+        token_texts,
+        eos_token_id,
+        endings,
+        scope,
+        max_history_tokens,
+    } = inputs;
     if !prefix.is_empty() {
         let ids = (0..token_texts.len())
             .map(TokenId::try_from)

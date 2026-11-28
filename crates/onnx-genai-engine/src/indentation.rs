@@ -169,7 +169,7 @@ impl crate::logits::LogitProcessor for IndentationLimit {
         }
         state.signal = state
             .projection
-            .observe(&context.generated_text, &self.stops)
+            .observe(context.generated_text, &self.stops)
             .map(
                 |visible_bytes| crate::logits::ProcessorSignal::IndentationLimit { visible_bytes },
             );

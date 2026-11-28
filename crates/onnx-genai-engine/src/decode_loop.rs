@@ -387,7 +387,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                 ProcessorContext::default()
             } else {
                 ProcessorContext {
-                    prompt_tokens: &backend.processor_prompt_tokens(),
+                    prompt_tokens: backend.processor_prompt_tokens(),
                     generated_tokens: &state.generated_tokens,
                     generated_text: &state.generated_text,
                     step: state.step,
@@ -522,7 +522,7 @@ pub(crate) fn commit_selected_token(
         ProcessorContext::default()
     } else {
         ProcessorContext {
-            prompt_tokens: &prompt_tokens,
+            prompt_tokens,
             generated_tokens: &state.generated_tokens,
             generated_text: &state.generated_text,
             step: state.step,

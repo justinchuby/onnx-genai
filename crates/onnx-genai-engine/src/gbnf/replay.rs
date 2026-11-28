@@ -238,7 +238,7 @@ impl NodeIndices {
 enum ProgramIndexBuffer {
     Empty,
     One(NodeId),
-    Owned(crate::ProcessorArray<NodeId>),
+    Owned(Arc<crate::ProcessorArray<NodeId>>),
 }
 impl ProgramIndexBuffer {
     fn new(
@@ -251,21 +251,23 @@ impl ProgramIndexBuffer {
             1 => Ok(Self::One(0)),
             _ => scope.allocate(length, crate::ProcessorAllocationRole::Program)
                 .with_context(|| format!("admit compiled GBNF {label} index array of {length} nodes before compiling its members; release retained programs or increase Host/process headroom"))
-                .map(Self::Owned),
+                .map(Arc::new).map(Self::Owned),
         }
     }
-    fn as_mut_slice(&mut self) -> &mut [NodeId] {
+    fn as_mut_slice(&mut self) -> Result<&mut [NodeId]> {
         match self {
-            Self::Empty => &mut [],
-            Self::One(id) => std::slice::from_mut(id),
-            Self::Owned(indices) => indices.as_mut_slice(),
+            Self::Empty => Ok(&mut []),
+            Self::One(id) => Ok(std::slice::from_mut(id)),
+            Self::Owned(indices) => Ok(Arc::get_mut(indices)
+                .context("compiled GBNF index construction acquired a shared owner before freeze; fill the unique admitted buffer before publishing its immutable program")?
+                .as_mut_slice()),
         }
     }
     fn freeze(self) -> NodeIndices {
         match self {
             Self::Empty => NodeIndices::Empty,
             Self::One(id) => NodeIndices::One(id),
-            Self::Owned(indices) => NodeIndices::Shared(Arc::new(indices)),
+            Self::Owned(indices) => NodeIndices::Shared(indices),
         }
     }
 }
@@ -327,9 +329,9 @@ impl Compiler<'_> {
         resolve: &mut impl FnMut(&str) -> Result<u32>,
     ) -> Result<NodeId> {
         let mut choices = ProgramIndexBuffer::new(expression.len(), self.scope, "choice")?;
-        for (sequence, choice_slot) in expression.iter().zip(choices.as_mut_slice()) {
+        for (sequence, choice_slot) in expression.iter().zip(choices.as_mut_slice()?) {
             let mut items = ProgramIndexBuffer::new(sequence.len(), self.scope, "sequence")?;
-            for (item, item_slot) in sequence.iter().zip(items.as_mut_slice()) {
+            for (item, item_slot) in sequence.iter().zip(items.as_mut_slice()?) {
                 let mut node = match &item.atom {
                     Atom::Reference(id) => *id,
                     Atom::Literal(text) => {
@@ -338,7 +340,7 @@ impl Compiler<'_> {
                             self.scope,
                             "literal scalar sequence",
                         )?;
-                        for (scalar, slot) in text.chars().zip(scalars.as_mut_slice()) {
+                        for (scalar, slot) in text.chars().zip(scalars.as_mut_slice()?) {
                             *slot = self.push(Node::Scalar(ScalarRanges::single(scalar as u32)))?;
                         }
                         self.push(Node::Sequence(scalars.freeze()))?

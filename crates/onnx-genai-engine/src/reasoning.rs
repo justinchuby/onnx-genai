@@ -620,7 +620,7 @@ impl LogitProcessor for BudgetProcessor {
             anyhow::anyhow!("reasoning budget state is poisoned; restart this completion")
         })?;
         let result = (|| {
-            self.synchronize(&mut state, &context.generated_tokens)?;
+            self.synchronize(&mut state, context.generated_tokens)?;
             if let Some(id) = state
                 .checkpoints
                 .last()

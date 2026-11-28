@@ -380,7 +380,7 @@ impl RealtimeSession<'_> {
                         None,
                         &self.engine.processor_allocation_scope()?,
                     )?
-                    .0,
+                    .constraint,
                 )
             };
             let allocation_scope = self.engine.processor_allocation_scope()?;
