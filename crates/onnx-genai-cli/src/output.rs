@@ -514,7 +514,7 @@ pub(super) fn run_generation_turn(
         timings.token();
         let response_output = response_stream.as_mut().map(|tracker| tracker.push(&token));
         let token_text = if let Some(response_output) = response_output.as_ref() {
-            response_output.text.clone()
+            response_output.text.as_ref()
         } else {
             visible_token_text(&token, reasoning)
         };
@@ -522,19 +522,19 @@ pub(super) fn run_generation_turn(
             .as_ref()
             .is_none_or(|response_output| response_output.include_in_reply)
         {
-            output.push_str(&token_text);
+            output.push_str(token_text);
         }
         if stream {
             let segments = if let Some(response_output) = response_output {
                 vec![ReasoningChunk {
-                    text: response_output.text,
+                    text: response_output.text.into_owned(),
                     is_reasoning: response_output.is_reasoning,
                 }]
             } else if let Some(tracker) = reasoning_stream.as_mut() {
-                tracker.push_segments(&token_text)
+                tracker.push_segments(token_text)
             } else {
                 vec![ReasoningChunk {
-                    text: token_text,
+                    text: token_text.to_owned(),
                     is_reasoning: false,
                 }]
             };

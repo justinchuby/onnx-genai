@@ -127,6 +127,7 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    #[cfg(test)]
     pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
         self.inner.memory.as_ref()
     }
