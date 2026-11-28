@@ -2111,7 +2111,7 @@ mod tests {
         }
     }
     #[test]
-    fn fused_literal_replace_matches_canonical_decoder_at_every_byte_split() {
+    fn fused_literal_replace_matches_tokenizer_decoder_at_every_byte_split() {
         for (pattern, content, text) in [
             ("aa", "X", "aaaaa"),
             ("aba", "$1", "abababa"),

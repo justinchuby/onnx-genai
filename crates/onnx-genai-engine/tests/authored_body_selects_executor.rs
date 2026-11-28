@@ -37,6 +37,45 @@ fn fixture(relative: &str) -> PathBuf {
         .join(relative)
 }
 
+// Executor-selection tests need one complete authored body, not a loop whose
+// iteration count is mistaken for a token count. Keep the source fixture intact.
+fn single_speculative_body_fixture() -> anyhow::Result<tempfile::TempDir> {
+    fn copy(source: &Path, target: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target.join(entry.file_name()))?;
+            } else {
+                std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+    let root = tempfile::tempdir()?;
+    copy(
+        &fixture("tests/fixtures/onnx_genai_workflows/speculative"),
+        root.path(),
+    )?;
+    let path = root.path().join("inference_metadata.yaml");
+    let metadata = std::fs::read_to_string(&path)?;
+    assert_eq!(
+        metadata
+            .matches("max_iterations: request.max_iterations")
+            .count(),
+        1
+    );
+    let mut metadata: serde_yaml::Value = serde_yaml::from_str(&metadata.replace(
+        "max_iterations: request.max_iterations",
+        "max_iterations: package.test_body_iterations",
+    ))?;
+    metadata["pipeline"]["workflow"]["inputs"].as_mapping_mut().expect("fixture inputs").insert(
+        serde_yaml::Value::String("package.test_body_iterations".into()),
+        serde_yaml::from_str("contract: {dtype: int64, shape: [1], batch_layout: {kind: shared}}\nrole: {kind: opaque}\nsource: {kind: literal}\nrequired: false\ndefault: 1\n")?);
+    std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+    Ok(root)
+}
+
 fn options(tokens: usize) -> GenerateOptions {
     GenerateOptions {
         max_new_tokens: tokens,
@@ -154,8 +193,8 @@ fn an_in_graph_body_selects_no_runtime_executor() -> anyhow::Result<()> {
 /// speculative".
 #[test]
 fn a_speculative_body_selects_its_declared_components() -> anyhow::Result<()> {
-    let package = fixture("tests/fixtures/onnx_genai_workflows/speculative");
-    let mut engine = Engine::from_dir(&package, EngineConfig::default())?;
+    let package = single_speculative_body_fixture()?;
+    let mut engine = Engine::from_dir(package.path(), EngineConfig::default())?;
     let workflow = engine
         .package_workflow()
         .expect("a loaded package declares a workflow");
@@ -165,7 +204,8 @@ fn a_speculative_body_selects_its_declared_components() -> anyhow::Result<()> {
         "the speculative fixture authors a proposer and a verifier"
     );
 
-    let tokens = drive(&mut engine, speculative_request(1)?)?;
+    // Reserve enough tokens for the complete proposal, bonus and forced suffix.
+    let tokens = drive(&mut engine, speculative_request(16)?)?;
     assert!(tokens > 0);
     assert!(
         engine.contract_executions().is_empty(),
@@ -204,6 +244,7 @@ fn a_speculative_body_selects_its_declared_components() -> anyhow::Result<()> {
 #[test]
 fn three_bodies_select_three_executor_sets_through_one_entry_point() -> anyhow::Result<()> {
     let mut observed = Vec::new();
+    let speculative = single_speculative_body_fixture()?;
     for (relative, request) in [
         (
             "tests/fixtures/tiny-llm",
@@ -218,10 +259,15 @@ fn three_bodies_select_three_executor_sets_through_one_entry_point() -> anyhow::
         ),
         (
             "tests/fixtures/onnx_genai_workflows/speculative",
-            speculative_request(1)?,
+            speculative_request(16)?,
         ),
     ] {
-        let mut engine = Engine::from_dir(&fixture(relative), EngineConfig::default())?;
+        let root = if relative == "tests/fixtures/onnx_genai_workflows/speculative" {
+            speculative.path().to_path_buf()
+        } else {
+            fixture(relative)
+        };
+        let mut engine = Engine::from_dir(&root, EngineConfig::default())?;
         // One method and one constructor, with no argument naming a package
         // kind and no caller-side choice of entry point.
         let _ = drive(&mut engine, request)?;

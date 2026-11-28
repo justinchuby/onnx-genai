@@ -830,21 +830,25 @@ impl GenerationOutputObserver {
         }
         Ok(())
     }
+    fn ensure_token_budget(&self, count: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.context
+                .generated_tokens
+                .len()
+                .checked_add(count)
+                .is_some_and(|size| size <= self.max_tokens),
+            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
+            self.max_tokens
+        );
+        Ok(())
+    }
     fn observe(
         &mut self,
         tokenizer: Option<&Tokenizer>,
         tokens: &[crate::TokenId],
         options: &GenerateOptions,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.context
-                .generated_tokens
-                .len()
-                .checked_add(tokens.len())
-                .is_some_and(|size| size <= self.max_tokens),
-            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
-            self.max_tokens
-        );
+        self.ensure_token_budget(tokens.len())?;
         for &token in tokens {
             self.context.generated_tokens.push(token);
             let text = match self.decoder.as_mut() {
@@ -954,17 +958,26 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
         &mut self,
         tokens: &[crate::TokenId],
     ) -> anyhow::Result<()> {
-        if let Some((output, options)) = self.output.as_mut() {
-            output
-                .observe(self.tokenizer, tokens, options)
-                .context("observe staged output for normal generation stops")?;
-        }
+        let observed = if let Some((output, options)) = self.output.as_mut() {
+            // Every emit belongs to the same atomic body, including emits
+            // following a stop. Refuse overflow before its publication.
+            output.ensure_token_budget(tokens.len())?;
+            if output.stop_reason().is_some() {
+                0
+            } else {
+                output
+                    .observe_prefix(self.tokenizer, tokens, options)
+                    .context("observe staged output for normal generation stops")?
+            }
+        } else {
+            tokens.len()
+        };
         if let Some(observer) = self.observer.as_deref_mut() {
             observer
                 .observe_tokens(
                     self.tokenizer
                         .context("tool-call output observation requires the package tokenizer")?,
-                    tokens,
+                    &tokens[..observed],
                 )
                 .context("observe staged generated output before output publication")?;
         }

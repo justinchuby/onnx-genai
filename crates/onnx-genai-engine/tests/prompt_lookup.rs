@@ -15,6 +15,7 @@ fn deterministic_engine(
     Engine::from_dir_with_session_options(
         fixture,
         EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             speculative_mode,
             ..Default::default()
         },
