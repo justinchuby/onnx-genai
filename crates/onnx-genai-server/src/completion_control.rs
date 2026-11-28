@@ -369,7 +369,10 @@ mod tests {
             state.registry.lookup_loaded("idle-model")?.is_none(),
             "control must not autoload an idle model"
         );
-        async fn sample(handle: &ModelHandle, budget: ReasoningBudget) -> Vec<u32> {
+        async fn sample(
+            handle: &ModelHandle,
+            budget: ReasoningBudget,
+        ) -> onnx_genai_engine::TokenIds {
             let mut options = GenerateOptions {
                 greedy: true,
                 max_new_tokens: 2,
