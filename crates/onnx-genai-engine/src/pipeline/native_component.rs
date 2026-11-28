@@ -208,6 +208,31 @@ pub(crate) struct NativeComponentSet {
 }
 
 impl NativeComponentSet {
+    /// Prefer an actual component domain matching the caller's physical Host
+    /// books and process manager. A foreign domain is left explicit so the
+    /// caller can apply its existing externally-funded Host staging policy.
+    pub(crate) fn host_tensor_allocator(
+        &self,
+        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
+        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        let mut foreign = None;
+        for (name, component) in &self.components {
+            let allocator = crate::native_decode::host_tensors_for_session(&component.session)
+                .with_context(|| format!("resolve processor Host allocation from Native workflow component '{name}'; inspect its configured execution provider and Host memory resources"))?;
+            if allocator
+                .host_payload_funding()
+                .is_some_and(|funding| funding.matches(authority, manager))
+            {
+                return Ok(Some(allocator));
+            }
+            if foreign.is_none() {
+                foreign = Some(allocator);
+            }
+        }
+        Ok(foreign)
+    }
+
     /// Load a native session for every component model file in the package,
     /// bound to the resolved native `device` (and its execution provider) —
     /// **not** ORT and **not** an auto-detected CPU EP.

@@ -2388,7 +2388,7 @@ mod tests {
             128 * 1024 * 1024,
             0,
         )));
-        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager)?;
+        let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let tokenizer = self::tokenizer(
             json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":"a"},"content":"b"}]}),
             &[],

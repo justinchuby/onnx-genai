@@ -706,7 +706,8 @@ mod tests {
             1024,
             0,
         )));
-        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        let scope =
+            crate::ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
         (scope, manager, books)
     }
     fn shared_bounds(cursor: &GbnfReplay) -> &crate::ProcessorArray<u32> {

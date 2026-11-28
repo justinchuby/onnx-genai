@@ -77,7 +77,7 @@ fn failed_late_preflight_preserves_mirostat_probability_owner_and_xtc_rng_then_r
         0,
     )));
     let manager = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
-    let scope = ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+    let scope = ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
     let mirostat = Arc::new(MirostatProcessor::new(2., 0.1, MirostatVersion::V2));
     let xtc = Arc::new(XtcProcessor::new(1., 0.1, Some(7)));
     let mut chain = ProcessorChain::new(scope.clone());

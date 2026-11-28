@@ -68,6 +68,9 @@ mod tests {
         let control = crate::GenerationControl::new().with_checkpoint(move |boundary| {
             if boundary == crate::GenerationBoundary::AfterDecoderForward {
                 observed.fetch_add(1, Ordering::SeqCst);
+            }
+            if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+                assert!(observed.load(Ordering::SeqCst) > 0, "history pressure follows a real Native forward and prepared result/callback payloads");
                 let mut guard = pressure.lock().unwrap();
                 if guard.is_none() {
                     let bytes = authority.available(Tier::Host).saturating_sub(1);

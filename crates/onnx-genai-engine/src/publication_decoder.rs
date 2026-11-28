@@ -167,7 +167,7 @@ mod tests {
             64 * 1024 * 1024,
             0,
         )));
-        let scope = ProcessorAllocationScope::reference(books.clone(), &manager)?;
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let tokenizer = tokenizer()?;
         let options = crate::GenerateOptions {
             max_constraint_bytes: 32,
@@ -266,7 +266,7 @@ mod tests {
             1,
             0,
         )));
-        let scope = ProcessorAllocationScope::reference(books.clone(), &manager)?;
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let tokenizer = tokenizer()?;
         let options = crate::GenerateOptions {
             max_constraint_bytes: 0,

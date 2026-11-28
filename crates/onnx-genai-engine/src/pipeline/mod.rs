@@ -1295,6 +1295,17 @@ impl WorkflowRuntime {
         self.worker.begin_pass(max_iterations_only)
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn processor_host_tensor_allocator(
+        &self,
+        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
+        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        self.backend.native_components.as_ref()
+            .context("Native workflow processor payloads require loaded Native components; reload the package with its declared Native backend")?
+            .borrow().host_tensor_allocator(authority, manager)
+    }
+
     /// Number of native component invocations performed by this engine so far,
     /// or `None` when it is not running the native backend. Lets tests prove the
     /// native sessions — not an ORT fallback — executed a workflow.

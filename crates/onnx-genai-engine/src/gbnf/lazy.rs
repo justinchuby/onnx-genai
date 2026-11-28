@@ -866,7 +866,8 @@ mod tests {
             1024,
             0,
         )));
-        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        let scope =
+            crate::ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
         // The replay module owns Node's private layout. Measure just this
         // independently compiled literal's real program owner, then retain the
         // original exact feedback+scratch refusal target on the same authority.

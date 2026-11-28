@@ -117,9 +117,9 @@ enum ProcessorPayloadGrant {
 }
 
 enum ScopeStorage {
-    /// ORT/reference and explicitly bounded standalone callers retain their
+    /// External Rust backing and explicitly bounded standalone callers retain their
     /// own typed allocations with a real pre-allocation payload grant.
-    Reference,
+    ExternalHost,
     #[cfg(feature = "native-backend")]
     Host {
         allocator: onnx_runtime_session::HostTensorAllocator,
@@ -142,13 +142,13 @@ impl ProcessorAllocationScope {
                     max_bytes,
                     0,
                 ))),
-                storage: ScopeStorage::Reference,
+                storage: ScopeStorage::ExternalHost,
                 manager: None,
                 external: Mutex::new(None),
             }),
         }
     }
-    pub(crate) fn reference(
+    pub(crate) fn external_host(
         memory: Arc<dyn MemoryGovernor + Send + Sync>,
         manager: &ProcessMemoryManager,
     ) -> anyhow::Result<Self> {
@@ -156,7 +156,7 @@ impl ProcessorAllocationScope {
         Ok(Self {
             inner: Arc::new(ScopeInner {
                 memory,
-                storage: ScopeStorage::Reference,
+                storage: ScopeStorage::ExternalHost,
                 manager: Some(manager.clone()),
                 external: Mutex::new(Some(Arc::new(fallback))),
             }),
@@ -271,7 +271,7 @@ impl ProcessorAllocationScope {
             });
         }
         let needs_grant = match &self.inner.storage {
-            ScopeStorage::Reference => true,
+            ScopeStorage::ExternalHost => true,
             #[cfg(feature = "native-backend")]
             ScopeStorage::Host { already_funded, .. } => !already_funded,
         };
@@ -286,7 +286,7 @@ impl ProcessorAllocationScope {
             None
         };
         let data = match &self.inner.storage {
-            ScopeStorage::Reference=> {
+            ScopeStorage::ExternalHost=> {
                 // Allocate the exact typed layout once: Vec shrink-to-box
                 // must not introduce an implicit second live allocation.
                 let layout = std::alloc::Layout::array::<T>(length).context("processor reference payload exceeds addressable layout; shorten the request")?;
@@ -400,20 +400,139 @@ impl crate::Engine {
             Arc::new(self.governor.memory().clone());
         #[cfg(feature = "native-backend")]
         if self.decode_backend == crate::EngineDecodeBackend::Native {
-            let session = self.native_session.as_ref().context("Native processor allocation scope requires the loaded decoder; reload the model")?.inference_session();
+            let allocator = if let Some(decoder) = self.native_session.as_ref() {
+                Some(crate::native_decode::host_tensors_for_session(
+                    decoder.inference_session(),
+                )?)
+            } else {
+                self.workflow.processor_host_tensor_allocator(
+                    memory.authority_id(Tier::Host),
+                    &self.governor.process_memory_manager(),
+                )?
+            };
+            // A primitive-only workflow has no provider allocator at all. Its
+            // real Rust backing is funded by the same Host/process admission;
+            // this changes storage policy, never the execution backend.
+            let Some(allocator) = allocator else {
+                return ProcessorAllocationScope::external_host(
+                    memory,
+                    &self.governor.process_memory_manager(),
+                );
+            };
             return ProcessorAllocationScope::host(
                 memory,
                 &self.governor.process_memory_manager(),
-                crate::native_decode::host_tensors_for_session(session)?,
+                allocator,
             );
         }
-        ProcessorAllocationScope::reference(memory, &self.governor.process_memory_manager())
+        ProcessorAllocationScope::external_host(memory, &self.governor.process_memory_manager())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native-backend")]
+    fn assert_engine_scope_process_quota_and_last_owner(
+        engine: crate::Engine,
+    ) -> anyhow::Result<()> {
+        let manager = engine.governor.process_memory_manager();
+        let scope = engine.processor_allocation_scope()?;
+        let before = manager.process_used(Tier::Host);
+        manager.set_process_limit(Tier::Host, before.checked_add(8).unwrap())?;
+        let mut values = scope.allocate::<u32>(2, ProcessorAllocationRole::History)?;
+        values.as_mut_slice().copy_from_slice(&[17, 23]);
+        assert_eq!(manager.process_used(Tier::Host), before + 8);
+        let failure = scope
+            .allocate::<u8>(1, ProcessorAllocationRole::Scratch)
+            .unwrap_err();
+        assert!(
+            failure
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{failure:#}"
+        );
+        assert_eq!(values.as_slice(), [17, 23]);
+        assert_eq!(manager.process_used(Tier::Host), before + 8);
+        drop(values);
+        let retry = scope.allocate::<u32>(2, ProcessorAllocationRole::History)?;
+        assert_eq!(retry.as_slice(), [0, 0]);
+        drop(engine);
+        drop(scope);
+        assert!(
+            manager.process_used(Tier::Host) >= 8,
+            "real payload keeps its admission after Engine/scope drop"
+        );
+        drop(retry);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_primitive_workflow_scope_enforces_process_quota_and_keeps_last_owner()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(
+            root.path().join("inference_metadata.yaml"),
+            r#"
+pipeline:
+  workflow:
+    manifest: { adapter_abis: {} }
+    inputs:
+      value:
+        contract: { dtype: int64, shape: [count] }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: true
+        default: 99
+    outputs:
+      result:
+        contract: { dtype: int64, shape: [count] }
+        role: tokens
+        stage: pre_adapter
+    components: {}
+    steps:
+      - { kind: emit, value: value, output: result, mode: replace }
+"#,
+        )?;
+        let mut engine = crate::Engine::from_dir(root.path(), crate::fixture_engine_config())?;
+        assert_eq!(engine.decode_backend, crate::EngineDecodeBackend::Native);
+        assert!(engine.native_session.is_none());
+        let output = engine.run_pipeline(crate::PipelineGenerateRequest::new(
+            crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(vec![])),
+        ))?;
+        assert_eq!(output["result"].to_vec_i64()?, [99]);
+        drop(output);
+        assert_engine_scope_process_quota_and_last_owner(engine)
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_component_workflow_scope_enforces_process_quota_without_decoder_or_ort()
+    -> anyhow::Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let mut engine = crate::Engine::from_dir(root, crate::fixture_engine_config())?;
+        assert_eq!(engine.decode_backend, crate::EngineDecodeBackend::Native);
+        assert!(engine.native_session.is_none());
+        {
+            let (mut session, _) = engine.open_realtime_session(
+                onnx_genai_metadata::RealtimeMode::Realtime,
+                &[],
+                crate::GenerationControl::new(),
+            )?;
+            let output = session.step(
+                crate::realtime::RealtimeInput::Generate(&[7]),
+                crate::realtime::RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(output.tokens, [31]);
+        }
+        assert!(engine.workflow.native_component_run_count().unwrap() > 0);
+        assert_engine_scope_process_quota_and_last_owner(engine)
+    }
+
     #[test]
     fn explicit_reference_scope_refuses_real_old_new_peak_and_preserves_retry() {
         let scope = ProcessorAllocationScope::standalone(36);
@@ -470,8 +589,9 @@ mod tests {
             64,
             0,
         )));
-        let scope = ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
-        let second_scope = ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
+        let second_scope =
+            ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
         assert_eq!(
             manager.snapshot().unwrap().authority_count,
             1,
