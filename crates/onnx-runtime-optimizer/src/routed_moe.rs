@@ -1,4 +1,4 @@
-//! Full MoE region over the affine projections recognized by QuantizedGroupedFusion.
+//! One MoE topology over affine or canonical packed grouped projections.
 
 use onnx_runtime_ir::pattern::MatchSession;
 use onnx_runtime_ir::{
@@ -7,16 +7,15 @@ use onnx_runtime_ir::{
 
 use crate::{OptimizationPass, PassContext, Result, quantized_grouped::literal};
 
+use onnx_runtime_ir::routed_moe::{BankEncoding, OP, THRESHOLD};
+
 pub mod softmax_first;
 
-pub const OP: &str = "AffineRoutedMoE";
-pub const THRESHOLD: f32 = 1e-8;
+pub struct RoutedMoeFusion;
 
-pub struct AffineMoeFusion;
-
-impl OptimizationPass for AffineMoeFusion {
+impl OptimizationPass for RoutedMoeFusion {
     fn name(&self) -> &str {
-        "AffineMoeFusion"
+        "RoutedMoeFusion"
     }
 
     fn run(&self, g: &mut Graph, ctx: &PassContext) -> Result<()> {
@@ -163,10 +162,6 @@ fn candidate(
         || [x, router, *out]
             .iter()
             .any(|&v| g.value(v).dtype != DataType::Float32)
-        || dims(p1.codes).as_deref() != Some(&[experts, inter2, hidden / 2])
-        || dims(p2.codes).as_deref() != Some(&[experts, hidden, intermediate / 2])
-        || !hidden.is_multiple_of(2)
-        || !intermediate.is_multiple_of(2)
     {
         return Err("incompatible FLOAT activation, router or affine expert shapes");
     }
@@ -217,7 +212,7 @@ fn candidate(
         .iter()
         .all(|(v, a)| eq(*v, a))
     {
-        return Err("routing, interleaving or flattening do not match the affine MoE region");
+        return Err("routing, interleaving or flattening do not match the quantized MoE region");
     }
     let float = |v| scalar(g, ctx, v);
     let limit = float(max)
@@ -234,44 +229,55 @@ fn candidate(
         return Err("activation clip or inactive-route masking differs");
     }
     for (p, width) in [(&p1, inter2), (&p2, hidden)] {
-        let blocks = p.depth / p.block;
-        if g.value(p.scale).dtype != DataType::Float32
-            || dims(p.scale).as_deref() != Some(&[experts, width, blocks])
-            || p.zeros.is_some_and(|z| {
-                g.value(z).dtype != DataType::Uint8
-                    || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
-            })
-        {
-            return Err("incompatible affine scale or zero-point shape");
+        match &p.encoding {
+            BankEncoding::Affine { block, .. } => {
+                let blocks = p.depth / block;
+                let scale = p.slots[1].expect("recognized affine scale");
+                if dims(p.codes).as_deref() != Some(&[experts, width, p.depth.div_ceil(2)])
+                    || g.value(scale).dtype != DataType::Float32
+                    || dims(scale).as_deref() != Some(&[experts, width, blocks])
+                    || p.slots[2].is_some_and(|z| {
+                        g.value(z).dtype != DataType::Uint8
+                            || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
+                    })
+                {
+                    return Err("incompatible affine expert geometry");
+                }
+            }
+            BankEncoding::Packed(metadata) => {
+                if metadata.dtype() != DataType::Float32
+                    || metadata.shape() != [experts, width, p.depth]
+                    || dims(p.codes).as_deref() != Some(&[metadata.packed_bytes()])
+                {
+                    return Err("incompatible canonical FLOAT packed expert geometry");
+                }
+            }
         }
     }
     let mut n = root.clone();
     n.op_type = OP.into();
     n.domain = RUNTIME_DOMAIN.into();
     n.version = Some(1);
-    n.inputs = vec![
-        Some(x),
-        Some(router),
-        Some(p1.codes),
-        Some(p1.scale),
-        p1.zeros,
-        Some(p2.codes),
-        Some(p2.scale),
-        p2.zeros,
-    ];
+    n.inputs = [Some(x), Some(router)]
+        .into_iter()
+        .chain(p1.slots)
+        .chain(p2.slots)
+        .collect();
     n.attributes = [
         ("k", Attribute::Int(k)),
         ("alpha", Attribute::Float(*alpha)),
         ("beta", Attribute::Float(beta)),
         ("limit", Attribute::Float(limit)),
-        ("first_block", Attribute::Int(p1.block as i64)),
-        ("first_zero", Attribute::Int(p1.zero)),
-        ("down_block", Attribute::Int(p2.block as i64)),
-        ("down_zero", Attribute::Int(p2.zero)),
     ]
     .into_iter()
     .map(|(key, attr)| (key.into(), attr))
     .collect();
+    p1.encoding
+        .write_attributes(&mut n, "first")
+        .map_err(|_| "first bank attributes exceed INT64")?;
+    p2.encoding
+        .write_attributes(&mut n, "down")
+        .map_err(|_| "down bank attributes exceed INT64")?;
     if n.inputs
         .iter()
         .flatten()
@@ -292,7 +298,7 @@ fn require(n: &Node, op: &str, attrs: &[(&str, i64)]) -> std::result::Result<(),
             .iter()
             .any(|(key, val)| n.attr(key).and_then(Attribute::as_int) != Some(*val))
     {
-        return Err("unexpected operator, version or attribute in affine MoE");
+        return Err("unexpected operator, version or attribute in quantized MoE");
     }
     Ok(())
 }
@@ -314,11 +320,9 @@ struct Projection<'a> {
     activation: ValueId,
     routes: ValueId,
     codes: ValueId,
-    scale: ValueId,
-    zeros: Option<ValueId>,
+    slots: [Option<ValueId>; 3],
     depth: usize,
-    block: usize,
-    zero: i64,
+    encoding: BankEncoding,
 }
 
 fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'static str> {
@@ -326,52 +330,91 @@ fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'st
         .value(v)
         .producer
         .and_then(|id| g.try_node(id))
-        .ok_or("expected affine projection")?;
+        .ok_or("expected grouped expert projection")?;
     if node.domain != RUNTIME_DOMAIN
-        || node.op_type != onnx_runtime_ir::quantized_grouped::OP
         || !node.overload.is_empty()
         || g.effective_opset(node) != Some(1)
         || node.outputs.as_slice() != [Some(v)]
-        || node.attributes.len() != 3
     {
-        return Err("expected one recognized affine grouped projection");
+        return Err("expected a recognized private grouped projection");
     }
-    let (a, c, r, s, zeros) = match node.inputs.as_slice() {
-        [Some(a), Some(c), Some(r), Some(s)] => (*a, *c, *r, *s, None),
-        [Some(a), Some(c), Some(r), Some(s), Some(z)] => (*a, *c, *r, *s, Some(*z)),
-        _ => return Err("malformed affine grouped projection inputs"),
+    let (activation, codes, routes, slots, depth, encoding) = match node.op_type.as_str() {
+        onnx_runtime_ir::quantized_grouped::OP => {
+            if node.attributes.len() != 3 {
+                return Err("unexpected affine projection attributes");
+            }
+            let (a, c, r, s, z) = match node.inputs.as_slice() {
+                [Some(a), Some(c), Some(r), Some(s)] => (*a, *c, *r, *s, None),
+                [Some(a), Some(c), Some(r), Some(s), Some(z)] => (*a, *c, *r, *s, Some(*z)),
+                _ => return Err("malformed affine projection inputs"),
+            };
+            let attr = |name| node.attr(name).and_then(Attribute::as_int);
+            let size = |name| {
+                attr(name)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v != 0)
+            };
+            let depth = size("depth").ok_or("invalid affine depth")?;
+            let block = size("block_size")
+                .filter(|b| depth.is_multiple_of(*b))
+                .ok_or("invalid affine block")?;
+            let zero = attr("zero")
+                .and_then(|z| u8::try_from(z).ok())
+                .filter(|&z| z <= 15)
+                .ok_or("invalid affine zero")?;
+            (
+                a,
+                c,
+                r,
+                [Some(c), Some(s), z],
+                depth,
+                BankEncoding::Affine { block, zero },
+            )
+        }
+        onnx_runtime_ir::quantized_grouped::PACKED_OP => {
+            if !node
+                .attributes
+                .keys()
+                .all(|name| matches!(name.as_str(), "format" | "shape" | "output_dtype"))
+            {
+                return Err("unexpected packed projection attributes");
+            }
+            let [a, c, r] = inputs(node)?;
+            let m = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node)
+                .map_err(|_| "invalid packed projection metadata")?;
+            let [_, _, depth] = *m.shape() else {
+                return Err("packed projection must have three logical dimensions");
+            };
+            if m.dtype() != DataType::Float32 {
+                return Err("whole MoE requires canonical FLOAT packed decoding");
+            }
+            (
+                a,
+                c,
+                r,
+                [Some(c), None, None],
+                depth,
+                BankEncoding::Packed(m),
+            )
+        }
+        _ => return Err("expected affine or packed grouped projection"),
     };
-    let attr = |name| node.attr(name).and_then(Attribute::as_int);
-    let size = |name| {
-        attr(name)
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v != 0)
-    };
-    let depth = size("depth").ok_or("invalid affine depth")?;
-    let block = size("block_size")
-        .filter(|b| depth.is_multiple_of(*b))
-        .ok_or("invalid affine block")?;
-    let zero = attr("zero")
-        .filter(|z| (0..=15).contains(z))
-        .ok_or("invalid affine zero")?;
-    if g.value(c).dtype != DataType::Uint8
-        || g.value(r).dtype != DataType::Int64
-        || [a, v]
+    if g.value(codes).dtype != DataType::Uint8
+        || g.value(routes).dtype != DataType::Int64
+        || [activation, v]
             .iter()
             .any(|&id| g.value(id).dtype != DataType::Float32)
     {
-        return Err("unsupported affine projection dtypes");
+        return Err("unsupported grouped projection dtypes");
     }
     Ok(Projection {
         node,
-        activation: a,
-        routes: r,
-        codes: c,
-        scale: s,
-        zeros,
+        activation,
+        routes,
+        codes,
+        slots,
         depth,
-        block,
-        zero,
+        encoding,
     })
 }
 

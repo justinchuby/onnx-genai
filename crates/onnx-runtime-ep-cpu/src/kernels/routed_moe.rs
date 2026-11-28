@@ -2,28 +2,24 @@ use onnx_runtime_ep_api::{
     DevicePtr, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut,
     TensorView, WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceView,
 };
+use onnx_runtime_ir::routed_moe::{BankEncoding as BankFormat, OP, THRESHOLD};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
-use onnx_runtime_optimizer::affine_moe::{OP, THRESHOLD};
 
-use super::affine_bank::{AffineBank, PreparedAffineBank};
+mod banks;
+use banks::{Bank, Dot, Prepared};
 mod geometry;
 use super::host_rows::Rows;
 use geometry::Geometry;
 struct Actual<'a> {
     x: Rows<'a>,
     router: Rows<'a>,
-    first: PreparedAffineBank<'a>,
-    down: PreparedAffineBank<'a>,
+    first: Prepared<'a>,
+    down: Prepared<'a>,
 }
 
 pub(crate) struct Factory;
 
-struct BankFormat {
-    block: usize,
-    zero: u8,
-}
-
-struct AffineMoe {
+struct RoutedMoe {
     k: usize,
     alpha: f32,
     beta: f32,
@@ -34,7 +30,7 @@ struct AffineMoe {
 
 impl KernelFactory for Factory {
     fn create(&self, n: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        AffineMoe::parse(n).map(|config| Box::new(config) as Box<dyn Kernel>)
+        RoutedMoe::parse(n).map(|config| Box::new(config) as Box<dyn Kernel>)
     }
 
     fn unsupported_reason(
@@ -44,12 +40,32 @@ impl KernelFactory for Factory {
         _input_shapes: &[Shape],
         _input_dtypes: &[DataType],
     ) -> Option<String> {
-        AffineMoe::parse(node).err().map(|error| error.to_string())
+        RoutedMoe::parse(node).err().map(|error| error.to_string())
     }
 }
 
-impl AffineMoe {
+impl RoutedMoe {
     fn parse(n: &Node) -> Result<Self> {
+        if let Some(key) = n.attributes.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "k" | "alpha"
+                    | "beta"
+                    | "limit"
+                    | "first_format"
+                    | "first_block"
+                    | "first_zero"
+                    | "first_shape"
+                    | "down_format"
+                    | "down_block"
+                    | "down_zero"
+                    | "down_shape"
+            )
+        }) {
+            return Err(error(format!(
+                "unsupported attribute {key:?}; use explicit routing/activation and bank encoding attributes"
+            )));
+        }
         let integer = |key| n.attr(key).and_then(Attribute::as_int);
         let positive = |key| {
             integer(key)
@@ -61,15 +77,6 @@ impl AffineMoe {
             Some(Attribute::Float(v)) if v.is_finite() => Ok(*v),
             _ => Err(error(format!("{key} must be a finite FLOAT"))),
         };
-        let format = |block, zero| -> Result<BankFormat> {
-            Ok(BankFormat {
-                block: positive(block)?,
-                zero: integer(zero)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .filter(|&v| v <= 15)
-                    .ok_or_else(|| error(format!("{zero} must be a UINT4 value")))?,
-            })
-        };
         let limit = float("limit")?;
         if limit <= 0.0 {
             return Err(error("limit must be positive"));
@@ -79,15 +86,15 @@ impl AffineMoe {
             alpha: float("alpha")?,
             beta: float("beta")?,
             limit,
-            first: format("first_block", "first_zero")?,
-            down: format("down_block", "down_zero")?,
+            first: BankFormat::from_node(n, "first").map_err(error)?,
+            down: BankFormat::from_node(n, "down").map_err(error)?,
         })
     }
 }
 
-impl AffineMoe {
+impl RoutedMoe {
     fn actual<'a>(
-        &self,
+        &'a self,
         inputs: &'a [TensorView<'a>],
         out: &TensorMut,
         g: &Geometry,
@@ -103,22 +110,12 @@ impl AffineMoe {
         )
         .with_byte_offset(out.byte_offset);
         crate::strided::validate_host_storage::<f32>(OP, "Y", &output)?;
-        let first = AffineBank::prepare(
-            &inputs[2],
-            &inputs[3],
-            (!inputs[4].is_absent()).then_some(&inputs[4]),
-            [g.experts, g.inter2, g.hidden],
-            self.first.block,
-            self.first.zero,
-        )
-        .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
-        let down = AffineBank::prepare(
-            &inputs[5],
-            &inputs[6],
-            (!inputs[7].is_absent()).then_some(&inputs[7]),
+        let first = Prepared::new(&self.first, &inputs[2..5], [g.experts, g.inter2, g.hidden])
+            .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
+        let down = Prepared::new(
+            &self.down,
+            &inputs[5..8],
             [g.experts, g.hidden, g.intermediate],
-            self.down.block,
-            self.down.zero,
         )
         .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
         Ok(Actual {
@@ -167,52 +164,45 @@ impl AffineMoe {
                         .down
                         .validate()
                         .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
-                    for (id, index) in indices.iter_mut().enumerate() {
-                        *index = id;
-                    }
-                    let hidden = g.hidden;
-                    let experts = g.experts;
-                    let inter2 = g.inter2;
-                    for (row, output) in y.chunks_exact_mut(hidden).enumerate() {
-                        let token = actual.x.get(row, x_scratch)?;
-                        let logits = actual.router.get(row, router_scratch)?;
-                        // TopK on the reversed expert axis picks larger original IDs on ties.
-                        let order = |a: &usize, b: &usize| {
-                            logits[*b].total_cmp(&logits[*a]).then_with(|| b.cmp(a))
-                        };
-                        if self.k < experts {
-                            indices.select_nth_unstable_by(self.k, order);
-                        }
-                        let selected = &mut indices[..self.k];
-                        selected.sort_unstable_by(order);
-                        for (p, &id) in selected_logits.iter_mut().zip(selected.iter()) {
-                            *p = logits[id];
-                        }
-                        super::softmax::softmax_rows(selected_logits, probabilities, 1, self.k);
-                        for (&expert, &p) in selected.iter().zip(probabilities.iter()) {
-                            if p.partial_cmp(&THRESHOLD) != Some(std::cmp::Ordering::Greater) {
-                                continue;
-                            }
-                            for (col, act) in activated.iter_mut().enumerate() {
-                                let row = expert * inter2 + col * 2;
-                                let gate = first.dot(row, token);
-                                // ONNX Min propagates NaN, unlike f32::min.
-                                let gate = if gate > self.limit { self.limit } else { gate };
-                                let up = first.dot(row + 1, token).clamp(-self.limit, self.limit)
-                                    + self.beta;
-                                let z = self.alpha * gate;
-                                let exp = (-z.abs()).exp();
-                                let sigmoid = if z >= 0.0 {
-                                    1.0 / (1.0 + exp)
-                                } else {
-                                    exp / (1.0 + exp)
-                                };
-                                *act = (gate * sigmoid) * up;
-                            }
-                            for (col, sum) in output.iter_mut().enumerate() {
-                                *sum += down.dot(expert * hidden + col, activated) * p;
-                            }
-                        }
+                    // Resolve the encoding pair once, outside all token/expert/
+                    // column loops. The shared core is statically dispatched.
+                    let buffers = [
+                        &mut *y,
+                        x_scratch,
+                        router_scratch,
+                        selected_logits,
+                        probabilities,
+                        activated,
+                    ];
+                    match (first, down) {
+                        (Bank::Affine(first), Bank::Affine(down)) => self.compute(
+                            &g,
+                            (&actual.x, &actual.router),
+                            (&first, &down),
+                            buffers,
+                            indices,
+                        )?,
+                        (Bank::Affine(first), Bank::Packed(down)) => self.compute(
+                            &g,
+                            (&actual.x, &actual.router),
+                            (&first, &down),
+                            buffers,
+                            indices,
+                        )?,
+                        (Bank::Packed(first), Bank::Affine(down)) => self.compute(
+                            &g,
+                            (&actual.x, &actual.router),
+                            (&first, &down),
+                            buffers,
+                            indices,
+                        )?,
+                        (Bank::Packed(first), Bank::Packed(down)) => self.compute(
+                            &g,
+                            (&actual.x, &actual.router),
+                            (&first, &down),
+                            buffers,
+                            indices,
+                        )?,
                     }
                     super::write_dense_f32(&mut outputs[0], y)
                 },
@@ -220,9 +210,85 @@ impl AffineMoe {
         }
     }
 }
-impl Kernel for AffineMoe {
+impl RoutedMoe {
+    fn compute<A: Dot, B: Dot>(
+        &self,
+        g: &Geometry,
+        rows: (&Rows<'_>, &Rows<'_>),
+        banks: (&A, &B),
+        buffers: [&mut [f32]; 6],
+        indices: &mut [usize],
+    ) -> Result<()> {
+        let (x, router) = rows;
+        let (first, down) = banks;
+        let [
+            y,
+            x_scratch,
+            router_scratch,
+            selected_logits,
+            probabilities,
+            activated,
+        ] = buffers;
+        let mut decode = [0f32; 256];
+        for (id, index) in indices.iter_mut().enumerate() {
+            *index = id;
+        }
+        let hidden = g.hidden;
+        let experts = g.experts;
+        let inter2 = g.inter2;
+        for (row, output) in y.chunks_exact_mut(hidden).enumerate() {
+            let token = x.get(row, x_scratch)?;
+            let logits = router.get(row, router_scratch)?;
+            // TopK on the reversed expert axis picks larger original IDs on ties.
+            let order =
+                |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then_with(|| b.cmp(a));
+            if self.k < experts {
+                indices.select_nth_unstable_by(self.k, order);
+            }
+            let selected = &mut indices[..self.k];
+            selected.sort_unstable_by(order);
+            for (p, &id) in selected_logits.iter_mut().zip(selected.iter()) {
+                *p = logits[id];
+            }
+            super::softmax::softmax_rows(selected_logits, probabilities, 1, self.k);
+            for (&expert, &p) in selected.iter().zip(probabilities.iter()) {
+                if p.partial_cmp(&THRESHOLD) != Some(std::cmp::Ordering::Greater) {
+                    continue;
+                }
+                for (col, act) in activated.iter_mut().enumerate() {
+                    let row = expert * inter2 + col * 2;
+                    let gate = first.dot(row, token, &mut decode);
+                    // ONNX Min propagates NaN, unlike f32::min.
+                    let gate = if gate > self.limit { self.limit } else { gate };
+                    let up = first
+                        .dot(row + 1, token, &mut decode)
+                        .clamp(-self.limit, self.limit)
+                        + self.beta;
+                    let z = self.alpha * gate;
+                    let exp = (-z.abs()).exp();
+                    let sigmoid = if z >= 0.0 {
+                        1.0 / (1.0 + exp)
+                    } else {
+                        exp / (1.0 + exp)
+                    };
+                    *act = (gate * sigmoid) * up;
+                }
+                for (col, sum) in output.iter_mut().enumerate() {
+                    *sum += down.dot(expert * hidden + col, activated, &mut decode) * p;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Kernel for RoutedMoe {
     fn supports_strided_input(&self, index: usize) -> bool {
         index < 8
+            && match index {
+                2 => matches!(self.first, BankFormat::Affine { .. }),
+                5 => matches!(self.down, BankFormat::Affine { .. }),
+                _ => true,
+            }
     }
     fn workspace_requirement(
         &self,
@@ -293,13 +359,13 @@ mod tests {
     use crate::kernels::testutil::PreparedTestKernel;
     #[test]
     fn malformed_scale_reports_the_actual_projection_before_output_writes() {
-        let kernel = AffineMoe {
+        let kernel = RoutedMoe {
             k: 1,
             alpha: 1.,
             beta: 0.,
             limit: 7.,
-            first: BankFormat { block: 1, zero: 7 },
-            down: BankFormat { block: 1, zero: 7 },
+            first: BankFormat::Affine { block: 1, zero: 7 },
+            down: BankFormat::Affine { block: 1, zero: 7 },
         };
         for first_bad in [true, false] {
             let x = Owned::f32(&[1, 2], &[1., 2.]);
@@ -349,5 +415,9 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "affine_moe/tests.rs"]
+#[path = "routed_moe/tests.rs"]
 mod workspace_tests;
+
+#[cfg(test)]
+#[path = "routed_moe/packed_tests.rs"]
+mod packed_tests;

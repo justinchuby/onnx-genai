@@ -7,7 +7,7 @@ use onnx_runtime_ep_api::{
     WorkspaceView,
 };
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape, as_static_shape};
-use onnx_runtime_optimizer::affine_moe::softmax_first::{MAX_ROUTES_PER_TOKEN, OP, route_extent};
+use onnx_runtime_optimizer::routed_moe::softmax_first::{MAX_ROUTES_PER_TOKEN, OP, route_extent};
 
 use crate::{
     error::driver_err,

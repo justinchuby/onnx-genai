@@ -1,5 +1,5 @@
-use super::{AffineMoe, error};
-use crate::kernels::affine_bank;
+use super::{BankFormat, banks};
+use super::{RoutedMoe, error};
 use crate::kernels::typed_workspace::ValueIndexWorkspace;
 use onnx_runtime_ep_api::{OutputMetadata, Result, TensorMetadata};
 use onnx_runtime_ir::DataType;
@@ -13,7 +13,7 @@ pub(super) struct Geometry {
 }
 impl Geometry {
     pub(super) fn new(
-        config: &AffineMoe,
+        config: &RoutedMoe,
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<Self> {
@@ -40,18 +40,23 @@ impl Geometry {
                 router.shape
             )));
         };
-        let &[_, _, packed_intermediate] = w2.shape else {
+        // The gate/up projection declares two rows per logical intermediate
+        // element. Packed down-row bytes include padding and cannot prove depth.
+        let first_shape = match &config.first {
+            BankFormat::Affine { .. } => w1.shape,
+            BankFormat::Packed(metadata) => metadata.shape(),
+        };
+        let &[_, inter2, _] = first_shape else {
             return Err(error(format!(
-                "down codes shape {:?} must be [experts,hidden,packed_intermediate]",
-                w2.shape
+                "first expert bank logical shape {first_shape:?} must be [experts, gate_up_rows, hidden]; bind a rank-three projection"
             )));
         };
-        let intermediate = packed_intermediate
-            .checked_mul(2)
-            .ok_or_else(|| error("intermediate width overflows; reduce down bank dimensions"))?;
-        let inter2 = intermediate
-            .checked_mul(2)
-            .ok_or_else(|| error("interleaved width overflows; reduce first bank dimensions"))?;
+        if !inter2.is_multiple_of(2) {
+            return Err(error(format!(
+                "first expert bank has {inter2} gate/up rows; use an even row count for paired projections"
+            )));
+        }
+        let intermediate = inter2 / 2;
         let hidden = x.shape[x.shape.len() - 1];
         let leading = x.shape[..x.shape.len() - 1]
             .iter()
@@ -101,22 +106,12 @@ impl Geometry {
                 )));
             }
         }
-        affine_bank::validate_metadata(
-            w1,
-            s1,
-            z1.present.then_some(z1),
-            [experts, inter2, hidden],
-            config.first.block,
-            config.first.zero,
-        )
-        .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
-        affine_bank::validate_metadata(
-            w2,
-            s2,
-            z2.present.then_some(z2),
+        banks::validate_metadata(&config.first, &[*w1, *s1, *z1], [experts, inter2, hidden])
+            .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
+        banks::validate_metadata(
+            &config.down,
+            &[*w2, *s2, *z2],
             [experts, hidden, intermediate],
-            config.down.block,
-            config.down.zero,
         )
         .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
         Ok(Self {

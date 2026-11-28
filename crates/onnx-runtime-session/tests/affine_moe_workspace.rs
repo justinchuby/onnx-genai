@@ -43,13 +43,12 @@ fn model() -> Vec<u8> {
         .collect();
     let y = g.create_named_value("y", DataType::Float32, vec![t, Dim::Static(4)]);
     g.add_output(y);
-    let mut n = Node::new(
-        NodeId(0),
-        onnx_runtime_optimizer::affine_moe::OP,
-        inputs,
-        vec![y],
-    );
+    let mut n = Node::new(NodeId(0), onnx_runtime_ir::routed_moe::OP, inputs, vec![y]);
     n.domain = RUNTIME_DOMAIN.into();
+    for key in ["first_format", "down_format"] {
+        n.attributes
+            .insert(key.into(), Attribute::String("affine:u4".into()));
+    }
     for (key, value) in [
         ("k", 2),
         ("first_block", 2),

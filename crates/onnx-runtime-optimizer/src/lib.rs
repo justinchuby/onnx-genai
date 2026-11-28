@@ -36,7 +36,6 @@
 #![forbid(unsafe_code)]
 
 pub mod affine_gather;
-pub mod affine_moe;
 mod constant_folding;
 mod dead_node;
 pub mod dequantize_packed_gather;
@@ -46,6 +45,7 @@ mod pass;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
 pub mod recognition;
+pub mod routed_moe;
 
 pub use constant_folding::ConstantFolding;
 pub use dead_node::DeadNodeElimination;
