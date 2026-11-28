@@ -26,7 +26,9 @@ use crate::{ExecutionProviderOrder, InferenceSession, SessionError, error::Resul
 /// Before enabling Engine/server workers, the caller must separately admit
 /// per-worker KV and general buffer residency and retain the Engine's existing
 /// fixed-model-weight lease for the entire lifetime of this plan and its workers.
-/// An `Arc<WeightStore>` preserves backing lifetime, not its accounting lease.
+/// An `Arc<WeightStore>` preserves the store's backing and any admission leases
+/// explicitly acquired by its mapping policy. A standalone store without that
+/// policy proves no accounting coverage; inline/IR payloads remain outside it.
 #[derive(Clone)]
 pub struct CpuWorkerPlan {
     graph: Arc<Graph>,

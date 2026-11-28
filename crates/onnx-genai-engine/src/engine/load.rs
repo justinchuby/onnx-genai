@@ -1241,6 +1241,20 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
+                    // Final CPU mappings are funded and own their grants. Early
+                    // planning loads still need this pre-resolved Host domain;
+                    // do not remove legacy Device estimates on this evidence.
+                    external_mapping_admission: if matches!(
+                        native_device,
+                        crate::native_decode::NativeDecodeDevice::Cpu
+                    ) {
+                        Some(super::fixed_weights::fixed_host_mapping_admission(
+                            governor.process_memory_manager(),
+                            std::sync::Arc::new(governor.memory().clone()),
+                        )?)
+                    } else {
+                        None
+                    },
                     keyed_weight_files,
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
                     #[cfg(feature = "native-cuda")]

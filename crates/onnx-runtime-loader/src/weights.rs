@@ -10,13 +10,34 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 use onnx_runtime_ir::{DataType, TensorData, ValueId, WeightRef};
 
 use crate::proto::onnx::{ModelProto, TensorProto, tensor_proto};
 use crate::{LoaderError, pathsafe::guarded_join};
+
+/// Grant retained until an external mapping is unmapped. This represents
+/// conservative backing capacity, not measured RSS or unique resident pages.
+pub trait ExternalMappingLease: std::fmt::Debug + Send + Sync {}
+impl<T: std::fmt::Debug + Send + Sync> ExternalMappingLease for T {}
+
+/// Explicit admission before opening or touching external payload bytes.
+/// Metadata/path inspection may precede this call. Every successful map keeps
+/// its returned grant, including unreferenced file prefixes/suffixes.
+pub trait ExternalMappingAdmission: std::fmt::Debug + Send + Sync {
+    fn reserve(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+fn checked_mapping_capacity(current: u64, added: u64) -> Result<u64, LoaderError> {
+    current.checked_add(added).ok_or_else(||LoaderError::Mmap(format!("external mapping capacity {current}+{added} overflows; reduce backing files before loading")))
+}
 
 /// A resolved set of initializer weights, keyed by the value they populate,
 /// plus the live memory maps backing any external data files.
@@ -26,17 +47,54 @@ pub struct WeightStore {
     pub weights: HashMap<ValueId, WeightRef>,
     /// Live memory maps for external-data files, keyed by absolute path.
     mmaps: HashMap<PathBuf, MappedFile>,
+    mapping_aliases: HashMap<PathBuf, PathBuf>,
+    // Last: callbacks/registration remain alive through mapping/grant teardown.
+    mapping_admission: Option<Arc<dyn ExternalMappingAdmission>>,
 }
 
 #[derive(Debug)]
 struct MappedFile {
     id: usize,
     mmap: Mmap,
+    // Last: unmap the backing before returning its authority/process capacity.
+    _lease: Option<Box<dyn ExternalMappingLease>>,
 }
 
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
 
 impl WeightStore {
+    /// Construct a store whose future external maps all require this policy.
+    /// Cannot retrofit funding onto already-open mappings or inline payloads.
+    pub fn with_mapping_admission(admission: Arc<dyn ExternalMappingAdmission>) -> Self {
+        Self {
+            mapping_admission: Some(admission),
+            ..Self::default()
+        }
+    }
+    pub fn uses_mapping_admission(&self, expected: &Arc<dyn ExternalMappingAdmission>) -> bool {
+        self.mapping_admission
+            .as_ref()
+            .is_some_and(|actual| Arc::ptr_eq(actual, expected))
+    }
+    /// Exact checked full-file capacity, counted once per canonical live map.
+    /// This diagnostic is not admission; grants were acquired before each map.
+    pub fn checked_mapped_external_bytes(&self) -> Result<u64, LoaderError> {
+        self.mmaps.values().try_fold(0_u64, |total, mapped| {
+            let bytes = u64::try_from(mapped.mmap.len()).map_err(|_| {
+                LoaderError::Mmap(
+                    "external mapped capacity exceeds u64; use a supported address space".into(),
+                )
+            })?;
+            checked_mapping_capacity(total, bytes)
+        })
+    }
+    fn mapped_file(&self, path: &Path) -> Option<&MappedFile> {
+        self.mmaps.get(
+            self.mapping_aliases
+                .get(path)
+                .map_or(path, PathBuf::as_path),
+        )
+    }
     /// Total bytes of external-data file currently mapped by this store.
     ///
     /// This is *file* size, which is only an upper bound on the weights the
@@ -633,7 +691,7 @@ impl WeightStore {
     }
 
     pub(crate) fn mapped_file_bytes(&self, path: &Path) -> Option<&[u8]> {
-        Some(&self.mmaps.get(path)?.mmap)
+        Some(&self.mapped_file(path)?.mmap)
     }
 
     /// Resolve a weight descriptor to its raw little-endian bytes.
@@ -651,7 +709,7 @@ impl WeightStore {
                 length,
                 ..
             } => {
-                let mmap = self.mmaps.get(path)?;
+                let mmap = self.mapped_file(path)?;
                 mmap.mmap.get(*offset..offset.checked_add(*length)?)
             }
         }
@@ -668,7 +726,7 @@ impl WeightStore {
         else {
             return None;
         };
-        let mmap = self.mmaps.get(path)?;
+        let mmap = self.mapped_file(path)?;
         let end = offset.checked_add(*length)?;
         if end > mmap.mmap.len() || end > isize::MAX as usize {
             return None;
@@ -701,27 +759,79 @@ impl WeightStore {
     }
 
     fn external_bytes(&self, path: &Path, offset: usize, length: usize) -> Option<&[u8]> {
-        let mmap = self.mmaps.get(path)?;
+        let mmap = self.mapped_file(path)?;
         mmap.mmap.get(offset..offset.checked_add(length)?)
     }
 
     fn mmap_file(&mut self, path: &Path) -> Result<(), LoaderError> {
-        if self.mmaps.contains_key(path) {
+        let io = |operation, source| LoaderError::ExternalMappingIo {
+            path: path.to_path_buf(),
+            operation,
+            source,
+        };
+        let canonical =
+            std::fs::canonicalize(path).map_err(|source| io("resolve payload path", source))?;
+        if self.mmaps.contains_key(&canonical) {
+            self.mapping_aliases.insert(path.to_path_buf(), canonical);
             return Ok(());
         }
-        let file = File::open(path).map_err(|_| LoaderError::ExternalDataNotFound {
-            path: path.to_path_buf(),
-        })?;
-        // SAFETY: we hold the `File` open for the duration of the map and never
-        // expose a mutable view. The mapped bytes are treated as immutable
-        // weight storage. This is the only `unsafe` in the loader; the IR crate
-        // stays `#![forbid(unsafe_code)]`.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| LoaderError::Mmap(e.to_string()))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|source| io("inspect payload metadata", source))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(LoaderError::Mmap(format!(
+                "external weight {} must be a nonempty regular file; supply intact payload backing",
+                path.display()
+            )));
+        }
+        let bytes = metadata.len();
+        let length=usize::try_from(bytes).ok().filter(|length|*length<=isize::MAX as usize).ok_or_else(||LoaderError::Mmap(format!("external weight {} has {bytes} bytes beyond addressable mapping capacity; use smaller backing",path.display())))?;
+        checked_mapping_capacity(self.checked_mapped_external_bytes()?, bytes)?;
+        let lease = self
+            .mapping_admission
+            .as_ref()
+            .map(|admission| {
+                admission.reserve(path, bytes).map_err(|source| {
+                    LoaderError::ExternalMappingAdmission {
+                        path: path.to_path_buf(),
+                        bytes,
+                        source,
+                    }
+                })
+            })
+            .transpose()?;
+        // All payload opens/maps occur after successful checked admission.
+        let file = File::open(&canonical).map_err(|source| io("open admitted payload", source))?;
+        let opened = file
+            .metadata()
+            .map_err(|source| io("verify admitted payload length", source))?;
+        if opened.len() != bytes {
+            return Err(LoaderError::Mmap(format!(
+                "external weight {} changed length from {bytes} to {} during admission; replace artifacts atomically and retry loading",
+                path.display(),
+                opened.len()
+            )));
+        }
+        // SAFETY: read-only immutable file contract is unchanged. Explicit
+        // length prevents concurrent growth from exceeding the admitted span.
+        let mmap = unsafe { MmapOptions::new().len(length).map(&file) }
+            .map_err(|source| io("map admitted payload", source))?;
         let id = NEXT_MAPPING_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| LoaderError::Mmap("external mmap identity space exhausted".into()))?;
-        self.mmaps
-            .insert(path.to_path_buf(), MappedFile { id, mmap });
+            .map_err(|_| {
+                LoaderError::Mmap(
+                    "external mmap identity space exhausted; restart after releasing mappings"
+                        .into(),
+                )
+            })?;
+        self.mmaps.insert(
+            canonical.clone(),
+            MappedFile {
+                id,
+                mmap,
+                _lease: lease,
+            },
+        );
+        self.mapping_aliases.insert(path.to_path_buf(), canonical);
         Ok(())
     }
 }
@@ -812,7 +922,7 @@ pub fn load_weights(
     model_dir: &Path,
     name_map: &HashMap<String, ValueId>,
 ) -> Result<WeightStore, LoaderError> {
-    load_weights_with_keyed_files(model, model_dir, name_map, &[])
+    load_weights_with_keyed_files(model, model_dir, name_map, &[], None)
 }
 
 pub(crate) fn load_weights_with_keyed_files(
@@ -820,8 +930,9 @@ pub(crate) fn load_weights_with_keyed_files(
     model_dir: &Path,
     name_map: &HashMap<String, ValueId>,
     files: &[crate::KeyedWeightFile],
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
 ) -> Result<WeightStore, LoaderError> {
-    let mut store = WeightStore::new();
+    let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
     let mut keyed = crate::keyed_weights::KeyedWeights::load(files, &mut store)?;
     let Some(graph) = model.graph.as_ref() else {
         return Ok(store);
@@ -907,7 +1018,7 @@ fn resolve_initializer(
         store.mmap_file(path)?;
         // Validate the window lies within the mapped file (catches truncated or
         // mis-described external data early).
-        if let Some(mmap) = store.mmaps.get(path) {
+        if let Some(mmap) = store.mapped_file(path) {
             let end = offset.checked_add(length);
             if end.is_none_or(|e| e > mmap.mmap.len()) {
                 return Err(LoaderError::Mmap(format!(
@@ -1047,7 +1158,13 @@ pub(crate) fn resolve_nested_weights(
             let resolved = resolve_external_path(model_dir, relative)?;
             store.mmap_file(&resolved)?;
             let end = offset.checked_add(*length);
-            if end.is_none_or(|end| end > store.mmaps[&resolved].mmap.len()) {
+            if end.is_none_or(|end| {
+                end > store
+                    .mapped_file(&resolved)
+                    .expect("external file was mapped before range validation")
+                    .mmap
+                    .len()
+            }) {
                 return Err(LoaderError::Mmap(format!(
                     "nested initializer {} window at {offset} with length {length} exceeds the external file; repair its descriptor",
                     resolved.display()
@@ -1056,7 +1173,10 @@ pub(crate) fn resolve_nested_weights(
             validate_float6_tail(
                 *dtype,
                 dims,
-                &store.mmaps[&resolved].mmap[*offset..*offset + *length],
+                &store
+                    .mapped_file(&resolved)
+                    .expect("external file was mapped before range validation")
+                    .mmap[*offset..*offset + *length],
                 relative,
             )?;
             *path = resolved;
@@ -1236,6 +1356,125 @@ pub(crate) fn tensor_data_from_proto(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Debug)]
+    struct TestMappingAdmission {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        action: std::sync::Mutex<Option<MappingAction>>,
+    }
+    #[derive(Debug)]
+    enum MappingAction {
+        Deny,
+        Replace,
+        Remove,
+    }
+    #[derive(Debug)]
+    struct TestMappingLease(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for TestMappingLease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl ExternalMappingAdmission for TestMappingAdmission {
+        fn reserve(
+            &self,
+            path: &Path,
+            bytes: u64,
+        ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            assert_eq!(bytes, 8, "full file capacity includes unreferenced bytes");
+            match self.action.lock().unwrap().take() {
+                Some(MappingAction::Deny) => {
+                    return Err(std::io::Error::other("capacity denied before payload open").into());
+                }
+                Some(MappingAction::Replace) => {
+                    // Rename proves the descriptor was not opened earlier:
+                    // mapping an earlier descriptor would still read the old inode.
+                    let backup = path.with_extension("old");
+                    std::fs::rename(path, &backup)?;
+                    std::fs::write(path, [9_u8; 8])?;
+                    std::fs::remove_file(backup)?;
+                }
+                Some(MappingAction::Remove) => std::fs::remove_file(path)?,
+                None => {}
+            }
+            self.active.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TestMappingLease(Arc::clone(&self.active))))
+        }
+    }
+    fn admission_test_path(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nxrt-mapping-{label}-{}-{stamp}.bin",
+            std::process::id()
+        ))
+    }
+    #[test]
+    fn external_mapping_admits_before_open_and_shares_one_final_owner() {
+        let path = admission_test_path("order");
+        std::fs::write(&path, [1_u8; 8]).unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy: Arc<dyn ExternalMappingAdmission> = Arc::new(TestMappingAdmission {
+            active: Arc::clone(&active),
+            action: std::sync::Mutex::new(Some(MappingAction::Replace)),
+        });
+        let mut store = WeightStore::with_mapping_admission(Arc::clone(&policy));
+        store.map_external(&path).unwrap();
+        let alias = path
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(path.file_name().unwrap());
+        store.map_external(&alias).unwrap();
+        assert_eq!(store.checked_mapped_external_bytes().unwrap(), 8);
+        assert_eq!(store.mapped_file(&path).unwrap().mmap.as_ref(), &[9_u8; 8]);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        let source = Arc::new(store);
+        let worker = Arc::clone(&source);
+        drop(source);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert!(worker.uses_mapping_admission(&policy));
+        drop(worker);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn external_mapping_refusal_and_postgrant_io_failure_are_transactional() {
+        let path = admission_test_path("retry");
+        std::fs::write(&path, [1_u8; 8]).unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy = Arc::new(TestMappingAdmission {
+            active: Arc::clone(&active),
+            action: std::sync::Mutex::new(Some(MappingAction::Deny)),
+        });
+        let mut store = WeightStore::with_mapping_admission(policy.clone());
+        assert!(matches!(
+            store.map_external(&path),
+            Err(LoaderError::ExternalMappingAdmission { .. })
+        ));
+        assert_eq!(store.checked_mapped_external_bytes().unwrap(), 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        *policy.action.lock().unwrap() = Some(MappingAction::Remove);
+        assert!(matches!(
+            store.map_external(&path),
+            Err(LoaderError::ExternalMappingIo {
+                operation: "open admitted payload",
+                ..
+            })
+        ));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(store.checked_mapped_external_bytes().unwrap(), 0);
+        std::fs::write(&path, [2_u8; 8]).unwrap();
+        store.map_external(&path).unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(store);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(checked_mapping_capacity(u64::MAX, 1).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

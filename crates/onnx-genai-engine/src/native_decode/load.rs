@@ -77,6 +77,8 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 }
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
+    pub(crate) external_mapping_admission:
+        Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     pub(crate) keyed_weight_files: &'a [onnx_runtime_session::KeyedWeightFile],
     pub(crate) cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-cuda")]
@@ -287,6 +289,9 @@ impl NativeDecodeSession {
             // `MAX_WEIGHT_FOLD_ELEMS` in
             // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
             .option("optimization", "basic");
+        if let Some(admission) = options.external_mapping_admission {
+            builder = builder.external_weight_mapping_admission(admission);
+        }
         for file in options.keyed_weight_files {
             builder = builder.keyed_weight_file(file.clone());
         }
