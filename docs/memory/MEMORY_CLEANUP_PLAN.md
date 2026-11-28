@@ -3440,3 +3440,17 @@ mutable host-ORT value storage explicitly copy bytes at their ownership boundary
 so a writable ABI value cannot mutate the graph's shared constant. This permits
 plugin compile rewrites to retain an original IR snapshot without duplicating
 inline expert banks; installing those rewrites remains separate work.
+
+
+### Checked discarded optional-output storage
+
+Plugin single-kernel and routed Compute paths share one shape-based scratch
+sizing rule. It checks the complete logical count, padded byte multiplication,
+and Rust allocation limit before creating storage. A zero extent remains empty
+even after an overflowing prefix. Empty and scalar outputs retain one padded
+element; the existing eight-byte minimum per element still protects kernels
+that write wider internal statistics into discarded outputs. Unknown and
+sub-byte dtypes remain rejected. Failures report the output slot, dtype and
+shape through ORT status before kernel submission. No quota request, owner,
+cache or compatibility API is added; nodes without omitted outputs skip this
+work. ABI tests exercise both Compute paths without allocating huge buffers.

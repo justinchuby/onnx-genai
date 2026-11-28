@@ -1055,19 +1055,23 @@ pub struct CompiledKernelEntry {
 // Scratch buffer sizing — single source of truth
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Compute the scratch buffer allocation size (in bytes) for an absent output slot.
-///
-/// Formula: `numel * max(byte_size_of(dtype), 8)`.  The `max(…, 8)` padding
-/// prevents a heap overflow when a kernel internally writes a wider type than
-/// the declared dtype (e.g. Float32 stats for an f16 SkipLayerNormalization).
-///
-/// **This function is the single authoritative implementation.**  Both the
-/// single-node and multi-node compute paths, as well as the canary tests, call
-/// it directly.  Duplicating the formula invites drift — and drift here means a
-/// heap overflow (the original B1 bug).
-pub fn scratch_alloc_bytes(numel: usize, dtype: DataType) -> usize {
-    let elem_bytes = dtype.byte_size().max(8);
-    numel * elem_bytes
+/// Size discarded optional-output storage from its complete logical shape.
+/// Keep at least one padded element, including for an empty tensor. The
+/// eight-byte minimum per element preserves kernels that write wider internal
+/// statistics than the declared output dtype. Both compute paths use this rule.
+fn absent_output_scratch_bytes(shape: &[usize], dtype: DataType) -> Result<usize, String> {
+    let bytes = || {
+        if dtype == DataType::Undefined || dtype.byte_size() == 0 {
+            return None;
+        }
+        onnx_runtime_ir::checked_numel(shape)?
+            .max(1)
+            .checked_mul(dtype.byte_size().max(8))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+    };
+    bytes().ok_or_else(|| format!(
+        "absent output dtype {dtype:?} shape {shape:?} cannot represent padded scratch storage; provide a fixed-width dtype and reduce output dimensions"
+    ))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -3582,8 +3586,15 @@ unsafe extern "C" fn compute_execute(
                                     ));
                                 }
                             };
-                            let numel: usize = shape.iter().product::<usize>().max(1);
-                            let buf = vec![0u8; scratch_alloc_bytes(numel, scratch_dtype)];
+                            let bytes = match absent_output_scratch_bytes(shape, scratch_dtype) {
+                                Ok(bytes) => bytes,
+                                Err(reason) => {
+                                    return fail_status(&format!(
+                                        "Compute: node {node_idx} output slot {out_slot}: {reason}"
+                                    ));
+                                }
+                            };
+                            let buf = vec![0u8; bytes];
                             let idx = absent_scratch.len();
                             absent_scratch.push((out_slot, buf, scratch_dtype));
                             slot_kinds.push(RoutedSlotKind::Absent(idx));
@@ -4227,8 +4238,15 @@ unsafe extern "C" fn compute_execute(
                                 ));
                             }
                         };
-                        let numel: usize = shape.iter().product::<usize>().max(1);
-                        let buf = vec![0u8; scratch_alloc_bytes(numel, scratch_dtype)];
+                        let bytes = match absent_output_scratch_bytes(shape, scratch_dtype) {
+                            Ok(bytes) => bytes,
+                            Err(reason) => {
+                                return fail_status(&format!(
+                                    "Compute: output slot {out_slot}: {reason}"
+                                ));
+                            }
+                        };
+                        let buf = vec![0u8; bytes];
                         let idx = absent_bufs.len();
                         absent_bufs.push(buf);
                         absent_dtypes.push(scratch_dtype);
@@ -10010,16 +10028,58 @@ fn after() {}
         assert_eq!(shapes[1], vec![2, 4, 1]);
     }
 
+    #[test]
+    fn absent_scratch_rejects_element_byte_and_allocation_overflow() {
+        for shape in [
+            vec![usize::MAX, 2],
+            vec![usize::MAX / 8 + 1],
+            vec![isize::MAX as usize / 8 + 1],
+        ] {
+            let error = absent_output_scratch_bytes(&shape, DataType::Float16).unwrap_err();
+            assert!(
+                error.contains("Float16")
+                    && error.contains("shape")
+                    && error.contains("reduce output dimensions"),
+                "{error}"
+            );
+        }
+        for dtype in [DataType::Undefined, DataType::Uint4] {
+            assert!(
+                absent_output_scratch_bytes(&[1], dtype)
+                    .unwrap_err()
+                    .contains("fixed-width dtype")
+            );
+        }
+    }
+
+    #[test]
+    fn absent_scratch_preserves_empty_scalar_and_wide_write_padding() {
+        for shape in [vec![], vec![0], vec![usize::MAX, 2, 0]] {
+            assert_eq!(
+                absent_output_scratch_bytes(&shape, DataType::Float16).unwrap(),
+                8
+            );
+        }
+        assert_eq!(
+            absent_output_scratch_bytes(&[2, 3], DataType::Float16).unwrap(),
+            48
+        );
+        assert_eq!(
+            absent_output_scratch_bytes(&[2, 3], DataType::Float64).unwrap(),
+            48
+        );
+    }
+
     // ── B1: Canary tests for scratch buffer sizing with f16/bf16 ──────────────
 
     /// Canary helper: allocate a buffer using the **production** sizing formula
-    /// (`scratch_alloc_bytes`), write `numel` elements at `write_byte_size`
+    /// (`absent_output_scratch_bytes`), write `numel` elements at `write_byte_size`
     /// bytes each, and assert the canary padding is intact.
     /// Returns `true` if canaries survived.
     fn canary_check(numel: usize, declared_dtype: DataType, write_byte_size: usize) -> bool {
         const CANARY: u8 = 0xCD;
         const CANARY_LEN: usize = 64;
-        let data_len = scratch_alloc_bytes(numel, declared_dtype);
+        let data_len = absent_output_scratch_bytes(&[numel], declared_dtype).unwrap();
         let total_len = CANARY_LEN + data_len + CANARY_LEN;
         let mut buf = vec![CANARY; total_len];
         buf[CANARY_LEN..CANARY_LEN + data_len].fill(0);
@@ -10116,7 +10176,7 @@ fn after() {}
 
         let numel = 4usize;
         let declared = DataType::Float16;
-        let buf_size = scratch_alloc_bytes(numel, declared);
+        let buf_size = absent_output_scratch_bytes(&[numel], declared).unwrap();
         let mut buf = vec![0u8; buf_size];
         let shape = [numel];
         let strides = [1i64];
