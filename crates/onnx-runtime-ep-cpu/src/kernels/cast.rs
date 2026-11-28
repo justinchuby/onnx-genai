@@ -1242,7 +1242,7 @@ mod tests {
                     1,
                     std::slice::from_ref(&shape),
                     &[DataType::Uint8],
-                    &[],
+                    &[]
                 )
                 .is_supported()
         );
