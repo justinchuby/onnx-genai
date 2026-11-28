@@ -146,7 +146,7 @@ path already uses).
 | Slot | v1? | Adapter strategy |
 |------|-----|------------------|
 | `GetCapability` | **v1** | Call `OrtGraphView::query_capabilities(ep)` on the **inbound** `OrtGraph*` ORT passes us. This is the **mirror** of the inbound path — we receive an `OrtGraph*` from ORT (not from our IR) and must walk it through the ORT C graph API to ask our EP `supports_op` per node. The adapter reads node attributes, input shapes/dtypes from ORT's graph API callbacks and calls `ep.supports_op()`. |
-| `Compile` | **v1** | For each claimed subgraph, call `ep.get_kernel()` per node (or in the future, a fused compile). Return `OrtNodeComputeInfo` with `CreateState`/`Compute`/`ReleaseState` callbacks that dispatch to the Rust `Kernel::execute`. |
+| `Compile` | **v1** | For each claimed subgraph, run `ep.custom_passes()` with boundary/capability admission, then call `ep.get_kernel()` for each resulting node. Return `OrtNodeComputeInfo` with `CreateState`/`Compute`/`ReleaseState` callbacks that dispatch to the Rust `Kernel::execute`. |
 | `ReleaseNodeComputeInfos` | **v1** | Drop the adapter-owned kernel state. |
 
 ### `OrtNodeComputeInfo` callbacks
@@ -336,7 +336,19 @@ with correct `ort_version_supported`. 82 unit tests pass.
 - `OutboundGraphReader`: reads ORT's `OrtGraph*` into shapes/dtypes.
 - `OutboundKernelContext`: `OrtKernelContext` ↔ `TensorView` / `TensorMut`.
 - `GetCapability` → `query_capabilities` → shape inference pipeline (22 rules).
-- `Compile` → per-node `get_kernel` → `OrtNodeComputeInfo`.
+- `Compile` → admitted EP-scoped rewrites → per-node `get_kernel` → `OrtNodeComputeInfo`.
+
+Compile rewrites use shared immutable IR payload owners. Each pass runs on an
+owned graph snapshot, followed by capture-aware dead-node cleanup. The adapter
+adopts the result only when the original ORT input/output order, declared types,
+shapes and initializer storage remain intact and the plugin claims every
+resulting node with a supported shape strategy. Device EPs retain the existing
+ban on host-value-reading shape rules. Unsupported candidates leave the original
+claimed computation in place; placement never falls back to another provider.
+`plugin.compile_rewrite` trace events record each pass admission and its reason.
+Rewrites that create or alter initializer storage require a future explicit
+plugin-owned weight-binding path and are currently declined. These decisions run
+at Compile, without adding inference-time admission/refund calls.
 - Integration: ORT loads `libonnx_runtime_ep_cpu_plugin.so`, registers it,
   finds `cpu_ep` via `GetEpDevices`, runs Add/MatMul/broadcast/int32 models,
   outputs verified correct.

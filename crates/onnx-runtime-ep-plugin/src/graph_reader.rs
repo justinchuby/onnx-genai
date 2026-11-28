@@ -476,8 +476,19 @@ impl OutboundGraphReader {
     }
 
     /// An absent slot can still have an authoritative ORT element type.
-    pub fn absent_output_dtype(&self, node: NodeId, slot: usize) -> Option<DataType> {
-        self.absent_output_dtypes.get(&(node, slot)).copied()
+    pub fn absent_output_dtype(&self, node: &Node, slot: usize) -> Option<DataType> {
+        let source = self.graph.nodes.get(node.id)?;
+        // Rewrites can replace an operator in place or reuse its arena ID.
+        // Imported absent-slot metadata belongs to the original operator schema
+        // and output slots, not to an arbitrary node with the same integer ID.
+        if source.op_type != node.op_type
+            || source.domain != node.domain
+            || source.version != node.version
+            || source.outputs != node.outputs
+        {
+            return None;
+        }
+        self.absent_output_dtypes.get(&(node.id, slot)).copied()
     }
 
     /// Names of the graph's **constant** initializers, i.e. the values ORT
@@ -1333,5 +1344,38 @@ impl OutboundGraphReader {
             "ORT API call failed (host API not available)".into()
         };
         Err(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritten_nodes_do_not_inherit_unrelated_absent_output_types() {
+        let mut graph = Graph::new();
+        let y = graph.create_value(DataType::Float32, vec![]);
+        let mut node = Node::new(NodeId(0), "Original", vec![], vec![y]);
+        node.outputs.push(None);
+        let id = graph.insert_node(node);
+        let reader = OutboundGraphReader {
+            graph,
+            ort_index_to_node_id: vec![],
+            ort_node_ptrs: vec![],
+            initializer_int64: HashMap::new(),
+            constant_initializer_names: HashSet::new(),
+            absent_output_dtypes: HashMap::from([((id, 1), DataType::Int64)]),
+        };
+        let original = reader.graph.node(id);
+        assert_eq!(
+            reader.absent_output_dtype(original, 1),
+            Some(DataType::Int64)
+        );
+        let mut replacement = original.clone();
+        replacement.op_type = "Replacement".into();
+        assert_eq!(reader.absent_output_dtype(&replacement, 1), None);
+        replacement = original.clone();
+        replacement.version = Some(2);
+        assert_eq!(reader.absent_output_dtype(&replacement, 1), None);
     }
 }

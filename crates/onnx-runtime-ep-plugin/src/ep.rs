@@ -776,7 +776,7 @@ fn ort_schema_max_version(op_type: &str, domain: &str) -> Option<u64> {
         .then_some(onnx_runtime_ep_api::one_hot::BF16_SINCE_VERSION - 1)
 }
 
-fn exceeded_ort_schema_max(node: &onnx_runtime_ir::Node, opset: u64) -> Option<u64> {
+pub(super) fn exceeded_ort_schema_max(node: &onnx_runtime_ir::Node, opset: u64) -> Option<u64> {
     ort_schema_max_version(&node.op_type, &node.domain).filter(|&max| opset > max)
 }
 
@@ -933,7 +933,7 @@ pub(crate) fn node_passes_dtype_filter(
     true
 }
 
-fn shape_inference_reads_runtime_values(
+pub(super) fn shape_inference_reads_runtime_values(
     strategy: &crate::compute::ShapeInference,
     node: &onnx_runtime_ir::Node,
 ) -> bool {
@@ -1045,7 +1045,23 @@ fn ep_compile_inner(
             }
         };
 
-        let ir_graph = reader.to_ir_graph();
+        let optimized = match exported.ep.with(|ep| {
+            crate::compile_optimizer::optimize(
+                reader.to_ir_graph(),
+                ep,
+                &exported.registry_entries,
+                exported.operator_exclusions,
+            )
+        }) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i} EP optimization failed: {reason}"
+                ));
+            }
+        };
+        let ir_graph = optimized.as_ref();
         let cache = match onnx_runtime_ir::GraphViewCache::build(ir_graph) {
             Ok(c) => c,
             Err(e) => {
@@ -1195,7 +1211,7 @@ fn ep_compile_inner(
                             value.map_or_else(
                                 || {
                                     reader
-                                        .absent_output_dtype(node.id, slot)
+                                        .absent_output_dtype(node, slot)
                                         .unwrap_or(DataType::Undefined)
                                 },
                                 |val_idx| view.value(val_idx).dtype,
@@ -1441,7 +1457,7 @@ fn parse_bool_flag(value: Option<&str>) -> bool {
 ///
 /// Determines which node inputs come from ORT kernel-context inputs (graph inputs)
 /// vs. intermediate buffers, and which outputs go to ORT outputs vs. buffers.
-fn build_subgraph_routing(
+pub(super) fn build_subgraph_routing(
     view: &onnx_runtime_ir::GraphView<'_>,
     graph: &onnx_runtime_ir::Graph,
 ) -> Option<crate::compute::SubgraphRouting> {

@@ -22,6 +22,8 @@ smallvec = { workspace = true }
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
+onnx-runtime-optimizer = { workspace = true }
+onnx-runtime-tracer = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
 onnx-genai-ort-sys = { workspace = true }
 
