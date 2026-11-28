@@ -218,6 +218,50 @@ fn if_executes_selected_branch_with_capture_and_inline_initializer() {
     }
 }
 
+#[test]
+fn optimized_if_preserves_a_computed_outer_capture() {
+    let mut graph = new_parent();
+    let condition = input(&mut graph, "cond", DataType::Bool, &[1]);
+    let raw = input(&mut graph, "raw", DataType::Float32, &[2]);
+    op(
+        &mut graph,
+        "Neg",
+        &[raw],
+        Some("X"),
+        DataType::Float32,
+        &[2],
+        &[],
+    );
+    let out = graph.create_named_value("Y", DataType::Float32, static_shape([2]));
+    let owner = control_flow_node(&mut graph, "If", vec![Some(condition)], vec![out], &[]);
+    register(&mut graph, owner, "then_branch", if_branch("Add"));
+    register(&mut graph, owner, "else_branch", if_branch("Sub"));
+    graph.add_output(out);
+    let passes: Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> = vec![
+        Box::new(onnx_runtime_optimizer::ConstantFolding),
+        Box::new(onnx_runtime_optimizer::DeadNodeElimination),
+    ];
+    onnx_runtime_optimizer::run_passes(
+        &mut graph,
+        &passes,
+        &onnx_runtime_optimizer::PassContext::new(),
+    )
+    .unwrap();
+    let mut session = InferenceSession::from_graph(graph).expect("compile optimized capture graph");
+    for (cond, values, expected) in [
+        (true, [2., 3.], [-1., -2.]),
+        (false, [4., -5.], [-5., 4.]),
+        (true, [-3., 7.], [4., -6.]),
+    ] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![1], &[u8::from(cond)]).unwrap();
+        let raw = Tensor::from_f32(&[2], &values).unwrap();
+        let outputs = session
+            .run(&[("cond", &condition), ("raw", &raw)])
+            .expect("execute computed lexical capture");
+        assert_eq!(outputs[0].to_vec_f32(), expected, "cond={cond}");
+    }
+}
+
 /// A loop-invariant `If` branch body: `out = a + zero` where both operands are
 /// inline initializers. It captures **no** outer values, so its output depends
 /// only on its own constants and is identical every time the branch is taken —
