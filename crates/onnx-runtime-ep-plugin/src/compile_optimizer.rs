@@ -224,11 +224,14 @@ mod tests {
             let value = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    dims,
-                    data.into_iter().flat_map(f32::to_le_bytes).collect(),
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Float32,
+                        dims,
+                        data.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    )
+                    .into(),
+                ),
             );
             value
         };
