@@ -178,7 +178,7 @@ impl RealtimeGrammar {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native-backend"))]
     fn can_finish(&self) -> anyhow::Result<bool> {
         let mut prepared = self.prepare_finish()?;
         self.finish_prepared(&mut prepared)
