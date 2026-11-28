@@ -16,6 +16,46 @@ pub fn moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+/// The private routed target preserves X geometry without inspecting payloads.
+/// Bank encoding affects storage, not the activation/output shape relation.
+fn quantized_routed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    require_outputs(ctx, 1)?;
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    if ctx.node.inputs.len() != 8
+        || [0, 1, 2, 5]
+            .iter()
+            .any(|&slot| ctx.node.inputs[slot].is_none())
+    {
+        return Err(invalid(
+            "expected 8 X/router/expert-bank slots with X, router and both code banks present; preserve absent scale/zero slots for packed banks".into(),
+        ));
+    }
+    for (slot, name) in [(0, "X"), (1, "router")] {
+        if let Some(dtype) = ctx.input_dtype(slot)
+            && dtype != DataType::Float32
+        {
+            return Err(invalid(format!(
+                "{name} input {slot} has {dtype:?}; bind FLOAT activations and routing scores"
+            )));
+        }
+        if let Some(rank) = ctx.input_rank(slot)
+            && !(if slot == 0 {
+                (2..=3).contains(&rank)
+            } else {
+                rank == 2
+            })
+        {
+            return Err(invalid(format!(
+                "{name} input {slot} has rank {rank}; X must have rank 2 or 3 and router must have rank 2"
+            )));
+        }
+    }
+    moe(ctx)
+}
+
 fn packed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(ctx.node).map_err(
         |detail| ShapeInferError::Invalid {
@@ -756,6 +796,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         gather_block_quantized,
     );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
+    reg.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::routed_moe::OP,
+        1,
+        quantized_routed_moe,
+    );
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,
         "BlockQuantizedMoE",

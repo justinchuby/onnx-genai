@@ -689,7 +689,9 @@ canonical grouped decoder and keep source block/column accumulation order. The
 complete operation workspace binds before payload reads, and output staging
 protects overlapping inputs. CPU's ORT-plugin registry continues to expose only
 projection-level targets; this whole-region target requires the standalone CPU
-registry.
+registry. Its shape rule preserves symbolic X dimensions in Y without reading
+weight payloads; known non-FLOAT activation/router types, invalid ranks, and
+missing required input slots are rejected before output inference.
 
 Standalone CUDA instead installs the softmax-first rewrite: it keeps
 the standard Softmax, ranks its rounded FLOAT probabilities, and publishes the
