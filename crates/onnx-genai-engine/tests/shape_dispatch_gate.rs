@@ -75,6 +75,20 @@ fn tracked_rust_sources(root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn identifier_occurrences(source: &str, symbol: &str) -> usize {
+    let bytes = source.as_bytes();
+    source
+        .match_indices(symbol)
+        .filter(|(start, matched)| {
+            let start = *start;
+            let end = start + matched.len();
+            let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            (start == 0 || !identifier(bytes[start - 1]))
+                && (end == bytes.len() || !identifier(bytes[end]))
+        })
+        .count()
+}
+
 /// No new file starts dispatching on package shape.
 #[test]
 fn shape_dispatch_does_not_spread() {
@@ -90,7 +104,7 @@ fn shape_dispatch_does_not_spread() {
         scanned += 1;
         let uses: usize = BANNED
             .iter()
-            .map(|symbol| source.matches(symbol).count())
+            .map(|symbol| identifier_occurrences(&source, symbol))
             .sum();
         if uses == 0 {
             continue;
@@ -111,6 +125,18 @@ fn shape_dispatch_does_not_spread() {
         offenders.join("\n")
     );
     assert!(scanned > 100, "the scan is not reaching the repository");
+}
+
+#[test]
+fn shape_dispatch_scan_matches_identifiers_not_prefixes() {
+    assert_eq!(
+        identifier_occurrences("fn canonical_decoder() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
+        identifier_occurrences("if engine.is_workflow() {}", "is_workflow"),
+        1
+    );
 }
 
 /// The ledger describes files that exist.

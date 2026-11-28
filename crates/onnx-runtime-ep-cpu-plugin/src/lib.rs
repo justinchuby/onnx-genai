@@ -443,13 +443,45 @@ pub extern "C" fn nxrt_ep_reset_workspace_placement_queries() {
 
 #[cfg(test)]
 mod tests {
+    fn causal_conv_ranges(
+        entries: &[onnx_runtime_ep_plugin::ep::KernelRegistryEntry],
+    ) -> Vec<(&str, i32, i32)> {
+        let mut ranges: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.op_type == "CausalConvWithState")
+            .map(|entry| (entry.domain, entry.since_version, entry.end_version))
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
     #[test]
     fn causal_conv_factory_advertises_only_legacy_schemas() {
+        let mut entries = super::build_kernel_registry_entries();
+        onnx_runtime_ep_plugin::factory::apply_operator_exclusions(
+            &mut entries,
+            onnx_runtime_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
+        );
+        assert_eq!(
+            causal_conv_ranges(&entries),
+            [("", 27, 28), ("com.microsoft", 1, i32::MAX)]
+        );
+    }
+
+    #[test]
+    fn hosted_causal_conv_factory_advertises_only_legacy_schemas() {
         use onnx_genai_ort_sys as ort;
         use onnx_runtime_ep_plugin::factory::ExportedFactory;
         use std::ptr;
 
-        let host = onnx_runtime_ort_testkit::ort_test_process().expect("pinned ORT test host");
+        let host = match onnx_runtime_ort_testkit::ort_test_process() {
+            Ok(host) => host,
+            Err(error) => {
+                let unavailable = format!("pinned ORT test host: {error}");
+                let _ = onnx_runtime_ort_testkit::require_or_skip(None::<()>, &unavailable);
+                return;
+            }
+        };
         let get_api_base: libloading::Symbol<'_, unsafe extern "C" fn() -> *const ort::OrtApiBase> =
             unsafe { host.library().get(b"OrtGetApiBase") }.expect("ORT exports OrtGetApiBase");
         let mut factory = ptr::null_mut();
@@ -465,15 +497,10 @@ mod tests {
             )
         };
         assert!(status.is_null() && count == 1 && !factory.is_null());
-        let mut ranges: Vec<_> = unsafe { &*factory.cast::<ExportedFactory>() }
-            .kernel_registry_entries
-            .iter()
-            .filter(|entry| entry.op_type == "CausalConvWithState")
-            .map(|entry| (entry.domain, entry.since_version, entry.end_version))
-            .collect();
+        let ranges = causal_conv_ranges(
+            &unsafe { &*factory.cast::<ExportedFactory>() }.kernel_registry_entries,
+        );
         assert!(unsafe { super::ReleaseEpFactory(factory) }.is_null());
-
-        ranges.sort_unstable();
         assert_eq!(ranges, [("", 27, 28), ("com.microsoft", 1, i32::MAX)]);
     }
 }
