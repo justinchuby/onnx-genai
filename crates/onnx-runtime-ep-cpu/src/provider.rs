@@ -38,6 +38,7 @@ use crate::optimizer::cpu_optimization_passes;
 /// registry is also exposed to the session (Track D) so placement and kernel
 /// instantiation share one source of truth.
 pub struct CpuExecutionProvider {
+    standalone: bool,
     device: DeviceId,
     initialized: bool,
     registry: OpRegistry,
@@ -113,7 +114,7 @@ impl CpuExecutionProvider {
 
     /// Construct all CPU factories with the same immutable session resources.
     pub fn with_resources(resources: CpuMemoryResources) -> Self {
-        let mut ep = Self::shared_kernels(resources);
+        let mut ep = Self::shared_kernels(resources, true);
         ep.registry.register(
             onnx_runtime_ep_api::OpKey::new(
                 onnx_runtime_ir::routed_moe::OP,
@@ -126,16 +127,17 @@ impl CpuExecutionProvider {
         ep
     }
 
-    /// CPU provider for the ORT plugin: exclude standalone-only registry entries and passes.
+    /// CPU provider for ORT: retain legacy Celu and omit standalone-only kernels and passes.
     pub fn for_ort_plugin() -> Self {
-        Self::shared_kernels(CpuMemoryResources::default())
+        Self::shared_kernels(CpuMemoryResources::default(), false)
     }
 
-    fn shared_kernels(resources: CpuMemoryResources) -> Self {
+    fn shared_kernels(resources: CpuMemoryResources, standalone: bool) -> Self {
         Self {
+            standalone,
             device: DeviceId::cpu(),
             initialized: false,
-            registry: build_cpu_registry_with_resources(resources.clone()),
+            registry: build_cpu_registry_with_resources(resources.clone(), standalone),
             resources,
             local_workspace: std::sync::OnceLock::new(),
             memory: default_cpu_memory(),
@@ -502,6 +504,16 @@ impl ExecutionProvider for CpuExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
+        if let Err(reason) =
+            onnx_runtime_ir::pooling::validate_dtype_at_opset(op, opset, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) =
+            onnx_runtime_ep_api::random::unsupported_reason(op, opset, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
         if let Some(reason) =
             onnx_runtime_ep_api::packed_routed::unsupported_reason(op, shapes, input_dtypes)
         {
@@ -515,6 +527,58 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(reason) =
             onnx_runtime_ep_api::standard_math::unsupported_reason(op, shapes, input_dtypes)
         {
+            return KernelMatch::unsupported(reason);
+        }
+        if self.standalone
+            && op.op_type == "Celu"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && let Some(&dtype) = input_dtypes.first()
+        {
+            let allowed = crate::kernels::supported_dtypes_for_op("Celu", "");
+            if !allowed.contains(&dtype) {
+                deny!("Celu at opset {opset}: X dtype {dtype:?} is unsupported; use {allowed:?}");
+            }
+        }
+        if let Some(reason) =
+            onnx_runtime_ep_api::det::unsupported_reason(op, opset, shapes, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if op.is_default_domain()
+            && op.op_type == "MaxUnpool"
+            && let Err(reason) =
+                onnx_runtime_ir::max_unpool::validate_claim(op, opset, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if self.standalone
+            && op.op_type == "Mod"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && let Err(reason) = onnx_runtime_ir::modulo::ModMode::parse(op).and_then(|mode| {
+                input_dtypes
+                    .first()
+                    .map_or(Ok(()), |&dtype| mode.validate_dtype(opset, dtype))
+            })
+        {
+            deny!("Mod: {reason}");
+        }
+        if op.op_type == "Equal"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && input_dtypes.contains(&DataType::String)
+        {
+            let since = crate::kernels::logical::EQUAL_STRING_SINCE;
+            if opset < since {
+                deny!(
+                    "Equal does not accept tensor(string) at opset {opset}; export at opset {since} or later, or supply matching non-string operands"
+                );
+            }
+            if input_dtypes != [DataType::String, DataType::String] {
+                deny!(
+                    "Equal requires two tensor(string) operands when either operand is String; got {input_dtypes:?}"
+                );
+            }
+        }
+        if let Some(reason) = onnx_runtime_ep_api::rnn::unsupported_reason(op, input_dtypes) {
             return KernelMatch::unsupported(reason);
         }
         if let Some(reason) =
@@ -548,6 +612,29 @@ impl ExecutionProvider for CpuExecutionProvider {
         {
             deny!("Dropout: {reason}");
         }
+        if op.op_type == "InstanceNormalization"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && opset < 22
+            && input_dtypes.first() == Some(&DataType::BFloat16)
+        {
+            deny!(
+                "InstanceNormalization input dtype BFloat16 requires ONNX opset 22 or later; export this node at opset 22+, or use Float16, Float32, or Float64 at opset {opset}"
+            );
+        }
+        if op.op_type == "OneHot"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && let Err(reason) =
+                onnx_runtime_ep_api::one_hot::validate_values_dtype(opset, input_dtypes)
+        {
+            deny!("OneHot: {reason}");
+        }
+        if op.op_type == "EyeLike"
+            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && let Err(reason) =
+                onnx_runtime_ir::eye_like::validate_claim(op, opset, shapes, input_dtypes)
+        {
+            deny!("EyeLike: {reason}");
+        }
         // The numeric extrema kernel predates BOOL, which entered both schemas in opset 20.
         if opset < 20
             && onnx_runtime_ir::is_default_domain(&op.domain)
@@ -573,10 +660,51 @@ impl ExecutionProvider for CpuExecutionProvider {
                 op.op_type
             );
         }
+        if op.op_type == "LpPool"
+            && domain == "ai.onnx"
+            && let Some(&dtype) = input_dtypes.first()
+            && let Err(reason) = onnx_runtime_ir::lp_pool::validate_dtype(opset, dtype)
+        {
+            return KernelMatch::unsupported(format!("LpPool: {reason}"));
+        }
         // Structural kernel limits belong to the versioned factory selected
         // above, alongside the parser that creation uses. No operator-name
         // dispatch table is needed here to keep those two boundaries aligned.
         if let Some(reason) = factory.unsupported_reason(op, opset, shapes, input_dtypes) {
+            return KernelMatch::unsupported(reason);
+        }
+        if self.standalone
+            && onnx_runtime_ir::space_depth::Direction::from_node(op).is_some()
+            && let Err(reason) = onnx_runtime_ir::space_depth::SpaceDepth::validate_claim(
+                op,
+                opset,
+                shapes,
+                input_dtypes,
+            )
+        {
+            return KernelMatch::unsupported(format!("{}: {reason}", op.op_type));
+        }
+        if op.op_type == "Pad"
+            && op.is_default_domain()
+            && let Some(&dtype) = input_dtypes.first().filter(|&&t| t != DataType::Undefined)
+            && let Err(reason) = onnx_runtime_ir::pad::validate_dtype(dtype, opset)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) = onnx_runtime_ep_api::reverse_sequence::unsupported_reason(
+            op,
+            opset,
+            shapes,
+            input_dtypes,
+        ) {
+            return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) = onnx_runtime_ep_api::negative_log_likelihood_loss::unsupported_reason(
+            op,
+            opset,
+            shapes,
+            input_dtypes,
+        ) {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "GatherND"
@@ -1518,10 +1646,27 @@ mod tests {
     fn get_kernel_dispatches_phase1_ops() {
         let ep = CpuExecutionProvider::new();
         for (i, op) in crate::kernels::PHASE1_OPS.iter().enumerate() {
-            let mut node = Node::new(onnx_runtime_ir::NodeId(i as u32), *op, vec![], vec![]);
+            let random = matches!(
+                *op,
+                "RandomNormal" | "RandomNormalLike" | "RandomUniform" | "RandomUniformLike"
+            );
+            let random_like = matches!(*op, "RandomNormalLike" | "RandomUniformLike");
+            let inputs = if random_like {
+                vec![Some(onnx_runtime_ir::ValueId(0))]
+            } else {
+                Vec::new()
+            };
+            let outputs = if random {
+                vec![onnx_runtime_ir::ValueId(1)]
+            } else {
+                Vec::new()
+            };
+            let mut node = Node::new(onnx_runtime_ir::NodeId(i as u32), *op, inputs, outputs);
             let shapes = if *op == "Einsum" {
                 node.attributes
                     .insert("equation".into(), Attribute::String(b"i->i".to_vec()));
+                vec![vec![2]]
+            } else if random_like {
                 vec![vec![2]]
             } else {
                 Vec::new()
@@ -1533,6 +1678,10 @@ mod tests {
                 }
                 "Pack" | "Unpack" => {
                     node.attributes.insert("bits".into(), Attribute::Int(3));
+                }
+                "RandomNormal" | "RandomUniform" => {
+                    node.attributes
+                        .insert("shape".into(), Attribute::Ints(vec![2]));
                 }
                 _ => {}
             }
@@ -2007,7 +2156,7 @@ mod tests {
                 onnx_runtime_ir::static_shape([3, 4]),
             ];
             assert!(
-                !ep.supports_op(&node, 12, &shapes, &[DataType::BFloat16; 2], &[])
+                ep.supports_op(&node, 12, &shapes, &[DataType::BFloat16; 2], &[])
                     .is_supported()
             );
             assert!(
@@ -2015,6 +2164,26 @@ mod tests {
                     .is_supported()
             );
         }
+    }
+
+    #[test]
+    fn ort_plugin_keeps_official_einsum_dtype_boundary() {
+        let ep = CpuExecutionProvider::for_ort_plugin();
+        let mut node = Node::new(NodeId(0), "Einsum", vec![], vec![]);
+        node.attributes.insert(
+            "equation".into(),
+            onnx_runtime_ir::Attribute::String("ij,jk->ik".into()),
+        );
+        let shapes = [
+            onnx_runtime_ir::static_shape([2, 3]),
+            onnx_runtime_ir::static_shape([3, 4]),
+        ];
+
+        let support = ep.supports_op(&node, 27, &shapes, &[DataType::BFloat16; 2], &[]);
+        let reason = support
+            .reason()
+            .expect("ORT plugin must retain the official Einsum-12 dtype boundary");
+        assert!(reason.contains("not admitted by Einsum-12"), "{reason}");
     }
 
     #[cfg(feature = "ops-cnn")]
@@ -2101,6 +2270,7 @@ mod tests {
     #[test]
     fn qlinear_matmul_claim_gate_checks_quantized_dtypes() {
         let ep = CpuExecutionProvider::new();
+        let ort = CpuExecutionProvider::for_ort_plugin();
         let node = Node::new(onnx_runtime_ir::NodeId(0), "QLinearMatMul", vec![], vec![]);
         let valid = [
             DataType::Uint8,
@@ -2116,6 +2286,41 @@ mod tests {
             ep.supports_op(&node, 10, &[], &valid, &[]).is_supported(),
             "valid QLinearMatMul types should be claimed"
         );
+        assert!(ort.supports_op(&node, 21, &[], &valid, &[]).is_supported());
+        let (_, descriptors) = crate::build_cpu_registry_with_descriptors();
+        let versions: Vec<_> = descriptors
+            .iter()
+            .filter(|op| op.op_type == "QLinearMatMul" && op.domain.is_empty())
+            .map(|op| (op.since_version, op.end_version))
+            .collect();
+        assert_eq!(versions, [(10, u64::MAX)]);
+
+        for half in [DataType::Float16, DataType::BFloat16] {
+            let mut types = valid;
+            for index in [1, 4, 6] {
+                types[index] = half;
+            }
+            assert!(!ep.supports_op(&node, 9, &[], &types, &[]).is_supported());
+            for opset in [10, 21] {
+                assert!(
+                    ep.supports_op(&node, opset, &[], &types, &[])
+                        .is_supported()
+                );
+                let legacy = ort.supports_op(&node, opset, &[], &types, &[]);
+                let reason = legacy.reason().unwrap();
+                assert!(
+                    reason.contains("half scales are only supported by standalone nxrt"),
+                    "{reason}"
+                );
+            }
+            types[6] = DataType::Float32;
+            let mixed = ep.supports_op(&node, 21, &[], &types, &[]);
+            let reason = mixed.reason().unwrap();
+            assert!(
+                reason.contains("y_scale dtype to match a_scale"),
+                "{reason}"
+            );
+        }
 
         let mut invalid = valid;
         invalid[0] = DataType::Float32;

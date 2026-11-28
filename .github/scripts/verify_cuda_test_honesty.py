@@ -97,6 +97,7 @@ EXPECTED_CUDA_TARGETS_BY_DIR = {
             "matmul_gpu",
             "matmul_nbits_gpu",
             "matmul_nbits_marlin_numerics",
+            "max_roi_pool_gpu",
             "mean_variance_normalization_gpu",
             "megakernel_headroom_gpu",
             "movement_gpu",
@@ -125,6 +126,7 @@ EXPECTED_CUDA_TARGETS_BY_DIR = {
             "route_residency_consume_gpu",
             "route_residency_install_gpu",
             "route_residency_reservation_lifecycle_gpu",
+            "rnn_gpu",
             "shape_metadata_workspace_gpu",
             "simplified_layer_norm_gpu",
             "skip_simplified_layer_norm_gpu",
@@ -259,6 +261,7 @@ CUDA_CANARY_FEATURES = "cuda,cuda-13000"
 CUDA_PLUGIN_EXPECTED_TESTS = frozenset(
     {
         "cuda_nms_dynamic_output_runs_through_real_ort_plugin",
+        "cuda_plugin_dft_declines_implicit_irfft_but_claims_rfft",
         "cuda_shape_value_ops_decline_before_device_scalar_host_reads",
         "cuda_unique_is_claimed_and_materialized_through_real_ort_plugin",
         "cuda_unique_optional_outputs_stay_positional_through_real_ort_plugin",
@@ -272,6 +275,8 @@ SESSION_GPU_FEATURES = "gpu-tests,cuda-13000"
 SESSION_HETERO_EXPECTED_TESTS = frozenset(
     {
         "cuda_cpu_cuda_chain_executes_on_both_real_providers",
+        "eye_like_22_unknown_input_rank_runs_without_cpu_fallback",
+        "einsum_bf16_executes_at_v27_and_v28_in_strict_single_cuda_sessions",
         "packed_shape_only_cuda_no_fallback",
     }
 )
@@ -283,8 +288,8 @@ SESSION_METADATA_EXPECTED_TESTS = SESSION_METADATA_GPU_TESTS | frozenset(
     {
         "modern_shape_dynamic_cpu",
         "modern_size_dynamic_cpu",
-        "modern_shape_size_reject_pre_revision_dtypes",
-        "modern_shape_size_reject_pre_revision_dtype_without_rank",
+        "shape_earlier_opsets_accept_packed_input",
+        "size_earlier_opset_accepts_packed_input",
     }
 )
 ENGINE_PACKAGE = "onnx-genai-engine"
@@ -335,6 +340,7 @@ EXPECTED_EINSUM_TESTS_BY_TARGET = {
             "materialized_view_rejects_partial_offset_overlap_before_mutation",
             "misaligned_contiguous_subviews_use_a_proven_cublaslt_alignment_contract",
             "optimizer_memory_ceiling_selects_generic_native_without_intermediates",
+            "ort_plugin_claim_keeps_official_einsum_dtype_boundary",
             "permutation_and_diagonal_use_zero_copy_views_and_materialize_correctly",
             "registry_reachability_and_claim_declines_are_intentional",
             "semantic_capture_mismatch_is_pre_mutation_and_preserves_snapshot",

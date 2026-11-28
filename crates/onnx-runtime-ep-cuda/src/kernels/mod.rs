@@ -1,19 +1,6 @@
-//! CUDA kernels for the Phase-2a slice (`docs/architecture/ORT2.md` §15). Standard **GEMM**
-//! (`MatMul`, cuBLASLt) plus the SDPA/GQA **Attention** baseline (`Attention` in
-//! the `com.microsoft` domain — cuBLAS batched GEMM + NVRTC softmax). One
-//! [`Kernel`] per op, keyed purely by (op type, domain) — there are **no**
-//! model-specific shapes or constants anywhere in this crate (the §15.1
-//! model-agnostic hard rule; attention dims are runtime data / attributes).
-//!
-//! ## Deferred to later slices (Phase 2b+)
-//!
-//! Custom fused norm/RoPE kernels, cuDNN-fused SDPA / FlashAttention-3 behind
-//! the same [`attention::AttentionKernel`] binding (§13.3), paged-KV (§13.4),
-//! and FP8 GEMM are **not** implemented here. Ops we don't cover are simply not
-//! registered, so [`crate::CudaExecutionProvider::supports_op`] reports them
-//! Unsupported and the session routes them to another EP (e.g. CPU). A direct
-//! [`crate::CudaExecutionProvider::get_kernel`] for an unregistered op returns
-//! an actionable [`onnx_runtime_ep_api::EpError`] — never a panic.
+//! CUDA operator kernels keyed by op type and domain. Kernels use runtime
+//! shapes and node attributes, not model-specific constants.
+//! See `docs/execution/CUDA_COVERAGE.md` for supported operators and backends.
 
 use std::sync::Arc;
 
@@ -37,6 +24,7 @@ impl SealedLaunchAccess {
 }
 
 pub mod activations;
+mod affine_moe;
 pub mod argreduce;
 pub mod attention;
 pub mod batch_normalization;
@@ -63,6 +51,7 @@ pub mod data_transform;
 pub(crate) mod deform_conv;
 mod dequantize_packed;
 mod dequantize_packed_gather;
+mod det;
 pub(crate) mod device_argmax;
 pub(crate) mod device_token_writer;
 pub mod dft;
@@ -82,6 +71,7 @@ mod gqa_decode;
 mod gqa_decode_bf16;
 mod gqa_decode_fp16;
 pub mod grid_sample;
+mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
@@ -96,12 +86,15 @@ pub mod log_softmax;
 pub mod marlin_gemm;
 pub mod matmul;
 pub mod matmul_nbits;
+mod max_roi_pool;
+mod max_unpool;
 mod mean_variance_normalization;
 mod metadata_workspace;
 pub mod mod_op;
 pub mod movement;
 pub mod multi_head_attention;
 pub mod nary;
+mod negative_log_likelihood_loss;
 pub mod non_max_suppression;
 pub mod nonzero;
 pub mod normalization;
@@ -120,9 +113,12 @@ pub mod qmoe;
 mod qmoe_gemm;
 mod qmoe_grouping;
 pub mod quantization;
+mod random;
 pub mod range;
 pub mod reduce;
 pub mod resize;
+mod reverse_sequence;
+mod rnn;
 mod roi_align;
 pub mod rotary_embedding;
 pub mod shape;
@@ -195,8 +191,8 @@ use pointwise::{
 /// * **Modulo** — `Mod` (f32 with `fmod=1`, plus i32/i64 truncated and
 ///   floor modulo).
 /// * **Bitwise** — `BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `BitwiseNot`
-///   (all integer dtypes, broadcasting) and unsigned `BitShift`
-///   (LEFT/RIGHT), matched to the CPU EP `bitwise.rs`/`bitshift.rs`.
+///   (all integer dtypes, broadcasting) and native integer `BitShift` from
+///   opset 11, matched to the CPU EP.
 /// * **LogSoftmax / Hardmax** — numerically-stable axis-reduction ops
 ///   (f32/f16/bf16), matched to the CPU EP; `LogSoftmax` uses the stable
 ///   shifted-logsumexp formulation.
@@ -243,8 +239,10 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "FusedGemm",
     "Conv",
     "DFT",
+    "Det",
     "STFT",
     "MaxPool",
+    "MaxUnpool",
     "AveragePool",
     "LpPool",
     "Relu",
@@ -277,6 +275,7 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "BitCast",
     "ReduceSum",
     "ReduceMean",
+    onnx_runtime_ep_api::negative_log_likelihood_loss::OP,
     "ReduceMax",
     "ReduceMin",
     "ReduceProd",
@@ -327,6 +326,10 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "Shape",
     "Constant",
     "ConstantOfShape",
+    "RandomNormal",
+    "RandomNormalLike",
+    "RandomUniform",
+    "RandomUniformLike",
     "Concat",
     "Expand",
     "Reshape",
@@ -368,10 +371,13 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "ArgMax",
     "ArgMin",
     "GatherND",
+    "DepthToSpace",
     "SpaceToDepth",
+    "ReverseSequence",
     "EyeLike",
     "Pad",
     "Range",
+    "RNN",
     "ScatterND",
     "TensorScatter",
     "HannWindow",
@@ -401,6 +407,7 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "Resize",
     "ConvTranspose",
     "DeformConv",
+    "MaxRoiPool",
     "GridSample",
     "RoiAlign",
     "GatherBlockQuantized",
@@ -442,6 +449,20 @@ pub struct CudaOpDescriptor {
 
 /// Float compute types the CUDA kernels handle (cuBLASLt + custom kernels).
 static CUDA_FLOAT_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
+const CELU28_DTYPES: &[DataType] = &[
+    DataType::Float32,
+    DataType::Float16,
+    DataType::BFloat16,
+    DataType::Float64,
+];
+
+fn celu_dtypes(opset: u64) -> &'static [DataType] {
+    if opset >= 28 {
+        CELU28_DTYPES
+    } else {
+        CUDA_FLOAT_DTYPES
+    }
+}
 
 /// DFT data/output are f32; its optional length and axis inputs are i64.
 static CUDA_DFT_DTYPES: &[DataType] = &[DataType::Float32, DataType::Int64];
@@ -572,11 +593,15 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("BitCast", "") => BIT_CAST_TYPES,
         ("CumProd", "") => CUM_PROD_TYPES,
         ("DFT", "") => CUDA_DFT_DTYPES,
+        ("Det", "") => onnx_runtime_ep_api::det::DTYPES,
         ("STFT", "") => CUDA_STFT_DTYPES,
+        ("ReverseSequence", "" | "ai.onnx") => onnx_runtime_ep_api::reverse_sequence::DTYPES,
+        ("RNN", "") => onnx_runtime_ep_api::rnn::DTYPES,
         ("Unique", "") => CUDA_UNIQUE_DTYPES,
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
         ("DeformConv", "") => onnx_runtime_ir::deform_conv::DTYPES,
+        ("MaxRoiPool", "") => onnx_runtime_ir::max_roi_pool::DTYPES,
         ("RoiAlign", "") => onnx_runtime_ir::roi_align::DTYPES,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::DTYPES,
         ("DequantizePackedGather", onnx_runtime_ir::RUNTIME_DOMAIN) => &[
@@ -602,6 +627,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("Pack", "") => &[DataType::Uint8],
         ("Unpack", "") => onnx_runtime_ir::packed_routed::WORD_DTYPES,
         ("GroupedMatMul", "") => onnx_runtime_ir::standard_math::DTYPES,
+        (onnx_runtime_ep_api::negative_log_likelihood_loss::OP, "") =>
+            onnx_runtime_ep_api::negative_log_likelihood_loss::EDGE_DTYPES,
         (name, "") if onnx_runtime_ir::standard_math::OPS.iter().any(|&(op, _)| op == name) =>
             onnx_runtime_ir::standard_math::DTYPES,
 
@@ -674,8 +701,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         | ("Where", _)
         | ("Cast", _)
         | ("CastLike", _)
-        | ("TopK", _)
-        | ("EyeLike", _) => CUDA_ALL_DTYPES,
+        | ("TopK", _) => CUDA_ALL_DTYPES,
+        ("EyeLike", "") => onnx_runtime_ir::eye_like::DTYPES,
         ("MeanVarianceNormalization", "") => onnx_runtime_ep_api::mean_variance_normalization::DTYPES,
         ("Range", "") => &[
             DataType::Float32, DataType::Float64, DataType::Float16, DataType::BFloat16,
@@ -731,7 +758,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
     }
 }
 
-/// Derive plugin kernel-registry descriptors from the real CUDA [`OpRegistry`].
+/// Derive kernel-registry descriptors from the ORT plugin's CUDA [`OpRegistry`].
 ///
 /// One descriptor per plugin-eligible `(op_type, domain, since_version)` key, with
 /// the domain taken verbatim from the registry (so `com.microsoft` kernels are
@@ -740,15 +767,37 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
 /// registry so the advertised kernel versions match the constructed provider.
 pub fn build_cuda_registry_descriptors(registry: &OpRegistry) -> Vec<CudaOpDescriptor> {
     let mut descriptors: Vec<CudaOpDescriptor> = registry
-        .keys()
-        // RoiAlign is currently supported only in standalone nxrt.
-        .filter(|key| !(key.op_type == "RoiAlign" && key.domain.is_empty()))
-        .map(|key| CudaOpDescriptor {
-            op_type: key.op_type.clone(),
-            domain: key.domain.clone(),
-            since_version: key.since_version,
-            end_version: registry.explicit_end_version(key),
-            supported_dtypes: cuda_supported_dtypes_for_op(&key.op_type, &key.domain),
+        .plugin_keys()
+        // These ROI kernels are supported only in standalone nxrt.
+        .filter(|key| {
+            !(key.domain.is_empty() && matches!(key.op_type.as_str(), "RoiAlign" | "MaxRoiPool"))
+        })
+        .map(|key| {
+            let supported_dtypes = if key.op_type == "BitShift" && key.domain.is_empty() {
+                onnx_runtime_ep_api::bitshift::ORT_DTYPES
+            } else if key.op_type == "Conv"
+                && key.domain.is_empty()
+                && key.since_version < onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET
+            {
+                onnx_runtime_ir::conv::SCHEMA_PRE_BF16_DTYPES
+            } else if key.op_type == "Mod" && key.domain.is_empty() {
+                if key.since_version >= onnx_runtime_ir::modulo::FLOAT_FLOOR_SINCE {
+                    onnx_runtime_ir::modulo::DTYPES
+                } else if registry.explicit_end_version(key) < u64::MAX {
+                    mod_op::LEGACY_DTYPES
+                } else {
+                    cuda_supported_dtypes_for_op(&key.op_type, &key.domain)
+                }
+            } else {
+                cuda_supported_dtypes_for_op(&key.op_type, &key.domain)
+            };
+            CudaOpDescriptor {
+                op_type: key.op_type.clone(),
+                domain: key.domain.clone(),
+                since_version: key.since_version,
+                end_version: registry.explicit_end_version(key),
+                supported_dtypes,
+            }
         })
         .collect();
     // Deterministic order so the advertisement is stable across runs.
@@ -772,6 +821,19 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
         Arc::new(csa_checkpoint::CsaMetrics::default()),
         Arc::new(qmoe::RouteTelemetrySourceRegistry::default()),
     )
+}
+
+// Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
+pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
+    reg.register(
+        OpKey::new(
+            onnx_runtime_optimizer::affine_moe::softmax_first::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(affine_moe::Factory(runtime)),
+    );
 }
 
 /// Like [`build_cuda_registry`] but threads a shared [`CsaMetrics`] telemetry
@@ -860,6 +922,11 @@ pub(crate) fn build_cuda_registry_for_contract(
 
     let fft_plans = Arc::new(crate::cufft::CufftPlanCache::default());
     reg.register(
+        OpKey::new("Det", "", 11),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(det::Factory(runtime.clone())),
+    );
+    reg.register(
         OpKey::new("DFT", "", 17),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(dft::DftFactory {
@@ -942,6 +1009,15 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    for since in [14, 22] {
+        reg.register(
+            OpKey::new("RNN", "", since),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(rnn::Factory {
+                runtime: runtime.clone(),
+            }),
+        );
+    }
     reg.register(
         OpKey::new("CumProd", "", 26),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -979,13 +1055,41 @@ pub(crate) fn build_cuda_registry_for_contract(
             }),
         );
     }
-    reg.register(
-        OpKey::new("SpaceToDepth", "", 13),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(structural::SpaceToDepthFactory {
-            runtime: runtime.clone(),
-        }),
+    for version in onnx_runtime_ep_api::reverse_sequence::VERSIONS {
+        reg.register(
+            OpKey::new("ReverseSequence", "", version),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(reverse_sequence::ReverseSequenceFactory {
+                runtime: runtime.clone(),
+                version,
+            }),
+        );
+    }
+    let standalone = matches!(
+        conv_transpose_contract,
+        conv_transpose::Contract::Standalone
     );
+    if standalone {
+        for op in ["DepthToSpace", "SpaceToDepth"] {
+            reg.register(
+                OpKey::new(op, "", 1),
+                onnx_runtime_ep_api::WorkspacePlanning::None,
+                Box::new(structural::SpaceDepthFactory {
+                    runtime: runtime.clone(),
+                    standalone,
+                }),
+            );
+        }
+    } else {
+        reg.register(
+            OpKey::new("SpaceToDepth", "", 13),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(structural::SpaceDepthFactory {
+                runtime: runtime.clone(),
+                standalone,
+            }),
+        );
+    }
     reg.register(
         OpKey::new("EyeLike", "", 9),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -1095,24 +1199,14 @@ pub(crate) fn build_cuda_registry_for_contract(
             v27: true,
         }),
     );
-    for version in [10, 13, 19, 21, 23, 25] {
-        reg.register(
-            OpKey::new("QuantizeLinear", "", version),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(quantization::LinearQuantFactory {
-                op: quantization::LinearQuantOp::Quantize,
-                runtime: runtime.clone(),
-            }),
-        );
-        reg.register(
-            OpKey::new("DequantizeLinear", "", version),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(quantization::LinearQuantFactory {
-                op: quantization::LinearQuantOp::Dequantize,
-                runtime: runtime.clone(),
-            }),
-        );
-    }
+    quantization::register_linear_quantization(
+        &mut reg,
+        &runtime,
+        matches!(
+            conv_transpose_contract,
+            conv_transpose::Contract::Standalone
+        ),
+    );
     reg.register(
         OpKey::new("DequantizePacked", "", 29),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -1134,13 +1228,26 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    reg.register(
-        OpKey::new("QLinearMatMul", "", 10),
-        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(qlinear_matmul::QLinearMatMulFactory {
-            runtime: runtime.clone(),
-        }),
-    );
+    let scale_support = qlinear_matmul::scale_support(conv_transpose_contract);
+    let versions: &[u64] =
+        if scale_support == onnx_runtime_ir::qlinear_matmul::ScaleSupport::FloatAndHalf {
+            &[
+                10,
+                onnx_runtime_ir::qlinear_matmul::HALF_SCALE_SINCE_VERSION,
+            ]
+        } else {
+            &[10]
+        };
+    for &since_version in versions {
+        reg.register(
+            OpKey::new("QLinearMatMul", "", since_version),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(qlinear_matmul::QLinearMatMulFactory {
+                runtime: runtime.clone(),
+                scale_support,
+            }),
+        );
+    }
     reg.register(
         OpKey::new("Resize", "", 10),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1174,14 +1281,35 @@ pub(crate) fn build_cuda_registry_for_contract(
             }),
         );
     }
-    for since_version in [16_u32, 20] {
+    for version in [1, 22] {
         reg.register(
-            OpKey::new("GridSample", "", u64::from(since_version)),
+            OpKey::new("MaxRoiPool", "", version),
             onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(grid_sample::GridSampleFactory {
+            Box::new(max_roi_pool::Factory {
+                runtime: runtime.clone(),
+                version,
+            }),
+        );
+    }
+    let grid_sample_versions: &[u32] = match conv_transpose_contract {
+        conv_transpose::Contract::Standalone => &[16, 20, 22],
+        conv_transpose::Contract::OrtPlugin => &[16, 20],
+    };
+    for &since_version in grid_sample_versions {
+        let factory: Box<dyn onnx_runtime_ep_api::KernelFactory> = match conv_transpose_contract {
+            conv_transpose::Contract::Standalone => Box::new(grid_sample::GridSampleFactory {
                 runtime: runtime.clone(),
                 since_version,
             }),
+            conv_transpose::Contract::OrtPlugin => Box::new(grid_sample_ort::GridSampleFactory {
+                runtime: runtime.clone(),
+                since_version,
+            }),
+        };
+        reg.register(
+            OpKey::new("GridSample", "", u64::from(since_version)),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            factory,
         );
     }
     for version in onnx_runtime_ir::roi_align::VERSIONS {
@@ -1278,6 +1406,19 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    for op in onnx_runtime_ep_api::random::OPS {
+        for version in onnx_runtime_ep_api::random::VERSIONS {
+            reg.register(
+                OpKey::new(op, "", version),
+                onnx_runtime_ep_api::WorkspacePlanning::None,
+                Box::new(random::RandomFactory {
+                    runtime: runtime.clone(),
+                    version,
+                }),
+            );
+        }
+    }
+    // OneHot-28 reuses the v11 factory through version-floor lookup.
     for (opset, wrap_negative) in [(9, false), (11, true)] {
         reg.register(
             OpKey::new("OneHot", "", opset),
@@ -1390,10 +1531,17 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    // Reuse the depthwise kernel; the standard schema changes at opset 29.
+    // The factory resolves the versioned dilation attribute for the standard op.
     reg.register_through(
         OpKey::new("CausalConvWithState", "", 27),
         28,
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(causal_conv_with_state::CausalConvWithStateFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register(
+        OpKey::new("CausalConvWithState", "", 29),
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(causal_conv_with_state::CausalConvWithStateFactory {
             runtime: runtime.clone(),
@@ -1414,6 +1562,19 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    // Both operators use the registry profile selected by the CUDA provider constructor.
+    if matches!(
+        conv_transpose_contract,
+        conv_transpose::Contract::Standalone
+    ) {
+        reg.register(
+            OpKey::new("LinearAttention", "", 29),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(linear_attention::LinearAttentionFactory {
+                runtime: runtime.clone(),
+            }),
+        );
+    }
     reg.register(
         OpKey::new("QMoE", "com.microsoft", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1513,8 +1674,16 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    reg.register(
+    reg.register_through(
         OpKey::new("Conv", "", 1),
+        onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET - 1,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(conv::ConvFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register(
+        OpKey::new("Conv", "", onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(conv::ConvFactory {
             runtime: runtime.clone(),
@@ -1534,13 +1703,24 @@ pub(crate) fn build_cuda_registry_for_contract(
             }),
         );
     }
+    for version in [19, 22] {
+        reg.register(
+            OpKey::new("AveragePool", "", version),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(pooling::PoolFactory {
+                kind: pooling::PoolKind::Average,
+                runtime: runtime.clone(),
+                average_supports_dilation: true,
+            }),
+        );
+    }
     reg.register(
-        OpKey::new("AveragePool", "", 19),
-        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        OpKey::new("MaxPool", "", 22),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(pooling::PoolFactory {
-            kind: pooling::PoolKind::Average,
+            kind: pooling::PoolKind::Max,
             runtime: runtime.clone(),
-            average_supports_dilation: true,
+            average_supports_dilation: false,
         }),
     );
     reg.register(
@@ -1557,6 +1737,16 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    for version in [9, 11, 22] {
+        reg.register(
+            OpKey::new("MaxUnpool", "", version),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(max_unpool::MaxUnpoolFactory {
+                version,
+                runtime: runtime.clone(),
+            }),
+        );
+    }
     reg.register(
         OpKey::new("Col2Im", "", 18),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1637,14 +1827,31 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    reg.register(
-        OpKey::new("Celu", "", 12),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(ActivationFactory {
-            name: "Celu",
-            runtime: runtime.clone(),
-        }),
-    );
+    let celu12 = OpKey::new("Celu", "", 12);
+    let legacy = Box::new(ActivationFactory {
+        name: "Celu",
+        runtime: runtime.clone(),
+    });
+    if matches!(
+        conv_transpose_contract,
+        conv_transpose::Contract::Standalone
+    ) {
+        reg.register_through(
+            celu12,
+            27,
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            legacy,
+        );
+        reg.register(
+            OpKey::new("Celu", "", 28),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(activations::Celu28Factory {
+                runtime: runtime.clone(),
+            }),
+        );
+    } else {
+        reg.register(celu12, onnx_runtime_ep_api::WorkspacePlanning::None, legacy);
+    }
     reg.register(
         OpKey::new("Swish", "", 24),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -1672,7 +1879,7 @@ pub(crate) fn build_cuda_registry_for_contract(
         );
     }
 
-    // Attention (Phase-2b fused prefill with a Phase-2a fallback).
+    // Attention (fused prefill with a cuBLASLt/softmax fallback).
     reg.register(
         OpKey::new("Attention", "com.microsoft", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1794,15 +2001,27 @@ pub(crate) fn build_cuda_registry_for_contract(
     );
 
     // Cast / CastLike (NVRTC element-wise dtype conversion).
-    for (op_type, version) in [("Cast", 1), ("CastLike", 1), ("Cast", 28)] {
+    for (op_type, version, opset) in [("Cast", 1, 1), ("CastLike", 1, 15), ("Cast", 28, 28)] {
         reg.register(
             OpKey::new(op_type, "", version),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(cast::CastFactory {
                 runtime: runtime.clone(),
-                float6: version >= 28,
+                opset,
             }),
         );
+    }
+    for op_type in ["Cast", "CastLike"] {
+        for opset in [19, 24] {
+            reg.register_native_only(
+                OpKey::new(op_type, "", opset),
+                onnx_runtime_ep_api::WorkspacePlanning::None,
+                Box::new(cast::CastFactory {
+                    runtime: runtime.clone(),
+                    opset,
+                }),
+            );
+        }
     }
 
     // Reductions (sum/mean cuDNN with f32 NVRTC fallback; max/min NVRTC).
@@ -1813,6 +2032,20 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    for version in onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS {
+        reg.register(
+            OpKey::new(
+                onnx_runtime_ep_api::negative_log_likelihood_loss::OP,
+                "",
+                version,
+            ),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(negative_log_likelihood_loss::Factory(
+                runtime.clone(),
+                version,
+            )),
+        );
+    }
     reg.register(
         OpKey::new("ReduceMean", "", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1820,6 +2053,8 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
+    // Keep the ORT plugin descriptors unchanged. Native BOOL admission uses
+    // the node's effective opset, independently of the factory's start version.
     reg.register(
         OpKey::new("ReduceMax", "", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1895,14 +2130,30 @@ pub(crate) fn build_cuda_registry_for_contract(
         }),
     );
 
-    // Mod (mod_op.rs) — f32 (fmod=1) plus i32/i64 truncated and floor modulo.
-    reg.register(
+    let mod_28 = onnx_runtime_ir::modulo::FLOAT_FLOOR_SINCE;
+    let standalone = matches!(
+        conv_transpose_contract,
+        conv_transpose::Contract::Standalone
+    );
+    reg.register_through(
         OpKey::new("Mod", "", 10),
+        if standalone { mod_28 - 1 } else { u64::MAX },
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(mod_op::ModFactory {
             runtime: runtime.clone(),
+            since_version: 10,
         }),
     );
+    if standalone {
+        reg.register(
+            OpKey::new("Mod", "", mod_28),
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(mod_op::ModFactory {
+                runtime: runtime.clone(),
+                since_version: mod_28,
+            }),
+        );
+    }
 
     // ── CUDA Wave 3 — pointwise math / logical / comparison (pointwise.rs) ──
 
@@ -1989,7 +2240,7 @@ pub(crate) fn build_cuda_registry_for_contract(
 
     // ── CUDA op-coverage batch 3 (issue #67) ──
 
-    // Unary float predicates (f32/f16/bf16 → bool). `IsInf` honours the
+    // Unary float predicates (f32/f64/f16/bf16 → bool). `IsInf` honours the
     // detect_positive/detect_negative attributes; formulas mirror the CPU EP
     // (`is_inf.rs`/`is_nan.rs`).
     reg.register(
@@ -2044,10 +2295,8 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    // Unsigned BitShift (LEFT/RIGHT via the `direction` attribute); matches the
-    // CPU EP `bitshift.rs` checked-shift contract.
     reg.register(
-        OpKey::new("BitShift", "", 11),
+        OpKey::new("BitShift", "", onnx_runtime_ep_api::bitshift::SINCE_VERSION),
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(bitwise::BitShiftFactory {
             runtime: runtime.clone(),
@@ -2087,6 +2336,8 @@ pub(crate) fn build_cuda_registry_for_contract(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+
+    use onnx_runtime_ir::DataType;
 
     use super::{
         CUDA_COVERED_OPS, CUDA_DFT_DTYPES, CUDA_FLOAT_DTYPES, CUDA_NMS_DTYPES, CUDA_STFT_DTYPES,
@@ -2299,10 +2550,39 @@ mod tests {
                 .expect("CUDA registry census requires a usable CUDA device 0"),
         );
         let registry = build_cuda_registry(runtime);
+        let descriptors = build_cuda_registry_descriptors(&registry);
+        let shifts: Vec<_> = descriptors
+            .iter()
+            .filter(|d| d.domain.is_empty() && d.op_type == "BitShift")
+            .collect();
+        assert_eq!(shifts.len(), 1);
+        assert_eq!(
+            (shifts[0].since_version, shifts[0].end_version),
+            (11, u64::MAX)
+        );
+        assert_eq!(
+            shifts[0].supported_dtypes,
+            &[
+                DataType::Uint8,
+                DataType::Uint16,
+                DataType::Uint32,
+                DataType::Uint64
+            ]
+        );
         let pairs: BTreeSet<(String, String)> = registry
             .keys()
             .map(|key| (key.domain.clone(), key.op_type.clone()))
             .collect();
+        let described: BTreeSet<_> = build_cuda_registry_descriptors(&registry)
+            .into_iter()
+            .map(|descriptor| (descriptor.domain, descriptor.op_type))
+            .collect();
+        let expected_described: BTreeSet<_> = pairs
+            .iter()
+            .filter(|(domain, op)| !(domain.is_empty() && op == "RoiAlign"))
+            .cloned()
+            .collect();
+        assert_eq!(expected_described, described);
         assert!(
             !pairs.is_empty(),
             "CUDA registry unexpectedly empty; census would be vacuous"
@@ -2384,30 +2664,69 @@ mod tests {
         ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
     )]
     #[test]
-    fn cuda_plugin_descriptors_exclude_standalone_roi_align() {
+    fn cuda_plugin_descriptors_exclude_standalone_roi_kernels() {
         let runtime = std::sync::Arc::new(
             crate::runtime::CudaRuntime::new(0)
                 .expect("CUDA plugin descriptor test requires a usable CUDA device 0"),
         );
         let registry = build_cuda_registry(runtime);
-        assert!(
-            registry.keys().any(|key| {
-                key.op_type == "RoiAlign" && matches!(key.domain.as_str(), "" | "ai.onnx")
-            }),
-            "standalone CUDA registry must contain ONNX RoiAlign before testing plugin exclusion"
-        );
         let descriptors = build_cuda_registry_descriptors(&registry);
         assert!(
             !descriptors.is_empty(),
             "CUDA plugin descriptors unexpectedly empty; exclusion check would be vacuous"
         );
-        assert!(
-            !descriptors.iter().any(|descriptor| {
-                descriptor.op_type == "RoiAlign"
-                    && matches!(descriptor.domain.as_str(), "" | "ai.onnx")
-            }),
-            "standalone-only ONNX RoiAlign must not be advertised by the CUDA ORT plugin"
+        for op in ["RoiAlign", "MaxRoiPool"] {
+            assert!(
+                registry.keys().any(|key| {
+                    key.op_type == op && onnx_runtime_ir::is_default_domain(&key.domain)
+                }),
+                "standalone CUDA registry must contain ONNX {op} before testing plugin exclusion"
+            );
+            assert!(
+                !descriptors.iter().any(|descriptor| {
+                    descriptor.op_type == op
+                        && onnx_runtime_ir::is_default_domain(&descriptor.domain)
+                }),
+                "standalone-only ONNX {op} must not be advertised by the CUDA ORT plugin"
+            );
+        }
+        let cast_versions = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.op_type == "Cast")
+            .map(|descriptor| descriptor.since_version)
+            .collect::<Vec<_>>();
+        let cast_like_versions = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.op_type == "CastLike")
+            .map(|descriptor| descriptor.since_version)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cast_versions,
+            vec![1, 28],
+            "standalone packed Cast dtypes must not change CUDA ORT plugin revisions"
         );
+        assert_eq!(
+            cast_like_versions,
+            vec![1],
+            "standalone packed CastLike dtypes must not change CUDA ORT plugin revisions"
+        );
+        for descriptor in descriptors
+            .iter()
+            .filter(|descriptor| matches!(descriptor.op_type.as_str(), "Cast" | "CastLike"))
+        {
+            for packed in [
+                DataType::Uint4,
+                DataType::Int4,
+                DataType::Uint2,
+                DataType::Int2,
+            ] {
+                assert!(
+                    !descriptor.supported_dtypes.contains(&packed),
+                    "CUDA ORT plugin descriptor {:?} must keep rejecting packed dtype {packed:?}",
+                    descriptor.op_type
+                );
+            }
+        }
     }
 
     #[test]
@@ -2532,6 +2851,16 @@ mod tests {
             CUDA_STFT_DTYPES,
             "STFT must advertise f32 data/window plus Int32/Int64 scalar inputs"
         );
+    }
+
+    #[test]
+    fn reverse_sequence_cuda_registration_advertises_complex_and_lengths() {
+        use onnx_runtime_ir::DataType;
+
+        let advertised = cuda_supported_dtypes_for_op("ReverseSequence", "");
+        assert!(advertised.contains(&DataType::Complex128));
+        assert!(advertised.contains(&DataType::Int64));
+        assert!(!advertised.contains(&DataType::String));
     }
 
     #[test]

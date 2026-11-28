@@ -70,8 +70,8 @@ fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
                     let (result, counts) = watched([OUTPUT_BYTES, BIAS_BYTES], || prepared.execute(&inputs, &mut [y.view_mut()]));
                     result.unwrap();
                     assert_eq!(counts[0], 0, "{dtype:?}/{arithmetic}/stream={streamed}: output payload allocated");
-                    assert_eq!(counts[1], usize::from(!matches!(dtype, FloatDType::F32)),
-                        "{dtype:?}/{arithmetic}/stream={streamed}: only half bias widening should allocate");
+                    assert_eq!(counts[1], 0,
+                        "{dtype:?}/{arithmetic}/stream={streamed}: bias widening must use admitted workspace");
                     assert!(y.to_f32().iter().all(|value| *value == expected));
                 }
             }

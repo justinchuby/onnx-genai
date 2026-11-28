@@ -4,6 +4,8 @@
 //! matrices. Keep their placement checks in sync with those runtime limits so a
 //! node is never claimed only to fail while constructing or executing a kernel.
 
+use onnx_runtime_ir::modulo::ModMode;
+use onnx_runtime_ir::qlinear_matmul::{ScaleSupport, ScaleType};
 use onnx_runtime_ir::scatter::{ScatterReduction, validate_nd_index_type};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 
@@ -14,16 +16,79 @@ pub(crate) fn unsupported_reason_at_opset(
     input_dtypes: &[DataType],
     conv_transpose_contract: super::conv_transpose::Contract,
 ) -> Option<String> {
+    if node.op_type == "MaxUnpool" {
+        return onnx_runtime_ir::max_unpool::validate_claim(node, opset, input_dtypes).err();
+    }
     let result = match node.op_type.as_str() {
+        "Pad" => {
+            return input_dtypes
+                .first()
+                .filter(|&&dtype| dtype != DataType::Undefined)
+                .and_then(|&dtype| onnx_runtime_ir::pad::validate_dtype(dtype, opset).err());
+        }
+        "RNN" => return onnx_runtime_ep_api::rnn::unsupported_reason(node, input_dtypes),
         "ScatterElements" | "ScatterND" => scatter(node, opset, input_dtypes),
         "GatherND" => gather_nd(node, opset, input_dtypes),
+        "Mod"
+            if matches!(
+                conv_transpose_contract,
+                super::conv_transpose::Contract::Standalone
+            ) =>
+        {
+            mod_op(node, opset, input_dtypes)
+        }
+        "QuantizeLinear" | "DequantizeLinear" => {
+            if matches!(
+                conv_transpose_contract,
+                super::conv_transpose::Contract::Standalone
+            ) && let Some(result) =
+                super::quantization::claim_int16(node, opset, input_shapes, input_dtypes)
+            {
+                return result
+                    .err()
+                    .map(|reason| format!("{}: {reason}", node.op_type));
+            }
+            return unsupported_reason(node, input_shapes, input_dtypes).or_else(|| {
+                super::quantization::unsupported_reason(node, input_shapes, input_dtypes)
+            });
+        }
+        "OneHot" => one_hot(node, opset, input_dtypes),
+        "GridSample" => match conv_transpose_contract {
+            super::conv_transpose::Contract::Standalone => {
+                super::grid_sample::validate_claim(node, opset, input_shapes, input_dtypes)
+            }
+            super::conv_transpose::Contract::OrtPlugin => {
+                grid_sample(node, input_shapes, input_dtypes)
+            }
+        },
+        "QLinearMatMul" => qlinear_matmul(
+            node,
+            super::qlinear_matmul::scale_support(conv_transpose_contract),
+            input_dtypes,
+        ),
         "Dropout" => {
             onnx_runtime_ir::dropout::validate_claim(node, opset, input_shapes, input_dtypes)
+        }
+        "LpPool" => lp_pool(node, opset, input_dtypes),
+        "EyeLike" => {
+            onnx_runtime_ir::eye_like::validate_claim(node, opset, input_shapes, input_dtypes)
+        }
+        "ReverseSequence" => {
+            return onnx_runtime_ep_api::reverse_sequence::unsupported_reason(
+                node,
+                opset,
+                input_shapes,
+                input_dtypes,
+            );
         }
         "AveragePool" => {
             return super::pooling::validate_average_claim(node, opset, input_shapes, input_dtypes)
                 .err()
                 .map(|error| error.to_string());
+        }
+        "MaxPool" => {
+            return onnx_runtime_ir::pooling::validate_dtype_at_opset(node, opset, input_dtypes)
+                .err();
         }
         "ConvTranspose" => conv_transpose(
             node,
@@ -32,6 +97,32 @@ pub(crate) fn unsupported_reason_at_opset(
             input_dtypes,
             conv_transpose_contract,
         ),
+        "Celu"
+            if matches!(
+                conv_transpose_contract,
+                super::conv_transpose::Contract::Standalone
+            ) =>
+        {
+            required_arity(node, input_dtypes, 1, 1, 1)
+                .and_then(|()| require_one_of(input_dtypes, 0, super::celu_dtypes(opset), "X"))
+        }
+        "DepthToSpace" | "SpaceToDepth"
+            if matches!(
+                conv_transpose_contract,
+                super::conv_transpose::Contract::Standalone
+            ) =>
+        {
+            onnx_runtime_ir::space_depth::SpaceDepth::validate_claim(
+                node,
+                opset,
+                input_shapes,
+                input_dtypes,
+            )
+        }
+        "InstanceNormalization" => instance_normalization(node, opset, input_dtypes),
+        "ReduceMax" | "ReduceMin" if input_dtypes.first() == Some(&DataType::Bool) => {
+            super::reduce::require_bool_extrema_opset(opset)
+        }
         _ => return unsupported_reason(node, input_shapes, input_dtypes),
     };
     result
@@ -57,14 +148,12 @@ pub(crate) fn unsupported_reason(
         "Expand" => expand(node, input_dtypes),
         "ConstantOfShape" => constant_of_shape(node, input_dtypes),
         "Gelu" => gelu(node, input_dtypes),
-        "OneHot" => one_hot(node, input_dtypes),
-        "SpaceToDepth" => space_to_depth(node, input_dtypes),
-        "EyeLike" => eye_like(node, input_dtypes),
+        "SpaceToDepth" => legacy_space_to_depth(node, input_dtypes),
         "ReduceProd" | "ReduceSumSquare" | "ReduceL1" | "ReduceL2" | "ReduceLogSum"
         | "ReduceLogSumExp" => reduce_float(node, input_dtypes),
         "Swish" | "ThresholdedRelu" => float_activation(node, input_dtypes),
         "Sum" | "Mean" => variadic_float(node, input_dtypes),
-        "Mod" => mod_op(node, input_dtypes),
+        "Mod" => legacy_mod(node, input_dtypes),
         "QuantizeLinear" => quantize_linear(node, input_dtypes),
         "DequantizeLinear" => dequantize_linear(node, input_dtypes),
         "DequantizePacked" => {
@@ -78,13 +167,10 @@ pub(crate) fn unsupported_reason(
         "GlobalAveragePool" | "GlobalMaxPool" => global_pool(node, input_dtypes),
         "GlobalLpPool" => global_lp_pool(node, input_dtypes),
         "LpNormalization" => lp_normalization(node, input_dtypes),
-        "InstanceNormalization" | "GroupNormalization" => normalization(node, input_dtypes),
-        "LpPool" => lp_pool(node, input_dtypes),
+        "GroupNormalization" => normalization(node, input_dtypes),
         "CenterCropPad" => center_crop_pad(node, input_dtypes),
         "Col2Im" => col2im(node, input_dtypes),
-        "QLinearMatMul" => qlinear_matmul(node, input_dtypes),
         "Resize" => resize(node, input_dtypes),
-        "GridSample" => grid_sample(node, input_shapes, input_dtypes),
         _ => return None,
     };
     result
@@ -96,7 +182,7 @@ const CUDA_FLOAT_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, D
 
 fn affine_grid(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 2, 1, 1)?;
-    require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "theta")?;
+    super::data_transform::AffineGridDtype::from_theta(input_dtypes[0])?;
     require_dtype(input_dtypes, 1, DataType::Int64, "size")?;
     bool_attribute(node, "align_corners")
 }
@@ -165,9 +251,23 @@ fn normalization(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     Ok(())
 }
 
-fn lp_pool(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn instance_normalization(
+    node: &Node,
+    opset: u64,
+    input_dtypes: &[DataType],
+) -> Result<(), String> {
+    normalization(node, input_dtypes)?;
+    if input_dtypes.first() == Some(&DataType::BFloat16) && opset < 22 {
+        return Err(format!(
+            "input 'X' dtype BFloat16 requires ONNX opset 22 or later; export this node at opset 22+, or use Float16 or Float32 at opset {opset}"
+        ));
+    }
+    Ok(())
+}
+
+fn lp_pool(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 1, 1, 1)?;
-    require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "X")
+    onnx_runtime_ir::lp_pool::validate_dtype(opset, input_dtypes[0])
 }
 
 fn center_crop_pad(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
@@ -183,7 +283,11 @@ fn col2im(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     require_dtype(input_dtypes, 2, DataType::Int64, "block_shape")
 }
 
-fn qlinear_matmul(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn qlinear_matmul(
+    node: &Node,
+    scale_support: ScaleSupport,
+    input_dtypes: &[DataType],
+) -> Result<(), String> {
     required_arity(node, input_dtypes, 8, 1, 1)?;
     for (index, name) in [(0, "A"), (3, "B"), (7, "y_zero_point")] {
         require_one_of(
@@ -194,9 +298,12 @@ fn qlinear_matmul(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> 
         )?;
     }
 
-    for (index, name) in [(1, "a_scale"), (4, "b_scale"), (6, "y_scale")] {
-        require_dtype(input_dtypes, index, DataType::Float32, name)?;
-    }
+    ScaleType::resolve(
+        scale_support,
+        input_dtypes[1],
+        input_dtypes[4],
+        input_dtypes[6],
+    )?;
     if input_dtypes[2] != input_dtypes[0] {
         return Err("a_zero_point dtype must match A".into());
     }
@@ -530,8 +637,11 @@ fn rms_normalization(node: &Node, input_dtypes: &[DataType]) -> Result<(), Strin
 
     match node.attr("stash_type") {
         None => Ok(()),
-        Some(attribute) if attribute.as_int() == Some(1) => Ok(()),
-        Some(_) => Err("attribute 'stash_type' must be 1 (float)".into()),
+        Some(attribute) if matches!(attribute.as_int(), Some(1 | 10 | 11 | 16)) => Ok(()),
+        Some(attribute) => Err(format!(
+            "attribute 'stash_type' must be FLOAT (1), FLOAT16 (10), DOUBLE (11), or BFLOAT16 (16), got {:?}",
+            attribute.as_int()
+        )),
     }
 }
 
@@ -641,50 +751,11 @@ fn gather_nd(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), S
     Ok(())
 }
 
-fn space_to_depth(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn legacy_space_to_depth(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 1, 1, 1)?;
     require_fixed_width(input_dtypes, 0, "input")?;
     if !matches!(node.attr("blocksize").and_then(Attribute::as_int), Some(value) if value > 0) {
         return Err("attribute 'blocksize' must be a positive integer".into());
-    }
-    Ok(())
-}
-
-fn eye_like(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    required_arity(node, input_dtypes, 1, 1, 1)?;
-    require_fixed_width(input_dtypes, 0, "input")?;
-    if node
-        .attr("k")
-        .is_some_and(|attribute| attribute.as_int().is_none())
-    {
-        return Err("attribute 'k' must be an integer".into());
-    }
-    if let Some(attribute) = node.attr("dtype") {
-        let value = attribute
-            .as_int()
-            .ok_or_else(|| "attribute 'dtype' must be an integer".to_string())?;
-        let value = i32::try_from(value)
-            .map_err(|_| format!("attribute 'dtype' value {value} is invalid"))?;
-        let dtype = DataType::from_onnx(value)
-            .ok_or_else(|| format!("attribute 'dtype' value {value} is invalid"))?;
-        if !matches!(
-            dtype,
-            DataType::Bool
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::Uint8
-                | DataType::Uint16
-                | DataType::Uint32
-                | DataType::Uint64
-                | DataType::Float16
-                | DataType::BFloat16
-                | DataType::Float32
-                | DataType::Float64
-        ) {
-            return Err(format!("attribute 'dtype' selects unsupported {dtype:?}"));
-        }
     }
     Ok(())
 }
@@ -777,20 +848,11 @@ fn constant_of_shape(node: &Node, input_dtypes: &[DataType]) -> Result<(), Strin
 
 fn gelu(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 1, 1, 1)?;
-    require_one_of(
-        input_dtypes,
-        0,
-        &[DataType::Float16, DataType::Float32, DataType::BFloat16],
-        "X",
-    )?;
-    match node.attr("approximate") {
-        None => Ok(()),
-        Some(attribute) if matches!(attribute.as_str(), Some("none" | "tanh")) => Ok(()),
-        Some(_) => Err("attribute 'approximate' must be 'none' or 'tanh'".into()),
-    }
+    super::elementwise::StandardGeluFactory::validate(node, input_dtypes[0])
+        .map_err(|error| error.to_string())
 }
 
-fn one_hot(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn one_hot(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 3, 1, 1)?;
     require_one_of(
         input_dtypes,
@@ -804,7 +866,8 @@ fn one_hot(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
         &[DataType::Int32, DataType::Int64],
         "depth",
     )?;
-    require_fixed_width(input_dtypes, 2, "values")
+    require_fixed_width(input_dtypes, 2, "values")?;
+    onnx_runtime_ep_api::one_hot::validate_values_dtype(opset, input_dtypes)
 }
 
 /// `ReduceProd`/`ReduceSumSquare`/`ReduceL1`/`ReduceL2`/`ReduceLogSum`/
@@ -874,25 +937,158 @@ fn variadic_float(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> 
     Ok(())
 }
 
-/// `Mod`: two same-dtype operands over f32/i32/i64; f32 requires `fmod=1`.
-fn mod_op(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn mod_op(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 2, 1, 1)?;
-    require_one_of(
-        input_dtypes,
-        0,
-        &[DataType::Float32, DataType::Int32, DataType::Int64],
-        "A",
-    )?;
     require_dtype(input_dtypes, 1, input_dtypes[0], "B")?;
-    let fmod = match node.attr("fmod") {
-        None => 0,
-        Some(attribute) => match attribute.as_int() {
-            Some(value @ (0 | 1)) => value,
-            _ => return Err("attribute 'fmod' must be 0 or 1".into()),
-        },
-    };
-    if input_dtypes[0] == DataType::Float32 && fmod != 1 {
+    super::mod_op::entry_for(input_dtypes[0], opset, ModMode::parse(node)?)?;
+    Ok(())
+}
+
+fn legacy_mod(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+    required_arity(node, input_dtypes, 2, 1, 1)?;
+    require_one_of(input_dtypes, 0, super::mod_op::LEGACY_DTYPES, "A")?;
+    require_dtype(input_dtypes, 1, input_dtypes[0], "B")?;
+    let mode = ModMode::parse(node).map_err(|_| "attribute 'fmod' must be 0 or 1")?;
+    if input_dtypes[0] == DataType::Float32 && mode == ModMode::Floor {
         return Err("Float32 Mod requires fmod=1".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod linear_quantization_tests {
+    use super::super::conv_transpose::Contract::{OrtPlugin, Standalone};
+    use super::*;
+    use onnx_runtime_ir::{Dim, NodeId, ValueId};
+
+    fn node(op: &str, zp: Option<ValueId>) -> Node {
+        Node::new(
+            NodeId(0),
+            op,
+            vec![Some(ValueId(0)), Some(ValueId(1)), zp],
+            vec![ValueId(3)],
+        )
+    }
+
+    #[test]
+    fn int16_codes_are_admitted_for_standalone_revision_compatible_forms() {
+        for code in [DataType::Int16, DataType::Uint16] {
+            for (op, dtypes) in [
+                (
+                    "QuantizeLinear",
+                    [DataType::Float32, DataType::Float32, code],
+                ),
+                ("DequantizeLinear", [code, DataType::Float32, code]),
+            ] {
+                let node = node(op, Some(ValueId(2)));
+                let shapes = [vec![Dim::Static(2)], vec![], vec![]];
+                for opset in [10, 13, 19, 20, 21] {
+                    assert!(
+                        unsupported_reason_at_opset(&node, opset, &shapes, &dtypes, Standalone)
+                            .is_none()
+                    );
+                    assert!(
+                        unsupported_reason_at_opset(&node, opset, &shapes, &dtypes, OrtPlugin)
+                            .is_some()
+                    );
+                }
+                let per_axis = vec![vec![Dim::Static(2)]; 3];
+                assert!(
+                    unsupported_reason_at_opset(&node, 10, &per_axis, &dtypes, Standalone)
+                        .is_some_and(|reason| reason.contains("requires a scalar scale"))
+                );
+                let mut half_types = dtypes;
+                half_types[1] = DataType::Float16;
+                if op == "QuantizeLinear" {
+                    half_types[0] = DataType::Float16;
+                }
+                assert!(
+                    unsupported_reason_at_opset(&node, 13, &shapes, &half_types, Standalone)
+                        .is_some_and(|reason| reason.contains("FLOAT scale"))
+                );
+                assert!(
+                    unsupported_reason_at_opset(&node, 19, &shapes, &half_types, Standalone)
+                        .is_none()
+                );
+                let mut newer = node;
+                let attr = if op == "QuantizeLinear" {
+                    "precision"
+                } else {
+                    "output_dtype"
+                };
+                newer
+                    .attributes
+                    .insert(attr.into(), Attribute::Int(DataType::Float16 as i64));
+                assert!(
+                    unsupported_reason_at_opset(&newer, 21, &shapes, &dtypes, Standalone)
+                        .is_some_and(|reason| reason
+                            == format!("{op}: {attr} requires opset 23 or later (got 21)"))
+                );
+                assert!(
+                    unsupported_reason_at_opset(&newer, 23, &shapes, &dtypes, Standalone).is_none()
+                );
+            }
+
+            // Legacy placement does not inspect the Q output attribute; its
+            // shipped descriptor rejects that output at the ABI boundary.
+            let mut q = Node::new(
+                NodeId(0),
+                "QuantizeLinear",
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(3)],
+            );
+            q.attributes
+                .insert("output_dtype".into(), Attribute::Int(code as i64));
+            let shapes = [vec![Dim::Static(2)], vec![Dim::Static(2)]];
+            let dtypes = [DataType::Float32, DataType::Float32];
+            assert!(unsupported_reason_at_opset(&q, 21, &shapes, &dtypes, Standalone).is_none());
+            assert!(
+                unsupported_reason_at_opset(&q, 20, &shapes, &dtypes, Standalone)
+                    .is_some_and(|reason| reason.contains("output_dtype requires opset 21"))
+            );
+            assert_eq!(
+                unsupported_reason_at_opset(&q, 21, &shapes, &dtypes, OrtPlugin).as_deref(),
+                Some("QuantizeLinear CUDA coverage requires a scalar scale")
+            );
+            assert!(
+                !super::super::cuda_supported_dtypes_for_op("QuantizeLinear", "").contains(&code)
+            );
+            assert!(
+                !super::super::cuda_supported_dtypes_for_op("DequantizeLinear", "").contains(&code)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_qdq_preserves_scalar_and_blocked_claims_and_rejections() {
+        let q = node("QuantizeLinear", Some(ValueId(2)));
+        let q_types = [DataType::Float32, DataType::Float32, DataType::Uint8];
+        let scalar = [vec![Dim::Static(2)], vec![], vec![]];
+        let axis = [
+            vec![Dim::Static(2)],
+            vec![Dim::Static(2)],
+            vec![Dim::Static(2)],
+        ];
+        let mut dq = node("DequantizeLinear", None);
+        dq.attributes.insert("block_size".into(), Attribute::Int(2));
+        let blocked = [vec![Dim::Static(4)], vec![Dim::Static(2)]];
+        let dq_types = [DataType::Int4, DataType::Float32];
+        for native in [OrtPlugin, Standalone] {
+            assert!(unsupported_reason_at_opset(&q, 21, &scalar, &q_types, native).is_none());
+            assert_eq!(
+                unsupported_reason_at_opset(&q, 21, &axis, &q_types, native).as_deref(),
+                Some("QuantizeLinear CUDA coverage requires a scalar scale")
+            );
+            assert!(unsupported_reason_at_opset(&dq, 21, &blocked, &dq_types, native).is_none());
+            let mut half_output = dq.clone();
+            half_output
+                .attributes
+                .insert("output_dtype".into(), Attribute::Int(10));
+            assert_eq!(
+                unsupported_reason_at_opset(&half_output, 23, &blocked, &dq_types, native)
+                    .as_deref(),
+                Some("DequantizeLinear CUDA supports Float32 scale and output")
+            );
+        }
+    }
 }

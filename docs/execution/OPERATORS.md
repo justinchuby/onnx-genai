@@ -51,7 +51,7 @@ plugin EPs (via C ABI bridge) handle them.
 | Equal | 7 | Mask generation. |
 | Less / Greater / LessOrEqual / GreaterOrEqual | 7–12 | Comparisons for masking. |
 | Expand | 8 | Broadcasting. |
-| Shape / Size | 1 | Shape returns an INT64 dimension vector (`start`/`end` since Shape-15); Size returns a scalar INT64 logical element count. For both, IR9 FP8 inputs start at opset 19, INT4/UINT4 at 21, FLOAT4E2M1 at 23, and FLOAT8E8M0 at 24. |
+| Shape / Size | 1 | Shape returns an INT64 dimension vector (`start`/`end` since Shape-15); Size returns a scalar INT64 logical element count. Standalone nxrt can query tensors with supported dtypes at earlier opsets than the ONNX schemas list for those dtypes: neither operator reads tensor elements. |
 | ConstantOfShape | 9 | Mask/padding creation. Native CPU and CUDA support BF16 and the four IR 9 FP8 types at opset 20, INT4/UINT4 at 21, FLOAT4E2M1 at 23, FLOAT8E8M0 at 24, and INT2/UINT2 at 25. Packed fills zero unused lanes in the last byte. |
 | ScatterND | 11 | Slice update; opset 29 adds Int32 indices and mean reduction on native CPU/CUDA. |
 | TensorScatter | 24 | KV cache update, standardized. Fixed-capacity buffer written at a per-sample `write_indices` offset; `linear` (append) and `circular` (ring) modes. Prefill omits `write_indices`; decode supplies it. |
@@ -67,6 +67,7 @@ plugin EPs (via C ABI bridge) handle them.
 |----|-------------|-------|
 | Conv | 1 | Vision encoders, 1D conv in some LLMs. |
 | MaxPool | 1 | Vision. |
+| MaxRoiPool | 1, 22 | Standalone CPU and CUDA. Quantized, inclusive NCHW ROI pooling; opset 22 adds bfloat16. |
 | AveragePool | 1 | Vision. |
 | GlobalAveragePool | 1 | |
 | BatchNormalization | 7 | Vision backbones. |
@@ -74,18 +75,20 @@ plugin EPs (via C ABI bridge) handle them.
 | Pad | 11 | |
 | Flatten | 9 | |
 | MatMulNBits (contrib) | — | INT4 quantized matmul (replaces MatMulInteger). |
-| DequantizeLinear | 10 | INT4/INT8 weight dequantization. |
-| QuantizeLinear | 10 | Activation quantization. |
+| DequantizeLinear | 10 | Standalone INT16/UINT16: scalar at opset 10+, per-axis at 13+, blocked at 21+, and independent floating `output_dtype` at 23+. |
+| QuantizeLinear | 10 | Standalone INT16/UINT16: scalar at opset 10+, per-axis at 13+, blocked at 21+, and independent division `precision` at 23+. A typed zero point selects 16-bit output before opset 21. |
 | QLinearMatMul | 10 | Quantized matmul. |
 | Einsum | 12, 28 | Schema-aware universal semantic/index plan for every legal expression, with `Einsum-12` selected for imported opsets 12..27 and `Einsum-28` for opset 28+ (adding BF16). CPU and CUDA execute the full schema dtype set and arbitrary legal 1..N expressions through zero-copy views, reduction/product, MatMul/BMM, bounded exact-DP/greedy trees, or the mandatory GenericNative fallback; CUDA retains capture-safe snapshots and cuBLASLt fast paths when the complete layout/alignment contract matches. See [EINSUM_PLANNING.md](EINSUM_PLANNING.md), [EINSUM_CONFORMANCE.md](../testing/EINSUM_CONFORMANCE.md), and [CUDA_COVERAGE.md](CUDA_COVERAGE.md). |
 | Tile | 6 | Repeat for broadcasting. |
 | Range | 11, 27 | Arithmetic progression; opset 27 adds FP16/BF16 with FLOAT or DOUBLE intermediates. |
 | CausalConvWithState | 27 | Depthwise causal convolution with optional bias and input carry; emits the last `K−1` samples. |
+| CausalConvWithState | 29 | Standalone nxrt CPU/CUDA with positive `dilation` (default 1), retaining `(K−1) * dilation` raw samples across chunks; an empty chunk preserves state. ORT plugins retain the opset-27 and contrib schemas only. |
 | LinearAttention | 27 | Packed recurrent attention, all four update rules, forward GQA, and a separately typed state. Contrib behavior is unchanged. |
+| LinearAttention | 29 | Adds compact Q/K with independent value and state heads, plus optional post-update state snapshots for every token on native CPU and CUDA. |
 | CumSum | 11 | Position computation. |
 | NonZero | 9 | Sparse operations. |
 | ScatterElements | 11 | Native CPU/CUDA; opset 29 adds mean reduction. |
-| OneHot | 9 | CPU implemented; categorical/position encodings. |
+| OneHot | 9, 11, 28 | Native CPU/CUDA; v11 enables negative-index wrapping. v28 adds BF16 values/output and is standalone nxrt only. |
 | Trilu | 14 | CPU implemented; causal mask generation, optional int64 `k` input. |
 | RotaryEmbedding | 22 | Added in opset 22 (ONNX standard). |
 
@@ -105,11 +108,12 @@ rounding. The CUDA plugin declines runtime-valued shape reads for `Range`.
 | LSTM / GRU | 7 | Rare in modern models. |
 | ConvTranspose | 1 | Diffusion decoders. |
 | InstanceNormalization | 6 | Style transfer, diffusion. |
-| DepthToSpace | 1 | Super-resolution, diffusion. |
-| SpaceToDepth | 1 | |
+| DepthToSpace | 1 | Standalone nxrt NCHW rearrangement; `mode` since opset 11 (DCR default, or CRD). |
+| SpaceToDepth | 1 | Standalone nxrt inverse NCHW rearrangement; `mode` since opset 28 (DCR default, or CRD). ORT plugin registration remains unchanged. |
+| ReverseSequence | 10, 28 | Standalone CPU/CUDA only. Fixed-width tensors; standalone execution accepts BF16 from opset 10, although ONNX first lists it in the opset 28 schema. Mixed managed-string/Int64 inputs are not supported. |
 | GridSample | 20 | |
 | DeformConv | 19, 22 | Native CPU and CUDA. Opset 22 adds bfloat16; CUDA supports up to 32 spatial axes. |
-| Compress | 9 | |
+| Compress | 9, 11, 28 | Compress-28 adds BF16. Native CPU and CUDA preserve BF16 element bits during selection. String tensors are not handled by the CUDA kernel. |
 | Scatter | 9 | |
 | Unique | 11 | |
 | NMS (NonMaxSuppression) | 10 | Detection models. |

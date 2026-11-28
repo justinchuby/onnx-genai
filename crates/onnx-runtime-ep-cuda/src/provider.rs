@@ -1,7 +1,6 @@
-//! The [`CudaExecutionProvider`]: a GPU execution provider backed by cudarc +
-//! cuBLASLt (`docs/architecture/ORT2.md` §15). Phase 2a wires standard GEMM (`MatMul`) only;
-//! everything else returns an actionable "not implemented in CUDA EP Phase 2a"
-//! error rather than silently falling back or panicking.
+//! The [`CudaExecutionProvider`]: a GPU execution provider backed by cudarc,
+//! dynamically loaded NVIDIA libraries, and NVRTC kernels. See
+//! `docs/execution/CUDA_COVERAGE.md` for current operator coverage.
 //!
 //! # Memory & safety model
 //!
@@ -1722,7 +1721,7 @@ impl CudaAllocationDomain {
     }
 }
 
-/// CUDA execution provider (Phase 2a: cudarc + cuBLASLt GEMM).
+/// CUDA execution provider.
 ///
 /// Unlike the always-available CPU EP, this provider needs a real device, so
 /// [`CudaExecutionProvider::new`] is **fallible** — it returns an error when no
@@ -1736,6 +1735,7 @@ pub struct CudaExecutionProvider {
     workspace_release_barrier: WorkspaceReleaseBarrier,
     registry: OpRegistry,
     conv_transpose_contract: ConvTransposeContract,
+    native_einsum_dtype_extensions: bool,
     csa_metrics: Arc<CsaMetrics>,
     /// Device weight-offload policy resolved from the environment. When enabled,
     /// the EP advertises the `nxrt` weight-paging capability and pages lazy
@@ -1918,7 +1918,7 @@ impl CudaExecutionProvider {
         drop(self.lock_route_executors());
     }
 
-    /// Construct a CUDA EP bound to `CUDA:ordinal` with the Phase-2a kernels
+    /// Construct a CUDA EP bound to `CUDA:ordinal` with the CUDA kernels
     /// registered. Fails if the device or CUDA libraries are unavailable.
     pub fn new(ordinal: u32) -> Result<Self> {
         Self::new_with_offload_policy(ordinal, DeviceOffloadPolicy::from_env())
@@ -1938,6 +1938,7 @@ impl CudaExecutionProvider {
             ordinal,
             offload_policy,
             ConvTransposeContract::Standalone,
+            true,
         )
     }
 
@@ -1945,6 +1946,7 @@ impl CudaExecutionProvider {
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
         conv_transpose_contract: ConvTransposeContract,
+        native_einsum_dtype_extensions: bool,
     ) -> Result<Self> {
         Self::from_config_with_contract(
             ordinal,
@@ -1956,6 +1958,7 @@ impl CudaExecutionProvider {
                 memory: None,
             },
             conv_transpose_contract,
+            native_einsum_dtype_extensions,
         )
     }
 
@@ -2031,13 +2034,14 @@ impl CudaExecutionProvider {
     /// Construct with allocator selection complete before any runtime is exposed.
     /// An injected allocator is authoritative: the built-in VMM is never created.
     pub fn from_config(ordinal: u32, config: CudaProviderConfig) -> Result<Self> {
-        Self::from_config_with_contract(ordinal, config, ConvTransposeContract::Standalone)
+        Self::from_config_with_contract(ordinal, config, ConvTransposeContract::Standalone, true)
     }
 
     fn from_config_with_contract(
         ordinal: u32,
         config: CudaProviderConfig,
         conv_transpose_contract: ConvTransposeContract,
+        native_einsum_dtype_extensions: bool,
     ) -> Result<Self> {
         let CudaProviderConfig {
             offload_policy,
@@ -2060,12 +2064,15 @@ impl CudaExecutionProvider {
         let route_telemetry_registry = Arc::new(
             crate::kernels::qmoe::RouteTelemetrySourceRegistry::new(route_residency_config),
         );
-        let registry = build_cuda_registry_for_contract(
+        let mut registry = build_cuda_registry_for_contract(
             runtime.clone(),
             csa_metrics.clone(),
             Arc::clone(&route_telemetry_registry),
             conv_transpose_contract,
         );
+        if matches!(conv_transpose_contract, ConvTransposeContract::Standalone) {
+            crate::kernels::register_standalone_kernels(&mut registry, runtime.clone());
+        }
         let auto_dynamic_lending = auto_dynamic_lending_for(
             governor.is_some(),
             &offload_policy,
@@ -2226,6 +2233,7 @@ impl CudaExecutionProvider {
             workspace_release_barrier: WorkspaceReleaseBarrier::default(),
             registry,
             conv_transpose_contract,
+            native_einsum_dtype_extensions,
             csa_metrics,
             offload_policy,
             residency,
@@ -2733,7 +2741,25 @@ impl CudaExecutionProvider {
             0,
             DeviceOffloadPolicy::from_env(),
             ConvTransposeContract::OrtPlugin,
+            false,
         )
+    }
+
+    fn validate_execution_surface(&self, node: &Node) -> Result<()> {
+        // The construction contract also identifies the shipped plugin surface.
+        if matches!(
+            self.conv_transpose_contract,
+            ConvTransposeContract::OrtPlugin
+        ) && node.op_type == "DFT"
+            && onnx_runtime_ir::is_default_domain(&node.domain)
+            && onnx_runtime_ir::dft::DftMode::parse(node).map_err(EpError::KernelFailed)?
+                == onnx_runtime_ir::dft::DftMode::RealInverse
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA ORT plugin does not support DFT IRFFT; select a CPU EP or run DFT-20 in standalone nxrt".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Return whether a fully initialized CUDA EP can be constructed for this
@@ -2759,6 +2785,7 @@ impl CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        self.validate_execution_surface(op)?;
         let factory = self
             .registry
             .lookup(&op.op_type, &op.domain, opset)
@@ -4298,7 +4325,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     ) -> KernelMatch {
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
-        if !self.registry.supports(&op.op_type, &op.domain, opset) {
+        let Some(factory) = self.registry.lookup(&op.op_type, &op.domain, opset) else {
             let domain = if op.domain.is_empty() {
                 "ai.onnx"
             } else {
@@ -4323,6 +4350,9 @@ impl ExecutionProvider for CudaExecutionProvider {
                 op.op_type,
                 opset
             );
+        };
+        if let Some(reason) = factory.unsupported_reason(op, opset, shapes, input_dtypes) {
+            return KernelMatch::unsupported(reason);
         }
         if op.is_default_domain()
             && op.op_type == "Transpose"
@@ -4330,6 +4360,19 @@ impl ExecutionProvider for CudaExecutionProvider {
             && let Err(reason) = onnx_runtime_ir::transpose::validate_dtype(dtype, opset)
         {
             return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) =
+            onnx_runtime_ep_api::random::unsupported_reason(op, opset, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if onnx_runtime_ep_api::random::is_native_only(&op.op_type, &op.domain)
+            && input_dtypes.first() == Some(&DataType::String)
+        {
+            deny!(
+                "{}: managed string tensors have no CUDA representation; use a native CPU session or supply a numeric tensor with the same shape",
+                op.op_type
+            );
         }
         if let Some(reason) =
             onnx_runtime_ep_api::packed_routed::unsupported_reason(op, shapes, input_dtypes)
@@ -4343,6 +4386,11 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         if let Some(reason) =
             onnx_runtime_ep_api::standard_math::unsupported_reason(op, shapes, input_dtypes)
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) =
+            onnx_runtime_ep_api::det::unsupported_reason(op, opset, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
@@ -4380,15 +4428,28 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         if op.op_type == "Einsum"
             && (op.domain.is_empty() || op.domain == "ai.onnx")
-            && let Some(reason) = crate::kernels::einsum::unsupported_reason_for_opset(
-                op,
-                opset,
-                shapes,
-                input_dtypes,
-                layouts,
-            )
+            && let Some(reason) = if self.native_einsum_dtype_extensions {
+                crate::kernels::einsum::unsupported_reason_for_native_opset(
+                    op,
+                    opset,
+                    shapes,
+                    input_dtypes,
+                    layouts,
+                )
+            } else {
+                crate::kernels::einsum::unsupported_reason_for_opset(
+                    op,
+                    opset,
+                    shapes,
+                    input_dtypes,
+                    layouts,
+                )
+            }
         {
             return KernelMatch::unsupported(reason);
+        }
+        if let Err(error) = self.validate_execution_surface(op) {
+            return KernelMatch::unsupported(error.to_string());
         }
         if op.op_type == "DFT"
             && (op.domain.is_empty() || op.domain == "ai.onnx")
@@ -4515,14 +4576,14 @@ impl ExecutionProvider for CudaExecutionProvider {
         if op.op_type == "CausalConvWithState"
             && (op.is_default_domain() || op.domain == "com.microsoft")
             && let Some(reason) =
-                crate::kernels::causal_conv_with_state::unsupported_reason(op, input_dtypes)
+                crate::kernels::causal_conv_with_state::unsupported_reason(op, opset, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "LinearAttention"
             && matches!(op.domain.as_str(), "" | "ai.onnx" | "com.microsoft")
             && let Some(reason) =
-                crate::kernels::linear_attention::unsupported_reason(op, input_dtypes)
+                crate::kernels::linear_attention::unsupported_reason(op, opset, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
@@ -4553,6 +4614,13 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
+        if op.op_type == "MaxRoiPool"
+            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && let Err(reason) =
+                onnx_runtime_ir::max_roi_pool::validate_claim(op, opset, shapes, input_dtypes)
+        {
+            return KernelMatch::unsupported(format!("MaxRoiPool: {reason}"));
+        }
         if (op.domain.is_empty() || op.domain == "ai.onnx")
             && let Some(reason) = crate::kernels::standard_claims::unsupported_reason_at_opset(
                 op,
@@ -4561,13 +4629,6 @@ impl ExecutionProvider for CudaExecutionProvider {
                 input_dtypes,
                 self.conv_transpose_contract,
             )
-        {
-            return KernelMatch::unsupported(reason);
-        }
-        if matches!(op.op_type.as_str(), "QuantizeLinear" | "DequantizeLinear")
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
-            && let Some(reason) =
-                crate::kernels::quantization::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
@@ -4585,6 +4646,14 @@ impl ExecutionProvider for CudaExecutionProvider {
             && let Some(reason) =
                 crate::kernels::unary_predicate::unsupported_reason(op, input_dtypes)
         {
+            return KernelMatch::unsupported(reason);
+        }
+        if let Some(reason) = onnx_runtime_ep_api::negative_log_likelihood_loss::unsupported_reason(
+            op,
+            opset,
+            shapes,
+            input_dtypes,
+        ) {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "PRelu"
@@ -4628,9 +4697,16 @@ impl ExecutionProvider for CudaExecutionProvider {
                 .workspace_planning(&op.op_type, &op.domain, opset)
                 .expect("supported kernel has a versioned registration"),
             cost,
-            required_input_layouts: (op.op_type
-                == onnx_runtime_ep_api::mean_variance_normalization::OP)
-                .then(|| vec![TensorLayout::contiguous()]),
+            required_input_layouts: match (op.domain.as_str(), op.op_type.as_str()) {
+                (
+                    onnx_runtime_ir::RUNTIME_DOMAIN,
+                    onnx_runtime_optimizer::affine_moe::softmax_first::OP,
+                ) => Some(vec![TensorLayout::contiguous(); op.inputs.len()]),
+                (_, onnx_runtime_ep_api::mean_variance_normalization::OP) => {
+                    Some(vec![TensorLayout::contiguous()])
+                }
+                _ => None,
+            },
             output_layouts,
         }
     }
@@ -4681,7 +4757,23 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
-        cuda_optimization_passes(Some(self.runtime.capabilities()))
+        let caps = self.runtime.capabilities();
+        let mut passes = cuda_optimization_passes(Some(caps));
+        if self.registry.supports(
+            onnx_runtime_optimizer::affine_moe::softmax_first::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ) && caps.max_grid_dim_x() > 0
+            && caps.max_threads_per_block()
+                >= onnx_runtime_optimizer::affine_moe::softmax_first::MAX_ROUTES_PER_TOKEN as u32
+        {
+            // Before other passes rewrite the explicit SiLU and identity casts.
+            passes.insert(
+                1,
+                Box::new(onnx_runtime_optimizer::affine_moe::softmax_first::Fusion),
+            );
+        }
+        passes
     }
 
     fn mapped_bytes_for_allocation(&self, bytes: usize, alignment: usize) -> Result<u64> {

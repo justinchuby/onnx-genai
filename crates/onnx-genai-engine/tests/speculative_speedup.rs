@@ -64,13 +64,20 @@ fn speculative_decoding_exceeds_required_speedup_when_models_are_present() -> an
     let max_new_tokens = config.spec_max_new_tokens;
     let speculative_k = config.spec_k;
 
-    let mut baseline = Engine::from_dir(&target, EngineConfig::default())?;
+    let mut baseline = Engine::from_dir(
+        &target,
+        EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
+            ..EngineConfig::default()
+        },
+    )?;
     let (baseline_tokens, baseline_finish, baseline_elapsed) =
         timed_generate(&mut baseline, prompt, max_new_tokens, speculative_k)?;
 
     let mut speculative = Engine::from_dir(
         &target,
         EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             draft_model: Some(draft.clone()),
             num_speculative_tokens: speculative_k,
             ..EngineConfig::default()

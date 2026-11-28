@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        244,
+        245,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        297,
+        307,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -838,6 +838,24 @@ fn recurrent_only_sets_declared_outputs() {
         assert!(outputs[1].type_info.is_some(), "{op} Y_h");
         assert!(outputs[2].type_info.is_none(), "{op} has no Y_c");
     }
+}
+
+#[test]
+fn rnn_infers_optional_hidden_size_from_recurrent_weights() {
+    let outputs = run(
+        &node("RNN", 3, 2),
+        vec![
+            f32in(vec![c(5), c(3), c(7)]),
+            f32in(vec![c(1), sym(90), c(7)]),
+            f32in(vec![c(1), sym(90), sym(90)]),
+        ],
+        22,
+    );
+    assert_eq!(out_shape(&outputs), vec![c(5), c(1), c(3), sym(90)]);
+    assert_eq!(
+        outputs[1].type_info.as_ref().unwrap().shape,
+        vec![c(1), c(3), sym(90)]
+    );
 }
 
 #[test]
@@ -1216,6 +1234,31 @@ fn predicates_dropout_and_eye_like_resolve_all_outputs() {
     assert_eq!(out_dtype(&output), DataType::Float16);
     assert_eq!(out_shape(&output), vec![sym(5), c(9)]);
     assert!(try_run(&eye, vec![f32in(vec![c(2), c(3), c(4)])], 9).is_err());
+}
+
+#[test]
+fn eye_like_infers_bf16_on_both_edges_only_from_opset_22() {
+    use DataType::{BFloat16, Float32};
+    let shape = vec![sym(5), c(9)];
+    for (input_dtype, expected_dtype, dtype_attr, edge) in [
+        (BFloat16, BFloat16, None, "input"),
+        (BFloat16, Float32, Some(Float32), "input"),
+        (Float32, BFloat16, Some(BFloat16), "output"),
+    ] {
+        let mut eye = node("EyeLike", 1, 1);
+        if let Some(dtype) = dtype_attr {
+            eye = with_attr(eye, "dtype", Attribute::Int(i64::from(dtype.to_onnx())));
+        }
+        let input = || NodeIo {
+            type_info: Some(TypeInfo::new(input_dtype, shape.clone())),
+            ..NodeIo::default()
+        };
+        let error = try_run(&eye, vec![input()], 21).unwrap_err().to_string();
+        assert!(error.contains(&format!("{edge} dtype BFloat16")), "{error}");
+        let output = run(&eye, vec![input()], 22);
+        assert_eq!(out_dtype(&output), expected_dtype);
+        assert_eq!(out_shape(&output), shape);
+    }
 }
 
 #[test]
@@ -2532,7 +2575,160 @@ fn opset27_recurrent_outputs_infer_carry_without_past_state() {
     for op in ["LinearAttention", "CausalConvWithState"] {
         assert!(registry.get("", op, 26).is_none());
         assert!(registry.get("", op, 28).is_some());
-        assert!(registry.get("", op, 29).is_none());
+        assert!(registry.get("", op, 29).is_some());
+    }
+}
+
+#[test]
+fn causal_conv_opset29_infers_and_checks_dilated_history() {
+    let causal = with_attr(
+        node("CausalConvWithState", 4, 2),
+        "dilation",
+        Attribute::Int(3),
+    );
+    let inputs = |history| {
+        vec![
+            f32in(vec![c(2), c(4), c(0)]),
+            f32in(vec![c(4), c(1), c(4)]),
+            f32in(vec![c(4)]),
+            f32in(vec![c(2), c(4), c(history)]),
+        ]
+    };
+    let outputs = run(&causal, inputs(9), 29);
+    assert_eq!(out_shape(&outputs), vec![c(2), c(4), c(0)]);
+    assert_eq!(
+        outputs[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(4), c(9)]
+    );
+    let wrong_history = try_run(&causal, inputs(3), 29).unwrap_err().to_string();
+    assert!(
+        wrong_history.contains("past_state history must be 9"),
+        "{wrong_history}"
+    );
+    for version in [27, 28] {
+        let wrong_version = try_run(&causal, inputs(9), version)
+            .unwrap_err()
+            .to_string();
+        assert!(wrong_version.contains("opset 29"), "{wrong_version}");
+    }
+
+    let causal = with_attr(
+        node("CausalConvWithState", 2, 2),
+        "dilation",
+        Attribute::Int(i64::MAX),
+    );
+    let inputs = |k| vec![f32in(vec![c(1), c(1), c(0)]), f32in(vec![c(1), c(1), c(k)])];
+    let overflow = try_run(&causal, inputs(2), 29).unwrap_err().to_string();
+    assert!(overflow.contains("exceeds int64"), "{overflow}");
+    assert_eq!(
+        run(&causal, inputs(1), 29)[1]
+            .type_info
+            .as_ref()
+            .unwrap()
+            .shape,
+        vec![c(1), c(1), c(0)]
+    );
+}
+
+#[test]
+fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
+    let causal = with_attr(
+        node("CausalConvWithState", 4, 2),
+        "dilation",
+        Attribute::Int(3),
+    );
+    let inputs = |history| {
+        vec![
+            f32in(vec![c(2), c(4), c(0)]),
+            f32in(vec![c(4), c(1), sym(7)]),
+            f32in(vec![c(4)]),
+            f32in(vec![c(2), c(4), c(history)]),
+        ]
+    };
+    for history in [0, 9] {
+        let output = run(&causal, inputs(history), 29);
+        assert_eq!(
+            output[1].type_info.as_ref().unwrap().shape,
+            vec![c(2), c(4), c(history)]
+        );
+    }
+    for (history, expected) in [
+        (-3, "nonnegative multiple of dilation"),
+        (4, "nonnegative multiple of dilation"),
+        (i64::MAX, "exceeds int64"),
+    ] {
+        let error = try_run(&causal, inputs(history), 29)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn linear_attention_29_infers_independent_state_heads_and_trajectory() {
+    let t = |dt, shape: &[i64]| tin(dt, shape.iter().copied().map(c).collect());
+    let f16 = DataType::Float16;
+    let f32 = DataType::Float32;
+    let linear = with_attr(
+        with_attr(
+            with_attr(
+                node("LinearAttention", 6, 3),
+                "q_num_heads",
+                Attribute::Int(2),
+            ),
+            "kv_num_heads",
+            Attribute::Int(2),
+        ),
+        "v_num_heads",
+        Attribute::Int(6),
+    );
+    let inputs = || {
+        vec![
+            t(f16, &[2, 0, 8]),
+            t(f16, &[2, 0, 8]),
+            t(f16, &[2, 0, 30]),
+            t(f32, &[2, 6, 4, 5]),
+            t(f16, &[2, 0, 24]),
+            t(f16, &[2, 0, 1]),
+        ]
+    };
+    let outputs = run(&linear, inputs(), 29);
+    for (i, (dtype, shape)) in [
+        (f16, vec![2, 0, 30]),
+        (f32, vec![2, 6, 4, 5]),
+        (f32, vec![2, 0, 6, 4, 5]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = outputs[i].type_info.as_ref().unwrap();
+        assert_eq!(output.dtype, dtype);
+        assert_eq!(output.shape, shape.into_iter().map(c).collect::<Vec<_>>());
+    }
+    let mut omitted = linear.clone();
+    omitted.outputs[2] = None;
+    assert!(run(&omitted, inputs(), 29)[2].type_info.is_none());
+    assert!(try_run(&linear, inputs(), 28).is_err());
+    for (attr, n) in [("v_num_heads", -1), ("v_num_heads", 5), ("q_num_heads", 4)] {
+        let err = try_run(
+            &with_attr(linear.clone(), attr, Attribute::Int(n)),
+            inputs(),
+            29,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("v_num_heads"), "{err}");
+    }
+    for (slot, shape, label) in [
+        (1, vec![2, 0, 6], "key head dimension"),
+        (2, vec![2, 0, 0], "value packed width"),
+        (3, vec![2, 2, 4, 5], "past_state"),
+        (4, vec![2, 0, 8], "decay last dimension"),
+        (5, vec![2, 0, 2], "beta last dimension"),
+    ] {
+        let mut bad = inputs();
+        bad[slot] = t(f16, &shape);
+        let err = try_run(&linear, bad, 29).unwrap_err();
+        assert!(err.to_string().contains(label), "{err}");
     }
 }
 
@@ -2728,6 +2924,22 @@ fn one_hot_inserts_known_depth_at_axis_for_opsets_9_and_11() {
             assert_eq!(out_dtype(&outs), DataType::Float16);
         }
     }
+}
+
+#[test]
+fn one_hot_opset28_infers_bf16_output_with_inserted_depth() {
+    let n = with_attr(node("OneHot", 3, 1), "axis", Attribute::Int(-2));
+    let outs = run(
+        &n,
+        vec![
+            tin(DataType::Int64, vec![c(2), c(3)]),
+            sd_int_scalar(DataType::Int64, c(5)),
+            tin(DataType::BFloat16, vec![c(2)]),
+        ],
+        28,
+    );
+    assert_eq!(out_shape(&outs), vec![c(2), c(5), c(3)]);
+    assert_eq!(out_dtype(&outs), DataType::BFloat16);
 }
 
 #[test]
@@ -3042,7 +3254,7 @@ fn depth_to_space_known_dims_and_modes_across_schema_versions() {
     assert_eq!(out_shape(&outs), vec![c(2), c(3), c(10), c(14)]);
     assert_eq!(out_dtype(&outs), DataType::Uint8);
 
-    for opset in [11, 13] {
+    for opset in [11, 13, 28] {
         for mode in ["DCR", "CRD"] {
             let n = with_attr(
                 with_attr(node("DepthToSpace", 1, 1), "blocksize", Attribute::Int(2)),
@@ -3080,8 +3292,17 @@ fn depth_to_space_rejects_non_divisible_channels() {
 
 #[test]
 fn space_to_depth_known_dims_across_schema_versions() {
-    for opset in [1, 13] {
-        let n = with_attr(node("SpaceToDepth", 1, 1), "blocksize", Attribute::Int(2));
+    for (opset, mode) in [
+        (1, None),
+        (13, None),
+        (28, None),
+        (28, Some("DCR")),
+        (28, Some("CRD")),
+    ] {
+        let mut n = with_attr(node("SpaceToDepth", 1, 1), "blocksize", Attribute::Int(2));
+        if let Some(mode) = mode {
+            n = with_attr(n, "mode", Attribute::String(mode.as_bytes().to_vec()));
+        }
         let outs = run(
             &n,
             vec![tin(DataType::Int32, vec![c(2), c(3), c(10), c(14)])],
@@ -3089,6 +3310,27 @@ fn space_to_depth_known_dims_across_schema_versions() {
         );
         assert_eq!(out_shape(&outs), vec![c(2), c(12), c(5), c(7)]);
         assert_eq!(out_dtype(&outs), DataType::Int32);
+    }
+}
+
+#[test]
+fn spatial_rearrangements_validate_mode_at_effective_opset() {
+    for (op, first) in [("DepthToSpace", 11), ("SpaceToDepth", 28)] {
+        let mut n = with_attr(
+            with_attr(node(op, 1, 1), "blocksize", Attribute::Int(2)),
+            "mode",
+            Attribute::String(b"CRD".to_vec()),
+        );
+        let inputs = || vec![f32in(vec![c(1), c(8), c(4), c(6)])];
+        let err = try_run(&n, inputs(), first - 1).unwrap_err().to_string();
+        assert!(err.contains("'mode' is not defined"), "{err}");
+        n.version = Some(first as i64);
+        assert!(try_run(&n, inputs(), first - 1).is_ok());
+        for value in [Attribute::String(b"crd".to_vec()), Attribute::Int(1)] {
+            n.attributes.insert("mode".into(), value);
+            let err = try_run(&n, inputs(), first).unwrap_err().to_string();
+            assert!(err.contains("must be DCR or CRD"), "{err}");
+        }
     }
 }
 
@@ -5351,6 +5593,60 @@ fn ints(values: &[i64]) -> Attribute {
 }
 
 #[test]
+fn max_roi_pool_preserves_symbolic_region_and_channel_dims() {
+    let n = with_attr(node("MaxRoiPool", 2, 1), "pooled_shape", ints(&[2, 3]));
+    assert_eq!(
+        out_shape(&run(
+            &n,
+            vec![
+                tin(DataType::BFloat16, vec![c(2), sym(0), c(8), c(9)]),
+                tin(DataType::BFloat16, vec![sym(1), c(5)]),
+            ],
+            22,
+        )),
+        vec![sym(1), sym(0), c(2), c(3)],
+    );
+}
+
+#[test]
+fn max_roi_pool_shape_and_versioned_type_contract() {
+    let n = with_attr(node("MaxRoiPool", 2, 1), "pooled_shape", ints(&[2, 3]));
+    let inputs = |x, rois, columns| {
+        vec![
+            tin(x, vec![c(2), c(5), c(8), c(9)]),
+            tin(rois, vec![c(7), c(columns)]),
+        ]
+    };
+    use DataType::{BFloat16, Float32, Float64};
+    assert_eq!(
+        out_shape(&run(&n, inputs(Float64, Float64, 5), 19)),
+        vec![c(7), c(5), c(2), c(3)]
+    );
+    assert_eq!(
+        out_shape(&run(&n, inputs(BFloat16, BFloat16, 5), 22)),
+        vec![c(7), c(5), c(2), c(3)]
+    );
+    for (x, rois, columns, opset, reason) in [
+        (BFloat16, BFloat16, 5, 21, "requires opset 22"),
+        (Float32, Float64, 5, 22, "must match"),
+        (Float32, Float32, 4, 22, "5 columns"),
+    ] {
+        let error = try_run(&n, inputs(x, rois, columns), opset).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let wide = i64::from(i32::MAX) + 1;
+    let n = with_attr(node("MaxRoiPool", 2, 1), "pooled_shape", ints(&[1, wide]));
+    assert_eq!(
+        out_shape(&run(
+            &n,
+            vec![f32in(vec![c(1), c(5), c(8), c(9)]), f32in(vec![c(0), c(5)])],
+            22,
+        )),
+        vec![c(0), c(5), c(1), c(wide)],
+    );
+}
+
+#[test]
 fn deform_conv_shapes_follow_geometry_and_versioned_types() {
     let n = with_attr(node("DeformConv", 3, 1), "strides", ints(&[2]));
     let inputs = |dtype, offset_channels| {
@@ -6136,7 +6432,11 @@ fn max_unpool_uses_transpose_formula_or_explicit_output_shape() {
 
     // The optional output_shape input (slot 2) overrides the formula.
     let out = run(
-        &node("MaxUnpool", 3, 1),
+        &with_attr(
+            node("MaxUnpool", 3, 1),
+            "kernel_shape",
+            Attribute::Ints(vec![2, 2]),
+        ),
         vec![
             f32in(vec![c(1), c(1), c(2), c(2)]),
             tin(DataType::Int64, vec![c(1), c(1), c(2), c(2)]),
@@ -6406,6 +6706,31 @@ fn dft_v20_axis_input_default_and_unknown() {
     assert_symbolic(&shape[0]);
     assert_symbolic(&shape[1]);
     assert_eq!(shape[2], c(2));
+}
+
+#[test]
+fn dft_v20_irfft_int32_length_on_nondefault_axis_and_dynamic_length() {
+    let inverse = |inputs| {
+        with_attr(
+            with_attr(node("DFT", inputs, 1), "onesided", Attribute::Int(1)),
+            "inverse",
+            Attribute::Int(1),
+        )
+    };
+    let data = || f32in(vec![c(2), c(3), c(4), c(2)]);
+
+    let odd = run(
+        &inverse(3),
+        vec![data(), sd_int_scalar(DataType::Int32, c(5)), i64_scalar(-3)],
+        20,
+    );
+    assert_eq!(out_shape(&odd), vec![c(2), c(5), c(4), c(1)]);
+
+    let dynamic = run(&inverse(2), vec![data(), NodeIo::default()], 20);
+    let shape = out_shape(&dynamic);
+    assert_eq!(&shape[..2], &[c(2), c(3)]);
+    assert_symbolic(&shape[2]);
+    assert_eq!(shape[3], c(1));
 }
 
 #[test]
@@ -7440,6 +7765,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Atanh", 9),
     ("", "Attention", 23),
     ("", "AveragePool", 1),
+    ("", "AveragePool", 22),
     ("", "BatchNormalization", 9),
     ("", "BatchNormalization", 14),
     ("", "BatchNormalization", 15),
@@ -7454,6 +7780,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Cast", 1),
     ("", "CastLike", 1),
     ("", "CausalConvWithState", 27),
+    ("", "CausalConvWithState", 29),
     ("", "Ceil", 1),
     ("", "Celu", 12),
     ("", "CenterCropPad", 18),
@@ -7479,6 +7806,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "DepthToSpace", 1),
     ("", "DepthToSpace", 11),
     ("", "DepthToSpace", 13),
+    ("", "DepthToSpace", 28),
     ("", "DequantizeLinear", 10),
     ("", "DequantizeLinear", 13),
     ("", "DequantizeLinear", 19),
@@ -7537,6 +7865,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Less", 1),
     ("", "LessOrEqual", 12),
     ("", "LinearAttention", 27),
+    ("", "LinearAttention", 29),
     ("", "Log", 1),
     ("", "Log1p", 29),
     ("", "LogCumSumExp", 29),
@@ -7546,8 +7875,12 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "MatMul", 1),
     ("", "Max", 1),
     ("", "MaxPool", 1),
+    ("", "MaxPool", 22),
+    ("", "MaxRoiPool", 1),
+    ("", "MaxRoiPool", 22),
     ("", "MaxUnpool", 9),
     ("", "MaxUnpool", 11),
+    ("", "MaxUnpool", 22),
     ("", "Mean", 1),
     ("", "MeanVarianceNormalization", 9),
     ("", "MelWeightMatrix", 17),
@@ -7564,6 +7897,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Not", 1),
     ("", "OneHot", 9),
     ("", "OneHot", 11),
+    ("", "OneHot", 28),
     ("", "Optional", 15),
     ("", "OptionalGetElement", 15),
     ("", "OptionalHasElement", 15),
@@ -7644,6 +7978,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Softsign", 1),
     ("", "SpaceToDepth", 1),
     ("", "SpaceToDepth", 13),
+    ("", "SpaceToDepth", 28),
     ("", "Split", 1),
     ("", "SplitToSequence", 11),
     ("", "Sqrt", 1),

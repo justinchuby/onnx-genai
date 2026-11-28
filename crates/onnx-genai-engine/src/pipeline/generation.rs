@@ -148,6 +148,17 @@ pub(crate) fn validate_generation_workflow(workflow: &WorkflowSpec) -> anyhow::R
          different predicate would never be updated",
         serving.active
     );
+    let active_seed = workflow
+        .state
+        .get(&serving.active)
+        .map_or(serving.active.as_str(), |state| state.initializer.as_str());
+    anyhow::ensure!(
+        workflow.inputs.contains_key(active_seed),
+        "this workflow's serving active value '{}' resolves to initializer '{active_seed}', which \
+         is not a workflow input; generation admission must know the initial active request rows \
+         before setup executes",
+        serving.active
+    );
     for carry in carried {
         anyhow::ensure!(
             workflow.state.contains_key(&carry.cell),
@@ -819,21 +830,25 @@ impl GenerationOutputObserver {
         }
         Ok(())
     }
+    fn ensure_token_budget(&self, count: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.context
+                .generated_tokens
+                .len()
+                .checked_add(count)
+                .is_some_and(|size| size <= self.max_tokens),
+            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
+            self.max_tokens
+        );
+        Ok(())
+    }
     fn observe(
         &mut self,
         tokenizer: Option<&Tokenizer>,
         tokens: &[crate::TokenId],
         options: &GenerateOptions,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.context
-                .generated_tokens
-                .len()
-                .checked_add(tokens.len())
-                .is_some_and(|size| size <= self.max_tokens),
-            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
-            self.max_tokens
-        );
+        self.ensure_token_budget(tokens.len())?;
         for &token in tokens {
             self.context.generated_tokens.push(token);
             let text = match self.decoder.as_mut() {
@@ -943,17 +958,26 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
         &mut self,
         tokens: &[crate::TokenId],
     ) -> anyhow::Result<()> {
-        if let Some((output, options)) = self.output.as_mut() {
-            output
-                .observe(self.tokenizer, tokens, options)
-                .context("observe staged output for normal generation stops")?;
-        }
+        let observed = if let Some((output, options)) = self.output.as_mut() {
+            // Every emit belongs to the same atomic body, including emits
+            // following a stop. Refuse overflow before its publication.
+            output.ensure_token_budget(tokens.len())?;
+            if output.stop_reason().is_some() {
+                0
+            } else {
+                output
+                    .observe_prefix(self.tokenizer, tokens, options)
+                    .context("observe staged output for normal generation stops")?
+            }
+        } else {
+            tokens.len()
+        };
         if let Some(observer) = self.observer.as_deref_mut() {
             observer
                 .observe_tokens(
                     self.tokenizer
                         .context("tool-call output observation requires the package tokenizer")?,
-                    tokens,
+                    &tokens[..observed],
                 )
                 .context("observe staged generated output before output publication")?;
         }
@@ -1011,6 +1035,14 @@ pub(crate) fn run_declared_generation(
         None
     };
     let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
+    plan.ensure_single_stream_generation()?;
+    let output_name = runtime
+        .workflow_spec()
+        .outputs
+        .iter()
+        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
+        .map(|(name, _)| name)
+        .context("generation requires one package output with role: tokens")?;
     let generic_execution = core.is_none();
     let (outputs, host_stop_reason) = {
         anyhow::ensure!(
@@ -1057,23 +1089,16 @@ pub(crate) fn run_declared_generation(
         )
     };
 
-    let output = runtime
-        .workflow_spec()
-        .outputs
-        .iter()
-        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
-        .map(|(name, _)| name.clone())
-        .context("generation requires one package output with role: tokens")?;
-    let rows = outputs.rows(&output);
+    let rows = outputs.rows(output_name);
     anyhow::ensure!(
         rows.len() <= 1,
-        "generation cannot flatten multi-row ragged output '{output}'; consume semantic row \
+        "generation cannot flatten multi-row ragged output '{output_name}'; consume semantic row \
          streams with the tensor workflow API instead"
     );
     let token_ids = outputs
-        .aggregate(&output)
+        .aggregate(output_name)
         .or_else(|| rows.first().map(|(_, value)| *value))
-        .with_context(|| format!("the workflow did not emit tokens output '{output}'"))?
+        .with_context(|| format!("the workflow did not emit tokens output '{output_name}'"))?
         .to_vec_i64()?
         .into_iter()
         .map(|token| u32::try_from(token).context("the workflow emitted a token outside uint32"))
@@ -1083,7 +1108,7 @@ pub(crate) fn run_declared_generation(
     // generation. If they disagree, one is wrong and nothing outside can tell
     // which — so this refuses rather than picking one.
     if let Some(core) = core.as_deref() {
-        assert_streams_agree(&output, &token_ids, &core.committed_tokens())?;
+        assert_streams_agree(output_name, &token_ids, &core.committed_tokens())?;
     }
 
     /// Reject generic token output conversion or decoding failures before its

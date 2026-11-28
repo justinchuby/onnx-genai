@@ -321,9 +321,9 @@ fn build_from_bytes_with_weights(
     infer_shapes(&mut graph)?;
     // Serialized graphs can omit intermediate value types until inference.
     validate_topk_nodes(&graph)?;
-    validate_shape_size_dtypes(&graph, &graph.opset_imports)?;
     validate_split_to_sequence_nodes(&graph)?;
     validate_shape_only_types(&graph, graph.opset_imports.get("").copied())?;
+    validate_compress_dtypes(&graph)?;
 
     Ok((graph, Arc::new(store)))
 }
@@ -388,7 +388,7 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
         changed
     }
 
-    validate_einsum_nodes(graph)?;
+    validate_einsum_nodes_with_policy(graph, EinsumValidationPolicy::NativeRuntime)?;
     if lower(graph) {
         infer_shapes(graph)?;
     }
@@ -568,7 +568,7 @@ fn validate_ir(graph: &Graph) -> Result<(), LoaderError> {
 fn validate_loaded_model(graph: &Graph) -> Result<(), LoaderError> {
     // Check structure before inference, once initializer-backed values are sourced.
     let mut span = trace_span("load.validate_model", "load");
-    validate_model_structure(graph)?;
+    validate_model_structure(graph, EinsumValidationPolicy::NativeRuntime)?;
     if let Some(span) = span.as_mut() {
         span.set_args(Args::new().with("nodes", graph.num_nodes() as u64));
     }
@@ -584,7 +584,7 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
     // declared shapes rather than clobbering them. Values that stay symbolic
     // (genuinely data-dependent extents) are left for the session's JIT
     // fallback to resolve at run time.
-    let registry = InferenceRegistry::default_registry();
+    let registry = InferenceRegistry::native_runtime_registry();
     let opset_imports = graph.opset_imports.clone();
     let mut span = trace_span("load.shape_inference", "load");
     registry.infer_graph(graph, &opset_imports, MergePolicy::Permissive)?;
@@ -603,10 +603,12 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
 /// illegal or unsupported (RULES #1: fail at *load*, never via a silent
 /// sentinel at run time).
 ///
-/// This is the single cohesive entry point wired into **both** load paths — the
+/// The same structural validator is wired into **both** load paths — the
 /// disk/bytes loader ([`build_from_bytes_with_weights`]) and the session's
 /// programmatic entry ([`onnx_runtime_session`]'s `from_parts`/`from_graph`) —
-/// so the checks cannot drift between the two. It runs, in order:
+/// so the checks cannot drift between the two. Official validation uses the
+/// schema dtype table; standalone execution uses the explicit native dtype
+/// policy without changing graph or node opsets. It runs, in order:
 ///
 /// Protobuf-only invariants (`ir_version`, raw SSA names, `ref_attr_name`,
 /// subgraph shadows, and output names) run earlier in
@@ -619,18 +621,18 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
 ///    imported opset and validate every statically known equation/type/shape.
 /// 3. [`validate_topk_nodes`] — check the BF16 TopK schema revision where X's
 ///    dtype is known.
-/// 4. [`validate_shape_size_dtypes`] — reject input types that require a newer
-///    revision of Shape or Size than the effective imported opset.
-/// 5. [`validate_split_to_sequence_nodes`] — enforce the v24 bfloat16 type
+/// 4. [`validate_split_to_sequence_nodes`] — enforce the v24 bfloat16 type
 ///    boundary before the executor's sequence-op routing bypasses EP claims.
-/// 6. [`validate_no_control_flow`] — allow the implemented subgraph-bearing ops
+/// 5. [`validate_no_control_flow`] — allow the implemented subgraph-bearing ops
 ///    (`If`/`Loop`/`Scan`) and reject any other op carrying a `GraphProto`
 ///    attribute the executor cannot run.
-/// 7. [`validate_no_dangling_refs`] — every consumed tensor must be sourced
+/// 6. [`validate_no_dangling_refs`] — every consumed tensor must be sourced
 ///    (graph input, initializer, or an upstream node output).
-/// 8. [`validate_no_initializer_producer`] — an initializer must be a constant
+/// 7. [`validate_no_initializer_producer`] — an initializer must be a constant
 ///    source; reject any initializer value that is also a node output (shares a
 ///    `ValueId` with a producer), which the IR structural check does not cover.
+/// 9. [`validate_compress_dtypes`] — check the versioned data/output dtype set
+///    for Compress, including the BF16 boundary at opset 28.
 ///
 /// Each rejection names the offending node/op/tensor and explains what is
 /// expected. No sentinel defaults, no silent skips.
@@ -641,20 +643,103 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
 /// dependency cycles — are intentionally *not* re-checked here to avoid drift;
 /// this function adds the checks that path does not cover.
 pub fn validate_model(graph: &Graph) -> Result<(), LoaderError> {
-    validate_model_structure(graph)?;
+    validate_model_structure(graph, EinsumValidationPolicy::OfficialSchema)?;
     validate_shape_only_types(graph, graph.opset_imports.get("").copied())
 }
 
-fn validate_model_structure(graph: &Graph) -> Result<(), LoaderError> {
+/// Validate a graph for standalone native execution.
+///
+/// The graph and each node's resolved opset remain unchanged. Only executable
+/// dtype extensions whose operator semantics are unchanged may differ from
+/// [`validate_model`]'s official schema boundary.
+pub fn validate_model_for_native_execution(graph: &Graph) -> Result<(), LoaderError> {
+    validate_model_structure(graph, EinsumValidationPolicy::NativeRuntime)?;
+    validate_shape_only_types(graph, graph.opset_imports.get("").copied())
+}
+
+#[derive(Clone, Copy)]
+enum EinsumValidationPolicy {
+    OfficialSchema,
+    NativeRuntime,
+}
+
+fn validate_model_structure(
+    graph: &Graph,
+    einsum_policy: EinsumValidationPolicy,
+) -> Result<(), LoaderError> {
     validate_opset_imports(graph)?;
-    validate_einsum_nodes(graph)?;
+    validate_einsum_nodes_with_policy(graph, einsum_policy)?;
     validate_topk_nodes(graph)?;
-    validate_shape_size_dtypes(graph, &graph.opset_imports)?;
     validate_split_to_sequence_nodes(graph)?;
     validate_no_control_flow(graph)?;
     validate_no_dangling_refs(graph)?;
     validate_no_initializer_producer(graph)?;
+    validate_compress_dtypes(graph)?;
     Ok(())
+}
+
+fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {
+    use onnx_runtime_ir::DataType;
+
+    fn check_graph(graph: &Graph, model_opset: Option<u64>) -> Result<(), LoaderError> {
+        for (_, node) in graph.nodes.iter() {
+            if !node.is_default_domain() || node.op_type != "Compress" {
+                continue;
+            }
+            let schema = match node.local_opset().or(model_opset) {
+                Some(opset @ 9..=10) => (9, opset),
+                Some(opset @ 11..=27) => (11, opset),
+                Some(opset @ 28..) => (28, opset),
+                // Missing imports and opsets predating the operator are handled
+                // by the import validator and kernel registry, respectively.
+                _ => continue,
+            };
+            let data = node.inputs.first().copied().flatten();
+            let output = node.outputs.first().copied().flatten();
+            for (port, id) in [("input", data), ("output", output)] {
+                let Some(id) = id.filter(|&id| graph.value_type_is_known(id)) else {
+                    continue;
+                };
+                let dtype = graph.value(id).dtype;
+                // Compress-9/11 use all_tensor_types(); Compress-28 uses
+                // all_tensor_types_ir4(), which adds only BF16.
+                let allowed = match dtype {
+                    DataType::Float16
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Uint8
+                    | DataType::Uint16
+                    | DataType::Uint32
+                    | DataType::Uint64
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Bool
+                    | DataType::String
+                    | DataType::Complex64
+                    | DataType::Complex128 => true,
+                    DataType::BFloat16 => schema.0 == 28,
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(LoaderError::InvalidCompressDtype {
+                        node: node_label(node),
+                        port,
+                        dtype,
+                        schema: schema.0,
+                        opset: schema.1,
+                    });
+                }
+            }
+        }
+        for subgraph in graph.subgraphs.values() {
+            check_graph(subgraph, model_opset)?;
+        }
+        Ok(())
+    }
+
+    check_graph(graph, graph.opset_imports.get("").copied())
 }
 
 fn validate_shape_only_types(
@@ -710,59 +795,6 @@ fn validate_shape_only_types(
     }
     for subgraph in graph.subgraphs.values() {
         validate_shape_only_types(subgraph, imported_opset)?;
-    }
-    Ok(())
-}
-
-fn validate_shape_size_dtypes(
-    graph: &Graph,
-    imports: &std::collections::HashMap<String, u64>,
-) -> Result<(), LoaderError> {
-    use onnx_runtime_ir::DataType;
-
-    for node in graph.nodes.values() {
-        if !node.is_default_domain() || !matches!(node.op_type.as_str(), "Shape" | "Size") {
-            continue;
-        }
-        let Some(id) = node.inputs.first().copied().flatten() else {
-            continue;
-        };
-        let Some(input) = graph
-            .values
-            .get(id)
-            .filter(|_| graph.value_type_is_known(id))
-        else {
-            continue;
-        };
-        // The two schema histories share the same input-type additions.
-        // Keep this table scoped to the ONNX 19–24 revisions.
-        let since = match input.dtype {
-            DataType::Float8E4M3FN
-            | DataType::Float8E4M3FNUZ
-            | DataType::Float8E5M2
-            | DataType::Float8E5M2FNUZ => 19,
-            DataType::Int4 | DataType::Uint4 => 21,
-            DataType::Float4E2M1 => 23,
-            DataType::Float8E8M0 => 24,
-            _ => continue,
-        };
-        let opset = node
-            .local_opset()
-            .or_else(|| imports.get("").copied())
-            .unwrap_or(1);
-        if opset < since {
-            return Err(LoaderError::ShapeSizeDtypeBeforeOpset {
-                op: node.op_type.clone(),
-                node: node_label(node),
-                input: input.name.clone().unwrap_or_else(|| format!("{id:?}")),
-                dtype: input.dtype,
-                opset,
-                since,
-            });
-        }
-    }
-    for subgraph in graph.subgraphs.values() {
-        validate_shape_size_dtypes(subgraph, imports)?;
     }
     Ok(())
 }
@@ -898,11 +930,19 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
 /// Resolve and validate every default-domain `Einsum` against the model's
 /// effective imported opset before shape inference or placement.
 pub fn validate_einsum_nodes(graph: &Graph) -> Result<(), LoaderError> {
+    validate_einsum_nodes_with_policy(graph, EinsumValidationPolicy::OfficialSchema)
+}
+
+fn validate_einsum_nodes_with_policy(
+    graph: &Graph,
+    policy: EinsumValidationPolicy,
+) -> Result<(), LoaderError> {
     use onnx_runtime_ir::{Attribute, EinsumInput, EinsumPlan, EinsumSchema, EinsumShapePlan};
 
     fn check_graph(
         graph: &Graph,
         imports: &std::collections::HashMap<String, u64>,
+        policy: EinsumValidationPolicy,
     ) -> Result<(), LoaderError> {
         for (_, node) in graph.nodes.iter() {
             if !node.is_default_domain() || node.op_type != "Einsum" {
@@ -981,7 +1021,15 @@ pub fn validate_einsum_nodes(graph: &Graph) -> Result<(), LoaderError> {
                         .then_some(value.shape.as_slice()),
                 ));
             }
-            let plan = match EinsumPlan::build_for_opset(equation, &metadata, imported_opset) {
+            let planned = match policy {
+                EinsumValidationPolicy::OfficialSchema => {
+                    EinsumPlan::build_for_opset(equation, &metadata, imported_opset)
+                }
+                EinsumValidationPolicy::NativeRuntime => {
+                    EinsumPlan::build_for_native_opset(equation, &metadata, imported_opset)
+                }
+            };
+            let plan = match planned {
                 Ok(plan) => Some(plan),
                 Err(error) if error.is_incomplete_metadata() => {
                     if let Some(shapes) = metadata
@@ -1011,7 +1059,13 @@ pub fn validate_einsum_nodes(graph: &Graph) -> Result<(), LoaderError> {
                         detail: error.to_string(),
                     }
                 })?;
-                if !schema.supports_dtype(output.dtype) {
+                let output_dtype_supported = match policy {
+                    EinsumValidationPolicy::OfficialSchema => schema.supports_dtype(output.dtype),
+                    EinsumValidationPolicy::NativeRuntime => {
+                        schema.supports_native_dtype(output.dtype)
+                    }
+                };
+                if !output_dtype_supported {
                     return Err(LoaderError::InvalidEinsum {
                         node: node_label(node),
                         detail: format!(
@@ -1039,12 +1093,12 @@ pub fn validate_einsum_nodes(graph: &Graph) -> Result<(), LoaderError> {
             }
         }
         for subgraph in graph.subgraphs.values() {
-            check_graph(subgraph, imports)?;
+            check_graph(subgraph, imports, policy)?;
         }
         Ok(())
     }
 
-    check_graph(graph, &graph.opset_imports)
+    check_graph(graph, &graph.opset_imports, policy)
 }
 
 /// Validate ONNX model metadata and protobuf-level graph invariants before

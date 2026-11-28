@@ -12410,6 +12410,12 @@ mod weight_cache_accounting {
             "DeformConv" => NoWeightCache(
                 "samples into execution-local panels and consumes weights without retaining them",
             ),
+            "MaxRoiPool" => {
+                NoWeightCache("pools execution-local feature maps without retaining inputs")
+            }
+            "RNN" => {
+                NoWeightCache("W/R weights and any transformed staging remain execution-local")
+            }
             "RoiAlign" => NoWeightCache(
                 "retains only parsed attributes; tensor copies and pooled output staging are per execution",
             ),
@@ -12503,6 +12509,7 @@ mod weight_cache_accounting {
             "DFT",
             "DepthToSpace",
             "DequantizeLinear",
+            "Det",
             "Div",
             "Dropout",
             "DsaIndexSelect",
@@ -12552,6 +12559,7 @@ mod weight_cache_accounting {
             "MatMulBnb4",
             "Max",
             "MaxPool",
+            "MaxUnpool",
             "Mean",
             "MeanVarianceNormalization",
             "MelWeightMatrix",
@@ -12601,6 +12609,7 @@ mod weight_cache_accounting {
             "Relu",
             "Reshape",
             "Resize",
+            "ReverseSequence",
             "RotaryEmbedding",
             "Round",
             "STFT",

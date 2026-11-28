@@ -59,8 +59,10 @@ use common::{
     require_cuda, run_cpu, run_cuda, try_run_cuda,
 };
 use onnx_runtime_ep_api::ExecutionProvider;
-use onnx_runtime_ep_cuda::{CUDA_COVERED_OPS, CudaExecutionProvider};
-use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+use onnx_runtime_ep_cuda::{
+    CUDA_COVERED_OPS, CudaExecutionProvider, build_cuda_registry_descriptors,
+};
+use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, ValueId, static_shape};
 
 #[test]
 #[cfg_attr(
@@ -110,6 +112,353 @@ fn transpose_packed_cuda_matches_reference_bytes() {
             &[("perm", Attribute::Ints(vec![2, 0, 1]))],
         );
         assert_eq!(outputs[0], expected, "{dtype:?} at opset {opset}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable gpu-tests"
+)]
+fn packed_integer_cast_cuda_matches_strict_reference_bytes() {
+    let ep = require_cuda();
+    let shape = static_shape([7]);
+    let mut node = Node::new(NodeId(0), "Cast", vec![], vec![]);
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Uint4 as i64));
+    assert!(
+        ep.supports_op(&node, 1, &[shape.clone()], &[DataType::Uint8], &[])
+            .is_supported()
+    );
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Int2 as i64));
+    assert!(
+        ep.supports_op(&node, 1, &[shape], &[DataType::Uint8], &[])
+            .is_supported()
+    );
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float8E4M3FN as i64));
+    assert!(
+        ep.supports_op(&node, 25, &[static_shape([7])], &[DataType::Uint4], &[],)
+            .reason()
+            .is_some_and(|reason| reason.contains("does not support target dtype"))
+    );
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Uint4 as i64));
+    assert!(
+        ep.supports_op(
+            &node,
+            25,
+            &[static_shape([7])],
+            &[DataType::Float8E4M3FN],
+            &[],
+        )
+        .reason()
+        .is_some_and(|reason| reason.contains("does not support source dtype"))
+    );
+
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    assert!(
+        ep.supports_op(
+            &node,
+            27,
+            &[static_shape([3])],
+            &[DataType::Float6E2M3],
+            &[],
+        )
+        .reason()
+        .is_some_and(|reason| reason.contains("opset 28"))
+    );
+    assert!(
+        ep.supports_op(
+            &node,
+            28,
+            &[static_shape([3])],
+            &[DataType::Float6E2M3],
+            &[],
+        )
+        .is_supported()
+    );
+    node.attributes
+        .insert("to".into(), Attribute::Int(DataType::Int32 as i64));
+    assert!(
+        ep.supports_op(
+            &node,
+            28,
+            &[static_shape([3])],
+            &[DataType::Float6E2M3],
+            &[],
+        )
+        .reason()
+        .is_some_and(|reason| reason.contains("supports only"))
+    );
+    let cast_like = Node::new(NodeId(1), "CastLike", vec![], vec![]);
+    assert!(
+        ep.supports_op(
+            &cast_like,
+            15,
+            &[static_shape([3]), static_shape([3])],
+            &[DataType::Float6E2M3, DataType::Float32],
+            &[],
+        )
+        .reason()
+        .is_some_and(|reason| reason.contains("standard Cast"))
+    );
+
+    let cases = [
+        (
+            "uint8-to-uint4-codes-and-zero-points",
+            1,
+            input(DataType::Uint8, &[7], &[0u8, 1, 7, 8, 15, 16, 255]),
+            DataType::Uint4,
+            vec![0x10, 0x87, 0x0f, 0x0f],
+        ),
+        (
+            "uint4-to-int2-between-packed-types",
+            1,
+            input(DataType::Uint4, &[5], &[0x10u8, 0x87, 0xff]),
+            DataType::Int2,
+            vec![0x34, 0x03],
+        ),
+        (
+            "int2-to-int4-sign-extension",
+            1,
+            input(DataType::Int2, &[5], &[0x34u8, 0x03]),
+            DataType::Int4,
+            vec![0x10, 0x0f, 0x0f],
+        ),
+    ];
+    for (label, opset, source, target, expected) in cases {
+        let attrs = [("to", Attribute::Int(target as i64))];
+        let outputs = [(target, source.shape.clone())];
+        assert_eq!(
+            run_cpu(
+                "Cast",
+                "",
+                opset,
+                std::slice::from_ref(&source),
+                &outputs,
+                &attrs
+            )[0],
+            expected,
+            "{label}: CPU reference"
+        );
+        assert_eq!(
+            run_cuda(
+                &ep,
+                "Cast",
+                "",
+                opset,
+                std::slice::from_ref(&source),
+                &outputs,
+                &attrs,
+            )[0],
+            expected,
+            "{label}: CUDA"
+        );
+    }
+
+    let floats = float_input(
+        DataType::Float32,
+        &[6],
+        &[-20.0, -8.9, -7.9, 7.9, 8.0, f32::NAN],
+    );
+    let attrs = [("to", Attribute::Int(DataType::Int4 as i64))];
+    let outputs = [(DataType::Int4, vec![6])];
+    let expected = vec![0x8c, 0x79, 0x08];
+    assert_eq!(
+        run_cpu(
+            "Cast",
+            "",
+            1,
+            std::slice::from_ref(&floats),
+            &outputs,
+            &attrs
+        )[0],
+        expected
+    );
+    assert_eq!(
+        run_cuda(&ep, "Cast", "", 1, &[floats], &outputs, &attrs)[0],
+        expected
+    );
+
+    let source = input(DataType::Uint8, &[5], &[0u8, 1, 2, 3, 4]);
+    let target = input(DataType::Uint2, &[1], &[0u8]);
+    let outputs = [(DataType::Uint2, vec![5])];
+    let expected = vec![0xe4, 0x00];
+    assert_eq!(
+        run_cpu(
+            "CastLike",
+            "",
+            15,
+            &[source.clone(), target.clone()],
+            &outputs,
+            &[],
+        )[0],
+        expected
+    );
+    assert_eq!(
+        run_cuda(&ep, "CastLike", "", 15, &[source, target], &outputs, &[])[0],
+        expected
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+fn native_random_cuda_distribution_dtype_seed_and_capture() {
+    use onnx_runtime_ep_api::ExecutionProvider;
+
+    let ep = require_cuda();
+    const COUNT: usize = 4096;
+    for (op, dtype, version) in [
+        ("RandomNormal", DataType::Float64, 1),
+        ("RandomNormalLike", DataType::BFloat16, 22),
+        ("RandomUniform", DataType::Float16, 1),
+        ("RandomUniformLike", DataType::Float32, 1),
+    ] {
+        let inputs = if op.ends_with("Like") {
+            vec![input(DataType::Int32, &[COUNT], &[15_i32; COUNT])]
+        } else {
+            vec![]
+        };
+        let outputs = [(dtype, vec![COUNT])];
+        let mut attrs = vec![
+            ("dtype", Attribute::Int(dtype as i64)),
+            ("seed", Attribute::Float(0.25)),
+        ];
+        if inputs.is_empty() {
+            attrs.push(("shape", Attribute::Ints(vec![COUNT as i64])));
+        }
+        let normal = op.starts_with("RandomNormal");
+        attrs.extend(if normal {
+            [
+                ("mean", Attribute::Float(2.0)),
+                ("scale", Attribute::Float(0.5)),
+            ]
+        } else {
+            [
+                ("low", Attribute::Float(-2.0)),
+                ("high", Attribute::Float(3.0)),
+            ]
+        });
+        let first = run_cuda(&ep, op, "", version, &inputs, &outputs, &attrs);
+        assert_eq!(
+            first,
+            run_cuda(&ep, op, "", version, &inputs, &outputs, &attrs),
+            "{op}"
+        );
+        let values = decode_floats(&first[0], dtype);
+        let mean = values.iter().sum::<f32>() / COUNT as f32;
+        if normal {
+            let variance = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / COUNT as f32;
+            assert!((mean - 2.0).abs() < 0.06, "{op}: mean {mean}");
+            assert!((variance - 0.25).abs() < 0.04, "{op}: variance {variance}");
+        } else {
+            assert!(
+                values.iter().all(|value| (-2.0..=3.0).contains(value)),
+                "{op}"
+            );
+            assert!((mean - 0.5).abs() < 0.15, "{op}: mean {mean}");
+        }
+
+        let (graph, id) = common::build_graph(op, "", version, &inputs, &outputs, &attrs);
+        let shapes = inputs
+            .iter()
+            .map(|input| input.shape.clone())
+            .collect::<Vec<_>>();
+        let kernel = ep.get_kernel(graph.node(id), &shapes, version).unwrap();
+        let support = kernel.capture_support();
+        assert!(
+            support
+                .reason()
+                .is_some_and(|reason| reason.contains("RNG state")),
+            "{op}"
+        );
+        if dtype == DataType::BFloat16 {
+            let claim = ep.supports_op(
+                graph.node(id),
+                21,
+                &[onnx_runtime_ir::static_shape([COUNT])],
+                &[DataType::Int32],
+                &[],
+            );
+            assert!(
+                claim
+                    .reason()
+                    .is_some_and(|reason| reason.contains("BF16 starting at opset 22"))
+            );
+        }
+        if op.ends_with("Like") {
+            let claim = ep.supports_op(
+                graph.node(id),
+                version,
+                &[onnx_runtime_ir::static_shape([COUNT])],
+                &[DataType::String],
+                &[],
+            );
+            assert!(
+                claim
+                    .reason()
+                    .is_some_and(|reason| reason.contains("no CUDA representation"))
+            );
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn gelu_opset20_cuda_preserves_float64_precision() {
+    let ep = require_cuda();
+    let xs = [
+        -3.123_456_789_012_345_f64,
+        -0.731_234_567_890_123,
+        0.613_579_246_801_357,
+        2.123_456_789_012_345,
+    ];
+    // Independent binary64 references from the normal CDF (erfc) and tanh formulas.
+    let exact = [
+        -0.002_791_435_029_202_671_6,
+        -0.169_878_911_821_562_23,
+        0.448_068_269_507_055_3,
+        2.087_659_986_821_002_6,
+    ];
+    let tanh = [
+        -0.002_428_442_720_514_409_3,
+        -0.169_942_551_318_503_17,
+        0.448_032_695_466_633_16,
+        2.087_864_070_651_28,
+    ];
+    let shape = [2, 2];
+    let x = input(DataType::Float64, &shape, &xs);
+    for (mode, expected) in [(None, exact), (Some("none"), exact), (Some("tanh"), tanh)] {
+        let attrs = mode
+            .map(|m| vec![("approximate", Attribute::String(m.as_bytes().to_vec()))])
+            .unwrap_or_default();
+        let output = run_cuda(
+            &ep,
+            "Gelu",
+            "",
+            20,
+            std::slice::from_ref(&x),
+            &[(DataType::Float64, shape.to_vec())],
+            &attrs,
+        );
+        assert_eq!(output[0].len(), std::mem::size_of_val(&expected));
+        for ((bytes, x), expected) in output[0].chunks_exact(8).zip(xs).zip(expected) {
+            let got = f64::from_ne_bytes(bytes.try_into().unwrap());
+            assert!(
+                (got - expected).abs() <= 2e-15,
+                "{mode:?}: GELU({x})={got}, expected {expected}"
+            );
+        }
     }
 }
 
@@ -365,6 +714,173 @@ fn qlinear_matmul_cases() -> Vec<Case> {
             compare: Compare::ExactBytes,
         },
     ]
+}
+
+#[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA")]
+fn qlinear_matmul_scale_types_match_expected_integer_bytes() {
+    let ep = require_cuda();
+    for case in qlinear_matmul_cases() {
+        run_case(&ep, &case);
+    }
+    for (opset, scale_dtype) in [
+        (10, DataType::Float32),
+        (10, DataType::Float16),
+        (10, DataType::BFloat16),
+        (21, DataType::Float16),
+        (21, DataType::BFloat16),
+    ] {
+        let mut case = Case {
+            label: format!("QLinearMatMul-{opset}[{scale_dtype:?},per-row-column,ties]"),
+            op: "QLinearMatMul",
+            domain: "",
+            opset,
+            inputs: vec![
+                input(DataType::Uint8, &[2, 1], &[4u8, 6]),
+                float_input(scale_dtype, &[2], &[0.5, 1.5]),
+                input(DataType::Uint8, &[2], &[3u8, 3]),
+                input(DataType::Int8, &[1, 2], &[2i8, -2]),
+                float_input(scale_dtype, &[2], &[1.0, 0.5]),
+                input(DataType::Int8, &[2], &[1i8, -1]),
+                float_input(scale_dtype, &[], &[1.0]),
+                input(DataType::Uint8, &[], &[10u8]),
+            ],
+            outputs: vec![(DataType::Uint8, vec![2, 2])],
+            attrs: vec![],
+            compare: Compare::ExactBytes,
+        };
+        assert_eq!(
+            run_case(&ep, &case),
+            vec![vec![10, 10, 14, 8]],
+            "{}",
+            case.label
+        );
+        case.inputs[6] = float_input(scale_dtype, &[], &[f32::NAN]);
+        let err = try_run_cuda(
+            &ep,
+            case.op,
+            case.domain,
+            case.opset,
+            &case.inputs,
+            &case.outputs,
+            &case.attrs,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("y_scale values must be finite and positive"),
+            "{err}"
+        );
+    }
+
+    for (dtype, scales, accumulator, output_zero, expected) in [
+        (DataType::Float16, [0.2, 0.75, 0.2], 2u8, 0u8, 1),
+        (DataType::BFloat16, [0.5, 1024.0, 76.0], 2, 0, 14),
+        (DataType::Float16, [256.0; 3], 1, 0, 255),
+        (
+            DataType::BFloat16,
+            [f32::from_bits(0x5f80_0000); 3],
+            1,
+            0,
+            255,
+        ),
+        (DataType::Float16, [256.0; 3], 0, 17, 0),
+        (
+            DataType::BFloat16,
+            [f32::from_bits(0x5f80_0000); 3],
+            0,
+            17,
+            0,
+        ),
+    ] {
+        let [a_scale, b_scale, y_scale] = scales.map(|scale| float_input(dtype, &[], &[scale]));
+        let case = Case {
+            label: format!("QLinearMatMul-21[{dtype:?},scale-arithmetic,{scales:?}]"),
+            op: "QLinearMatMul",
+            domain: "",
+            opset: 21,
+            inputs: vec![
+                input(DataType::Uint8, &[1, 1], &[accumulator]),
+                a_scale,
+                input(DataType::Uint8, &[], &[0u8]),
+                input(DataType::Int8, &[1, 1], &[1i8]),
+                b_scale,
+                input(DataType::Int8, &[], &[0i8]),
+                y_scale,
+                input(DataType::Uint8, &[], &[output_zero]),
+            ],
+            outputs: vec![(DataType::Uint8, vec![1, 1])],
+            attrs: vec![],
+            compare: Compare::ExactBytes,
+        };
+        assert_eq!(run_case(&ep, &case), vec![vec![expected]], "{}", case.label);
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA")]
+fn qlinear_matmul_half_scale_admission_is_native_only() {
+    let native = require_cuda();
+    let legacy = CudaExecutionProvider::new_for_ort_plugin().expect("construct legacy CUDA EP");
+    let node = Node::new(
+        NodeId(0),
+        "QLinearMatMul",
+        (0..8).map(|id| Some(ValueId(id))).collect(),
+        vec![ValueId(8)],
+    );
+    let mut case = qlinear_matmul_cases().remove(0);
+    case.opset = 21;
+    let shapes: Vec<_> = case
+        .inputs
+        .iter()
+        .map(|tensor| static_shape(tensor.shape.iter().copied()))
+        .collect();
+    let mut dtypes: Vec<_> = case.inputs.iter().map(|tensor| tensor.dtype).collect();
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        for index in [1, 4, 6] {
+            dtypes[index] = dtype;
+        }
+        assert!(
+            native
+                .supports_op(&node, 21, &shapes, &dtypes, &[])
+                .is_supported()
+        );
+        assert!(
+            !native
+                .supports_op(&node, 9, &shapes, &dtypes, &[])
+                .is_supported()
+        );
+        assert!(
+            native
+                .supports_op(&node, 10, &shapes, &dtypes, &[])
+                .is_supported()
+        );
+        assert!(
+            !legacy
+                .supports_op(&node, 10, &shapes, &dtypes, &[])
+                .is_supported()
+        );
+        assert!(
+            !legacy
+                .supports_op(&node, 21, &shapes, &dtypes, &[])
+                .is_supported()
+        );
+    }
+
+    let descriptors = onnx_runtime_ep_cuda::build_cuda_registry_descriptors(legacy.registry());
+    let entries: Vec<_> = descriptors
+        .iter()
+        .filter(|op| op.op_type == "QLinearMatMul" && op.domain.is_empty())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].since_version, entries[0].end_version),
+        (10, u64::MAX)
+    );
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        assert!(entries[0].supported_dtypes.contains(&dtype));
+    }
+    assert_eq!(run_case(&legacy, &case), run_case(&native, &case));
 }
 
 fn resize_cases() -> Vec<Case> {
@@ -710,35 +1226,295 @@ fn grid_sample_cases() -> Vec<Case> {
     let image = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let grid = [-1.4, -1.2, 0.0, 0.0, 1.3, 1.4, 0.6, -0.7];
     [
-        ("bilinear", "zeros", 0, DataType::Float32, 1e-5),
-        ("bilinear", "border", 1, DataType::Float16, 3e-3),
-        ("bilinear", "reflection", 0, DataType::BFloat16, 3e-2),
-        ("nearest", "zeros", 1, DataType::Float32, 1e-5),
-        ("nearest", "border", 0, DataType::Float16, 3e-3),
-        ("nearest", "reflection", 1, DataType::BFloat16, 3e-2),
+        (16, "bilinear", "zeros", 0, DataType::Float32, 1e-5),
+        (20, "linear", "border", 1, DataType::Float16, 3e-3),
+        (22, "linear", "reflection", 0, DataType::BFloat16, 3e-2),
+        (16, "nearest", "zeros", 1, DataType::Float32, 1e-5),
+        (20, "nearest", "border", 0, DataType::Float16, 3e-3),
+        (22, "nearest", "reflection", 1, DataType::BFloat16, 3e-2),
     ]
     .into_iter()
-    .map(|(mode, padding, align_corners, dtype, tolerance)| Case {
-        label: format!("GridSample[{mode},{padding},align-corners={align_corners},out-of-bounds]"),
-        op: "GridSample",
-        domain: "",
-        opset: 20,
-        inputs: vec![
-            float_input(dtype, &[1, 1, 2, 3], &image),
-            float_input(dtype, &[1, 2, 2, 2], &grid),
-        ],
-        outputs: vec![(dtype, vec![1, 1, 2, 2])],
-        attrs: vec![
-            ("mode", Attribute::String(mode.as_bytes().to_vec())),
-            (
-                "padding_mode",
-                Attribute::String(padding.as_bytes().to_vec()),
+    .map(
+        |(opset, mode, padding, align_corners, dtype, tolerance)| Case {
+            label: format!(
+                "GridSample[{mode},{padding},align-corners={align_corners},out-of-bounds]"
             ),
-            ("align_corners", Attribute::Int(align_corners)),
-        ],
-        compare: Compare::Float { tol: tolerance },
-    })
+            op: "GridSample",
+            domain: "",
+            opset,
+            inputs: vec![
+                float_input(dtype, &[1, 1, 2, 3], &image),
+                float_input(dtype, &[1, 2, 2, 2], &grid),
+            ],
+            outputs: vec![(dtype, vec![1, 1, 2, 2])],
+            attrs: vec![
+                ("mode", Attribute::String(mode.as_bytes().to_vec())),
+                (
+                    "padding_mode",
+                    Attribute::String(padding.as_bytes().to_vec()),
+                ),
+                ("align_corners", Attribute::Int(align_corners)),
+            ],
+            compare: Compare::Float { tol: tolerance },
+        },
+    )
     .collect()
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn grid_sample_ort_plugin_keeps_existing_routes() {
+    use onnx_runtime_ep_api::ExecutionProvider;
+    use onnx_runtime_ir::{Node, NodeId, ValueId, static_shape};
+
+    let plugin = CudaExecutionProvider::new_for_ort_plugin().expect("ORT plugin CUDA provider");
+    let native = require_cuda();
+    let versions = |ep: &CudaExecutionProvider| {
+        onnx_runtime_ep_cuda::build_cuda_registry_descriptors(ep.registry())
+            .into_iter()
+            .filter(|entry| entry.domain.is_empty() && entry.op_type == "GridSample")
+            .map(|entry| (entry.since_version, entry.end_version))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&plugin), [(16, u64::MAX), (20, u64::MAX)]);
+    assert_eq!(
+        versions(&native),
+        [(16, u64::MAX), (20, u64::MAX), (22, u64::MAX)]
+    );
+
+    let f32 = DataType::Float32;
+    let image = [
+        float_input(f32, &[1, 1, 2, 3], &[1., 2., 3., 4., 5., 6.]),
+        float_input(f32, &[1, 1, 1, 2], &[0., 0.]),
+    ];
+    for (opset, mode) in [(19, "bilinear"), (20, "linear"), (22, "linear")] {
+        let output = run_cuda(
+            &plugin,
+            "GridSample",
+            "",
+            opset,
+            &image,
+            &[(f32, vec![1, 1, 1, 1])],
+            &[("mode", Attribute::String(mode.into()))],
+        );
+        assert_eq!(decode_floats(&output[0], f32), [3.5]);
+    }
+
+    let image = [static_shape([1, 1, 2, 3]), static_shape([1, 1, 1, 2])];
+    let volume = [static_shape([1, 1, 2, 3, 4]), static_shape([1, 1, 1, 1, 3])];
+    for (opset, mode, shapes, dtypes, reason) in [
+        (19, "bicubic", &image, [f32, f32], "mode"),
+        (20, "cubic", &image, [f32, f32], "mode"),
+        (20, "nearest", &volume, [f32, f32], "rank 5"),
+        (22, "linear", &image, [f32, DataType::BFloat16], "dtype"),
+    ] {
+        let mut node = Node::new(
+            NodeId(0),
+            "GridSample",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        assert!(
+            native
+                .supports_op(&node, opset, shapes, &dtypes, &[])
+                .is_supported()
+        );
+        let claim = plugin.supports_op(&node, opset, shapes, &dtypes, &[]);
+        assert!(
+            !claim.is_supported(),
+            "{mode}/{opset} must remain standalone-only"
+        );
+        assert!(
+            claim.reason().is_some_and(|text| text.contains(reason)),
+            "{claim:?}"
+        );
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn grid_sample_matches_pinned_onnx() {
+    let ep = require_cuda();
+    let check = |label: &str,
+                 opset,
+                 mode: &str,
+                 padding: &str,
+                 aligned,
+                 inputs: &[Tensor],
+                 dtype,
+                 output_shape: &[usize],
+                 expected: &[f32]| {
+        let output = run_cuda(
+            &ep,
+            "GridSample",
+            "",
+            opset,
+            inputs,
+            &[(dtype, output_shape.to_vec())],
+            &[
+                ("mode", Attribute::String(mode.into())),
+                ("padding_mode", Attribute::String(padding.into())),
+                ("align_corners", Attribute::Int(aligned)),
+            ],
+        );
+        assert_close(
+            label,
+            dtype,
+            &decode_floats(&output[0], dtype),
+            expected,
+            1e-4,
+        );
+    };
+    let f32 = DataType::Float32;
+    // ONNX 622adf94d4e720142950aa8178f7357d52e63db0, backend/test/case/node/gridsample.py.
+    let image = [
+        float_input(f32, &[1, 1, 3, 2], &[0., 1., 2., 3., 4., 5.]),
+        float_input(
+            f32,
+            &[1, 2, 4, 2],
+            &[
+                -1., -0.8, -0.6, -0.5, -0.1, -0.2, 0.7, 0., 0., 0.4, 0.2, -0.2, -0.3, 0.5, -1., 1.,
+            ],
+        ),
+    ];
+    for (opset, mode) in [(19, "bicubic"), (20, "cubic"), (22, "cubic")] {
+        for (aligned, expected) in [
+            (
+                0,
+                [
+                    -0.173250, 0.284265, 1.923106, 2.568, 5.170375, 2.284414, 4.744844, 1.046875,
+                ],
+            ),
+            (
+                1,
+                [
+                    0.304001, 1.128_75, 2.266_27, 3.144844, 4.531_5, 2.455_36, 4.599819, 4.000000,
+                ],
+            ),
+        ] {
+            check(
+                &format!("pinned bicubic/{opset}/align={aligned}"),
+                opset,
+                mode,
+                "zeros",
+                aligned,
+                &image,
+                f32,
+                &[1, 1, 2, 4],
+                &expected,
+            );
+        }
+    }
+    let volume = [
+        float_input(
+            f32,
+            &[1, 1, 3, 2, 2],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        ),
+        float_input(
+            f32,
+            &[1, 2, 4, 2, 3],
+            &[
+                -1., -1., -1., -1., -0.5, 0.3, -0.5, -0.5, -0.5, 1., -0.6, -1., -0.2, -0.2, -0.2,
+                0.4, 0.2, 0.6, 0., 0., 0., -1., 0., 0., 0., 0., 0., -1., 1., 0., -0.2, -0.2, -0.2,
+                1., 0.4, -0.2, 0.5, 0.5, 0.5, -1., -0.8, 0.8, 1., 1., 1., 0.4, 0.6, -0.3,
+            ],
+        ),
+    ];
+    for (mode, aligned, expected) in [
+        (
+            "nearest",
+            0,
+            [
+                1., 5., 1., 0., 5., 12., 5., 5., 5., 0., 5., 0., 12., 9., 0., 8.,
+            ],
+        ),
+        (
+            "nearest",
+            1,
+            [
+                1., 5., 1., 2., 5., 12., 5., 5., 5., 7., 5., 8., 12., 9., 12., 8.,
+            ],
+        ),
+        (
+            "linear",
+            0,
+            [
+                0.125, 3.4, 2., 0.45, 4.7, 10.9, 6.5, 3., 6.5, 1.75, 4.7, 3.3, 11., 2.52, 1.5, 5.49,
+            ],
+        ),
+        (
+            "linear",
+            1,
+            [
+                1., 6.7, 3.75, 2.4, 5.4, 9.3, 6.5, 6., 6.5, 7., 5.4, 6.6, 9.25, 8.4, 12., 6.1,
+            ],
+        ),
+    ] {
+        check(
+            &format!("pinned volume/{mode}/align={aligned}"),
+            20,
+            mode,
+            "zeros",
+            aligned,
+            &volume,
+            f32,
+            &[1, 1, 2, 4, 2],
+            &expected,
+        );
+    }
+
+    // An impulse at one corner at the center sample uses the inner cubic weight on all three axes.
+    let impulse = [
+        float_input(f32, &[1, 1, 2, 2, 2], &[1., 0., 0., 0., 0., 0., 0., 0.]),
+        float_input(DataType::Float16, &[1, 1, 1, 1, 3], &[0., 0., 0.]),
+    ];
+    check(
+        "tricubic impulse",
+        20,
+        "cubic",
+        "zeros",
+        0,
+        &impulse,
+        f32,
+        &[1, 1, 1, 1, 1],
+        &[0.59375f32.powi(3)],
+    );
+
+    // At x=-0.5, the four cubic taps are at -2, -1, 0, 1. Border clamps
+    // both negatives to 0; half-pixel reflection maps them to 1 and 0.
+    let line = [
+        float_input(f32, &[1, 1, 3], &[2., 6., 10.]),
+        float_input(DataType::BFloat16, &[1, 2, 1], &[-1., -5.]),
+    ];
+    let border_line = [
+        float_input(f32, &[1, 1, 3], &[2., 6., 10.]),
+        float_input(DataType::BFloat16, &[1, 4, 1], &[-1., -1.25, 1.25, 1.]),
+    ];
+    check(
+        "cubic line/border",
+        22,
+        "cubic",
+        "border",
+        0,
+        &border_line,
+        f32,
+        &[1, 1, 4],
+        &[1.625, 2., 10., 10.375],
+    );
+    check(
+        "cubic line/reflection",
+        22,
+        "cubic",
+        "reflection",
+        0,
+        &line,
+        f32,
+        &[1, 1, 2],
+        &[1.25, 1.25],
+    );
 }
 
 fn dropout_cases() -> Vec<Case> {
@@ -926,6 +1702,64 @@ fn group_normalization_cases() -> Vec<Case> {
     cases
 }
 
+fn negative_log_likelihood_loss_cases() -> Vec<Case> {
+    let op = onnx_runtime_ep_api::negative_log_likelihood_loss::OP;
+    let mut cases = vec![Case {
+        label: format!("{op}[f64,default-mean,rank2]"),
+        op,
+        domain: "",
+        opset: 19,
+        inputs: vec![
+            input(DataType::Float64, &[2, 2], &[-1_f64, -2., -3., -4.]),
+            input(DataType::Int64, &[2], &[0_i64, 1]),
+        ],
+        outputs: vec![(DataType::Float64, vec![])],
+        attrs: vec![],
+        compare: Compare::ExactBytes,
+    }];
+    for (dtype, opset) in [
+        (DataType::Float32, 21),
+        (DataType::Float16, 20),
+        (DataType::BFloat16, 22),
+        (DataType::BFloat16, 29),
+    ] {
+        for reduction in ["none", "sum", "mean"] {
+            cases.push(Case {
+                label: format!("{op}[{dtype:?},opset{opset},{reduction}]"),
+                op,
+                domain: "",
+                opset,
+                inputs: vec![
+                    float_input(
+                        dtype,
+                        &[2, 2, 1, 2],
+                        &[-1., -2., -3., -4., -5., -6., -7., -8.],
+                    ),
+                    input(DataType::Int32, &[2, 1, 2], &[1_i32, -99, 0, 1]),
+                    float_input(dtype, &[2], &[1., 2.]),
+                ],
+                outputs: vec![(
+                    dtype,
+                    if reduction == "none" {
+                        vec![2, 1, 2]
+                    } else {
+                        vec![]
+                    },
+                )],
+                attrs: vec![
+                    (
+                        "reduction",
+                        Attribute::String(reduction.as_bytes().to_vec()),
+                    ),
+                    ("ignore_index", Attribute::Int(-99)),
+                ],
+                compare: Compare::ExactBytes,
+            });
+        }
+    }
+    cases
+}
+
 fn lp_pool_cases() -> Vec<Case> {
     vec![
         Case {
@@ -975,7 +1809,7 @@ fn lp_pool_cases() -> Vec<Case> {
             label: "LpPool[p=2,dilation,bf16]".into(),
             op: "LpPool",
             domain: "",
-            opset: 18,
+            opset: 22,
             inputs: vec![float_input(
                 DataType::BFloat16,
                 &[1, 1, 4, 4],
@@ -1216,8 +2050,232 @@ fn reduction_f32(op: &'static str) -> Vec<Case> {
         .collect()
 }
 
-/// Extended floating-point reductions widen every input dtype to f32 for the
-/// accumulator and post-op, then narrow once to the output dtype.
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA with gpu-tests enabled"
+)]
+#[test]
+fn bool_extrema_cuda_version_admission() {
+    let ep = require_cuda();
+    let descriptors = build_cuda_registry_descriptors(ep.registry());
+    let legacy_plugin_dtypes = [
+        DataType::Float32,
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Uint8,
+        DataType::Uint16,
+        DataType::Uint32,
+        DataType::Uint64,
+    ];
+    for (op, numeric_expected, bool_expected) in [
+        ("ReduceMax", [3i64, 5], [1u8, 1]),
+        ("ReduceMin", [1i64, -1], [1u8, 0]),
+    ] {
+        let inputs = [
+            input(DataType::Bool, &[2, 3], &[1u8, 1, 1, 0, 1, 0]),
+            input(DataType::Int64, &[1], &[1i64]),
+        ];
+        let bool_outputs = [(DataType::Bool, vec![2, 1])];
+        let (graph, id) = build_graph(op, "", 19, &inputs, &bool_outputs, &[]);
+        let claim = ep.supports_op(
+            graph.node(id),
+            19,
+            &[],
+            &[DataType::Bool, DataType::Int64],
+            &[],
+        );
+        let reason = claim.reason().expect("CUDA must decline pre-opset-20 BOOL");
+        assert!(
+            reason.contains(op)
+                && reason.contains("BOOL")
+                && reason.contains("19")
+                && reason.contains("20"),
+            "{reason}"
+        );
+        let output = run_cuda(&ep, op, "", 20, &inputs, &bool_outputs, &[]);
+        assert_eq!(output[0], bool_expected, "{op} native BOOL opset 20");
+
+        let mut entries = descriptors
+            .iter()
+            .filter(|desc| desc.op_type == op && desc.domain.is_empty());
+        let entry = entries.next().expect("legacy CUDA plugin entry");
+        assert!(entries.next().is_none(), "{op} ORT range was split");
+        assert_eq!((entry.since_version, entry.end_version), (1, u64::MAX));
+        assert_eq!(entry.supported_dtypes, legacy_plugin_dtypes.as_slice());
+
+        let axes = &inputs[1];
+        let fp16_data = [1., 2., 3., 0., 5., -1.].map(half::f16::from_f32);
+        let fp16_expected = numeric_expected.map(|value| half::f16::from_f32(value as f32));
+        for opset in [19, 20] {
+            let output = run_cuda(
+                &ep,
+                op,
+                "",
+                opset,
+                &[
+                    input(DataType::Int64, &[2, 3], &[1i64, 2, 3, 0, 5, -1]),
+                    axes.clone(),
+                ],
+                &[(DataType::Int64, vec![2, 1])],
+                &[],
+            );
+            assert_eq!(
+                output[0],
+                common::raw(&numeric_expected),
+                "{op} INT64 opset {opset}"
+            );
+            let output = run_cuda(
+                &ep,
+                op,
+                "",
+                opset,
+                &[input(DataType::Float16, &[2, 3], &fp16_data), axes.clone()],
+                &[(DataType::Float16, vec![2, 1])],
+                &[],
+            );
+            assert_eq!(
+                output[0],
+                common::raw(&fp16_expected),
+                "{op} FP16 opset {opset}"
+            );
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA with gpu-tests enabled"
+)]
+#[test]
+fn bool_extrema_cuda_matches_onnx() {
+    let ep = require_cuda();
+    // `run_cuda` requires a CUDA claim and calls the kernel on device buffers
+    // directly; there is no session partitioner or CPU fallback.
+    for (op, pair, nonadjacent, empty_identity) in [
+        ("ReduceMax", [1u8, 1, 1, 0], [1u8, 1, 0], 0u8),
+        ("ReduceMin", [1, 0, 0, 0], [1, 0, 0], 1),
+    ] {
+        // Truth table and empty-group shape from ONNX's pinned extrema fixtures.
+        let data = input(DataType::Bool, &[4, 2], &[1u8, 1, 1, 0, 0, 1, 0, 0]);
+        let empty_axes = input(DataType::Int64, &[0], &[] as &[i64]);
+        let cases = [
+            (
+                "truth table",
+                vec![data.clone(), input(DataType::Int64, &[1], &[1i64])],
+                1,
+                0,
+                vec![4, 1],
+                pair.to_vec(),
+            ),
+            (
+                "negative nonadjacent axes",
+                vec![
+                    input(
+                        DataType::Bool,
+                        &[2, 3, 2],
+                        &[1u8, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0],
+                    ),
+                    input(DataType::Int64, &[2], &[-1i64, 0]),
+                ],
+                0,
+                0,
+                vec![3],
+                nonadjacent.to_vec(),
+            ),
+            (
+                "omitted axes",
+                vec![data.clone()],
+                0,
+                0,
+                vec![],
+                vec![pair[1]],
+            ),
+            (
+                "omitted positional axes noop",
+                vec![data.clone(), absent_input(DataType::Int64)],
+                0,
+                1,
+                vec![4, 2],
+                data.bytes.clone(),
+            ),
+            (
+                "explicit empty axes",
+                vec![data.clone(), empty_axes.clone()],
+                0,
+                0,
+                vec![],
+                vec![pair[1]],
+            ),
+            (
+                "explicit empty axes noop",
+                vec![data.clone(), empty_axes],
+                0,
+                1,
+                vec![4, 2],
+                data.bytes.clone(),
+            ),
+            (
+                "empty groups",
+                vec![
+                    input(DataType::Bool, &[2, 0, 4], &[] as &[u8]),
+                    input(DataType::Int64, &[1], &[1i64]),
+                ],
+                1,
+                0,
+                vec![2, 1, 4],
+                vec![empty_identity; 8],
+            ),
+            (
+                "empty output",
+                vec![
+                    input(DataType::Bool, &[0, 2], &[] as &[u8]),
+                    input(DataType::Int64, &[1], &[1i64]),
+                ],
+                1,
+                0,
+                vec![0, 1],
+                vec![],
+            ),
+        ];
+        for (name, inputs, keepdims, noop, shape, expected) in cases {
+            let output = run_cuda(
+                &ep,
+                op,
+                "",
+                20,
+                &inputs,
+                &[(DataType::Bool, shape)],
+                &[
+                    ("keepdims", Attribute::Int(keepdims)),
+                    ("noop_with_empty_axes", Attribute::Int(noop)),
+                ],
+            );
+            assert_eq!(output[0], expected, "{op}: {name}");
+        }
+        // Exceeds the preferred CUDA block width; the last lane must contribute.
+        let mut wide = vec![empty_identity; 513];
+        wide[512] ^= 1;
+        let output = run_cuda(
+            &ep,
+            op,
+            "",
+            20,
+            &[input(DataType::Bool, &[513], &wide)],
+            &[(DataType::Bool, vec![1])],
+            &[],
+        );
+        assert_eq!(
+            output[0],
+            [empty_identity ^ 1],
+            "{op}: multi-iteration block"
+        );
+    }
+}
+
 fn extended_reduction_float(op: &'static str) -> Vec<Case> {
     let in_shape = vec![2usize, 3, 4];
     let count: usize = in_shape.iter().product();
@@ -1778,6 +2836,56 @@ fn bitshift_cases() -> Vec<Case> {
     ]
 }
 
+fn signed_bitshift_cases() -> Vec<(Case, Vec<u8>)> {
+    let mut cases = Vec::new();
+    macro_rules! cases_for_type {
+        ($dtype:ident, $ty:ty, $($extra_count:expr),*) => {{
+            let dtype = DataType::$dtype;
+            let width = <$ty>::BITS as $ty;
+            let counts = [0, 1, width - 1, width, width + 1, -1, $($extra_count),*];
+            let extra = counts.len() - 6;
+            // Pinned ONNX vectors distinguish arithmetic RIGHT and wrapping LEFT;
+            // two-sided broadcasting combines positive/negative X with all counts.
+            for (direction, positive, negative, negative_fill) in [
+                ("LEFT", [1, 2, <$ty>::MIN], [-8, -16, 0], 0),
+                ("RIGHT", [1, 0, 0], [-8, -4, -1], -1),
+            ] {
+                let expected: Vec<_> = positive.into_iter()
+                    .chain(std::iter::repeat_n(0, 3 + extra))
+                    .chain(negative)
+                    .chain(std::iter::repeat_n(negative_fill, 3 + extra))
+                    .flat_map(<$ty>::to_le_bytes)
+                    .collect();
+                let opsets: &[u64] = if dtype == DataType::Int32 && direction == "RIGHT" {
+                    &[11, 28]
+                } else {
+                    &[28]
+                };
+                for &opset in opsets {
+                    cases.push((Case {
+                        label: format!("BitShift-{opset}[{dtype:?},{direction}]"),
+                        op: "BitShift",
+                        domain: "",
+                        opset,
+                        inputs: vec![
+                            input(dtype, &[2, 1], &[1 as $ty, -8]),
+                            input(dtype, &[1, counts.len()], &counts),
+                        ],
+                        outputs: vec![(dtype, vec![2, counts.len()])],
+                        attrs: vec![("direction", Attribute::String(direction.as_bytes().to_vec()))],
+                        compare: Compare::ExactBytes,
+                    }, expected.clone()));
+                }
+            }
+        }};
+    }
+    cases_for_type!(Int8, i8,);
+    cases_for_type!(Int16, i16,);
+    cases_for_type!(Int32, i32,);
+    cases_for_type!(Int64, i64, 1 << 32, -0xffff_ffff);
+    cases
+}
+
 /// `LogSoftmax` parity, f32/f16/bf16, opset-13 last-axis and legacy opset-11
 /// coerce-to-2D, including a large-magnitude row to exercise the stable
 /// shifted-logsumexp path (the #266 overflow lesson).
@@ -2297,7 +3405,7 @@ fn eye_like_cases() -> Vec<Case> {
             label: format!("EyeLike[{dtype:?}-override,positive-offset]"),
             op: "EyeLike",
             domain: "",
-            opset: 9,
+            opset: if dtype == DataType::BFloat16 { 22 } else { 9 },
             inputs: vec![input(DataType::Float32, &[3, 4], &[9.0_f32; 12])],
             outputs: vec![(dtype, vec![3, 4])],
             attrs: vec![
@@ -2724,7 +3832,9 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     p.push(sweep("BitwiseOr", bitwise_binary_cases("BitwiseOr")));
     p.push(sweep("BitwiseXor", bitwise_binary_cases("BitwiseXor")));
     p.push(sweep("BitwiseNot", bitwise_not_cases()));
-    p.push(sweep("BitShift", bitshift_cases()));
+    let mut shifts = bitshift_cases();
+    shifts.extend(signed_bitshift_cases().into_iter().map(|(case, _)| case));
+    p.push(sweep("BitShift", shifts));
     p.push(sweep("LogSoftmax", log_softmax_cases()));
     p.push(sweep("Hardmax", hardmax_cases()));
 
@@ -2745,6 +3855,16 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     // Batch 6 (issue #67): model-shaping/indexing structural operators.
     p.push(sweep("GatherND", gather_nd_cases()));
     p.push(sweep("SpaceToDepth", space_to_depth_cases()));
+    p.push(dedicated(
+        "DepthToSpace",
+        "cuda_conformance_gpu.rs",
+        "Independent DCR/CRD value fixtures in space_depth_modes_match_onnx",
+    ));
+    p.push(dedicated(
+        "ReverseSequence",
+        "cuda_conformance_gpu.rs",
+        "Direct CUDA execution against independent byte-exact expectations",
+    ));
     p.push(sweep("EyeLike", eye_like_cases()));
 
     // Batch 7 (issue #67): general padding/cropping and sequence construction.
@@ -2780,6 +3900,11 @@ fn conformance_profile() -> Vec<ProfileEntry> {
         "deform_conv_gpu.rs",
         "Upstream ONNX and independently calculated N-D fixtures on both native EPs",
     ));
+    p.push(dedicated(
+        "MaxRoiPool",
+        "max_roi_pool_gpu.rs",
+        "Quantized inclusive ROI pooling, versioned dtypes, and clipping on both native EPs",
+    ));
     p.push(sweep("Dropout", dropout_cases()));
     p.push(sweep("NonZero", nonzero_cases()));
     p.push(sweep(
@@ -2791,6 +3916,10 @@ fn conformance_profile() -> Vec<ProfileEntry> {
         "MeanVarianceNormalization",
         "mean_variance_normalization_gpu.rs",
         "opset 29 native CPU/CUDA against independently calculated goldens",
+    ));
+    p.push(sweep(
+        onnx_runtime_ep_api::negative_log_likelihood_loss::OP,
+        negative_log_likelihood_loss_cases(),
     ));
     p.push(sweep("LpPool", lp_pool_cases()));
     p.push(sweep("CenterCropPad", center_crop_pad_cases()));
@@ -2919,6 +4048,11 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     ));
     p.push(dedicated("MaxPool", "pooling_gpu.rs", "cuDNN pooling"));
     p.push(dedicated(
+        "MaxUnpool",
+        "pooling_gpu.rs",
+        "NVRTC row-major scatter against pinned ONNX expectations",
+    ));
+    p.push(dedicated(
         "AveragePool",
         "pooling_gpu.rs",
         "cuDNN and dilated NVRTC pooling",
@@ -3017,16 +4151,16 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     ));
     p.push(dedicated(
         "Gelu",
-        "fused_epilogue_gpu.rs",
-        "GELU activation",
+        "cuda_conformance_gpu.rs",
+        "standard opset-20 Gelu: exact and tanh with FP64 references",
     ));
     p.push(dedicated("Silu", "activations_gpu.rs", "SiLU activation"));
     p.push(dedicated("LeakyRelu", "activations_gpu.rs", "alpha-driven"));
     p.push(dedicated("Elu", "activations_gpu.rs", "alpha-driven"));
     p.push(dedicated(
         "Celu",
-        "activations_gpu.rs",
-        "scalar oracle parity across alpha values and NaN inputs",
+        "cuda_conformance_gpu.rs",
+        "Celu-28 typed function golden results and legacy f32 version boundary",
     ));
     p.push(dedicated(
         "Mish",
@@ -3185,6 +4319,18 @@ fn conformance_profile() -> Vec<ProfileEntry> {
         "opset24_ops_gpu.rs",
         "fill from shape",
     ));
+    for op in [
+        "RandomNormal",
+        "RandomNormalLike",
+        "RandomUniform",
+        "RandomUniformLike",
+    ] {
+        p.push(dedicated(
+            op,
+            "cuda_conformance_gpu.rs",
+            "native RNG distribution, seed, dtype and capture contract",
+        ));
+    }
     p.push(dedicated("OneHot", "opset24_ops_gpu.rs", "one-hot encode"));
 
     // Structural data-movement.
@@ -3206,6 +4352,11 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     // Indexed / scan.
     p.push(dedicated("TopK", "indexing_gpu.rs", "top-k"));
     p.push(dedicated("CumSum", "indexing_gpu.rs", "prefix scan"));
+    p.push(dedicated(
+        "RNN",
+        "rnn_gpu.rs",
+        "native recurrence, layouts, lengths and dtypes",
+    ));
     p.push(dedicated(
         "GatherElements",
         "indexing_gpu.rs",
@@ -3399,6 +4550,19 @@ fn run_case(ep: &CudaExecutionProvider, case: &Case) -> Vec<Vec<u8>> {
     cuda
 }
 
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn bitshift_native_cuda_conformance() {
+    let ep = require_cuda();
+    for (case, expected) in signed_bitshift_cases() {
+        let output = run_case(&ep, &case);
+        assert_eq!(output, [expected], "{}", case.label);
+    }
+    for case in bitshift_cases() {
+        run_case(&ep, &case);
+    }
+}
+
 #[cfg_attr(
     not(feature = "gpu-tests"),
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
@@ -3500,10 +4664,223 @@ fn resize_19_symmetric_matches_onnx_and_cpu() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn space_depth_modes_match_onnx() {
+    let ep = require_cuda();
+    let values: Vec<f32> = (0..16).map(|value| value as f32).collect();
+    for (op, src, dst, dcr, crd) in [
+        (
+            "SpaceToDepth",
+            [1, 2, 2, 4],
+            [1, 8, 1, 2],
+            [
+                0., 2., 8., 10., 1., 3., 9., 11., 4., 6., 12., 14., 5., 7., 13., 15.,
+            ],
+            [
+                0., 2., 1., 3., 4., 6., 5., 7., 8., 10., 9., 11., 12., 14., 13., 15.,
+            ],
+        ),
+        (
+            "DepthToSpace",
+            [1, 8, 1, 2],
+            [1, 2, 2, 4],
+            [
+                0., 4., 1., 5., 8., 12., 9., 13., 2., 6., 3., 7., 10., 14., 11., 15.,
+            ],
+            [
+                0., 2., 1., 3., 4., 6., 5., 7., 8., 10., 9., 11., 12., 14., 13., 15.,
+            ],
+        ),
+    ] {
+        for (opset, mode, expected) in [
+            (1, None, dcr),
+            (28, None, dcr),
+            (28, Some("DCR"), dcr),
+            (28, Some("CRD"), crd),
+        ] {
+            let mut attrs = vec![("blocksize", Attribute::Int(2))];
+            if let Some(mode) = mode {
+                attrs.push(("mode", Attribute::String(mode.as_bytes().to_vec())));
+            }
+            let case = Case {
+                label: format!("{op}-{opset}[{mode:?}]"),
+                op,
+                domain: "",
+                opset,
+                inputs: vec![input(DataType::Float32, &src, &values)],
+                outputs: vec![(DataType::Float32, dst.to_vec())],
+                attrs,
+                compare: Compare::ExactBytes,
+            };
+            let output = run_case(&ep, &case);
+            assert_eq!(
+                decode_floats(&output[0], DataType::Float32),
+                expected,
+                "{}",
+                case.label
+            );
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn ort_plugin_keeps_the_space_to_depth_13_contract() {
+    let ep = CudaExecutionProvider::new_for_ort_plugin().expect("CUDA device for ORT plugin");
+    let descriptors = onnx_runtime_ep_cuda::build_cuda_registry_descriptors(ep.registry());
+    let spatial: Vec<_> = descriptors
+        .iter()
+        .filter(|d| {
+            d.domain.is_empty() && matches!(d.op_type.as_str(), "SpaceToDepth" | "DepthToSpace")
+        })
+        .collect();
+    let [descriptor] = spatial.as_slice() else {
+        panic!(
+            "unexpected number of plugin spatial descriptors: {}",
+            spatial.len()
+        );
+    };
+    assert_eq!(descriptor.op_type, "SpaceToDepth");
+    assert_eq!(descriptor.since_version, 13);
+    assert_eq!(descriptor.end_version, u64::MAX);
+    assert_eq!(
+        descriptor.supported_dtypes,
+        &[DataType::Float32, DataType::Float16, DataType::BFloat16]
+    );
+    assert!(!ep.registry().supports("SpaceToDepth", "", 12));
+    assert!(!ep.registry().supports("DepthToSpace", "", 28));
+    // At the legacy provider boundary, `mode` was ignored by both the claim
+    // and kernel. Keep this probe below the plugin's independent shape filter.
+    let output = run_cuda(
+        &ep,
+        "SpaceToDepth",
+        "",
+        28,
+        &[input(
+            DataType::Float32,
+            &[1, 2, 2, 2],
+            &[0_f32, 1., 2., 3., 4., 5., 6., 7.],
+        )],
+        &[(DataType::Float32, vec![1, 8, 1, 1])],
+        &[
+            ("blocksize", Attribute::Int(2)),
+            ("mode", Attribute::String(b"CRD".to_vec())),
+        ],
+    );
+    assert_eq!(
+        decode_floats(&output[0], DataType::Float32),
+        [0., 4., 1., 5., 2., 6., 3., 7.]
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn tensor_scatter_batch_offsets_match_cpu() {
     let ep = require_cuda();
     for case in tensor_scatter_cases() {
         run_case(&ep, &case);
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn reverse_sequence_cuda_exact_bytes() {
+    let ep = require_cuda();
+    let bits = [
+        0x7f81u16, 0x7fc3, 0x8000, 0x0000, 0x0001, 0x8001, 0xff80, 0x7f80,
+    ];
+    let bf16 = DataType::BFloat16;
+    let i64 = DataType::Int64;
+    let lengths = input(i64, &[2], &[2i64, 0]);
+    for opset in [10, 28] {
+        let time_major = run_cuda(
+            &ep,
+            "ReverseSequence",
+            "",
+            opset,
+            &[input(bf16, &[2, 2, 2], &bits), lengths.clone()],
+            &[(bf16, vec![2, 2, 2])],
+            &[],
+        );
+        assert_eq!(
+            time_major,
+            vec![common::raw(&[
+                0x0001u16, 0x8001, 0x8000, 0x0000, 0x7f81, 0x7fc3, 0xff80, 0x7f80,
+            ])],
+            "opset {opset}"
+        );
+    }
+
+    let complex = DataType::Complex128;
+    let batch_major = run_cuda(
+        &ep,
+        "ReverseSequence",
+        "",
+        10,
+        &[
+            input(
+                complex,
+                &[2, 3],
+                &[[1u64, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12]],
+            ),
+            lengths,
+        ],
+        &[(complex, vec![2, 3])],
+        &[
+            ("batch_axis", Attribute::Int(0)),
+            ("time_axis", Attribute::Int(1)),
+        ],
+    );
+    assert_eq!(
+        batch_major,
+        vec![common::raw(&[
+            [3u64, 4],
+            [1, 2],
+            [5, 6],
+            [7, 8],
+            [9, 10],
+            [11, 12],
+        ])]
+    );
+
+    let u8 = DataType::Uint8;
+    for (shape, lengths) in [(vec![3, 0], vec![]), (vec![0, 2], vec![0i64, 0])] {
+        let outputs = run_cuda(
+            &ep,
+            "ReverseSequence",
+            "",
+            28,
+            &[
+                input(u8, &shape, &[] as &[u8]),
+                input(i64, &[lengths.len()], &lengths),
+            ],
+            &[(u8, shape.clone())],
+            &[],
+        );
+        assert_eq!(outputs, vec![Vec::<u8>::new()]);
+    }
+    for (shape, bad_length) in [([2, 2], -1i64), ([0, 2], 1), ([2, 2], i64::MAX)] {
+        let data = vec![0u8; shape.iter().product()];
+        let error = common::try_run_cuda(
+            &ep,
+            "ReverseSequence",
+            "",
+            28,
+            &[input(u8, &shape, &data), input(i64, &[2], &[0, bad_length])],
+            &[(u8, shape.to_vec())],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("[1] = {bad_length} is outside 0..={}", shape[0]))
+        );
     }
 }
 
@@ -3534,6 +4911,401 @@ fn conformance_sweep_matches_cpu() {
 fn opset26_native_cuda_conformance() {
     let ep = require_cuda();
     for case in bitcast_cases().into_iter().chain(cumprod_cases()) {
+        run_case(&ep, &case);
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn celu_ort_cuda_preserves_legacy_registration_and_routing() {
+    let ep = CudaExecutionProvider::new_for_ort_plugin()
+        .expect("CUDA ORT provider must initialize for legacy Celu conformance");
+    let descriptors = onnx_runtime_ep_cuda::build_cuda_registry_descriptors(ep.registry());
+    let entries: Vec<_> = descriptors
+        .iter()
+        .filter(|entry| entry.domain.is_empty() && entry.op_type == "Celu")
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let [entry] = entries.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!((entry.since_version, entry.end_version), (12, u64::MAX));
+    assert_eq!(
+        entry.supported_dtypes,
+        &[DataType::Float32, DataType::Float16, DataType::BFloat16]
+    );
+
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        for opset in [12, 27, 28, 29] {
+            let y = run_cuda(
+                &ep,
+                "Celu",
+                "",
+                opset,
+                &[float_input(dtype, &[2], &[-2.0, -0.0])],
+                &[(dtype, vec![2])],
+                &[],
+            );
+            let y = decode_floats(&y[0], dtype);
+            assert!((y[0] - (-0.864_664_73)).abs() < 0.003);
+            assert_eq!(
+                y[1].to_bits(),
+                0,
+                "ORT uses legacy Celu even at opset {opset}"
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn celu28_native_cuda_matches_typed_schema() {
+    let ep = require_cuda();
+    let run = |opset, x: Tensor, alpha: Option<f32>| {
+        let output = [(x.dtype, x.shape.clone())];
+        let attr: Vec<_> = alpha
+            .into_iter()
+            .map(|a| ("alpha", Attribute::Float(a)))
+            .collect();
+        run_cuda(&ep, "Celu", "", opset, &[x], &output, &attr).remove(0)
+    };
+    // Pinned ONNX 622adf94: Celu-28 expanded through Elu-22, via NumPy
+    // with round-to-nearest-even after each typed node (not op_celu.py).
+    let x = [-0.001, -0.01, -0.5, 100.125, -0.0, f32::NEG_INFINITY];
+    for (dtype, expected) in [
+        (
+            DataType::Float16,
+            [0x9533u16, 0xa133, 0xb6a4, 0x5641, 0x8000, 0xbd33],
+        ),
+        (
+            DataType::BFloat16,
+            [0, 0xbc26, 0xbed5, 0x42c8, 0x8000, 0xbfa6],
+        ),
+    ] {
+        let y = run(28, float_input(dtype, &[6], &x), Some(1.3));
+        assert_eq!(y, common::raw(&expected), "{dtype:?}");
+    }
+
+    let x = [-0.001, -0.01, -0.5, 100.125, -0.0, f64::INFINITY, f64::NAN];
+    let y = run(28, input(DataType::Float64, &[7], &x), Some(1.3));
+    let y: Vec<_> = y
+        .chunks_exact(8)
+        .map(|b| f64::from_ne_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(y.len(), 7);
+    for (got, expected) in y.iter().zip([
+        -0.000999615483201602,
+        -0.009961636890103128,
+        -0.4150738794389706,
+        100.12500000000001,
+    ]) {
+        assert!(
+            (got - expected).abs() <= 2e-15,
+            "got {got}, want {expected}"
+        );
+    }
+
+    assert_eq!(y[4].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(y[5], f64::INFINITY);
+    assert!(y[6].is_nan());
+
+    for opset in [12, 27, 28, 29] {
+        let y = run(
+            opset,
+            float_input(DataType::Float32, &[2], &[-2.0, -0.0]),
+            None,
+        );
+        let y = decode_floats(&y, DataType::Float32);
+        assert!((y[0] - (-0.864_664_73)).abs() < 2e-7);
+        assert_eq!(y[1].is_sign_negative(), opset >= 28);
+    }
+    for (dtype, alpha, expected) in [
+        (DataType::Float32, -2.0, 1.264_241_2),
+        (DataType::Float32, 0.0, f32::NAN),
+        (DataType::Float16, 1e-10, f32::NAN),
+    ] {
+        let y = run(28, float_input(dtype, &[1], &[2.0]), Some(alpha));
+        let y = decode_floats(&y, dtype)[0];
+        assert!(if expected.is_nan() {
+            y.is_nan()
+        } else {
+            (y - expected).abs() < 2e-7
+        });
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn celu12_native_cuda_preserves_legacy_float_dtypes() {
+    let ep = require_cuda();
+    let node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
+    for opset in [12, 27] {
+        let double = ep.supports_op(
+            &node,
+            opset,
+            &[static_shape([3])],
+            &[DataType::Float64],
+            &[],
+        );
+        assert!(
+            !double.is_supported(),
+            "legacy CUDA Celu has no double kernel"
+        );
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let y = run_cuda(
+                &ep,
+                "Celu",
+                "",
+                opset,
+                &[float_input(dtype, &[3], &[2.0, -2.0, -0.0])],
+                &[(dtype, vec![3])],
+                &[("alpha", Attribute::Float(-2.0))],
+            );
+            let expected = float_input(dtype, &[3], &[2.0, -3.436_563_7, 0.0]);
+            assert_eq!(y[0], expected.bytes, "{dtype:?} at opset {opset}");
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn eye_like_22_native_cuda_matches_onnx_reference() {
+    use DataType::{BFloat16, Float32};
+    use onnx_runtime_ep_api::ExecutionProvider;
+    let ep = require_cuda();
+    // ONNX 1.24 ReferenceEvaluator, opset 22, 2x3 input filled with sevens.
+    let bf16_one = 0x3f80_u16;
+    let shape = [2, 3];
+    let shape_for_claim = [onnx_runtime_ir::static_shape(shape)];
+    for (input_tensor, output_dtype, attrs, edge, expected) in [
+        (
+            input(BFloat16, &shape, &[0x40e0_u16; 6]),
+            BFloat16,
+            vec![],
+            "input",
+            [bf16_one, 0, 0, 0, bf16_one, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            input(BFloat16, &shape, &[0x40e0_u16; 6]),
+            Float32,
+            vec![
+                ("dtype", Attribute::Int(i64::from(Float32.to_onnx()))),
+                ("k", Attribute::Int(-1)),
+            ],
+            "input",
+            [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ),
+        (
+            input(Float32, &shape, &[7.0_f32; 6]),
+            BFloat16,
+            vec![
+                ("dtype", Attribute::Int(i64::from(BFloat16.to_onnx()))),
+                ("k", Attribute::Int(1)),
+            ],
+            "output",
+            [0, bf16_one, 0, 0, 0, bf16_one]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+    ] {
+        let input_dtype = input_tensor.dtype;
+        let inputs = [input_tensor];
+        let outputs = [(output_dtype, shape.to_vec())];
+        let (graph, id) = common::build_graph("EyeLike", "", 21, &inputs, &outputs, &attrs);
+        let claim = ep.supports_op(graph.node(id), 21, &shape_for_claim, &[input_dtype], &[]);
+        let reason = claim.reason().expect("EyeLike-9 must not claim BF16");
+        assert!(
+            reason.contains(&format!("{edge} dtype BFloat16")),
+            "{reason}"
+        );
+        assert_eq!(
+            run_cuda(&ep, "EyeLike", "", 22, &inputs, &outputs, &attrs),
+            vec![expected],
+            "{input_dtype:?} to {output_dtype:?}"
+        );
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn pad_low_bit_native_cuda_conformance() {
+    let ep = require_cuda();
+    // Raw lanes, least-significant lane first. Expected bytes are hand-packed
+    // from the ONNX index/fill result, not produced by the CPU kernel.
+    for (dtype, opset, mode, raw, in_shape, pads, out_shape, fill, axes, expected) in [
+        (
+            DataType::Int4,
+            21,
+            "constant",
+            &[0xf8u8, 0xe7][..],
+            &[3usize][..],
+            [1i64, 1],
+            &[5usize][..],
+            None,
+            None,
+            &[0x80u8, 0x7f, 0][..],
+        ),
+        (
+            DataType::Uint4,
+            21,
+            "constant",
+            &[0x21, 0x43, 0x65],
+            &[2, 3],
+            [2, 0],
+            &[2, 5],
+            Some(0xfdu8),
+            Some(-1i32),
+            &[0xdd, 0x21, 0xd3, 0x4d, 0x65],
+        ),
+        (
+            DataType::Float4E2M1,
+            23,
+            "reflect",
+            &[0x28, 0x6d],
+            &[4],
+            [-1, 2],
+            &[5],
+            None,
+            None,
+            &[0xd2, 0xd6, 0x02],
+        ),
+        (
+            DataType::Int2,
+            25,
+            "wrap",
+            &[0xe4, 0xfd],
+            &[5],
+            [3, -1],
+            &[7],
+            None,
+            None,
+            &[0x39, 0x39],
+        ),
+        (
+            DataType::Uint2,
+            25,
+            "edge",
+            &[0xf2],
+            &[3],
+            [-1, 3],
+            &[5],
+            None,
+            None,
+            &[0xfc, 0x03],
+        ),
+        (
+            DataType::Uint2,
+            25,
+            "constant",
+            &[0xf2],
+            &[3],
+            [-4, 6],
+            &[5],
+            None,
+            None,
+            &[0, 0],
+        ),
+        (
+            DataType::Float8E8M0,
+            24,
+            "constant",
+            &[0x7f, 0x80],
+            &[2],
+            [1, 0],
+            &[3],
+            None,
+            Some(-1),
+            &[0xff, 0x7f, 0x80],
+        ),
+    ] {
+        let mut inputs = vec![
+            input(dtype, in_shape, raw),
+            input(DataType::Int64, &[2], &pads),
+        ];
+        if let Some(fill) = fill {
+            inputs.push(input(dtype, &[], &[fill]));
+        } else if axes.is_some() {
+            inputs.push(common::absent_input(dtype));
+        }
+
+        if let Some(axis) = axes {
+            inputs.push(input(DataType::Int32, &[1], &[axis]));
+        }
+        let outputs = [(dtype, out_shape.to_vec())];
+        let attrs = [("mode", Attribute::String(mode.into()))];
+        let (graph, node) = common::build_graph("Pad", "", opset, &inputs, &outputs, &attrs);
+        let claim = onnx_runtime_ep_api::ExecutionProvider::supports_op(
+            &ep,
+            graph.node(node),
+            opset - 1,
+            &[],
+            &[dtype],
+            &[],
+        );
+        assert!(
+            claim
+                .reason()
+                .is_some_and(|reason| reason.contains(&format!("requires opset {opset}"))),
+            "{dtype:?}: {:?}",
+            claim.reason()
+        );
+        let got = run_cuda(&ep, "Pad", "", opset, &inputs, &outputs, &attrs);
+        assert_eq!(got[0], expected, "{dtype:?}, {mode}");
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn pad_preserves_cuda_ort_descriptor_and_byte_axes_contract() {
+    let ep = require_cuda();
+    let descriptors = onnx_runtime_ep_cuda::build_cuda_registry_descriptors(ep.registry());
+    let pad = descriptors
+        .iter()
+        .find(|entry| entry.op_type == "Pad" && entry.domain.is_empty())
+        .unwrap();
+    for (dtype, accepted) in [
+        (DataType::Float32, true),
+        (DataType::Float64, false),
+        (DataType::Int4, false),
+        (DataType::Uint4, false),
+        (DataType::Float4E2M1, false),
+        (DataType::Float8E8M0, false),
+        (DataType::Int2, false),
+        (DataType::Uint2, false),
+    ] {
+        assert_eq!(pad.supported_dtypes.contains(&dtype), accepted, "{dtype:?}");
+    }
+
+    let mut inputs = [
+        input(DataType::Uint8, &[2], &[1u8, 2]),
+        input(DataType::Int64, &[2], &[1i64, 0]),
+        common::absent_input(DataType::Uint8),
+        input(DataType::Int32, &[1], &[-1i32]),
+    ];
+    let outputs = [(DataType::Uint8, vec![3])];
+    let error = common::try_run_cuda(&ep, "Pad", "", 25, &inputs, &outputs, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("axes must have Int64 dtype"), "{error}");
+    inputs[3] = input(DataType::Int64, &[1], &[-1i64]);
+    assert_eq!(
+        run_cuda(&ep, "Pad", "", 25, &inputs, &outputs, &[])[0],
+        [0, 1, 2]
+    );
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn negative_log_likelihood_loss_native_cuda_conformance() {
+    let ep = require_cuda();
+    for case in negative_log_likelihood_loss_cases() {
         run_case(&ep, &case);
     }
 }
