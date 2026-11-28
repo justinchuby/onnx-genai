@@ -25,6 +25,7 @@ impl DeadNodeElimination {
         let mut live: HashSet<NodeId> = HashSet::new();
         let mut seen_values: HashSet<ValueId> = HashSet::new();
         let mut stack: Vec<ValueId> = graph.outputs.clone();
+        let captures = graph.captured_inputs_by_node();
 
         while let Some(v) = stack.pop() {
             if !seen_values.insert(v) {
@@ -36,9 +37,8 @@ impl DeadNodeElimination {
             if let Some(prod) = val.producer
                 && live.insert(prod)
             {
-                for iv in graph.node(prod).input_values() {
-                    stack.push(iv);
-                }
+                stack.extend(graph.node(prod).input_values());
+                stack.extend(captures.get(&prod).into_iter().flatten().copied());
             }
         }
         live
@@ -89,6 +89,91 @@ mod tests {
         let neg = g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(a)], vec![e]));
 
         (g, relu, neg)
+    }
+
+    fn captured_body(name: &str, shadow: bool) -> Graph {
+        let mut body = Graph::new();
+        let capture = body.create_named_value(name, DataType::Float32, static_shape([4]));
+        if shadow {
+            body.add_input(capture);
+        }
+        let out = body.create_value(DataType::Float32, static_shape([4]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(capture)],
+            vec![out],
+        ));
+        body.add_output(out);
+        body
+    }
+
+    fn capture_graph(nested: bool, shadow: bool, owner_live: bool) -> (Graph, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        graph.add_input(x);
+        let captured = graph.create_named_value("captured", DataType::Float32, static_shape([4]));
+        let producer =
+            graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![captured]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        graph.add_input(condition);
+        let out = graph.create_value(DataType::Float32, static_shape([4]));
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![out]));
+        let mut body = captured_body("captured", shadow);
+        if nested {
+            let mut enclosing = Graph::new();
+            let local_condition =
+                enclosing.create_named_value("condition", DataType::Bool, static_shape([]));
+            let local_out = enclosing.create_value(DataType::Float32, static_shape([4]));
+            let inner = enclosing.insert_node(Node::new(
+                NodeId(0),
+                "If",
+                vec![Some(local_condition)],
+                vec![local_out],
+            ));
+            enclosing.add_output(local_out);
+            enclosing
+                .subgraphs
+                .insert((inner, "then_branch".into()), body);
+            body = enclosing;
+        }
+        graph.subgraphs.insert((owner, "then_branch".into()), body);
+        graph.add_output(if owner_live { out } else { x });
+        (graph, producer, owner)
+    }
+
+    #[test]
+    fn keeps_transitive_producers_of_live_lexical_captures() {
+        for nested in [false, true] {
+            let (mut graph, producer, owner) = capture_graph(nested, false, true);
+            assert_eq!(
+                graph.captured_inputs_by_node()[&owner].len(),
+                if nested { 2 } else { 1 }
+            );
+            DeadNodeElimination
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert!(
+                graph.try_node(producer).is_some(),
+                "nested={nested}: captured producer was removed"
+            );
+            assert!(graph.try_node(owner).is_some());
+            assert!(graph.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn shadowed_names_and_dead_owners_do_not_retain_outer_producers() {
+        for (shadow, owner_live) in [(true, true), (false, false)] {
+            let (mut graph, producer, owner) = capture_graph(false, shadow, owner_live);
+            DeadNodeElimination
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert!(graph.try_node(producer).is_none());
+            assert_eq!(graph.try_node(owner).is_some(), owner_live);
+            assert_eq!(graph.subgraphs.len(), usize::from(owner_live));
+            assert!(graph.validate().is_ok());
+        }
     }
 
     #[test]

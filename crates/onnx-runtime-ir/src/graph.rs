@@ -717,6 +717,9 @@ impl Graph {
         self.disconnect_edges(id);
         let outputs: Vec<_> = self.node(id).output_values().collect();
         self.nodes.remove(id);
+        // Executable bodies belong to this node, never to a future node that
+        // happens to reuse its arena slot.
+        self.subgraphs.retain(|(owner, _), _| *owner != id);
         for v in outputs {
             self.gc_value_if_orphan(v);
         }
@@ -1380,6 +1383,27 @@ mod tests {
         assert_eq!(g.value(new_out).producer, Some(nid));
         assert!(g.node(NodeId(1)).input_values().any(|v| v == new_out));
         assert!(g.validate().is_ok());
+    }
+
+    #[test]
+    fn removing_an_owner_releases_its_executable_body_payloads() {
+        use std::sync::Arc;
+        let mut graph = Graph::new();
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
+        let mut body = Graph::new();
+        let value = body.create_value(DataType::Uint8, crate::static_shape([16]));
+        let tensor = crate::TensorData::from_raw(DataType::Uint8, vec![16], vec![7; 16]);
+        let lifetime = Arc::downgrade(&tensor.data);
+        body.set_initializer(value, crate::WeightRef::Inline(tensor));
+        graph.subgraphs.insert((owner, "then_branch".into()), body);
+        assert!(lifetime.upgrade().is_some());
+        graph.remove_node(owner);
+        assert!(graph.subgraphs.is_empty());
+        assert!(
+            lifetime.upgrade().is_none(),
+            "removed control-flow bodies must release their payloads"
+        );
+        assert!(graph.validate().is_ok());
     }
 
     #[test]
