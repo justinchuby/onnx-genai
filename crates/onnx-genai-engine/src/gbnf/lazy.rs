@@ -2,7 +2,7 @@
 use super::{MAX_ITEMS, replay::GbnfReplay, token_resolver, trigger::EcmaBytePattern};
 use crate::{
     config::{GenerateOptions, GrammarActivation, GrammarTrigger},
-    logits::{Constraint, ProcessorContext, TokenCandidate, TokenCandidateSource, TokenId},
+    logits::{Constraint, ProcessorContext, TokenCandidateSource, TokenId},
 };
 use anyhow::{Context, Result, ensure};
 use onnx_genai_ort::{TokenizationOptions, Tokenizer};
@@ -721,6 +721,7 @@ impl Constraint for LazyGrammarConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logits::TokenCandidate;
     use crate::token_candidate::ConstraintMaskTestExt as _;
     use crate::{
         config::GenerateConstraint, logits::ProcessorChain, processors::build_processor_chain,

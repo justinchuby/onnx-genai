@@ -5,8 +5,7 @@ use crate::byte_grammar::{
 use crate::byte_stream::{ByteStreamBufferExceeded, ByteStreamContract, ByteStreamState};
 use crate::json_prefix::{InvalidJsonEscape, JsonPrefix};
 use crate::logits::{
-    Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidate, TokenCandidateSource,
-    TokenId,
+    Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidateSource, TokenId,
 };
 use crate::response_template::{
     IncompleteResponseUtf8, MissingResponseField, NonMonotonicProjection, ResponseBufferExceeded,
@@ -1206,6 +1205,7 @@ impl Constraint for ContentConstraint {
 
 #[cfg(test)]
 mod tests {
+    use crate::logits::TokenCandidate;
     macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
 
     use super::*;

@@ -3510,7 +3510,7 @@ impl LogitProcessor for AdaptivePProcessor {
         let common = state
             .selections
             .iter()
-            .zip(&context.generated_tokens)
+            .zip(context.generated_tokens)
             .take_while(|(selection, token)| selection.token == **token)
             .count();
         if common < state.selections.len() {
@@ -3562,7 +3562,7 @@ impl LogitProcessor for AdaptivePProcessor {
                 && state
                     .selections
                     .iter()
-                    .zip(&context.generated_tokens)
+                    .zip(context.generated_tokens)
                     .all(|(selection, token)| selection.token == *token),
             "adaptive_p selection history changed after logits were processed; restart this generation"
         );

@@ -555,10 +555,23 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         if reason.is_none() && reached_context_limit(self.backend.context_len(), self.max_context) {
             reason = Some(FinishReason::Length);
             let tail = self.state.text_decoder.finish(self.tokenizer)?;
-            self.state.generated_text.push_str(&tail);
-            if let Some(event) = committed_event.as_mut() {
-                event.text.push_str(&tail);
+            if let Some(event) = committed_event.as_mut().filter(|_| !tail.is_empty()) {
+                let bytes = event.text.len().checked_add(tail.len()).context(
+                    "context-limit callback text length overflow; reduce the generated output size",
+                )?;
+                let mut text = crate::Utf8TextBuilder::new(
+                    self.state.allocation_scope.clone(),
+                    bytes,
+                    crate::ProcessorAllocationRole::Output,
+                );
+                // Admit the complete replacement before copying either segment;
+                // the prior event owner stays funded until replacement succeeds.
+                let prepared = text.prepare_append(bytes)?;
+                text.commit_append(prepared, event.text.as_str())?;
+                text.append(&tail)?;
+                event.text = text.freeze();
             }
+            self.state.generated_text.push_str(&tail);
         }
         self.finish = reason.clone();
         if let Some(callback) = self.callback.as_deref_mut() {
