@@ -10,7 +10,7 @@ use onnx_runtime_ir::{Attribute, DataType, Node, TensorData};
 use super::{check_arity, write_dense_bytes};
 
 enum ConstantValue {
-    ByteAligned(Vec<u8>),
+    ByteAligned(std::sync::Arc<Vec<u8>>),
     Packed(TensorData),
 }
 
@@ -50,7 +50,7 @@ fn decode_value(node: &Node) -> Option<ConstantValue> {
             },
         );
     }
-    decode_numeric_bytes(node).map(ConstantValue::ByteAligned)
+    decode_numeric_bytes(node).map(|bytes| ConstantValue::ByteAligned(bytes.into()))
 }
 
 fn decode_numeric_bytes(node: &Node) -> Option<Vec<u8>> {
@@ -140,6 +140,25 @@ mod tests {
         let mut n = Node::new(NodeId(0), "Constant", vec![], vec![]);
         n.attributes.insert(name.to_string(), attr);
         n
+    }
+
+    #[test]
+    fn tensor_constants_keep_the_ir_payload_owner() {
+        for (dtype, bytes) in [
+            (DataType::Float32, vec![0; 8]),
+            (DataType::Uint4, vec![0x21]),
+        ] {
+            let tensor = TensorData::from_raw(dtype, vec![2], bytes);
+            let node = node_with("value", Attribute::Tensor(tensor.clone()));
+            let decoded = decode_value(&node).unwrap();
+            let payload = match &decoded {
+                ConstantValue::ByteAligned(bytes) => bytes,
+                ConstantValue::Packed(tensor) => &tensor.data,
+            };
+            assert!(std::sync::Arc::ptr_eq(payload, &tensor.data));
+            drop(node);
+            assert_eq!(payload.as_slice(), tensor.data.as_slice());
+        }
     }
 
     #[test]

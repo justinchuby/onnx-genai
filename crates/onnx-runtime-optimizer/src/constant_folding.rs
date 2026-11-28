@@ -432,7 +432,7 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
 }
 
 /// Fold `Reshape` of a constant tensor. A pure metadata change: the raw
-/// bytes are copied byte-for-byte (no element reordering), so this is safe
+/// bytes are shared without element reordering, so this is safe
 /// for any dtype (including sub-byte packed ones) and any size up to
 /// [`MAX_WEIGHT_FOLD_ELEMS`].
 fn fold_reshape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
@@ -455,11 +455,13 @@ fn fold_reshape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorDat
     if checked_numel(&resolved)? != numel {
         return None;
     }
-    Some(TensorData::from_raw(
-        data.dtype,
-        resolved,
-        data.data.clone(),
-    ))
+    Some(TensorData {
+        name: None,
+        dtype: data.dtype,
+        dims: resolved,
+        data: std::sync::Arc::clone(&data.data),
+        strings: std::sync::Arc::clone(&data.strings),
+    })
 }
 
 /// Resolve ONNX `Reshape` target dims: `0` copies the input dim at that
@@ -1157,8 +1159,12 @@ mod tests {
 
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("Reshape folded to initializer");
+        assert!(std::sync::Arc::ptr_eq(
+            &t.data,
+            &inline_const(&g, data).unwrap().data
+        ));
         assert_eq!(t.dims, vec![6]);
-        assert_eq!(t.data, (0u8..6).collect::<Vec<_>>());
+        assert_eq!(t.data.as_slice(), (0u8..6).collect::<Vec<_>>());
         assert!(g.validate().is_ok());
     }
 
@@ -1179,7 +1185,7 @@ mod tests {
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("Reshape folded to initializer");
         assert_eq!(t.dims, vec![3, 2]);
-        assert_eq!(t.data, (0u8..6).collect::<Vec<_>>());
+        assert_eq!(t.data.as_slice(), (0u8..6).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1227,7 +1233,7 @@ mod tests {
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("Transpose folded to initializer");
         assert_eq!(t.dims, vec![3, 2]);
-        assert_eq!(t.data, vec![0, 3, 1, 4, 2, 5]);
+        assert_eq!(t.data.as_slice(), vec![0, 3, 1, 4, 2, 5]);
     }
 
     #[test]
@@ -1366,7 +1372,7 @@ mod tests {
         // Expert 1 rows: g0=[12,13,14] g1=[15,16,17] u0=[18,19,20] u1=[21,22,23].
         // Interleaved as [g0,u0,g1,u1] per expert.
         assert_eq!(
-            t.data,
+            t.data.as_slice(),
             vec![
                 0, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11, //
                 12, 13, 14, 18, 19, 20, 15, 16, 17, 21, 22, 23,

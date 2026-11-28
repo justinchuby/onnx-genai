@@ -25,14 +25,18 @@ impl KernelFactory for ConstantFactory {
 #[derive(Debug)]
 pub struct ConstantKernel {
     runtime: Arc<CudaRuntime>,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
     warmed: AtomicBool,
 }
 
-fn decode_value(node: &Node) -> Option<Vec<u8>> {
+fn decode_value(node: &Node) -> Option<Arc<Vec<u8>>> {
     if let Some(Attribute::Tensor(tensor)) = node.attr("value") {
-        return Some(tensor.data.clone());
+        return Some(Arc::clone(&tensor.data));
     }
+    decode_numeric_bytes(node).map(Arc::new)
+}
+
+fn decode_numeric_bytes(node: &Node) -> Option<Vec<u8>> {
     if let Some(Attribute::Float(value)) = node.attr("value_float") {
         return Some(value.to_le_bytes().to_vec());
     }
@@ -117,27 +121,49 @@ mod tests {
     use onnx_runtime_ir::NodeId;
 
     #[test]
+    fn tensor_decode_keeps_shared_host_bytes_without_a_device() {
+        let tensor = onnx_runtime_ir::TensorData::from_raw(
+            onnx_runtime_ir::DataType::Uint8,
+            vec![3],
+            vec![1, 2, 3],
+        );
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![]);
+        node.attributes
+            .insert("value".into(), Attribute::Tensor(tensor.clone()));
+        let bytes = decode_value(&node).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &tensor.data));
+        drop(node);
+        assert_eq!(bytes.as_slice(), [1, 2, 3]);
+    }
+
+    #[test]
     fn decodes_numeric_value_attributes() {
         let mut node = Node::new(NodeId(0), "Constant", vec![], vec![]);
         node.attributes
             .insert("value_float".into(), Attribute::Float(1.5));
-        assert_eq!(decode_value(&node), Some(1.5_f32.to_le_bytes().to_vec()));
+        assert_eq!(
+            decode_value(&node).map(|bytes| bytes.to_vec()),
+            Some(1.5_f32.to_le_bytes().to_vec())
+        );
         node.attributes.clear();
         node.attributes
             .insert("value_floats".into(), Attribute::Floats(vec![1.0, -2.0]));
         assert_eq!(
-            decode_value(&node),
+            decode_value(&node).map(|bytes| bytes.to_vec()),
             Some([1.0_f32.to_le_bytes(), (-2.0_f32).to_le_bytes()].concat())
         );
         node.attributes.clear();
         node.attributes
             .insert("value_int".into(), Attribute::Int(-3));
-        assert_eq!(decode_value(&node), Some((-3_i64).to_le_bytes().to_vec()));
+        assert_eq!(
+            decode_value(&node).map(|bytes| bytes.to_vec()),
+            Some((-3_i64).to_le_bytes().to_vec())
+        );
         node.attributes.clear();
         node.attributes
             .insert("value_ints".into(), Attribute::Ints(vec![4, 5]));
         assert_eq!(
-            decode_value(&node),
+            decode_value(&node).map(|bytes| bytes.to_vec()),
             Some([4_i64.to_le_bytes(), 5_i64.to_le_bytes()].concat())
         );
     }

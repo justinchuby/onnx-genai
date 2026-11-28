@@ -518,9 +518,9 @@ fn encode_tensor(t: &TensorData) -> TensorProto {
         ..Default::default()
     };
     if t.dtype == DataType::String {
-        tp.string_data = t.strings.clone();
+        tp.string_data = t.strings.to_vec();
     } else {
-        tp.raw_data = t.data.clone();
+        tp.raw_data = t.data.to_vec();
     }
 
     tp

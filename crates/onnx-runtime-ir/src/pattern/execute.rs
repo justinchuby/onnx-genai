@@ -1713,7 +1713,7 @@ fn charge_tensor(tensor: &TensorData, budget: &mut MatchBudget) -> Result<()> {
             .saturating_add(tensor.dims.len().saturating_mul(size_of::<usize>()))
             .saturating_add(tensor.name.as_ref().map_or(0, String::len)),
     )?;
-    for value in &tensor.strings {
+    for value in tensor.strings.iter() {
         bytes(budget, size_of::<Vec<u8>>().saturating_add(value.len()))?;
     }
     Ok(())

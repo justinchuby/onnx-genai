@@ -196,7 +196,7 @@ fn convert_tensor_fp32_to_fp16(tensor: &mut TensorData) {
     if tensor.dtype != DataType::Float32 {
         return;
     }
-    tensor.data = f32_bytes_to_f16(&tensor.data);
+    tensor.data = f32_bytes_to_f16(&tensor.data).into();
     tensor.dtype = DataType::Float16;
 }
 
@@ -210,4 +210,41 @@ fn f32_bytes_to_f16(bytes: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&half.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod shared_payload_tests {
+    use super::*;
+
+    #[test]
+    fn precision_rewrite_replaces_shared_bytes_without_mutating_the_original() {
+        let original = TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [1.5f32, -2.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        );
+        let mut rewritten = original.clone();
+        assert!(std::sync::Arc::ptr_eq(&original.data, &rewritten.data));
+        convert_tensor_fp32_to_fp16(&mut rewritten);
+        assert_eq!(original.dtype, DataType::Float32);
+        assert_eq!(original.data.len(), 8);
+        assert_eq!(rewritten.dtype, DataType::Float16);
+        assert_eq!(rewritten.data.len(), 4);
+        assert!(!std::sync::Arc::ptr_eq(&original.data, &rewritten.data));
+        assert_eq!(
+            rewritten.data.as_slice(),
+            [
+                half::f16::from_f32(1.5).to_le_bytes(),
+                half::f16::from_f32(-2.).to_le_bytes()
+            ]
+            .concat()
+        );
+        assert_eq!(
+            original.data.as_slice(),
+            [1.5f32.to_le_bytes(), (-2f32).to_le_bytes()].concat()
+        );
+    }
 }

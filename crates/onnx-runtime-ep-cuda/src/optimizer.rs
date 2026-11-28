@@ -7314,8 +7314,8 @@ mod tests {
                 "else const padded to the long shape"
             );
             assert_eq!(
-                x_bytes,
-                &fp16_bytes(4, 2, then_sentinel),
+                x_bytes.as_slice(),
+                fp16_bytes(4, 2, then_sentinel).as_slice(),
                 "x must carry the predicate-true branch values"
             );
             // First 2 rows preserved from the short table; the appended 2 rows are

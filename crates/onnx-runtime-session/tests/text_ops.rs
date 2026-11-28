@@ -377,8 +377,8 @@ fn control_flow_declines_managed_string_outputs_without_panicking() {
             name: Some("text".into()),
             dtype: DataType::String,
             dims: vec![],
-            data: Vec::new(),
-            strings: vec![b"text".to_vec()],
+            data: Vec::new().into(),
+            strings: vec![b"text".to_vec()].into(),
         }),
     );
     let result = branch.create_named_value("result", DataType::String, static_shape([]));
@@ -474,8 +474,8 @@ fn text_split_reads_onnx_string_initializer_and_declines_raw_binding() {
             name: Some("X".into()),
             dtype: DataType::String,
             dims: vec![2],
-            data: Vec::new(),
-            strings: vec![b"abc.com".to_vec(), b"\0.net".to_vec()],
+            data: Vec::new().into(),
+            strings: vec![b"abc.com".to_vec(), b"\0.net".to_vec()].into(),
         }),
     );
     let bytes =

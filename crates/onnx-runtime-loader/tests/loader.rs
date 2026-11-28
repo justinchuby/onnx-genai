@@ -1067,7 +1067,7 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
     };
     assert_eq!(tensor.dtype, DataType::Float32);
     assert_eq!(tensor.dims, vec![2]);
-    assert_eq!(tensor.data, bias_data);
+    assert_eq!(tensor.data.as_slice(), bias_data);
 }
 
 // --- fail-fast load-time validation (RULES #1) ---

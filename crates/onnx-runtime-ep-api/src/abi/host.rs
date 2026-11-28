@@ -1495,14 +1495,14 @@ unsafe extern "C" fn host_tensor_attribute(
                 "tensor attribute string count does not match its shape; supply one string per element",
             );
         }
-        HostOrtValueStorage::Strings(tensor.strings.clone())
+        HostOrtValueStorage::Strings(tensor.strings.to_vec())
     } else {
         if tensor.dtype == DataType::Undefined || bytes != tensor.data.len() {
             return status_error(
                 "tensor attribute dtype/shape does not match its byte payload; correct the tensor data",
             );
         }
-        HostOrtValueStorage::Owned(tensor.data.clone())
+        HostOrtValueStorage::Owned(tensor.data.to_vec())
     };
     let value = Box::new(HostOrtValue {
         tensor: HostTensorTypeAndShapeInfo {
@@ -2639,8 +2639,8 @@ mod tests {
                 name: None,
                 dtype: DataType::String,
                 dims: vec![2],
-                data: vec![],
-                strings: vec![b"a\0b".to_vec(), vec![]],
+                data: vec![].into(),
+                strings: vec![b"a\0b".to_vec(), vec![]].into(),
             },
         ] {
             let attr = HostOpAttr {
@@ -2675,6 +2675,17 @@ mod tests {
                 assert_eq!(offsets, [0, 3]);
             } else {
                 assert_eq!(ort_value_from_ptr(value).byte_len(), 8);
+                let mut writable = ptr::null_mut();
+                assert!(unsafe { host_get_tensor_mutable_data(value, &mut writable) }.is_null());
+                assert_ne!(writable.cast::<u8>().cast_const(), tensor.data.as_ptr());
+                let original = tensor.data[0];
+                unsafe {
+                    *writable.cast::<u8>() ^= 0xff;
+                }
+                assert_eq!(
+                    tensor.data[0], original,
+                    "mutable ABI storage must not alter the shared IR constant"
+                );
             }
             unsafe { host_release_value(value) };
         }

@@ -2713,8 +2713,8 @@ fn repeated_tensor_attributes_charge_string_names_and_sparse_dimensions() {
         name: None,
         dtype: DataType::String,
         dims: vec![1],
-        data: vec![],
-        strings: vec![vec![b'x'; 512]],
+        data: vec![].into(),
+        strings: vec![vec![b'x'; 512]].into(),
     };
     let mut named = TensorData::from_raw(DataType::Float32, vec![0], vec![]);
     named.name = Some("n".repeat(512));

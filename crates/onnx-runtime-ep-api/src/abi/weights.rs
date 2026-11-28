@@ -74,11 +74,11 @@ pub(super) fn host_ort_value_for_weight(weight: &WeightRef) -> Option<Box<HostOr
         }
         return Some(Box::new(HostOrtValue {
             tensor: HostTensorTypeAndShapeInfo::concrete(tensor.dtype, &tensor.dims).ok()?,
-            storage: HostOrtValueStorage::Strings(tensor.strings.clone()),
+            storage: HostOrtValueStorage::Strings(tensor.strings.to_vec()),
         }));
     }
     let (dtype, dims, data) = match weight {
-        WeightRef::Inline(tensor) => (tensor.dtype, tensor.dims.clone(), tensor.data.clone()),
+        WeightRef::Inline(tensor) => (tensor.dtype, tensor.dims.clone(), tensor.data.to_vec()),
         WeightRef::External {
             path,
             offset,
