@@ -17,6 +17,10 @@ file and restores it into an existing destination. Both return
 the encoded byte count. A selected final token can still be pending; loading a
 file preserves that distinction and does not evaluate the saved prompt again.
 
+For shared payload owners, fallible snapshots and the remaining memory-accounting
+boundaries, see [Generation payload ownership](memory/GENERATION_PAYLOAD_OWNERSHIP.md).
+State-file support alone does not establish complete Host or worker governance.
+
 The content identity covers the ONNX model, referenced external weight regions
 (including nested graphs, sparse tensors and local functions), external compiled
 context payloads resolved by the loader, semantic metadata, derived decoder I/O,

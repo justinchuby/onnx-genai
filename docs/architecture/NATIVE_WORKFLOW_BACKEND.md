@@ -19,6 +19,10 @@ performance parity. In particular, ORT execution islands (`IoBinding` and
 CUDA-graph capture) remain an ORT-only performance optimization; Native runs
 the covered workflow's individual components without an island.
 
+For the implemented Host payload, result and fixed-source ownership boundaries,
+see [Generation payload ownership](../memory/GENERATION_PAYLOAD_OWNERSHIP.md).
+That contract keeps partial accounting and worker-governance gaps explicit.
+
 Read [`RULES.md`](../../RULES.md) first. The two rules that shape every decision
 here are **Rule 2** (no model/vendor/EP identity conditionals — behaviour is
 driven by metadata and declared capability) and **Rule 10** (reduce entropy:
