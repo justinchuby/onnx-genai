@@ -159,7 +159,7 @@ fn constant_fp8_tensor_requires_its_schema_opset() {
             panic!("loader must preserve the Constant node's tensor-valued attribute");
         };
         assert_eq!(value.dtype, dtype);
-        assert_eq!(value.data, payload);
+        assert_eq!(value.data.as_slice(), payload);
     }
 }
 

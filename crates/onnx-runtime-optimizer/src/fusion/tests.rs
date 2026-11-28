@@ -2787,7 +2787,7 @@ fn mapped_layernorm_literals_require_resolved_immutable_well_formed_bytes() {
             let bytes = if case == 2 && name == "two" {
                 vec![0; 3]
             } else {
-                tensor.data
+                tensor.data.to_vec()
             };
             if case != 3 || name != "eps" {
                 data.insert(path.clone(), bytes);

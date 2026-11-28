@@ -1,6 +1,6 @@
 //! Constant tensor storage, weight references, and ONNX type descriptors.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::dtype::DataType;
 pub use crate::onnx::TypeProto;
@@ -102,12 +102,15 @@ pub struct TensorData {
     pub dtype: DataType,
     /// Static dimensions (constants always have a fully known shape).
     pub dims: Vec<usize>,
-    /// Raw little-endian element bytes. Sub-byte values are densely packed
+    /// Shared immutable little-endian element bytes. Cloning IR preserves the
+    /// payload owner instead of copying weight bytes. Retaining the Vec owner
+    /// also adopts its allocation without repacking into a new shared slice.
+    /// Sub-byte values are densely packed
     /// (two 4-bit or four 2-bit elements per byte); for [`DataType::String`]
     /// this is empty and `strings` is used instead.
-    pub data: Vec<u8>,
-    /// String payloads for [`DataType::String`] tensors.
-    pub strings: Vec<Vec<u8>>,
+    pub data: Arc<Vec<u8>>,
+    /// Shared immutable string payloads for [`DataType::String`] tensors.
+    pub strings: Arc<Vec<Vec<u8>>>,
 }
 
 impl TensorData {
@@ -117,8 +120,8 @@ impl TensorData {
             name: None,
             dtype,
             dims,
-            data,
-            strings: Vec::new(),
+            data: data.into(),
+            strings: Vec::new().into(),
         }
     }
 
@@ -215,6 +218,56 @@ impl WeightRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_clones_share_constant_payloads_and_release_the_last_owner() {
+        use crate::{Attribute, Graph, Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        let value = graph.create_value(DataType::Uint8, static_shape([4096]));
+        let bytes = vec![0x5a; 4096];
+        let original_allocation = bytes.as_ptr();
+        let numeric = TensorData::from_raw(DataType::Uint8, vec![4096], bytes);
+        assert_eq!(
+            numeric.data.as_ptr(),
+            original_allocation,
+            "publishing a constant must adopt its payload allocation"
+        );
+        let numeric_lifetime = Arc::downgrade(&numeric.data);
+        graph.set_initializer(value, WeightRef::Inline(numeric));
+        let mut text = TensorData::from_raw(DataType::String, vec![2], vec![]);
+        let strings = vec![b"a\0b".to_vec(), vec![0xff; 1024]];
+        let original_string_table = strings.as_ptr();
+        text.strings = strings.into();
+        assert_eq!(text.strings.as_ptr(), original_string_table);
+        let text_lifetime = Arc::downgrade(&text.strings);
+        let out = graph.create_value(DataType::String, static_shape([2]));
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![out]);
+        node.attributes
+            .insert("value".into(), Attribute::Tensor(text));
+        let id = graph.insert_node(node);
+        let mut cloned = graph.clone();
+        let (WeightRef::Inline(a), WeightRef::Inline(b)) =
+            (&graph.initializers[&value], &cloned.initializers[&value])
+        else {
+            panic!("expected inline tensor")
+        };
+        assert!(Arc::ptr_eq(&a.data, &b.data));
+        let (Some(Attribute::Tensor(a)), Some(Attribute::Tensor(b))) =
+            (graph.node(id).attr("value"), cloned.node(id).attr("value"))
+        else {
+            panic!("expected tensor attributes")
+        };
+        assert!(Arc::ptr_eq(&a.strings, &b.strings));
+        assert_eq!(a.strings[0], b"a\0b");
+        cloned.node_mut(id).name = "independent clone metadata".into();
+        assert_ne!(graph.node(id).name, cloned.node(id).name);
+        drop(graph);
+        assert!(numeric_lifetime.upgrade().is_some());
+        assert!(text_lifetime.upgrade().is_some());
+        drop(cloned);
+        assert!(numeric_lifetime.upgrade().is_none());
+        assert!(text_lifetime.upgrade().is_none());
+    }
 
     #[test]
     fn tensor_numel_and_bytes() {

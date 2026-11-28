@@ -3424,3 +3424,19 @@ byte_offset and actual backing length at existing execution boundaries. Memory
 admission and refund continue to use the real owner's retained capacity, rather
 than estimating it from a layout. This removes unused API surface without adding
 runtime work or changing allocation/grant behavior.
+
+
+### Shared immutable inline tensor payloads
+
+IR TensorData retains numeric bytes and binary-string tables through shared Vec
+owners. Publishing a Vec adopts its existing payload allocation; cloning a
+Graph, tensor attribute, sparse tensor or inline initializer shares that owner.
+Names, shapes and graph structure remain independent metadata. The final owner
+releases the payload; no global cache or governor request is introduced.
+
+Metadata-only constant Reshape folding shares the same bytes. Transformations
+that reorder values still materialize their output. ONNX protobuf encoding and
+mutable host-ORT value storage explicitly copy bytes at their ownership boundary,
+so a writable ABI value cannot mutate the graph's shared constant. This permits
+plugin compile rewrites to retain an original IR snapshot without duplicating
+inline expert banks; installing those rewrites remains separate work.

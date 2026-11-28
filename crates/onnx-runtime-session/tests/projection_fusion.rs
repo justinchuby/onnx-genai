@@ -149,10 +149,10 @@ fn projection_fusion_matches_unfused_and_concatenates_rows() {
 
     let mut expected_weight = initializer_bytes_by_name(&bytes, "gate_B");
     expected_weight.extend(initializer_bytes_by_name(&bytes, "up_B"));
-    assert_eq!(fused_weight_data.data, expected_weight);
+    assert_eq!(fused_weight_data.data.as_slice(), expected_weight);
     let mut expected_scales = initializer_bytes_by_name(&bytes, "gate_scales");
     expected_scales.extend(initializer_bytes_by_name(&bytes, "up_scales"));
-    assert_eq!(fused_scale_data.data, expected_scales);
+    assert_eq!(fused_scale_data.data.as_slice(), expected_scales);
 
     let actual = fused.run(&[("X", &input)]).unwrap();
     assert_eq!(actual[0].to_vec_f32(), expected[0].to_vec_f32());

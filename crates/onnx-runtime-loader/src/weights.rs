@@ -1104,7 +1104,7 @@ pub(crate) fn tensor_data_from_proto(
     }
 
     if dtype == DataType::String {
-        td.strings = proto.string_data.clone();
+        td.strings = proto.string_data.clone().into();
         if !proto.raw_data.is_empty() || td.checked_numel() != Some(td.strings.len()) {
             return Err(LoaderError::GraphBuild(format!(
                 "STRING tensor {:?}: shape {dims:?} does not match {} byte-string elements or uses raw_data; supply one string_data element per tensor element",
@@ -1129,12 +1129,12 @@ pub(crate) fn tensor_data_from_proto(
                 proto.raw_data.len()
             )));
         }
-        td.data = proto.raw_data.clone();
+        td.data = proto.raw_data.clone().into();
         return Ok(td);
     }
 
     // Otherwise serialise the type-specific repeated field to LE bytes.
-    td.data = match dtype {
+    let data: Vec<u8> = match dtype {
         DataType::Undefined => {
             return Err(LoaderError::UnsupportedDataType {
                 raw: 0,
@@ -1230,6 +1230,7 @@ pub(crate) fn tensor_data_from_proto(
         }
         DataType::String => unreachable!("STRING tensors returned above"),
     };
+    td.data = data.into();
     Ok(td)
 }
 
@@ -1290,7 +1291,7 @@ mod tests {
 
         let data =
             tensor_data_from_proto(&proto, DataType::Float8E4M3FN, &[3]).expect("tensor data");
-        assert_eq!(data.data, [0x01, 0x7f, 0xff]);
+        assert_eq!(data.data.as_slice(), [0x01, 0x7f, 0xff]);
     }
 
     #[test]
@@ -1305,7 +1306,7 @@ mod tests {
         };
 
         let data = tensor_data_from_proto(&proto, DataType::Int4, &[3]).expect("tensor data");
-        assert_eq!(data.data, [0x21, 0x03]);
+        assert_eq!(data.data.as_slice(), [0x21, 0x03]);
     }
 
     #[test]
@@ -1319,7 +1320,7 @@ mod tests {
         };
 
         let data = tensor_data_from_proto(&proto, DataType::Int2, &[5]).expect("tensor data");
-        assert_eq!(data.data, [0b11_10_01_00, 0b0000_0001]);
+        assert_eq!(data.data.as_slice(), [0b11_10_01_00, 0b0000_0001]);
         assert_eq!(data.data.len(), DataType::Int2.storage_bytes(5));
     }
 
@@ -1335,7 +1336,10 @@ mod tests {
             };
             let expected = [0x24, 0xc2, 0x40, 0x3f];
             assert_eq!(
-                tensor_data_from_proto(&proto, dtype, &[5]).unwrap().data,
+                tensor_data_from_proto(&proto, dtype, &[5])
+                    .unwrap()
+                    .data
+                    .as_slice(),
                 expected
             );
             proto.int32_data[4] = 64;
@@ -1354,7 +1358,10 @@ mod tests {
             );
             proto.raw_data = expected.to_vec();
             assert_eq!(
-                tensor_data_from_proto(&proto, dtype, &[5]).unwrap().data,
+                tensor_data_from_proto(&proto, dtype, &[5])
+                    .unwrap()
+                    .data
+                    .as_slice(),
                 expected
             );
         }
@@ -1588,7 +1595,7 @@ mod tests {
         };
 
         let data = tensor_data_from_proto(&proto, DataType::Float8E8M0, &[2]).expect("tensor data");
-        assert_eq!(data.data, [0x7f, 0xff]);
+        assert_eq!(data.data.as_slice(), [0x7f, 0xff]);
     }
 
     fn external_weight(path: PathBuf, length: usize, dims: Vec<usize>) -> WeightRef {
