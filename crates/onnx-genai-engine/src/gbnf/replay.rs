@@ -6,6 +6,30 @@ use super::{Atom, Expression, MAX_ITEMS, parse};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashSet, sync::Arc};
 
+/// UTF-8 has at most four bytes per scalar; only its incomplete suffix is
+/// retained between events. This is an encoding bound, independent of models.
+pub(super) const UTF8_PENDING_BYTES: usize = char::MAX.len_utf8() - 1;
+#[derive(Clone, Default)]
+struct Utf8Pending {
+    bytes: [u8; UTF8_PENDING_BYTES],
+    length: usize,
+}
+impl Utf8Pending {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+    fn from_incomplete(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() <= UTF8_PENDING_BYTES,
+            "GBNF replay UTF-8 remainder exceeds its {UTF8_PENDING_BYTES}-byte encoding bound; report this decoder invariant failure"
+        );
+        let mut pending = Self::default();
+        pending.bytes[..bytes.len()].copy_from_slice(bytes);
+        pending.length = bytes.len();
+        Ok(pending)
+    }
+}
+
 type NodeId = usize;
 
 /// Scalar bounds have no tuple casts or padding-dependent representation.
@@ -128,7 +152,7 @@ type Stack = Vec<Frame>;
 pub struct GbnfReplay {
     nodes: Arc<Vec<Node>>,
     stacks: Vec<Stack>,
-    pending_utf8: Vec<u8>,
+    pending_utf8: Utf8Pending,
     bytes: usize,
     max_bytes: usize,
 }
@@ -254,7 +278,8 @@ impl GbnfReplay {
     /// Resolve token spellings through the model's actual vocabulary. The byte
     /// budget covers the authored grammar and, separately, accepted replay data.
     /// Scope governs compiled Unicode bounds and sequence/choice index arrays.
-    /// Parsed AST, node descriptors, replay stacks and UTF-8 work remain separate ownership work;
+    /// Parsed AST, node descriptors and replay stacks remain separate ownership
+    /// work. UTF-8 concatenation is supplied by the consuming caller.
     /// this does not assert complete program or inference heap accounting.
     pub fn compile(
         source: &str,
@@ -283,7 +308,7 @@ impl GbnfReplay {
         let mut cursor = Self {
             nodes: Arc::new(compiler.nodes),
             stacks: Vec::new(),
-            pending_utf8: Vec::new(),
+            pending_utf8: Utf8Pending::default(),
             bytes: 0,
             max_bytes,
         };
@@ -372,7 +397,15 @@ impl GbnfReplay {
 
     /// Accept exactly one original model token and its actual replay piece.
     /// A trigger may truncate this piece without changing `token_id`.
-    pub fn consume(&mut self, token_id: u32, piece: &[u8]) -> Result<bool> {
+    /// `utf8_workspace` is initialized caller-owned storage for pending suffix
+    /// plus this piece. Empty-pending events borrow their piece without a copy;
+    /// short storage fails before cursor mutation. No Scope admission occurs here.
+    pub fn consume(
+        &mut self,
+        token_id: u32,
+        piece: &[u8],
+        utf8_workspace: &mut [u8],
+    ) -> Result<bool> {
         let next_bytes = self
             .bytes
             .checked_add(piece.len())
@@ -382,12 +415,23 @@ impl GbnfReplay {
             "GBNF replay would exceed max_constraint_bytes={}; shorten generated output or increase the explicit byte budget",
             self.max_bytes
         );
-        let mut combined = self.pending_utf8.clone();
-        combined.extend_from_slice(piece);
+        let previous = self.pending_utf8.as_slice();
+        let combined = if previous.is_empty() {
+            piece
+        } else {
+            let length = previous.len().checked_add(piece.len()).context(
+                "GBNF replay UTF-8 concatenation length overflows; shorten this byte piece",
+            )?;
+            let capacity = utf8_workspace.len();
+            let combined = utf8_workspace.get_mut(..length).with_context(|| format!("GBNF replay UTF-8 workspace needs {length} initialized bytes for {} pending bytes plus {} piece bytes, but the caller supplied {capacity}; pre-admit a sufficiently large workspace before replay", previous.len(), piece.len()))?;
+            combined[..previous.len()].copy_from_slice(previous);
+            combined[previous.len()..].copy_from_slice(piece);
+            &*combined
+        };
         // Invalid bytes can still satisfy an explicit token reference. The
         // upstream decoder starts fresh on the next piece after that invalid
         // event; only a valid incomplete UTF-8 scalar carries between pieces.
-        let (text, pending, invalid_utf8) = match std::str::from_utf8(&combined) {
+        let (text, pending, invalid_utf8) = match std::str::from_utf8(combined) {
             Ok(text) => (text, &[][..], false),
             Err(error) if error.error_len().is_none() => (
                 std::str::from_utf8(&combined[..error.valid_up_to()])?,
@@ -440,8 +484,9 @@ impl GbnfReplay {
         if stacks.is_empty() {
             return Ok(false);
         }
+        let pending = Utf8Pending::from_incomplete(pending)?;
         self.stacks = stacks;
-        self.pending_utf8 = pending.to_vec();
+        self.pending_utf8 = pending;
         self.bytes = next_bytes;
         Ok(true)
     }
@@ -518,6 +563,67 @@ mod tests {
             .expect("fixture must compile a nonliteral Unicode class")
     }
     #[test]
+    fn short_utf8_workspace_preserves_pending_cursor_and_allows_same_cursor_retry() {
+        let mut cursor = grammar("root ::= \"😀\"");
+        assert!(cursor.consume(0, &[0xf0, 0x9f, 0x98], &mut []).unwrap());
+        let stacks = cursor.stacks.clone();
+        assert_eq!(cursor.pending_utf8.as_slice(), &[0xf0, 0x9f, 0x98]);
+        let failure = cursor.consume(1, &[0x80], &mut [0; 3]).unwrap_err();
+        assert!(format!("{failure:#}").contains("needs 4 initialized bytes"));
+        assert_eq!(cursor.bytes, 3);
+        assert_eq!(cursor.stacks, stacks);
+        assert_eq!(cursor.pending_utf8.as_slice(), &[0xf0, 0x9f, 0x98]);
+        assert!(!cursor.is_accepting());
+        let mut workspace = [0; 4];
+        assert!(cursor.consume(1, &[0x80], &mut workspace).unwrap());
+        assert_eq!(workspace, [0xf0, 0x9f, 0x98, 0x80]);
+        assert_eq!(cursor.bytes, 4);
+        assert!(cursor.pending_utf8.as_slice().is_empty());
+        assert!(cursor.is_accepting());
+    }
+    #[test]
+    fn inline_utf8_remainder_preserves_one_to_four_byte_scalars_invalid_bytes_and_token_eof() {
+        for text in ["a", "é", "世", "😀"] {
+            let source = format!("root ::= \"{text}\"");
+            let initial = grammar(&source);
+            for split in 0..text.len() {
+                let mut cursor = initial.clone();
+                if split > 0 {
+                    assert!(
+                        cursor
+                            .consume(0, &text.as_bytes()[..split], &mut [])
+                            .unwrap()
+                    );
+                    assert!(!cursor.is_accepting());
+                    assert!(cursor.pending_utf8.length <= UTF8_PENDING_BYTES);
+                }
+                assert!(
+                    cursor
+                        .consume(1, &text.as_bytes()[split..], &mut [0; 4])
+                        .unwrap()
+                );
+                assert!(cursor.is_accepting());
+                assert!(cursor.pending_utf8.as_slice().is_empty());
+            }
+            let mut invalid = initial.clone();
+            assert!(!invalid.consume(0, &[0xff], &mut []).unwrap());
+            assert_eq!(invalid.bytes, 0);
+            assert!(invalid.pending_utf8.as_slice().is_empty());
+            assert!(invalid.consume(1, text.as_bytes(), &mut []).unwrap());
+        }
+        let mut framed = grammar("root ::= <[7]> | \"😀\"");
+        assert!(framed.consume(7, &[0xf0], &mut []).unwrap());
+        assert!(
+            framed.is_accepting(),
+            "a completed original-token branch may end independently of an incomplete scalar branch"
+        );
+        let mut invalid_token = grammar("root ::= <[7]>");
+        assert!(invalid_token.consume(7, &[0xff], &mut []).unwrap());
+        assert!(invalid_token.is_accepting());
+        assert!(invalid_token.pending_utf8.as_slice().is_empty());
+    }
+
+    #[test]
     fn compiled_sequence_indices_enforce_real_process_quota_and_retain_exact_shared_backing() {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor as _;
@@ -563,7 +669,7 @@ mod tests {
         drop(scope);
         drop(cursor);
         assert_eq!(manager.process_used(Tier::Host), index_bytes);
-        assert!(retained.consume(0, b"hello").unwrap());
+        assert!(retained.consume(0, b"hello", &mut [0u8; 64]).unwrap());
         assert!(retained.is_accepting());
         drop(retained);
         assert_eq!(manager.process_used(Tier::Host), 0);
@@ -586,7 +692,7 @@ mod tests {
         let mut retry =
             GbnfReplay::compile("root ::= \"ab\"", 4096, |_| unreachable!(), &scope).unwrap();
         assert_eq!(manager.process_used(Tier::Host), edge_bytes);
-        assert!(retry.consume(0, b"ab").unwrap());
+        assert!(retry.consume(0, b"ab", &mut [0u8; 64]).unwrap());
         assert!(retry.is_accepting());
         drop(retry);
         assert_eq!(manager.process_used(Tier::Host), 0);
@@ -610,16 +716,19 @@ mod tests {
         );
         for text in ["ab", "abx", "é", "éx"] {
             let mut cursor = initial.clone();
-            assert!(cursor.consume(0, text.as_bytes()).unwrap(), "{text}");
+            assert!(
+                cursor.consume(0, text.as_bytes(), &mut [0u8; 64]).unwrap(),
+                "{text}"
+            );
             assert!(cursor.is_accepting(), "{text}");
         }
         let mut referenced = initial.clone();
         assert!(
-            referenced.consume(7, b"\xff").unwrap(),
+            referenced.consume(7, b"\xff", &mut [0u8; 64]).unwrap(),
             "token references consume original token identity independently of its scalar spelling"
         );
         assert!(referenced.is_accepting());
-        assert!(referenced.consume(9, b"x").unwrap());
+        assert!(referenced.consume(9, b"x", &mut [0u8; 64]).unwrap());
         assert!(referenced.is_accepting());
         assert_eq!(manager.process_used(Tier::Host), 7 * word);
         drop(referenced);
@@ -627,17 +736,17 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         let forward = grammar("root ::= unit unit\nunit ::= \"x\"");
         let mut repeated = forward.clone();
-        assert!(repeated.consume(0, b"x").unwrap());
+        assert!(repeated.consume(0, b"x", &mut [0u8; 64]).unwrap());
         assert!(!repeated.is_accepting());
-        assert!(repeated.consume(0, b"x").unwrap());
+        assert!(repeated.consume(0, b"x", &mut [0u8; 64]).unwrap());
         assert!(repeated.is_accepting());
         let mut too_long = forward.clone();
-        assert!(!too_long.consume(0, b"xxx").unwrap());
+        assert!(!too_long.consume(0, b"xxx", &mut [0u8; 64]).unwrap());
         let nullable = grammar("root ::= (\"\" | \"a\") \"b\"");
         for (text, expected) in [("b", true), ("ab", true), ("c", false), ("aab", false)] {
             let mut cursor = nullable.clone();
             assert_eq!(
-                cursor.consume(0, text.as_bytes()).unwrap(),
+                cursor.consume(0, text.as_bytes(), &mut [0u8; 64]).unwrap(),
                 expected,
                 "nullable choice: {text}"
             );
@@ -647,19 +756,23 @@ mod tests {
         }
         let negated = grammar("root ::= (!<[8]> | \"ab\") \"x\"");
         let mut blocked = negated.clone();
-        assert!(!blocked.consume(8, b"ignored").unwrap());
+        assert!(!blocked.consume(8, b"ignored", &mut [0u8; 64]).unwrap());
         let mut original_identity = negated.clone();
-        assert!(original_identity.consume(7, b"ignored").unwrap());
+        assert!(
+            original_identity
+                .consume(7, b"ignored", &mut [0u8; 64])
+                .unwrap()
+        );
         assert!(!original_identity.is_accepting());
-        assert!(original_identity.consume(0, b"x").unwrap());
+        assert!(original_identity.consume(0, b"x", &mut [0u8; 64]).unwrap());
         assert!(original_identity.is_accepting());
         let mut literal_branch = negated.clone();
         assert!(
-            literal_branch.consume(8, b"ab").unwrap(),
+            literal_branch.consume(8, b"ab", &mut [0u8; 64]).unwrap(),
             "the scalar alternative remains available even when the token-reference alternative excludes that token ID"
         );
         assert!(!literal_branch.is_accepting());
-        assert!(literal_branch.consume(0, b"x").unwrap());
+        assert!(literal_branch.consume(0, b"x", &mut [0u8; 64]).unwrap());
         assert!(literal_branch.is_accepting());
     }
 
@@ -710,7 +823,7 @@ mod tests {
             16,
             "the last cursor retains exact authority and process funding after the source scope drops"
         );
-        assert!(retained.consume(0, b"z").unwrap());
+        assert!(retained.consume(0, b"z", &mut [0u8; 64]).unwrap());
         assert!(retained.is_accepting());
         drop(retained);
         assert_eq!(books.used(Tier::Host), 0);
@@ -758,7 +871,7 @@ mod tests {
         );
         drop(blocker);
         assert_eq!(books.used(Tier::Host), 16);
-        assert!(retry.consume(0, b"a").unwrap());
+        assert!(retry.consume(0, b"a", &mut [0u8; 64]).unwrap());
         assert!(retry.is_accepting());
         drop(retry);
         assert_eq!(manager.process_used(Tier::Host), 0);
@@ -801,7 +914,7 @@ mod tests {
             for &(text, expected) in values {
                 let mut cursor = initial.clone();
                 assert_eq!(
-                    cursor.consume(0, text.as_bytes()).unwrap(),
+                    cursor.consume(0, text.as_bytes(), &mut [0u8; 64]).unwrap(),
                     expected,
                     "{source}: {text}"
                 );
@@ -812,18 +925,24 @@ mod tests {
                     for split in 1..text.len() {
                         let mut cursor = initial.clone();
                         assert!(
-                            cursor.consume(0, &text.as_bytes()[..split]).unwrap(),
+                            cursor
+                                .consume(0, &text.as_bytes()[..split], &mut [0u8; 64])
+                                .unwrap(),
                             "{source}: {text}, split={split}"
                         );
                         assert!(!cursor.is_accepting());
-                        assert!(cursor.consume(1, &text.as_bytes()[split..]).unwrap());
+                        assert!(
+                            cursor
+                                .consume(1, &text.as_bytes()[split..], &mut [0u8; 64])
+                                .unwrap()
+                        );
                         assert!(cursor.is_accepting());
                     }
                 }
             }
             let mut invalid = initial.clone();
             assert!(
-                !invalid.consume(0, b"\xff").unwrap(),
+                !invalid.consume(0, b"\xff", &mut [0u8; 64]).unwrap(),
                 "a scalar class must reject invalid UTF-8 without consuming its state"
             );
             assert_eq!(invalid.bytes, 0);
@@ -846,7 +965,7 @@ mod tests {
                 0,
                 "only range payloads are governed by this bounded profile; AST/stack metadata is not claimed here"
             );
-            assert!(cursor.consume(0, b"x").unwrap());
+            assert!(cursor.consume(0, b"x", &mut [0u8; 64]).unwrap());
             assert!(cursor.is_accepting());
         }
     }
@@ -855,60 +974,72 @@ mod tests {
     fn replay_preserves_identity_of_truncated_and_negated_token_pieces() {
         for source in [r#"root ::= <[7]> "x""#, r#"root ::= !<[8]> "x""#] {
             let mut cursor = grammar(source);
-            assert!(cursor.consume(7, b"tail").unwrap());
+            assert!(cursor.consume(7, b"tail", &mut [0u8; 64]).unwrap());
             assert!(!cursor.is_accepting());
-            assert!(cursor.consume(9, b"x").unwrap());
+            assert!(cursor.consume(9, b"x", &mut [0u8; 64]).unwrap());
             assert!(cursor.is_accepting());
         }
     }
     #[test]
     fn replay_keeps_text_and_token_branches_and_rejection_is_transactional() {
         let mut cursor = grammar(r#"root ::= (<[7]> "A" | "tailB")"#);
-        assert!(cursor.consume(7, b"tail").unwrap());
+        assert!(cursor.consume(7, b"tail", &mut [0u8; 64]).unwrap());
         let mut other = cursor.clone();
-        assert!(!cursor.consume(1, b"X").unwrap());
-        assert!(cursor.consume(1, b"A").unwrap());
-        assert!(other.consume(1, b"B").unwrap());
+        assert!(!cursor.consume(1, b"X", &mut [0u8; 64]).unwrap());
+        assert!(cursor.consume(1, b"A", &mut [0u8; 64]).unwrap());
+        assert!(other.consume(1, b"B", &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting() && other.is_accepting());
     }
     #[test]
     fn replay_handles_split_unicode_classes_repetition_and_recursion() {
         let mut cursor = grammar(r#"root ::= [é]+ ("(" root ")")?"#);
-        assert!(cursor.consume(1, &[0xc3]).unwrap());
-        assert!(!cursor.consume(1, b"x").unwrap());
-        assert!(cursor.consume(1, &[0xa9]).unwrap());
+        assert!(cursor.consume(1, &[0xc3], &mut [0u8; 64]).unwrap());
+        assert!(!cursor.consume(1, b"x", &mut [0u8; 64]).unwrap());
+        assert!(cursor.consume(1, &[0xa9], &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
-        assert!(cursor.consume(1, "(é)".as_bytes()).unwrap());
+        assert!(cursor.consume(1, "(é)".as_bytes(), &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
     }
     #[test]
     fn replay_rejects_wrong_token_identity_and_illegal_unicode_prefix() {
-        assert!(!grammar("root ::= <[7]>").consume(8, b"tail").unwrap());
-        assert!(!grammar("root ::= [a-z]").consume(1, &[0xc3]).unwrap());
-        assert!(!grammar("root ::= .").consume(1, &[0xed, 0xa0]).unwrap());
+        assert!(
+            !grammar("root ::= <[7]>")
+                .consume(8, b"tail", &mut [0u8; 64])
+                .unwrap()
+        );
+        assert!(
+            !grammar("root ::= [a-z]")
+                .consume(1, &[0xc3], &mut [0u8; 64])
+                .unwrap()
+        );
+        assert!(
+            !grammar("root ::= .")
+                .consume(1, &[0xed, 0xa0], &mut [0u8; 64])
+                .unwrap()
+        );
     }
     #[test]
     fn replay_token_identity_survives_a_truncated_utf8_scalar() {
         let mut cursor = grammar("root ::= <[7]>");
-        assert!(cursor.consume(7, &[0xa9]).unwrap());
+        assert!(cursor.consume(7, &[0xa9], &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
         for piece in [&[0xa9][..], &[0xff][..], &[0xc3, 0x28][..]] {
             let mut cursor = grammar(r#"root ::= <[7]> "x""#);
-            assert!(cursor.consume(7, piece).unwrap());
+            assert!(cursor.consume(7, piece, &mut [0u8; 64]).unwrap());
             let mut checkpoint = cursor.clone();
-            assert!(!cursor.consume(9, b"wrong").unwrap());
-            assert!(cursor.consume(9, b"x").unwrap());
-            assert!(checkpoint.consume(9, b"x").unwrap());
+            assert!(!cursor.consume(9, b"wrong", &mut [0u8; 64]).unwrap());
+            assert!(cursor.consume(9, b"x", &mut [0u8; 64]).unwrap());
+            assert!(checkpoint.consume(9, b"x", &mut [0u8; 64]).unwrap());
             assert!(cursor.is_accepting() && checkpoint.is_accepting());
         }
     }
     #[test]
     fn replay_singleton_class_quantifiers_and_finite_bounds() {
         let mut cursor = grammar("root ::= [x]{2,3}");
-        assert!(cursor.consume(1, b"xx").unwrap());
+        assert!(cursor.consume(1, b"xx", &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
-        assert!(cursor.consume(1, b"x").unwrap());
-        assert!(!cursor.consume(1, b"x").unwrap());
+        assert!(cursor.consume(1, b"x", &mut [0u8; 64]).unwrap());
+        assert!(!cursor.consume(1, b"x", &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
     }
     #[test]
@@ -920,15 +1051,15 @@ mod tests {
             &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
         )
         .unwrap();
-        assert!(cursor.consume(1, b"a").unwrap());
+        assert!(cursor.consume(1, b"a", &mut [0u8; 64]).unwrap());
         assert!(
             cursor
-                .consume(1, &[b'a'; 16])
+                .consume(1, &[b'a'; 16], &mut [0u8; 64])
                 .unwrap_err()
                 .to_string()
                 .contains("max_constraint_bytes=16")
         );
-        assert!(cursor.consume(1, b"b").unwrap());
+        assert!(cursor.consume(1, b"b", &mut [0u8; 64]).unwrap());
         assert!(cursor.is_accepting());
     }
 
@@ -937,7 +1068,7 @@ mod tests {
         let mut cursor = grammar(r#"root ::= "x" root root | """#);
         for _ in 0..200 {
             let before = cursor.clone();
-            match cursor.consume(1, b"x") {
+            match cursor.consume(1, b"x", &mut [0u8; 64]) {
                 Ok(true) => assert!(cursor.is_accepting()),
                 Ok(false) => panic!("recursive grammar accepts every x prefix"),
                 Err(error) => {
@@ -1006,7 +1137,7 @@ mod tests {
                     let allowed = if id == 4 {
                         cursor.is_accepting()
                     } else {
-                        next.consume(id as u32, piece.as_bytes())?
+                        next.consume(id as u32, piece.as_bytes(), &mut [0u8; 64])?
                     };
                     assert_eq!(
                         allowed, mask[id],

@@ -31,11 +31,23 @@ struct Active {
     ended: bool,
 }
 #[derive(Default)]
-struct State {
+struct CursorState {
     history: Vec<TokenId>,
     bytes: Vec<u8>,
     positions: Vec<Position>,
     active: Option<Active>,
+}
+
+struct State {
+    cursor: CursorState,
+    // Allocated once before publishing the recognizer. The existing state
+    // mutex serializes use; no extra lock or callback-time grant is needed.
+    utf8_workspace: crate::ProcessorArray<u8>,
+}
+fn utf8_workspace_length(pieces: &[Vec<u8>]) -> Result<usize> {
+    pieces.iter().map(Vec::len).max().unwrap_or(0)
+        .checked_add(super::replay::UTF8_PENDING_BYTES)
+        .context("GBNF canonical raw byte-vocabulary maximum piece plus UTF-8 remainder overflows address space; repair its byte vocabulary")
 }
 
 pub(crate) struct LazyGrammarConstraint {
@@ -212,6 +224,11 @@ impl LazyGrammarConstraint {
         )?;
         // A compiled GBNF cursor never enters the JSON child path.
         let json_feedback = scope.allocate(0, crate::ProcessorAllocationRole::History)?;
+        // Replay receives only canonical pieces[token] and their trigger
+        // suffixes, never static candidate.text or decoded/projection output.
+        let length = utf8_workspace_length(&pieces)?;
+        let utf8_workspace = scope.allocate(length, crate::ProcessorAllocationRole::Scratch)
+            .with_context(|| format!("admit GBNF replay UTF-8 workspace of {length} bytes before publishing its cursor; release retained responses or increase Host/process headroom"))?;
         Ok(Self {
             allocation_scope: scope,
             initial,
@@ -223,7 +240,10 @@ impl LazyGrammarConstraint {
             patterns,
             max_bytes: options.max_constraint_bytes,
             gate,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                cursor: CursorState::default(),
+                utf8_workspace,
+            }),
         })
     }
 
@@ -278,6 +298,7 @@ impl LazyGrammarConstraint {
             .min(MAX_ITEMS);
         let json_feedback =
             scope.allocate(visible_limit, crate::ProcessorAllocationRole::History)?;
+        let utf8_workspace = scope.allocate(0, crate::ProcessorAllocationRole::Scratch)?;
         Ok(Self {
             allocation_scope: scope,
             initial: Compiled::Json(Box::new(initial)),
@@ -289,7 +310,10 @@ impl LazyGrammarConstraint {
             patterns,
             max_bytes: options.max_constraint_bytes,
             gate,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                cursor: CursorState::default(),
+                utf8_workspace,
+            }),
         })
     }
 
@@ -308,9 +332,10 @@ impl LazyGrammarConstraint {
         token: TokenId,
         piece: &[u8],
         replay: bool,
+        utf8_workspace: &mut [u8],
     ) -> Result<bool> {
         match (cursor, &self.initial) {
-            (Cursor::Gbnf(cursor), _) => cursor.consume(token, piece),
+            (Cursor::Gbnf(cursor), _) => cursor.consume(token, piece, utf8_workspace),
             (Cursor::Json { history }, Compiled::Json(initial)) => {
                 if replay {
                     // All captured bytes are seeded together by activation.
@@ -369,7 +394,12 @@ impl LazyGrammarConstraint {
         }
     }
 
-    fn accept(&self, state: &mut State, token: TokenId) -> Result<()> {
+    fn accept(
+        &self,
+        state: &mut CursorState,
+        token: TokenId,
+        utf8_workspace: &mut [u8],
+    ) -> Result<()> {
         let piece = self.pieces.get(token as usize).with_context(|| format!("lazy grammar history token {token} is outside the model byte vocabulary; repair the generated history"))?;
         if let Some(active) = &mut state.active {
             ensure!(
@@ -384,7 +414,7 @@ impl LazyGrammarConstraint {
                 active.ended = true;
             } else {
                 ensure!(
-                    self.consume(&mut active.cursor, token, piece, false)?,
+                    self.consume(&mut active.cursor, token, piece, false, utf8_workspace)?,
                     "lazy grammar history token {token} rejects its supplied byte piece; replay only history admitted by the same grammar"
                 );
             }
@@ -393,7 +423,7 @@ impl LazyGrammarConstraint {
         if self.tokens.contains(&token) {
             let mut cursor = self.start();
             ensure!(
-                self.consume(&mut cursor, token, piece, true)?,
+                self.consume(&mut cursor, token, piece, true, utf8_workspace)?,
                 "lazy grammar token trigger {token} is rejected at the root; include the triggering token itself in the grammar"
             );
             let ended = self.endings.contains(&token);
@@ -435,10 +465,16 @@ impl LazyGrammarConstraint {
                 );
                 let mut cursor = self.start();
                 if matches!(cursor, Cursor::Json { .. }) {
-                    self.consume(&mut cursor, token, &state.bytes[start..], true)
-                        .with_context(|| {
-                            format!("replay grammar_triggers[{index}] JSON suffix at byte {start}")
-                        })?;
+                    self.consume(
+                        &mut cursor,
+                        token,
+                        &state.bytes[start..],
+                        true,
+                        utf8_workspace,
+                    )
+                    .with_context(|| {
+                        format!("replay grammar_triggers[{index}] JSON suffix at byte {start}")
+                    })?;
                 } else {
                     for position in &state.positions {
                         if position.end <= start {
@@ -446,7 +482,7 @@ impl LazyGrammarConstraint {
                         }
                         let piece = &state.bytes[position.start.max(start)..position.end];
                         ensure!(
-                            self.consume(&mut cursor, position.token, piece, true)
+                            self.consume(&mut cursor, position.token, piece, true, utf8_workspace)
                                 .with_context(|| format!(
                                     "replay lazy grammar trigger piece for token {} at byte {}",
                                     position.token,
@@ -546,11 +582,15 @@ impl Constraint for LazyGrammarConstraint {
             .as_ref()
             .map_or(context.generated_tokens, |view| view.tokens);
         let apply = view.as_ref().is_none_or(|view| view.apply);
-        let mut state = self.state.lock().map_err(|_| {
+        let mut state_guard = self.state.lock().map_err(|_| {
             anyhow::anyhow!("lazy grammar state is poisoned; restart this completion")
         })?;
+        let State {
+            cursor: state,
+            utf8_workspace,
+        } = &mut *state_guard;
         if !history.starts_with(&state.history) {
-            *state = State::default();
+            *state = CursorState::default();
         }
         let result = (|| {
             ensure!(
@@ -558,7 +598,7 @@ impl Constraint for LazyGrammarConstraint {
                 "lazy grammar history exceeds {MAX_ITEMS} tokens; shorten the completion"
             );
             for &token in &history[state.history.len()..] {
-                self.accept(&mut state, token)?;
+                self.accept(state, token, utf8_workspace.as_mut_slice())?;
                 state.history.push(token);
             }
             if apply
@@ -617,7 +657,7 @@ impl Constraint for LazyGrammarConstraint {
                     }
                     cursor
                         .clone()
-                        .consume(candidate.token_id, piece)
+                        .consume(candidate.token_id, piece, utf8_workspace.as_mut_slice())
                         .with_context(|| {
                             format!(
                                 "preview lazy grammar candidate token {}",
@@ -629,7 +669,7 @@ impl Constraint for LazyGrammarConstraint {
             Ok(())
         })();
         if result.is_err() {
-            *state = State::default();
+            *state = CursorState::default();
         }
         result
     }
@@ -797,6 +837,171 @@ mod tests {
     }
 
     #[test]
+    fn lazy_gbnf_utf8_workspace_is_admitted_once_and_reused_for_mask_feedback_and_completion_at_full_quota()
+     {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
+            ProcessMemoryManager,
+        };
+        use std::sync::Arc;
+        let tokenizer = tokenizer_pieces(&[(22, "<0xC3>"), (23, "<0xA9>")]);
+        let pieces = crate::byte_stream::ByteStreamContract::resolve(
+            &tokenizer,
+            crate::tokenization::SpecialTokenHandling::Preserve,
+        )
+        .unwrap()
+        .unwrap()
+        .pieces;
+        let length = utf8_workspace_length(&pieces).unwrap();
+        let total = 2 * std::mem::size_of::<TokenId>() + length;
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: u64::try_from(total).unwrap(),
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: 2,
+            ..Default::default()
+        };
+        let activation = GrammarActivation::new(
+            vec![GrammarTrigger::Token(22)],
+            crate::GrammarCollation::Libcxx,
+        )
+        .unwrap();
+        let blocker = scope
+            .allocate::<u8>(1, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = LazyGrammarConstraint::new(
+            "root ::= \"é\"",
+            &tokenizer,
+            &options,
+            pieces.clone(),
+            vec![3],
+            &activation,
+            scope.clone(),
+        )
+        .err()
+        .expect("standing scratch must be denied before the recognizer is published");
+        assert!(
+            format!("{failure:#}").contains("GBNF replay UTF-8 workspace"),
+            "{failure:#}"
+        );
+        assert_eq!(
+            books.used(Tier::Host),
+            1,
+            "failed construction refunds its earlier feedback owner"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 1);
+        drop(blocker);
+        let constraint = LazyGrammarConstraint::new(
+            "root ::= \"é\"",
+            &tokenizer,
+            &options,
+            pieces,
+            vec![3],
+            &activation,
+            scope.clone(),
+        )
+        .unwrap();
+        let pointer = constraint
+            .state
+            .lock()
+            .unwrap()
+            .utf8_workspace
+            .as_slice()
+            .as_ptr();
+        assert_eq!(
+            constraint.state.lock().unwrap().utf8_workspace.len(),
+            length
+        );
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            u64::try_from(total).unwrap()
+        );
+        assert!(
+            books.available(Tier::Host) > 0,
+            "the actual shared-process limit, not merely the local ledger, is exhausted"
+        );
+        assert!(
+            constraint
+                .allocation_scope
+                .allocate::<u8>(1, crate::ProcessorAllocationRole::Scratch)
+                .is_err()
+        );
+        drop(scope);
+        let candidates = [
+            TokenCandidate {
+                token_id: 23,
+                text: "this static text is deliberately unrelated to the canonical byte piece",
+                is_eos: false,
+            },
+            TokenCandidate {
+                token_id: 3,
+                text: "",
+                is_eos: true,
+            },
+        ];
+        let context = ProcessorContext {
+            generated_tokens: &[22],
+            step: 1,
+            ..Default::default()
+        };
+        let mut prepared = constraint
+            .prepare(&context, &constraint.allocation_scope)
+            .unwrap();
+        let mut allowed = [false; 2];
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::from_slice(&candidates),
+                &mut allowed,
+                &mut prepared,
+            )
+            .unwrap();
+        assert_eq!(allowed, [true, false]);
+        constraint.on_selected(23, &context).unwrap();
+        let context = ProcessorContext {
+            generated_tokens: &[22, 23],
+            step: 2,
+            ..Default::default()
+        };
+        let mut prepared = constraint
+            .prepare(&context, &constraint.allocation_scope)
+            .unwrap();
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::from_slice(&candidates[1..]),
+                &mut allowed[..1],
+                &mut prepared,
+            )
+            .unwrap();
+        assert!(allowed[0]);
+        {
+            let state = constraint.state.lock().unwrap();
+            assert_eq!(state.utf8_workspace.as_slice().as_ptr(), pointer);
+            assert_eq!(&state.utf8_workspace.as_slice()[..2], &[0xc3, 0xa9]);
+        }
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            u64::try_from(total).unwrap(),
+            "mask, selected feedback and EOF use the same funded physical buffer without a new process admission"
+        );
+        drop(constraint);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+    }
+
+    #[test]
     fn lazy_json_stages_complete_prefilled_reasoning_closer_before_zero_headroom_replay() {
         use onnx_runtime_memory_api::Tier;
         let tokenizer = tokenizer_pieces(&[(22, "{\"n\":"), (25, "\n"), (26, " "), (24, "1}")]);
@@ -847,7 +1052,7 @@ mod tests {
             baseline + 16,
             "one generated token may replay the four-token closer including its three prefilled IDs"
         );
-        assert!(constraint.state.lock().unwrap().active.is_none());
+        assert!(constraint.state.lock().unwrap().cursor.active.is_none());
         let pressure = scope
             .allocate::<u8>(
                 usize::try_from(scope.memory_governor().available(Tier::Host)).unwrap(),
@@ -875,7 +1080,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(allowed, [true]);
-        assert_eq!(constraint.state.lock().unwrap().history, [22, 25, 26, 24]);
+        assert_eq!(
+            constraint.state.lock().unwrap().cursor.history,
+            [22, 25, 26, 24]
+        );
         assert_eq!(
             scope.memory_governor().available(Tier::Host),
             0,
@@ -930,12 +1138,12 @@ mod tests {
             )
             .unwrap();
         assert!(constraint.prepare(&context, &scope).is_err());
-        assert!(constraint.state.lock().unwrap().history.is_empty());
-        assert!(constraint.state.lock().unwrap().active.is_none());
+        assert!(constraint.state.lock().unwrap().cursor.history.is_empty());
+        assert!(constraint.state.lock().unwrap().cursor.active.is_none());
         drop(pressure);
         let candidate = constraint.prepare(&context, &scope).unwrap();
         assert_eq!(scope.memory_governor().used(Tier::Host), baseline + 8);
-        assert!(constraint.state.lock().unwrap().active.is_none());
+        assert!(constraint.state.lock().unwrap().cursor.active.is_none());
         drop(candidate);
         assert_eq!(
             scope.memory_governor().used(Tier::Host),
