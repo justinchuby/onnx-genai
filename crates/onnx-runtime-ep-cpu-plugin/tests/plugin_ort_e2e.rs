@@ -1671,6 +1671,145 @@ fn conformance_chain_add_mul() {
     }
 }
 
+/// Exposed intermediate outputs must also feed later nodes in one EP region.
+/// CPU fallback is disabled, so dropping the claim is a session-creation failure.
+#[test]
+fn conformance_exposed_outputs_feed_later_nodes_without_fallback() {
+    let _lock = lock_ort_ep();
+    let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chain_exposed_outputs/model.onnx.textproto");
+    let Some((_lib, api, env, opts, session)) =
+        (unsafe { conformance_setup("cpu_ep_exposed_outputs", &model, true) })
+    else {
+        eprintln!("*** SKIPPED: exposed output routing — ORT or EP cdylib not found ***");
+        return;
+    };
+    unsafe {
+        assert_ops_assigned_to_our_ep(api, session, &["Add", "Mul"], "exposed_output_chain");
+        for iteration in 0..4 {
+            let mut a = std::array::from_fn::<_, 4, _>(|i| i as f32 - iteration as f32);
+            let mut b = [1f32; 4];
+            let mut c = [2f32; 4];
+            let mut d = [-3f32; 4];
+            let values = [
+                make_float_tensor(api, &mut a, &[1, 4]),
+                make_float_tensor(api, &mut b, &[1, 4]),
+                make_float_tensor(api, &mut c, &[1, 4]),
+                make_float_tensor(api, &mut d, &[1, 4]),
+            ];
+            let input_names = [c"A".as_ptr(), c"B".as_ptr(), c"C".as_ptr(), c"D".as_ptr()];
+            let output_names = [c"AB".as_ptr(), c"ABC".as_ptr(), c"T".as_ptr()];
+            let mut outputs = [ptr::null_mut(); 3];
+            check_status(
+                api,
+                ((*api).Run.unwrap())(
+                    session,
+                    ptr::null(),
+                    input_names.as_ptr(),
+                    values.as_ptr().cast(),
+                    4,
+                    output_names.as_ptr(),
+                    3,
+                    outputs.as_mut_ptr(),
+                ),
+                "Run(exposed output chain)",
+            );
+            for (stage, output) in outputs.into_iter().enumerate() {
+                let mut data = ptr::null_mut();
+                check_status(
+                    api,
+                    ((*api).GetTensorMutableData.unwrap())(output, &mut data),
+                    "GetTensorMutableData(exposed output)",
+                );
+                let actual = std::slice::from_raw_parts(data.cast::<f32>(), 4);
+                let expected = a.map(|x| match stage {
+                    0 => x + 1.,
+                    1 => (x + 1.) * 2.,
+                    _ => (x + 1.) * 2. - 3.,
+                });
+                assert_eq!(actual, expected, "iteration {iteration}, output {stage}");
+                ((*api).ReleaseValue.unwrap())(output);
+            }
+            for value in values {
+                ((*api).ReleaseValue.unwrap())(value);
+            }
+        }
+        conformance_teardown(api, env, opts, session, "cpu_ep_exposed_outputs");
+    }
+}
+
+#[test]
+fn conformance_kernel_sized_output_feeds_later_node_without_fallback() {
+    let _lock = lock_ort_ep();
+    let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/unique_exposed_output/model.onnx.textproto");
+    let Some((_lib, api, env, opts, session)) =
+        (unsafe { conformance_setup("cpu_ep_dynamic_exposed_output", &model, true) })
+    else {
+        eprintln!("*** SKIPPED: kernel-sized exposed output — ORT or EP cdylib not found ***");
+        return;
+    };
+    unsafe {
+        assert_ops_assigned_to_our_ep(
+            api,
+            session,
+            &["Unique", "Add"],
+            "kernel_sized_exposed_output",
+        );
+        for (mut x, expected) in [
+            ([3., 1., 3., 2., 1., 4.], vec![1., 2., 3., 4.]),
+            ([5.; 6], vec![5.]),
+            ([3., 1., 3., 2., 1., 4.], vec![1., 2., 3., 4.]),
+        ] {
+            let mut scalar = [1f32];
+            let x_value = make_float_tensor(api, &mut x, &[6]);
+            let s_value = make_float_tensor(api, &mut scalar, &[]);
+            let names = [c"X".as_ptr(), c"S".as_ptr()];
+            let values = [x_value as *const ort::OrtValue, s_value.cast_const()];
+            let output_names = [c"U".as_ptr(), c"Y".as_ptr()];
+            let mut outputs = [ptr::null_mut(); 2];
+            check_status(
+                api,
+                ((*api).Run.unwrap())(
+                    session,
+                    ptr::null(),
+                    names.as_ptr(),
+                    values.as_ptr(),
+                    2,
+                    output_names.as_ptr(),
+                    2,
+                    outputs.as_mut_ptr(),
+                ),
+                "Run(dynamic exposed output)",
+            );
+            for (stage, output) in outputs.into_iter().enumerate() {
+                assert_output_shape(
+                    api,
+                    output,
+                    &[expected.len() as i64],
+                    "dynamic exposed output",
+                );
+                let mut data = ptr::null_mut();
+                check_status(
+                    api,
+                    ((*api).GetTensorMutableData.unwrap())(output, &mut data),
+                    "GetTensorMutableData(dynamic exposed output)",
+                );
+                let actual = std::slice::from_raw_parts(data.cast::<f32>(), expected.len());
+                let wanted = expected
+                    .iter()
+                    .map(|v| v + stage as f32)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, wanted);
+                ((*api).ReleaseValue.unwrap())(output);
+            }
+            ((*api).ReleaseValue.unwrap())(x_value);
+            ((*api).ReleaseValue.unwrap())(s_value);
+        }
+        conformance_teardown(api, env, opts, session, "cpu_ep_dynamic_exposed_output");
+    }
+}
+
 /// Same three-node chain, run repeatedly with changing inputs.
 ///
 /// The routed path recycles a subgraph's intermediate storage — a buffer is

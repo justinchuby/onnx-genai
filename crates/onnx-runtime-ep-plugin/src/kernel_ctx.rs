@@ -251,6 +251,17 @@ pub(crate) struct OwnedOutput {
 }
 
 impl OwnedOutput {
+    /// Borrow an already-written ORT output without copying its payload.
+    pub fn view(&self, device: DeviceId) -> TensorView<'_> {
+        TensorView::new(
+            DevicePtr(self.data_ptr.cast_const()),
+            self.dtype,
+            &self.shape,
+            &self.strides,
+            device,
+        )
+    }
+
     /// Create a `TensorMut` borrowing from this owned output.
     pub fn view_mut(&mut self) -> TensorMut<'_> {
         TensorMut::new(

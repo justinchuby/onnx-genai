@@ -696,6 +696,14 @@ shape adapter delegates to this same metadata-only rule with no shape-value
 operands. This does not register the whole-region target in the ORT plugin or
 add compile-time graph rewriting there.
 
+Plugin subgraphs can route an exposed ORT output back into a later node. The
+producer writes the original ORT allocation; consumers borrow that payload until
+Compute returns. Output-reader slots are resolved at compilation, and ordinary
+and kernel-sized output paths use the same publication boundary. No duplicate
+intermediate payload or workspace grant is introduced. This removes the former
+claim rejection for internally reused subgraph outputs, but does not itself
+install whole-MoE rewrites in the ORT plugin.
+
 Standalone CUDA instead installs the softmax-first rewrite: it keeps
 the standard Softmax, ranks its rounded FLOAT probabilities, and publishes the
 staged output only after scale validation. The shipped ORT CUDA plugin does

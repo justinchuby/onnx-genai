@@ -608,31 +608,6 @@ fn ep_get_capability_inner(
         return ok_status();
     }
 
-    // Fail-closed routing filter: drop any multi-node claim that
-    // `build_subgraph_routing` would refuse to route, so we decline it here
-    // (ORT then runs those nodes itself) instead of failing `Compile`, which
-    // ORT surfaces as a hard session-creation error rather than a fallback.
-    //
-    // The one shape it cannot route is a value that is *both* an output of the
-    // fused subgraph and consumed by a later node inside it: the producing slot
-    // gets a `NodeOutputSink::Ort`, so no intermediate buffer is recorded, and
-    // the internal consumer has nowhere to read it from. Found by
-    // `com.microsoft::FastGelu` in float16, which ORT inlines as a function
-    // body; once one node of that body is declined, `X_bias` becomes an output
-    // of the remaining partition while three later `Mul`s still consume it.
-    //
-    // This is not a routing-preference artefact — any decline (dtype filter,
-    // shape-inference filter, another EP) can produce the same partition. The
-    // filter is therefore unconditional and applies to every EP.
-    let claims: Vec<_> = claims
-        .into_iter()
-        .filter(|claim| !claim_has_unroutable_internal_output(ir_graph, &claim.node_ids))
-        .collect();
-
-    if claims.is_empty() {
-        return ok_status();
-    }
-
     // Fail-closed filter: remove any claim containing a node whose shape
     // inference returns `Declined`. This prevents over-claiming ops we cannot
     // correctly execute (e.g. NonZero with data-dependent output shape).
@@ -1371,20 +1346,18 @@ fn ep_compile_inner(
 
         // For multi-node fused subgraphs, construct the SubgraphRouting so
         // intermediates are threaded correctly in topological order.
-        // Fail at Compile (not Run) if the graph is unroutable — ORT can still
-        // fall back cleanly at this stage, whereas a Run-time failure is much
-        // harder for users to diagnose.
+        // Reject invalid routing before execution. ORT has already committed
+        // this partition, so compilation errors must not promise fallback.
         if info.entries.len() > 1 {
             match build_subgraph_routing(&view, ir_graph) {
                 Some(routing) => info.set_routing(routing),
                 None => {
                     cleanup_partial_infos(out_infos, i);
-                    return fail_status(
-                        "Compile: multi-node subgraph has unroutable graph \
-                         (a node input is not reachable from graph inputs or \
-                         prior node outputs). Declining subgraph so ORT can \
-                         fall back.",
-                    );
+                    return fail_status(&format!(
+                        "Compile: subgraph {i} has an input not reachable from its ORT boundary \
+                         inputs or prior node outputs; preserve captured/initializer inputs in \
+                         the compiled boundary, or use standalone nxrt"
+                    ));
                 }
             }
         }
@@ -1461,65 +1434,6 @@ fn node_inputs_all_routable(view: &onnx_runtime_ir::GraphView<'_>, node: NodeInd
         .all(|&input| view.producer(input).is_some() || view.value(input).is_graph_input)
 }
 
-/// Whether a multi-node claim contains a value that
-/// [`build_subgraph_routing`] cannot route, namely one that is both an output
-/// of the fused subgraph and consumed by another node inside it.
-///
-/// ORT surfaces such a value as a fused-node output, so the producing slot is
-/// assigned a [`crate::compute::NodeOutputSink::Ort`] and no intermediate
-/// buffer is recorded — leaving the internal consumer with nothing to read.
-/// The router declines at Compile time, which ORT reports as a session-creation
-/// failure instead of falling back, so we must catch it here while declining is
-/// still free.
-///
-/// A value is an output of the subgraph when it is a graph output or is
-/// consumed by a node outside the claim. Single-node claims are never routed
-/// and are always accepted.
-fn claim_has_unroutable_internal_output(
-    graph: &onnx_runtime_ir::Graph,
-    node_ids: &[onnx_runtime_ir::NodeId],
-) -> bool {
-    if node_ids.len() < 2 {
-        return false;
-    }
-    let claimed: std::collections::HashSet<_> = node_ids.iter().copied().collect();
-
-    let mut capture_users: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
-    for (owner, values) in graph.captured_inputs_by_node() {
-        for value in values {
-            capture_users.entry(value).or_default().push(owner);
-        }
-    }
-    for &nid in node_ids {
-        let Some(node) = graph.nodes.get(nid) else {
-            return true;
-        };
-        for produced in node.output_values() {
-            let Some(value) = graph.values.get(produced) else {
-                return true;
-            };
-            let mut consumed_inside = false;
-            let mut consumed_outside = value.is_graph_output;
-            for consumer in value
-                .consumers
-                .nodes()
-                .into_iter()
-                .chain(capture_users.get(&produced).into_iter().flatten().copied())
-            {
-                if claimed.contains(&consumer) {
-                    consumed_inside |= consumer != nid;
-                } else {
-                    consumed_outside = true;
-                }
-            }
-            if consumed_inside && consumed_outside {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Environment variables that opt a GPU EP into partial (interspersed CPU/GPU)
 /// claiming. Off by default because such partitions currently hang (#982).
 ///
@@ -1581,7 +1495,7 @@ fn build_subgraph_routing(
         .collect();
 
     // Map ValueId → buffer index for intermediate values.
-    let mut value_to_buffer: HashMap<onnx_runtime_ir::ValueId, usize> = HashMap::new();
+    let mut produced: HashMap<onnx_runtime_ir::ValueId, NodeInputSource> = HashMap::new();
     let mut next_buffer = 0usize;
 
     let nodes: Vec<_> = view.nodes().collect();
@@ -1602,11 +1516,9 @@ fn build_subgraph_routing(
                     let vid = val_idx;
                     if let Some(&ort_idx) = input_index.get(&vid) {
                         sources.push(NodeInputSource::Ort(ort_idx));
-                    } else if let Some(&buf_idx) = value_to_buffer.get(&vid) {
-                        sources.push(NodeInputSource::Buffer(buf_idx));
                     } else {
-                        // Value not from graph input or prior node output — decline.
-                        return None;
+                        // Only previously produced values can be consumed here.
+                        sources.push(produced.get(&vid)?.clone());
                     }
                 }
                 None => {
@@ -1628,12 +1540,13 @@ fn build_subgraph_routing(
             };
             let vid = view.value_id(val_idx);
             if let Some(&ort_idx) = output_index.get(&vid) {
+                produced.insert(vid, NodeInputSource::OrtOutput(ort_idx));
                 sinks.push(NodeOutputSink::Ort(ort_idx));
             } else {
                 // Intermediate — assign a buffer.
                 let buf_idx = next_buffer;
                 next_buffer += 1;
-                value_to_buffer.insert(vid, buf_idx);
+                produced.insert(vid, NodeInputSource::Buffer(buf_idx));
                 sinks.push(NodeOutputSink::Buffer(buf_idx));
             }
         }
@@ -3442,79 +3355,40 @@ mod tests {
         );
     }
 
-    /// Routing filter: a claim is unroutable when one of its values is both an
-    /// output of the fused subgraph (consumed outside the claim) and an input
-    /// to a later node inside it. This is the `com.microsoft::FastGelu`
-    /// float16 shape — `X_bias` feeds both the declined `Tanh` chain and three
-    /// `Mul`s we keep — and `build_subgraph_routing` fails Compile on it, which
-    /// ORT reports as a session-creation error rather than falling back.
     #[test]
-    fn claim_with_internally_reused_subgraph_output_is_unroutable() {
-        use onnx_runtime_ir::{Graph, Node, NodeId, Shape};
-        let mut g = Graph::new();
-        let x = g.create_named_value("x", DataType::Float32, Shape::default());
-        g.add_input(x);
-        let bias = g.create_named_value("bias", DataType::Float32, Shape::default());
-        let t = g.create_named_value("t", DataType::Float32, Shape::default());
-        let y = g.create_named_value("y", DataType::Float32, Shape::default());
-        g.add_output(y);
-
-        // bias = Identity(x)   ← claimed
-        let n_id = g.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![bias]));
-        // t = Tanh(bias)       ← NOT claimed (declined; runs on the host)
-        g.insert_node(Node::new(NodeId(0), "Tanh", vec![Some(bias)], vec![t]));
-        // y = Mul(bias, t)     ← claimed, and re-reads `bias` from inside
-        let n_mul = g.insert_node(Node::new(
+    fn internally_reused_subgraph_output_routes_from_ort_storage() {
+        use onnx_runtime_ir::{Graph, GraphView, GraphViewCache, Node, NodeId};
+        let mut graph = Graph::new();
+        let x = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(x);
+        let exposed = graph.create_value(DataType::Float32, vec![]);
+        graph.add_output(exposed);
+        let y = graph.create_value(DataType::Float32, vec![]);
+        graph.add_output(y);
+        graph.insert_node(Node::new(
             NodeId(0),
-            "Mul",
-            vec![Some(bias), Some(t)],
-            vec![y],
+            "Identity",
+            vec![Some(x)],
+            vec![exposed],
         ));
-
-        assert!(
-            super::claim_has_unroutable_internal_output(&g, &[n_id, n_mul]),
-            "a value that is both a subgraph output and an internal input must be declined"
-        );
-        // A single-node claim is never routed, so it is always accepted.
-        assert!(
-            !super::claim_has_unroutable_internal_output(&g, &[n_id]),
-            "single-node claims are not routed and must not be filtered"
-        );
-    }
-
-    /// The routing filter must not fire on ordinary fusions: a purely internal
-    /// intermediate gets a buffer, and a terminal subgraph output has no
-    /// internal consumer. Both are routable, so a `MatMul`+`Add`+`Relu` chain
-    /// (including one reading an initializer) keeps its fusion.
-    #[test]
-    fn ordinary_fusion_is_not_filtered() {
-        use onnx_runtime_ir::{Graph, Node, NodeId, Shape};
-        let mut g = Graph::new();
-        let x = g.create_named_value("x", DataType::Float32, Shape::default());
-        g.add_input(x);
-        let w = g.create_named_value("w", DataType::Float32, Shape::default());
-        let m = g.create_named_value("m", DataType::Float32, Shape::default());
-        let y = g.create_named_value("y", DataType::Float32, Shape::default());
-        g.add_output(y);
-        let bias = g.create_named_value("bias", DataType::Float32, Shape::default());
-        let a = g.create_named_value("a", DataType::Float32, Shape::default());
-        let n_mm = g.insert_node(Node::new(
-            NodeId(0),
-            "MatMul",
-            vec![Some(x), Some(w)],
-            vec![m],
-        ));
-        let n_add = g.insert_node(Node::new(
+        graph.insert_node(Node::new(
             NodeId(0),
             "Add",
-            vec![Some(m), Some(bias)],
-            vec![a],
+            vec![Some(exposed), Some(x)],
+            vec![y],
         ));
-        let n_relu = g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(a)], vec![y]));
-        assert!(
-            !super::claim_has_unroutable_internal_output(&g, &[n_mm, n_add, n_relu]),
-            "an ordinary chain with internal-only intermediates must keep its fusion"
-        );
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let routing =
+            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        assert_eq!(routing.num_intermediate_buffers, 0);
+        assert!(matches!(
+            routing.input_sources[1][0],
+            crate::compute::NodeInputSource::OrtOutput(0)
+        ));
+        assert!(matches!(
+            routing.output_sinks[0][0],
+            crate::compute::NodeOutputSink::Ort(0)
+        ));
     }
 
     /// Partial-GPU-claim gate: the flag is OFF unless explicitly set to a truthy
