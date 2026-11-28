@@ -24,8 +24,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
-static IDENTIFIER_CONTINUE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^\w$").expect("valid identifier character pattern"));
+static IDENTIFIER_CONTINUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\p{XID_Continue}$").expect("valid identifier character pattern")
+});
 
 /// Symbols that constitute package-shape dispatch.
 const BANNED: &[&str] = &[
@@ -141,7 +142,15 @@ fn shape_dispatch_scan_matches_identifiers_not_prefixes() {
         0
     );
     assert_eq!(
+        identifier_occurrences("fn canonical_decode·suffix() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
         identifier_occurrences("// canonical_decode→workflow", "canonical_decode"),
+        1
+    );
+    assert_eq!(
+        identifier_occurrences("// canonical_decode\u{037a}workflow", "canonical_decode"),
         1
     );
     assert_eq!(
