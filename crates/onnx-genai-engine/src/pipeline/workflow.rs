@@ -1265,8 +1265,13 @@ impl<'a> WorkflowExecutionPlan<'a> {
         engine.require_execution_admitted()?;
         // The specialized host owns its control's semantic commit race.
         request.generation_control = None;
-        let mut plan = Self::new_hosted(engine, request, &[])?;
-        plan.ensure_single_stream_generation()?;
+        let plan = Self::new_hosted(engine, request, &[])?;
+        // The specialized driver publishes its typed token stream directly;
+        // it does not consume a generic workflow Emit output declaration.
+        anyhow::ensure!(
+            plan.request_count == 1,
+            "specialized generation requires one logical request; use the batch generation API for multiple requests"
+        );
         Ok(plan)
     }
 
@@ -1276,8 +1281,13 @@ impl<'a> WorkflowExecutionPlan<'a> {
     ) -> anyhow::Result<Self> {
         engine.require_execution_admitted()?;
         request.generation_control = None;
-        let mut plan = Self::new_hosted(engine, request, &[])?;
-        plan.ensure_single_stream_generation()?;
+        let plan = Self::new_hosted(engine, request, &[])?;
+        // The specialized driver publishes its typed token stream directly;
+        // it does not consume a generic workflow Emit output declaration.
+        anyhow::ensure!(
+            plan.request_count == 1,
+            "specialized generation requires one logical request; use the batch generation API for multiple requests"
+        );
         Ok(plan)
     }
 

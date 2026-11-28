@@ -47,12 +47,13 @@ fn random_model_with_input(
     encode_model(&Model::new(&graph)).expect("encode random-generator model")
 }
 
-fn cpu_session(bytes: &[u8]) -> Result<InferenceSession, onnx_runtime_session::SessionError> {
+fn cpu_session(bytes: &[u8]) -> Result<InferenceSession, Box<onnx_runtime_session::SessionError>> {
     InferenceSession::builder()
         .model_bytes(bytes)
         .device(DevicePreference::Cpu)
         .option("optimization", "all")
         .build()
+        .map_err(Box::new)
 }
 
 #[test]
@@ -81,7 +82,7 @@ fn native_random_like_advances_one_stream_across_shapes() {
 }
 
 fn assert_like_stream(
-    build: impl Fn(&[u8]) -> Result<InferenceSession, onnx_runtime_session::SessionError>,
+    build: impl Fn(&[u8]) -> Result<InferenceSession, Box<onnx_runtime_session::SessionError>>,
 ) {
     let bytes = random_model("RandomNormalLike", 22, Some(-2.25), Some(DataType::Float64));
     let mut chunked = build(&bytes).unwrap();
@@ -147,8 +148,7 @@ fn native_random_dtype_version_and_like_inheritance_are_validated() {
     let error = cpu_session(&model(None))
         .unwrap()
         .run(&[("input", &input)])
-        .err()
-        .expect("Int32 is only valid with a float override");
+        .expect_err("Int32 is only valid with a float override");
     assert!(
         error.to_string().contains("choose a float `dtype`"),
         "{error}"

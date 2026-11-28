@@ -830,21 +830,25 @@ impl GenerationOutputObserver {
         }
         Ok(())
     }
+    fn ensure_token_budget(&self, count: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.context
+                .generated_tokens
+                .len()
+                .checked_add(count)
+                .is_some_and(|size| size <= self.max_tokens),
+            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
+            self.max_tokens
+        );
+        Ok(())
+    }
     fn observe(
         &mut self,
         tokenizer: Option<&Tokenizer>,
         tokens: &[crate::TokenId],
         options: &GenerateOptions,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.context
-                .generated_tokens
-                .len()
-                .checked_add(tokens.len())
-                .is_some_and(|size| size <= self.max_tokens),
-            "generation output observer received more than max_new_tokens={}; increase the request budget to fit the workflow's atomic emitted unit, or repair its token emission budget",
-            self.max_tokens
-        );
+        self.ensure_token_budget(tokens.len())?;
         for &token in tokens {
             self.context.generated_tokens.push(token);
             let text = match self.decoder.as_mut() {
@@ -955,6 +959,9 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
         tokens: &[crate::TokenId],
     ) -> anyhow::Result<()> {
         let observed = if let Some((output, options)) = self.output.as_mut() {
+            // Every emit belongs to the same atomic body, including emits
+            // following a stop. Refuse overflow before its publication.
+            output.ensure_token_budget(tokens.len())?;
             if output.stop_reason().is_some() {
                 0
             } else {
