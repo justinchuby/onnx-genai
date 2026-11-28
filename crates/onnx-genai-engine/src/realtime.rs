@@ -747,6 +747,25 @@ mod tests {
         for file in ["tokenizer.json", "inference_metadata.yaml"] {
             std::fs::copy(root.join(file), package.path().join(file))?;
         }
+        let tokenizer_path = package.path().join("tokenizer.json");
+        let mut tokenizer_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        tokenizer_json["decoder"] = serde_json::json!({
+            "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
+        });
+        std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        // The canonical upstream tokenizer, not a host-side concatenation,
+        // proves this fixture's explicit lossless saved-decoder semantics.
+        assert_eq!(
+            tokenizer
+                .inner()
+                .decode(&[4, 4], true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "hellohello"
+        );
+        assert_eq!(tokenizer.decode(&vec![4; 514])?, "hello".repeat(514));
+        assert_eq!(tokenizer.decode_with_special_tokens(&[4, 3])?, "hello<eos>");
         let original =
             "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }";
         let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?;
@@ -767,6 +786,10 @@ mod tests {
             crate::GenerateConstraint::RawLark {
                 grammar: format!("%llguidance {{}}\nstart: {:?}", "hello".repeat(514)),
             },
+            crate::GenerateConstraint::Gbnf {
+                grammar: format!("root ::= {:?}", "hello".repeat(514)),
+                activation: None,
+            },
         ] {
             let config = crate::EngineConfig {
                 limits: crate::ResourceLimits {
@@ -786,11 +809,12 @@ mod tests {
             assert!(!initial.done);
             session.set_constraint(Some(constraint))?;
             let default_tokens = crate::GenerateOptions::default().max_new_tokens;
-            assert_eq!(
-                default_tokens, 512,
-                "fixture explicitly crosses the inherited ordinary default being regressed"
+            let history_boundary = 512;
+            assert!(
+                default_tokens < history_boundary,
+                "the real ordinary default ({default_tokens}) must be crossed before the historical 512-token boundary"
             );
-            for index in 0..default_tokens {
+            for index in 0..history_boundary {
                 let output = session.step(
                     RealtimeInput::Generate(&[]),
                     RealtimeTokenBudget::Unlimited,
@@ -803,9 +827,16 @@ mod tests {
                 );
                 assert_eq!(output.output_tokens, 1);
                 assert!(!output.done);
+                if index + 1 == default_tokens {
+                    assert_eq!(
+                        session.grammar.as_ref().unwrap().history.tokens().len(),
+                        default_tokens,
+                        "actual ordinary default boundary remains resumable under Unlimited"
+                    );
+                }
             }
             let history = session.grammar.as_ref().unwrap().history.tokens();
-            assert_eq!(history.len(), default_tokens);
+            assert_eq!(history.len(), history_boundary);
             assert!(history.iter().all(|token| *token == 4));
             let pointer = history.as_ptr();
             let before = memory.used(Tier::Host);
@@ -829,7 +860,7 @@ mod tests {
                 "pre-quantum capacity refusal must not poison native state"
             );
             let history = session.grammar.as_ref().unwrap().history.tokens();
-            assert_eq!(history.len(), default_tokens);
+            assert_eq!(history.len(), history_boundary);
             assert_eq!(history.as_ptr(), pointer);
             drop(pressure);
             assert_eq!(
@@ -840,7 +871,7 @@ mod tests {
             // The candidate token owner fits; the following mask/constraint
             // preparation must refuse and release that uncommitted candidate.
             let replacement_bytes =
-                u64::try_from(2 * default_tokens * std::mem::size_of::<crate::TokenId>())?;
+                u64::try_from(2 * history_boundary * std::mem::size_of::<crate::TokenId>())?;
             let available = memory.available(Tier::Host);
             assert!(available > replacement_bytes);
             let pressure = scope.allocate::<u8>(
@@ -865,7 +896,7 @@ mod tests {
                 "later-stage refusal releases the separately prepared history candidate"
             );
             let history = session.grammar.as_ref().unwrap().history.tokens();
-            assert_eq!(history.len(), default_tokens);
+            assert_eq!(history.len(), history_boundary);
             assert_eq!(history.as_ptr(), pointer);
             assert!(session.health == SessionHealth::Ready);
             drop(pressure);
@@ -888,7 +919,7 @@ mod tests {
                 crate::GenerationControl::new(),
             )?;
             assert_eq!(following.audio, [0.5]);
-            for index in default_tokens..default_tokens + 2 {
+            for index in history_boundary..history_boundary + 2 {
                 let output = session.step(
                     RealtimeInput::Generate(&[]),
                     RealtimeTokenBudget::Unlimited,
@@ -903,7 +934,7 @@ mod tests {
             }
             assert_eq!(
                 session.grammar.as_ref().unwrap().history.tokens().len(),
-                default_tokens + 2
+                history_boundary + 2
             );
             let eos = session.step(
                 RealtimeInput::Generate(&[]),
@@ -939,6 +970,25 @@ mod tests {
         for file in ["tokenizer.json", "inference_metadata.yaml"] {
             std::fs::copy(root.join(file), package.path().join(file))?;
         }
+        let tokenizer_path = package.path().join("tokenizer.json");
+        let mut tokenizer_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        tokenizer_json["decoder"] = serde_json::json!({
+            "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
+        });
+        std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        // The canonical upstream tokenizer, not a host-side concatenation,
+        // proves this fixture's explicit lossless saved-decoder semantics.
+        assert_eq!(
+            tokenizer
+                .inner()
+                .decode(&[4, 4], true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "hellohello"
+        );
+        assert_eq!(tokenizer.decode(&vec![4; 514])?, "hello".repeat(514));
+        assert_eq!(tokenizer.decode_with_special_tokens(&[4, 3])?, "hello<eos>");
         // Keep the response active after its actual Native token. This permits
         // retaining the exact prepared completion owner across the forward and
         // independently exhausting every remaining Host byte before consuming it.
