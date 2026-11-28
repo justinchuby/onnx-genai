@@ -1025,6 +1025,8 @@ pub fn scratch_alloc_bytes(numel: usize, dtype: DataType) -> usize {
 pub enum NodeInputSource {
     /// Take from ORT's kernel-context input at this index.
     Ort(usize),
+    /// Borrow immutable storage uploaded once at Compile.
+    Weight(usize),
     /// Take from an intermediate buffer written by an earlier node.
     Buffer(usize),
     /// Borrow an ORT output already written by an earlier node.
@@ -1560,6 +1562,7 @@ pub struct ExportedComputeInfo {
     /// Optional routing table for multi-node fused subgraphs.
     routing: Option<SubgraphRouting>,
     routed_output_slots: std::collections::HashMap<usize, usize>,
+    pub(crate) weights: crate::weights::BoundWeights,
     /// One [`WorkspacePlanCache`] per entry in `entries`, same index. Built in
     /// [`ExportedComputeInfo::new`] so it is always exactly as long as
     /// `entries`.
@@ -1677,6 +1680,7 @@ impl ExportedComputeInfo {
             workspace_context,
             routing: None,
             routed_output_slots: std::collections::HashMap::new(),
+            weights: crate::weights::BoundWeights::default(),
             workspace_plans,
             device_staging: None,
             host_accessible: false,
@@ -2989,6 +2993,10 @@ unsafe extern "C" fn compute_execute(
                                 }
                                 kernel_inputs.push(inputs[*i].view());
                             }
+                            NodeInputSource::Weight(index) => match exported.weights.view(*index) {
+                                Ok(view) => kernel_inputs.push(view),
+                                Err(error) => return fail_status(&error),
+                            },
                             NodeInputSource::Buffer(b) => {
                                 let buf = match intermediates.get(*b).and_then(|o| o.as_ref()) {
                                     Some(b) => b,
@@ -3043,6 +3051,7 @@ unsafe extern "C" fn compute_execute(
                                     NodeInputSource::Ort(index) => Some(*index),
                                     NodeInputSource::Buffer(_)
                                     | NodeInputSource::OrtOutput(_)
+                                    | NodeInputSource::Weight(_)
                                     | NodeInputSource::Absent => None,
                                 })
                                 .collect();
@@ -3080,6 +3089,7 @@ unsafe extern "C" fn compute_execute(
                                     NodeInputSource::Ort(index) => Some(*index),
                                     NodeInputSource::Buffer(_)
                                     | NodeInputSource::OrtOutput(_)
+                                    | NodeInputSource::Weight(_)
                                     | NodeInputSource::Absent => None,
                                 },
                             ));
@@ -3324,6 +3334,7 @@ unsafe extern "C" fn compute_execute(
                                 NodeInputSource::Ort(index) => Some(*index),
                                 NodeInputSource::Buffer(_)
                                 | NodeInputSource::OrtOutput(_)
+                                | NodeInputSource::Weight(_)
                                 | NodeInputSource::Absent => None,
                             },
                         ));
@@ -3589,6 +3600,7 @@ unsafe extern "C" fn compute_execute(
                                 NodeInputSource::Ort(i) => Some(*i),
                                 NodeInputSource::Buffer(_)
                                 | NodeInputSource::OrtOutput(_)
+                                | NodeInputSource::Weight(_)
                                 | NodeInputSource::Absent => None,
                             })
                             .collect();
@@ -3793,6 +3805,7 @@ unsafe extern "C" fn compute_execute(
                         NodeInputSource::Ort(i) => Some(*i),
                         NodeInputSource::Buffer(_)
                         | NodeInputSource::OrtOutput(_)
+                        | NodeInputSource::Weight(_)
                         | NodeInputSource::Absent => None,
                     }));
                     let workspace = match unsafe {

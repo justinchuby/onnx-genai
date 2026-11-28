@@ -1,0 +1,374 @@
+//! Immutable fusion weights: one provider-owned arena per compiled partition.
+
+use crate::ep::EpHandle;
+use onnx_runtime_ep_api::{DeviceBuffer, TensorView, tensor::DevicePtr};
+use onnx_runtime_ir::{DataType, Graph, TensorData, ValueId, WeightRef};
+use std::collections::{HashMap, HashSet};
+
+const ALIGNMENT: usize = 64;
+
+pub(crate) struct WeightPlan {
+    pub(crate) slots: HashMap<ValueId, usize>,
+    tensors: Vec<(TensorData, usize, Vec<i64>)>,
+    bytes: usize,
+}
+
+impl WeightPlan {
+    pub(crate) fn new(original: &Graph, graph: &Graph) -> Result<Self, String> {
+        let captures = graph.captured_inputs_by_node();
+        let used: HashSet<_> = graph
+            .nodes
+            .iter()
+            .flat_map(|(id, node)| {
+                node.input_values()
+                    .chain(captures.get(&id).into_iter().flatten().copied())
+            })
+            .chain(graph.outputs.iter().copied())
+            .collect();
+        let mut changed = graph
+            .initializers
+            .iter()
+            .filter(|(value, weight)| {
+                used.contains(value) && original.initializers.get(value) != Some(*weight)
+            })
+            .collect::<Vec<_>>();
+        changed.sort_unstable_by_key(|(value, _)| value.0);
+        let mut plan = Self {
+            slots: HashMap::new(),
+            tensors: vec![],
+            bytes: 0,
+        };
+        for (&value, weight) in changed {
+            if original.inputs.contains(&value) {
+                return Err(format!(
+                    "fusion initializer {value:?} replaces an ORT boundary input; preserve runtime/overridable input semantics"
+                ));
+            }
+            if graph.outputs.contains(&value) {
+                return Err(format!(
+                    "fusion initializer {value:?} requires forwarding a weight to an ORT output; retain a producing kernel"
+                ));
+            }
+            let WeightRef::Inline(tensor) = weight else {
+                return Err(format!(
+                    "fusion initializer {value:?} has no owned inline bytes; materialize transformed weights before plugin binding"
+                ));
+            };
+            let bytes = tensor.checked_expected_bytes().ok_or_else(|| format!("fusion initializer {value:?} has unsupported dtype {:?} or overflowing shape {:?}; provide a bounded numeric payload", tensor.dtype, tensor.dims))?;
+            if bytes != tensor.data.len() || !tensor.strings.is_empty() {
+                return Err(format!(
+                    "fusion initializer {value:?} expects {bytes} numeric bytes, received {} bytes and {} strings; correct its payload",
+                    tensor.data.len(),
+                    tensor.strings.len()
+                ));
+            }
+            let metadata = graph.value(value);
+            if metadata.producer.is_some() {
+                return Err(format!(
+                    "fusion initializer {value:?} also has a node producer; remove the producer before binding immutable storage"
+                ));
+            }
+            if metadata.dtype != tensor.dtype
+                || onnx_runtime_ir::as_static_shape(&metadata.shape).as_deref()
+                    != Some(tensor.dims.as_slice())
+            {
+                return Err(format!(
+                    "fusion initializer {value:?} dtype/shape differs from its IR value; preserve matching metadata"
+                ));
+            }
+            let offset = plan
+                .bytes
+                .checked_add(ALIGNMENT - 1)
+                .map(|n| n & !(ALIGNMENT - 1))
+                .ok_or(
+                    "fusion weight alignment overflows; reduce the partition's retained weights",
+                )?;
+            plan.bytes = offset.checked_add(bytes).ok_or(
+                "fusion weight arena size overflows; reduce the partition's retained weights",
+            )?;
+            let strides = onnx_runtime_ir::compute_contiguous_strides(&tensor.dims)
+                .map_err(|error| format!("fusion initializer {value:?} strides: {error}"))?;
+            plan.slots.insert(value, plan.tensors.len());
+            plan.tensors.push((tensor.clone(), offset, strides));
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn bind(self, provider: &EpHandle) -> Result<BoundWeights, String> {
+        if self.tensors.is_empty() {
+            return Ok(BoundWeights::default());
+        }
+        let bytes = self.bytes.max(1);
+        let (buffer, device) = provider
+            .with(|ep| {
+                ep.allocate(bytes, ALIGNMENT)
+                    .map(|buffer| (buffer, ep.device_id()))
+            })
+            .map_err(|error| format!("allocate {bytes}-byte fusion weight arena: {error}"))?;
+        let mut arena = WeightArena {
+            buffer: Some(buffer),
+            provider: provider.clone(),
+        };
+        let buffer = arena.buffer.as_ref().expect("fresh arena has backing");
+        if buffer.len() < bytes
+            || buffer.alignment() < ALIGNMENT
+            || !(buffer.as_ptr() as usize).is_multiple_of(ALIGNMENT)
+            || buffer.device() != device
+        {
+            return Err(format!(
+                "provider returned invalid fusion weight arena: expected {bytes} bytes aligned to {ALIGNMENT} on {device:?}; inspect its allocation contract"
+            ));
+        }
+        let copier = provider.with(|ep| ep.host_to_device_copier());
+        if !device.is_host_accessible() && copier.is_none() {
+            return Err("fusion weights require synchronous host-to-device upload; provide the EP copier before binding device weights".into());
+        }
+        let mut descriptors = Vec::with_capacity(self.tensors.len());
+        for (tensor, offset, strides) in self.tensors {
+            let backing = arena.buffer.as_mut().expect("retained arena");
+            let upload = if device.is_host_accessible() {
+                provider.with(|ep| ep.copy_from_host_at(&tensor.data, backing, offset))
+            } else {
+                let destination = backing
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(offset)
+                    .cast();
+                // SAFETY: the arena belongs to this provider; the validated plan
+                // bounds this range, and the synchronous copier completes before
+                // the source owner is released. No raw pointer is cached.
+                unsafe {
+                    copier
+                        .as_ref()
+                        .expect("checked device upload capability")
+                        .copy_host_to_device(&tensor.data, destination)
+                }
+            };
+            upload.map_err(|error| {
+                format!("upload fusion weight at byte offset {offset}: {error}")
+            })?;
+            descriptors.push(WeightDescriptor {
+                dtype: tensor.dtype,
+                dims: tensor.dims,
+                strides,
+                offset,
+            });
+        }
+        Ok(BoundWeights {
+            arena: Some(arena),
+            descriptors,
+        })
+    }
+}
+
+struct WeightDescriptor {
+    dtype: DataType,
+    dims: Vec<usize>,
+    strides: Vec<i64>,
+    offset: usize,
+}
+struct WeightArena {
+    buffer: Option<DeviceBuffer>,
+    provider: EpHandle,
+}
+
+impl Drop for WeightArena {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        let release = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.provider.with(|ep| ep.deallocate(buffer))
+        }));
+        match release {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!(
+                "nxrt ep plugin: fusion weight release failed: {error}; inspect provider settlement/quarantine diagnostics; no refund is assumed"
+            ),
+            Err(_) => eprintln!(
+                "nxrt ep plugin: fusion weight release panicked; inspect provider ownership/quarantine diagnostics; no retry or refund is assumed"
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BoundWeights {
+    arena: Option<WeightArena>,
+    descriptors: Vec<WeightDescriptor>,
+}
+impl BoundWeights {
+    pub(crate) fn view(&self, index: usize) -> Result<TensorView<'_>, String> {
+        let descriptor = self.descriptors.get(index).ok_or_else(|| format!("fusion weight slot {index} was not bound at Compile; recreate the session with valid weight routing"))?;
+        let backing = self
+            .arena
+            .as_ref()
+            .and_then(|arena| arena.buffer.as_ref())
+            .ok_or("fusion weights have no retained arena; recreate the session")?;
+        let address = (backing.as_ptr() as usize)
+            .checked_add(descriptor.offset)
+            .ok_or("fusion weight device address overflows; inspect provider allocation")?;
+        Ok(TensorView::new(
+            DevicePtr(address as *const _),
+            descriptor.dtype,
+            &descriptor.dims,
+            &descriptor.strides,
+            backing.device(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Node, NodeId, static_shape};
+    use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryError};
+    use std::{
+        ptr::NonNull,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    #[derive(Debug, Default)]
+    struct Allocator {
+        allocations: AtomicUsize,
+        releases: AtomicUsize,
+    }
+    impl DeviceAllocator for Allocator {
+        fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+            HostAllocator.allocate(bytes, align)
+        }
+        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, align: usize) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+            unsafe { HostAllocator.deallocate(pointer, bytes, align) }
+        }
+        fn device(&self) -> DeviceKey {
+            HostAllocator.device()
+        }
+    }
+
+    fn graph_with_weights() -> (Graph, Graph, ValueId, ValueId) {
+        let original = Graph::new();
+        let mut graph = original.clone();
+        let a = graph.create_value(DataType::Float32, static_shape([2]));
+        graph.set_initializer(
+            a,
+            WeightRef::Inline(TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1.5f32, -2.]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )),
+        );
+        let b = graph.create_value(DataType::Uint4, static_shape([3]));
+        graph.set_initializer(
+            b,
+            WeightRef::Inline(TensorData::from_raw(
+                DataType::Uint4,
+                vec![3],
+                vec![0x21, 0x03],
+            )),
+        );
+        graph.insert_node(Node::new(NodeId(0), "Test", vec![Some(a), Some(b)], vec![]));
+        (original, graph, a, b)
+    }
+
+    #[test]
+    fn one_arena_survives_source_drop_and_repeated_reads_then_releases_once() {
+        let (original, graph, a, b) = graph_with_weights();
+        let plan = WeightPlan::new(&original, &graph).unwrap();
+        let a_slot = plan.slots[&a];
+        let b_slot = plan.slots[&b];
+        let allocator = Arc::new(Allocator::default());
+        let provider = EpHandle::Shared(Arc::new(Mutex::new(Box::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin()
+                .with_memory(allocator.clone()),
+        ))));
+        let weights = plan.bind(&provider).unwrap();
+        let node = Node::new(NodeId(0), "Mul", vec![Some(a), Some(a)], vec![a]);
+        let mut kernel = provider
+            .with(|ep| ep.get_kernel(&node, &[vec![2], vec![2]], 24))
+            .unwrap();
+        kernel.set_constant_inputs(&[false, true]);
+        drop(graph);
+        drop(provider);
+        for _ in 0..20 {
+            let a = weights.view(a_slot).unwrap();
+            let b = weights.view(b_slot).unwrap();
+            assert_eq!(a.shape, [2]);
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(a.data_ptr::<f32>(), 2) },
+                [1.5, -2.]
+            );
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(b.data_ptr::<u8>(), 2) },
+                [0x21, 0x03]
+            );
+            assert_eq!((a.data.0 as usize) % ALIGNMENT, 0);
+            assert_eq!((b.data.0 as usize) % ALIGNMENT, 0);
+            let inputs = [2f32, 3.];
+            let mut output = [0f32; 2];
+            let input = TensorView::new(
+                DevicePtr(inputs.as_ptr().cast()),
+                DataType::Float32,
+                &[2],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let destination = onnx_runtime_ep_api::TensorMut::new(
+                onnx_runtime_ep_api::tensor::DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[2],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            kernel.execute(&[input, a], &mut [destination]).unwrap();
+            assert_eq!(output, [3., -6.]);
+        }
+        assert_eq!(allocator.allocations.load(Ordering::Relaxed), 1);
+        assert_eq!(allocator.releases.load(Ordering::Relaxed), 0);
+        assert!(
+            weights
+                .view(usize::MAX)
+                .err()
+                .unwrap()
+                .contains("not bound")
+        );
+        drop(weights);
+        assert_eq!(allocator.releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn computed_values_cannot_also_be_bound_as_immutable_initializers() {
+        let (original, mut graph, a, b) = graph_with_weights();
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(b)], vec![a]));
+        assert!(
+            WeightPlan::new(&original, &graph)
+                .err()
+                .unwrap()
+                .contains("node producer")
+        );
+    }
+
+    #[test]
+    fn unused_weights_need_no_arena_and_boundary_replacements_are_rejected() {
+        let (_, mut graph, a, _) = graph_with_weights();
+        let mut original = graph.clone();
+        original.initializers.remove(&a);
+        original.add_input(a);
+        assert!(
+            WeightPlan::new(&original, &graph)
+                .err()
+                .unwrap()
+                .contains("boundary input")
+        );
+        graph.remove_nodes(&graph.nodes.keys().collect::<Vec<_>>());
+        let plan = WeightPlan::new(&Graph::new(), &graph).unwrap();
+        assert!(plan.slots.is_empty());
+    }
+}

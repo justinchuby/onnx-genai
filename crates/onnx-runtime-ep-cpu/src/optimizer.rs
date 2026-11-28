@@ -698,6 +698,19 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                 } else {
                     None
                 };
+                let mut region = vec![conv_id, bn_id];
+                let boundary = if let Some((relu_id, output)) = relu {
+                    region.push(relu_id);
+                    output
+                } else {
+                    bn_output
+                };
+                if onnx_runtime_ir::pattern::MatchSession::new(graph)?
+                    .first_escaping_use(&region, &[boundary])
+                    .is_some()
+                {
+                    return Ok(None);
+                }
                 Ok(ConvBnFusion::prepare(graph, bn_id, conv_id, relu, ctx))
             },
             |graph, fusion| fusion.apply(graph),
@@ -871,16 +884,17 @@ impl ConvBnFusion {
             conv.attributes
                 .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
         }
+        // Keep the final value ID, name and declared metadata: it may be an
+        // ORT output or a lexical capture, not just a positional consumer.
+        let output = self.relu.map_or(self.bn_output, |(_, output)| output);
+        conv.outputs = vec![Some(output)];
         graph.replace_node(self.conv_id, conv);
-
-        // Route BN's (and any trailing Relu's) consumers back onto the Conv
-        // output, then drop the now-dead BN / Relu nodes.
-        graph.replace_all_uses(self.bn_output, self.conv_output);
         graph.remove_node(self.bn_id);
-        if let Some((relu_id, relu_output)) = self.relu {
-            graph.replace_all_uses(relu_output, self.conv_output);
+        if let Some((relu_id, _)) = self.relu {
             graph.remove_node(relu_id);
         }
+        graph.gc_value_if_orphan(self.conv_output);
+        graph.gc_value_if_orphan(self.bn_output);
 
         // Drop initializers left orphaned by the rewrite.
         remove_orphan_initializer(graph, self.old_weight);
@@ -948,7 +962,15 @@ fn concatenate_initializer_bytes(
 }
 
 fn remove_orphan_initializer(graph: &mut Graph, value: ValueId) {
-    if !graph.has_uses(value) && !graph.inputs.contains(&value) && !graph.outputs.contains(&value) {
+    if !graph.has_uses(value)
+        && !graph.inputs.contains(&value)
+        && !graph.outputs.contains(&value)
+        && !graph
+            .captured_inputs_by_node()
+            .values()
+            .flatten()
+            .any(|&capture| capture == value)
+    {
         graph.initializers.remove(&value);
     }
 }
@@ -1774,6 +1796,79 @@ mod tests {
     }
 
     #[test]
+    fn conv_bn_fusion_preserves_lexical_observers_and_captured_weights() {
+        for target in ["conv_out", "bn_out", "w"] {
+            let (mut graph, _) = conv_bn_graph(
+                &[1.; 27],
+                &[1, 3, 3, 3],
+                None,
+                &[2.],
+                &[1.],
+                &[0.],
+                &[1.],
+                0.,
+                true,
+            );
+            let value = graph
+                .values
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some(target))
+                .unwrap()
+                .0;
+            let shape = graph.value(value).shape.clone();
+            let condition = graph.create_value(DataType::Bool, static_shape([]));
+            graph.add_input(condition);
+            let observed = graph.create_value(DataType::Float32, shape.clone());
+            let owner = graph.insert_node(Node::new(
+                NodeId(0),
+                "If",
+                vec![Some(condition)],
+                vec![observed],
+            ));
+            graph.add_output(observed);
+            let mut body = Graph::new();
+            body.opset_imports.insert(String::new(), 17);
+            let capture = body.create_named_value(target, DataType::Float32, shape.clone());
+            let output = body.create_value(DataType::Float32, shape);
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(capture)],
+                vec![output],
+            ));
+            body.add_output(output);
+            graph
+                .subgraphs
+                .insert((owner, "then_branch".into()), body.clone());
+            graph.subgraphs.insert((owner, "else_branch".into()), body);
+            let boundary = graph.outputs.clone();
+            run_conv_bn_pass(&mut graph);
+            assert_eq!(graph.outputs, boundary);
+            assert!(
+                graph.captured_inputs_by_node()[&owner].contains(&value),
+                "{target}: lexical dependency disappeared"
+            );
+            if target == "conv_out" {
+                assert_eq!(count(&graph, "BatchNormalization"), 1);
+            } else if target == "bn_out" {
+                assert_eq!(
+                    count(&graph, "Relu"),
+                    1,
+                    "captured BN output must precede Relu"
+                );
+                assert!(graph.value(value).producer.is_some());
+            } else {
+                assert_eq!(count(&graph, "BatchNormalization"), 0);
+                assert!(
+                    graph.initializers.contains_key(&value),
+                    "captured original weights must remain bound"
+                );
+            }
+            assert!(graph.validate().is_ok());
+        }
+    }
+
+    #[test]
     fn folds_conv_bn_relu_into_conv() {
         // Two output channels, 3 input channels, 3x3 kernel.
         let out_ch = 2usize;
@@ -1799,7 +1894,14 @@ mod tests {
             epsilon,
             true,
         );
+        let boundary = graph.outputs.clone();
+        let output_name = graph.value(boundary[0]).name.clone();
         run_conv_bn_pass(&mut graph);
+        assert_eq!(
+            graph.outputs, boundary,
+            "fusion must preserve boundary value IDs"
+        );
+        assert_eq!(graph.value(boundary[0]).name, output_name);
 
         assert_eq!(count(&graph, "BatchNormalization"), 0, "BN folded away");
         assert_eq!(count(&graph, "Relu"), 0, "Relu folded into activation");

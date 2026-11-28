@@ -341,14 +341,20 @@ with correct `ort_version_supported`. 82 unit tests pass.
 Compile rewrites use shared immutable IR payload owners. Each pass runs on an
 owned graph snapshot, followed by capture-aware dead-node cleanup. The adapter
 adopts the result only when the original ORT input/output order, declared types,
-shapes and initializer storage remain intact and the plugin claims every
-resulting node with a supported shape strategy. Device EPs retain the existing
+shapes remain intact, changed initializer storage can be bound explicitly,
+and the plugin claims every resulting node with a supported shape strategy. Device EPs retain the existing
 ban on host-value-reading shape rules. Unsupported candidates leave the original
 claimed computation in place; placement never falls back to another provider.
 `plugin.compile_rewrite` trace events record each pass admission and its reason.
-Rewrites that create or alter initializer storage require a future explicit
-plugin-owned weight-binding path and are currently declined. These decisions run
-at Compile, without adding inference-time admission/refund calls.
+Live transformed numeric initializers are validated and uploaded once into one
+provider-owned, aligned arena per compiled partition. Kernels borrow immutable
+views during Compute; the originating EP releases the arena when compiled info
+is dropped. Unused generated weights need no retained allocation. A rewrite may
+not replace an original ORT boundary input with initializer storage, preserving
+overridable-input semantics. Non-inline or unsupported payloads are declined
+with a trace reason. These decisions run at Compile, without adding inference-time
+admission/refund calls. Importing source weight bytes for additional rewrite
+patterns remains separate from this binding path.
 - Integration: ORT loads `libonnx_runtime_ep_cpu_plugin.so`, registers it,
   finds `cpu_ep` via `GetEpDevices`, runs Add/MatMul/broadcast/int32 models,
   outputs verified correct.
