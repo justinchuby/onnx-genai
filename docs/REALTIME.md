@@ -199,9 +199,9 @@ successful budgeted native response on the same connection.
 
 ## Remaining conformance work
 
-Tagged-json tool forcing is connected for turn-based and input-driven duplex
-workflows declaring `inputs.token_mask`, using canonical decoder text and declared
-EOS roles. Automatic duplex responses arm the native owner once after conditioning
+Tagged-json and canonical named-parameter Atem XML tool forcing use the shared
+response constraint plan. Input-driven duplex workflows require a declared
+`inputs.token_mask` binding, canonical decoder text and declared EOS roles. Automatic duplex responses arm the native owner once after conditioning
 and before the first Audio quantum; further Audio/Poll quanta retain grammar
 progress. Each active response shares an immutable compiled tool catalog, so
 sampling and final admission use the same schemas. Tools remain part of frozen
@@ -212,8 +212,11 @@ sampling state.
 Duplex `tool_choice: required` rejects missing mask bindings or a protocol without
 a supported forcing plan before admitting PCM; unforced duplex remains available.
 Turn-based profiles without that binding retain protocol/parameter postconditions.
-Native forcing for other protocols, including Atem XML, remains open. Tool
-parameter schemas compile through the shared llguidance byte-grammar backend
+Atem XML generation uses the canonical named-parameter, JSON-valued strategy
+and its declared-field/name bounds; dynamic root-name forcing and other XML
+spellings remain outside that strategy. This does not establish the full
+protocol/device/pressure conformance cross-product. Tool parameter schemas
+compile through the shared llguidance byte-grammar backend
 before configuration is installed. Provisional prefixes and the actual raw
 completed argument spelling must match that grammar; completed protocol parsing
 must describe the same JSON values before completion is published. Forced tagged
