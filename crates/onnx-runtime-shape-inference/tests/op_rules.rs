@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        245,
+        246,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        307,
+        308,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -4123,6 +4123,54 @@ fn moe_and_qmoe_preserve_activation_shape() {
     let outs = run(&n, inputs, 1);
     assert_eq!(out_shape(&outs), vec![sym(0), c(4), c(512)]);
     assert_eq!(out_dtype(&outs), DataType::Float32);
+}
+
+#[test]
+fn quantized_routed_moe_preserves_symbolic_activation_geometry() {
+    let op = onnx_runtime_ir::routed_moe::OP;
+    let mut n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
+    for slot in [3, 4, 6, 7] {
+        n.inputs[slot] = None;
+    }
+    for shape in [vec![sym(0), c(32)], vec![sym(0), sym(1), c(32)]] {
+        let mut inputs = vec![NodeIo::default(); 8];
+        inputs[0] = f32in(shape.clone());
+        inputs[1] = f32in(vec![sym(2), c(3)]);
+        let outs = run(&n, inputs, 1);
+        assert_eq!(out_shape(&outs), shape);
+        assert_eq!(out_dtype(&outs), DataType::Float32);
+    }
+    let unknown = run(&n, vec![NodeIo::default(); 8], 1);
+    assert!(unknown[0].type_info.is_none());
+}
+
+#[test]
+fn quantized_routed_moe_rejects_invalid_activation_contracts() {
+    let op = onnx_runtime_ir::routed_moe::OP;
+    let n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
+    for (slot, dtype, shape, message) in [
+        (0, DataType::Float16, vec![c(2), c(32)], "X input 0"),
+        (1, DataType::Int64, vec![c(2), c(3)], "router input 1"),
+        (0, DataType::Float32, vec![c(32)], "rank 1"),
+        (1, DataType::Float32, vec![c(2), c(3), c(1)], "rank 3"),
+    ] {
+        let mut inputs = vec![NodeIo::default(); 8];
+        inputs[slot] = tin(dtype, shape);
+        assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, message);
+    }
+    let mut missing = n.clone();
+    missing.inputs[5] = None;
+    assert_invalid(
+        try_run(&missing, vec![NodeIo::default(); 8], 1).unwrap_err(),
+        op,
+        "both code banks",
+    );
+    let short = with_domain(node(op, 7, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
+    assert_invalid(
+        try_run(&short, vec![NodeIo::default(); 7], 1).unwrap_err(),
+        op,
+        "8 X/router",
+    );
 }
 
 #[test]
@@ -8050,6 +8098,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "IndexShare", 1),
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
+    ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
 ];
