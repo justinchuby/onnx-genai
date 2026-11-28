@@ -132,6 +132,12 @@ mod tests {
         );
         drop(prior);
         drop(engine);
+        assert_eq!(result.token_ids.as_slice(), [1]);
+        assert!(
+            memory.used(Tier::Host) > 0,
+            "the returned token payload retains its funding after the Engine drops"
+        );
+        drop(result);
         assert_eq!(memory.used(Tier::Host), 0);
         Ok(())
     }
