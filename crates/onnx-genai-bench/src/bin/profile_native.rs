@@ -553,9 +553,9 @@ fn native_session_generate(
     }
     let token_ids = token_ids.freeze();
     let text_fragments = if logprobs.is_some() {
-        onnx_genai_engine::TokenTextFragments::prepare(
+        onnx_genai_engine::TokenTextFragments::prepare_owned(
             Some(tokenizer),
-            &token_ids,
+            token_ids.clone(),
             &Default::default(),
             chain.allocation_scope(),
         )?

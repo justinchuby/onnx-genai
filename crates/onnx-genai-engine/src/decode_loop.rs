@@ -576,10 +576,15 @@ pub(crate) fn finish_result(
     context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<GenerateResult> {
     let scope = context.scope;
+    let token_ids = crate::TokenIds::copy_from(
+        scope.clone(),
+        generated_tokens,
+        crate::ProcessorAllocationRole::Output,
+    )?;
     let text_fragments = if logprobs.is_some() {
         crate::canonical_decode_bound::fragments(
             Some(tokenizer),
-            generated_tokens,
+            token_ids.clone(),
             &options.effective_preserved_tokens(),
             context,
         )?
@@ -606,11 +611,7 @@ pub(crate) fn finish_result(
             context,
         )?,
         preserved_tokens: options.effective_preserved_tokens(),
-        token_ids: crate::TokenIds::copy_from(
-            scope.clone(),
-            generated_tokens,
-            crate::ProcessorAllocationRole::Output,
-        )?,
+        token_ids,
         finish_reason,
         tool_calls: Vec::new(),
         prefix_cache_hit_len,

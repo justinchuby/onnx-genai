@@ -1164,7 +1164,7 @@ pub(crate) fn run_declared_generation(
                 if replay_callbacks || prepare_probability_text {
                     prepared_fragments = Some(crate::canonical_decode_bound::fragments(
                         tokenizer,
-                        &tokens,
+                        tokens.clone(),
                         &preserved_tokens,
                         crate::publication_decoder::PublicationContext {
                             scope: &scope,

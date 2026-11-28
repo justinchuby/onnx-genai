@@ -1061,7 +1061,7 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
         if self.replay_callbacks {
             self.token_text = Some(crate::canonical_decode_bound::fragments(
                 self.tokenizer,
-                &self.authoritative_tokens,
+                self.result_tokens.clone(),
                 &self.options.effective_preserved_tokens(),
                 crate::publication_decoder::PublicationContext::scoped(&self.allocation_scope),
             )?);
@@ -2744,7 +2744,7 @@ impl WorkflowRuntime {
             .map(|_| {
                 crate::canonical_decode_bound::fragments(
                     tokenizer,
-                    &generated,
+                    result_tokens.clone(),
                     &options.effective_preserved_tokens(),
                     crate::publication_decoder::PublicationContext::scoped(&allocation_scope),
                 )

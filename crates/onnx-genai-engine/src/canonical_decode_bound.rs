@@ -238,6 +238,7 @@ pub(crate) fn generation_text(
 /// The actual opaque batch allocation and every moved String retain the same
 /// process/authority admission. Borrowing callbacks never detaches funding.
 struct FragmentBatch {
+    ids: crate::TokenIds,
     values: Vec<crate::Utf8Text>,
     _admission: std::sync::Arc<ProcessorExternalAdmission>,
 }
@@ -257,12 +258,27 @@ impl TokenTextFragments {
         preserved: &std::collections::BTreeSet<TokenId>,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
+        let ids=crate::TokenIds::copy_from(scope.clone(),ids,ProcessorAllocationRole::Output).context("admit exact token text provenance before preparing its fragments; release retained output or increase Host/process headroom")?;
+        Self::prepare_owned(tokenizer, ids, preserved, scope)
+    }
+    /// Transfer an already-admitted immutable ID owner without a numeric copy.
+    pub fn prepare_owned(
+        tokenizer: Option<&Tokenizer>,
+        ids: crate::TokenIds,
+        preserved: &std::collections::BTreeSet<TokenId>,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
         fragments(
             tokenizer,
             ids,
             preserved,
             crate::publication_decoder::PublicationContext::scoped(scope),
         )
+    }
+    /// Exact IDs bound to this text batch; the complete physical ID owner is
+    /// retained through every batch clone, including subrange provenance views.
+    pub fn token_ids(&self) -> &[TokenId] {
+        self.0.as_ref().map_or(&[], |batch| batch.ids.as_slice())
     }
     pub fn as_slice(&self) -> &[crate::Utf8Text] {
         self.0.as_ref().map_or(&[], |batch| batch.values.as_slice())
@@ -287,13 +303,13 @@ impl std::fmt::Debug for TokenTextFragments {
 }
 impl PartialEq for TokenTextFragments {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        self.token_ids() == other.token_ids() && self.as_slice() == other.as_slice()
     }
 }
 impl Eq for TokenTextFragments {}
 pub(crate) fn fragments(
     tokenizer: Option<&Tokenizer>,
-    ids: &[TokenId],
+    ids: crate::TokenIds,
     preserved: &std::collections::BTreeSet<TokenId>,
     context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<TokenTextFragments> {
@@ -305,7 +321,7 @@ pub(crate) fn fragments(
         return Ok(TokenTextFragments::empty());
     }
     let (output, live) = match tokenizer {
-        Some(tokenizer) => payload_bounds(tokenizer, ids, scope)?,
+        Some(tokenizer) => payload_bounds(tokenizer, &ids, scope)?,
         None => (0, 0),
     };
     // Each accepted piece is checked against final_text[offset..] before offset
@@ -323,7 +339,7 @@ pub(crate) fn fragments(
         Some(tokenizer) => prepared_replay(tokenizer, preserved, live, scope, prepared)?,
         None => crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved),
     };
-    let strings = crate::tokenization::token_texts(tokenizer, ids, preserved, decoder)?;
+    let strings = crate::tokenization::token_texts(tokenizer, &ids, preserved, decoder)?;
     anyhow::ensure!(
         strings.len() == ids.len(),
         "canonical token replay emitted {} fragments for {} token IDs; preserve the one-fragment-per-token publication contract",
@@ -352,6 +368,7 @@ pub(crate) fn fragments(
     }
     Ok(TokenTextFragments(Some(std::sync::Arc::new(
         FragmentBatch {
+            ids,
             values,
             _admission: admission,
         },
@@ -510,7 +527,7 @@ mod tests {
         let scope = ProcessorAllocationScope::standalone(8192);
         let pressure = scope.allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?;
         assert!(
-            fragments(
+            TokenTextFragments::prepare(
                 Some(&tokenizer),
                 &[0, 1],
                 &Default::default(),
@@ -519,12 +536,8 @@ mod tests {
             .is_err()
         );
         drop(pressure);
-        let batch = fragments(
-            Some(&tokenizer),
-            &[0, 1],
-            &Default::default(),
-            crate::publication_decoder::PublicationContext::scoped(&scope),
-        )?;
+        let batch =
+            TokenTextFragments::prepare(Some(&tokenizer), &[0, 1], &Default::default(), &scope)?;
         assert_eq!(batch.get(0).unwrap(), "");
         assert_eq!(batch.get(1).unwrap(), "ab");
         let last = batch.get(1).unwrap().clone();
@@ -605,12 +618,8 @@ mod tests {
         let tokenizer = Tokenizer::from_file(path)?;
         let scope = ProcessorAllocationScope::standalone(96 * 1024);
         let ids = vec![0; 256];
-        let batch = fragments(
-            Some(&tokenizer),
-            &ids,
-            &Default::default(),
-            crate::publication_decoder::PublicationContext::scoped(&scope),
-        )?;
+        let batch =
+            TokenTextFragments::prepare(Some(&tokenizer), &ids, &Default::default(), &scope)?;
         let text = batch.iter().map(|piece| piece.as_str()).collect::<String>();
         assert_eq!(text, "a".repeat(256));
         assert_eq!(batch.iter().count(), 256);
@@ -620,6 +629,24 @@ mod tests {
                 .allocate::<u8>(96 * 1024, ProcessorAllocationRole::Scratch)?
                 .len(),
             96 * 1024
+        );
+        Ok(())
+    }
+    #[test]
+    fn standalone_fragment_provenance_copy_is_admitted_before_any_text_allocation_and_refusal_refunds()
+    -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(3);
+        let error =
+            TokenTextFragments::prepare(None, &[7], &Default::default(), &scope).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exact token text provenance"),
+            "{error:#}"
+        );
+        assert_eq!(
+            scope
+                .allocate::<u8>(3, ProcessorAllocationRole::Scratch)?
+                .len(),
+            3
         );
         Ok(())
     }

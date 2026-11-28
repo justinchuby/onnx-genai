@@ -2787,7 +2787,7 @@ impl Engine {
                 .map(|_| {
                     crate::canonical_decode_bound::fragments(
                         Some(self.require_tokenizer()?),
-                        &result.token_ids,
+                        result.token_ids.clone(),
                         &result.preserved_tokens,
                         crate::publication_decoder::PublicationContext::scoped(
                             &self.processor_allocation_scope()?,

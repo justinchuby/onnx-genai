@@ -14,6 +14,8 @@ struct PreparedProbabilities {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationLogprobs(Arc<PreparedProbabilities>);
 impl GenerationLogprobs {
+    /// Checked public factory: record IDs and the text batch provenance must
+    /// match the exact committed IDs before this capability can be published.
     pub fn prepare(
         entries: Vec<TokenLogprob>,
         text: TokenTextFragments,
@@ -25,6 +27,10 @@ impl GenerationLogprobs {
             entries.len(),
             text.len(),
             ids.len()
+        );
+        anyhow::ensure!(
+            text.token_ids() == ids,
+            "generation probability text batch belongs to different token IDs; prepare text from the same exact committed IDs and preservation policy before publication"
         );
         anyhow::ensure!(
             entries
@@ -103,6 +109,75 @@ mod tests {
                 .allocate::<u8>(4096, crate::ProcessorAllocationRole::Scratch)?
                 .len(),
             4096
+        );
+        Ok(())
+    }
+    #[test]
+    fn equal_length_wrong_token_text_batch_is_rejected_and_owned_identity_retry_shares_last_owner()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Fuse"},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}),
+            )?,
+        )?;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
+        let scope = crate::ProcessorAllocationScope::standalone(8192);
+        let wrong =
+            TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
+        let entry = TokenLogprob {
+            token_id: 1,
+            logprob: -0.25,
+            top: vec![(1, -0.25)],
+        };
+        let error =
+            GenerationLogprobs::prepare(vec![entry.clone()], wrong.clone(), &[1]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("text batch belongs to different token IDs"),
+            "{error:#}"
+        );
+        assert_eq!(wrong.token_ids(), [0]);
+        assert_eq!(wrong.get(0).unwrap(), "a");
+        let ids = crate::TokenIds::copy_from(
+            scope.clone(),
+            &[1],
+            crate::ProcessorAllocationRole::Output,
+        )?;
+        let pointer = ids.as_slice().as_ptr();
+        let right = TokenTextFragments::prepare_owned(
+            Some(&tokenizer),
+            ids.clone(),
+            &Default::default(),
+            &scope,
+        )?;
+        assert_eq!(
+            right.token_ids().as_ptr(),
+            pointer,
+            "already-funded immutable IDs must be shared, not recopied"
+        );
+        let reporting = GenerationLogprobs::prepare(vec![entry], right.clone(), &[1])?;
+        let retained = reporting.clone();
+        drop(reporting);
+        drop(right);
+        drop(ids);
+        drop(wrong);
+        drop(tokenizer);
+        assert_eq!(retained.text_fragments().token_ids(), [1]);
+        assert_eq!(retained.text_fragments().get(0).unwrap(), "b");
+        assert_eq!(retained.text_fragments().token_ids().as_ptr(), pointer);
+        assert!(
+            scope
+                .allocate::<u8>(8192, crate::ProcessorAllocationRole::Scratch)
+                .is_err()
+        );
+        drop(retained);
+        assert_eq!(
+            scope
+                .allocate::<u8>(8192, crate::ProcessorAllocationRole::Scratch)?
+                .len(),
+            8192
         );
         Ok(())
     }
