@@ -1289,6 +1289,7 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
+                    keyed_weight_files,
                     external_mapping_admission: fixed_mapping_admission.clone(),
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
                     #[cfg(feature = "native-cuda")]
