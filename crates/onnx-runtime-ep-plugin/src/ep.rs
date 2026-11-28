@@ -1062,6 +1062,15 @@ fn ep_compile_inner(
             }
         };
         let ir_graph = optimized.as_ref();
+        let weight_plan = match crate::weights::WeightPlan::new(reader.to_ir_graph(), ir_graph) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i} fusion weight plan: {reason}"
+                ));
+            }
+        };
         let cache = match onnx_runtime_ir::GraphViewCache::build(ir_graph) {
             Ok(c) => c,
             Err(e) => {
@@ -1190,6 +1199,14 @@ fn ep_compile_inner(
                         &kernel_inputs,
                         reader.constant_initializer_names(),
                     );
+                    let constant_inputs = constant_inputs
+                        .into_iter()
+                        .zip(&kernel_inputs)
+                        .map(|(constant, input)| {
+                            constant
+                                || input.is_some_and(|value| weight_plan.slots.contains_key(&value))
+                        })
+                        .collect::<Vec<_>>();
                     CONSTANT_WEIGHT_INPUTS.fetch_add(
                         constant_inputs.iter().filter(|c| **c).count(),
                         Ordering::Relaxed,
@@ -1333,7 +1350,7 @@ fn ep_compile_inner(
         // Resolve every partition from the same authoritative ORT boundary.
         // A single kernel can keep its fast path when only its inputs are
         // permuted/repeated; reordered outputs require the routed path too.
-        let Some(routing) = build_subgraph_routing(&view, ir_graph) else {
+        let Some(routing) = build_subgraph_routing(&view, ir_graph, &weight_plan.slots) else {
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!(
                 "Compile: subgraph {i} has an input not reachable from its ORT boundary \
@@ -1346,6 +1363,16 @@ fn ep_compile_inner(
         } else {
             info.set_routing(routing);
         }
+
+        info.weights = match weight_plan.bind(&exported.ep) {
+            Ok(weights) => weights,
+            Err(reason) => {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i} fusion weight binding: {reason}"
+                ));
+            }
+        };
 
         let info_ptr = Box::into_raw(Box::new(info));
         unsafe { *out_infos.add(i) = info_ptr.cast::<ort::OrtNodeComputeInfo>() };
@@ -1460,6 +1487,7 @@ fn parse_bool_flag(value: Option<&str>) -> bool {
 pub(super) fn build_subgraph_routing(
     view: &onnx_runtime_ir::GraphView<'_>,
     graph: &onnx_runtime_ir::Graph,
+    weights: &std::collections::HashMap<onnx_runtime_ir::ValueId, usize>,
 ) -> Option<crate::compute::SubgraphRouting> {
     use crate::compute::{NodeInputSource, NodeOutputSink};
     use std::collections::HashMap;
@@ -1499,7 +1527,9 @@ pub(super) fn build_subgraph_routing(
             match input_slot {
                 Some(val_idx) => {
                     let vid = val_idx;
-                    if let Some(&ort_idx) = input_index.get(&vid) {
+                    if let Some(&weight) = weights.get(&vid) {
+                        sources.push(NodeInputSource::Weight(weight));
+                    } else if let Some(&ort_idx) = input_index.get(&vid) {
                         sources.push(NodeInputSource::Ort(ort_idx));
                     } else {
                         // Only previously produced values can be consumed here.
@@ -3359,11 +3389,50 @@ mod tests {
             vec![y],
         ));
         let cache = GraphViewCache::build(&graph).unwrap();
-        let routing =
-            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        let routing = super::build_subgraph_routing(
+            &GraphView::new(&graph, &cache),
+            &graph,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             routing.single_kernel_input_slots(),
             Some(vec![Some(2), None, Some(1), Some(2)])
+        );
+    }
+
+    #[test]
+    fn generated_weight_operands_use_compile_owned_routing() {
+        use onnx_runtime_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        let x = graph.create_value(DataType::Float32, static_shape([2]));
+        graph.add_input(x);
+        let weight = graph.create_value(DataType::Float32, static_shape([2]));
+        let y = graph.create_value(DataType::Float32, static_shape([2]));
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(weight)],
+            vec![y],
+        ));
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let weights = std::collections::HashMap::from([(weight, 0)]);
+        let routing =
+            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph, &weights)
+                .unwrap();
+        assert!(matches!(
+            routing.input_sources[0][1],
+            crate::compute::NodeInputSource::Weight(0)
+        ));
+        assert!(routing.single_kernel_input_slots().is_none());
+        assert!(
+            super::build_subgraph_routing(
+                &GraphView::new(&graph, &cache),
+                &graph,
+                &std::collections::HashMap::new()
+            )
+            .is_none()
         );
     }
 
@@ -3379,8 +3448,12 @@ mod tests {
         graph.add_output(a);
         graph.insert_node(Node::new(NodeId(0), "Test", vec![Some(x)], vec![a, b]));
         let cache = GraphViewCache::build(&graph).unwrap();
-        let routing =
-            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        let routing = super::build_subgraph_routing(
+            &GraphView::new(&graph, &cache),
+            &graph,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert!(routing.single_kernel_input_slots().is_none());
         assert!(matches!(
             routing.output_sinks[0][0],
@@ -3415,8 +3488,12 @@ mod tests {
             vec![y],
         ));
         let cache = GraphViewCache::build(&graph).unwrap();
-        let routing =
-            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        let routing = super::build_subgraph_routing(
+            &GraphView::new(&graph, &cache),
+            &graph,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(routing.num_intermediate_buffers, 0);
         assert!(matches!(
             routing.input_sources[1][0],

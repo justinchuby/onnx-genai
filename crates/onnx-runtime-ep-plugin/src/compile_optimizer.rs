@@ -4,6 +4,8 @@
 //! using the original boundary. Rejection leaves the already claimed graph
 //! intact; it never changes placement or requests a fallback provider.
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::{borrow::Cow, collections::HashSet};
 
 use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
@@ -82,8 +84,12 @@ fn admit(
             ));
         }
     }
-    if original.initializers != candidate.initializers {
-        return Err("rewrite creates or changes initializer storage that ORT has not bound to this partition".into());
+    let weights = crate::weights::WeightPlan::new(original, candidate)?;
+    if !weights.slots.is_empty()
+        && !provider.device_id().is_host_accessible()
+        && provider.host_to_device_copier().is_none()
+    {
+        return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
     if candidate.num_nodes() == 0 {
         return Err("rewrite requires forwarding boundary values without a compiled kernel".into());
@@ -91,7 +97,7 @@ fn admit(
     let cache = GraphViewCache::build(candidate)
         .map_err(|error| format!("rewrite graph cache: {error}"))?;
     let view = GraphView::new(candidate, &cache);
-    ep::build_subgraph_routing(&view, candidate)
+    ep::build_subgraph_routing(&view, candidate, &weights.slots)
         .ok_or("rewrite has an operand outside the original boundary and prior node outputs")?;
     let claims = ep::query_plugin_capabilities(
         &view,
@@ -194,9 +200,128 @@ mod tests {
         assert_eq!(optimized.inputs, graph.inputs);
         assert_eq!(optimized.outputs, graph.outputs);
         let cache = GraphViewCache::build(&optimized).unwrap();
-        let routing =
-            ep::build_subgraph_routing(&GraphView::new(&optimized, &cache), &optimized).unwrap();
+        let routing = ep::build_subgraph_routing(
+            &GraphView::new(&optimized, &cache),
+            &optimized,
+            &HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(routing.single_kernel_input_slots(), Some(vec![Some(1)]));
+    }
+
+    #[test]
+    fn provider_conv_bn_fusion_binds_generated_weights_and_keeps_output_identity() {
+        use onnx_runtime_ep_api::{
+            TensorMut, TensorView,
+            tensor::{DevicePtr, DevicePtrMut},
+        };
+        use std::sync::{Arc, Mutex};
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let x = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 2]));
+        graph.add_input(x);
+        let mut initializer = |dims: Vec<usize>, data: Vec<f32>| {
+            let value = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(TensorData::from_raw(
+                    DataType::Float32,
+                    dims,
+                    data.into_iter().flat_map(f32::to_le_bytes).collect(),
+                )),
+            );
+            value
+        };
+        let w = initializer(vec![1, 1, 1, 1], vec![3.]);
+        let scale = initializer(vec![1], vec![2.]);
+        let bias = initializer(vec![1], vec![1.]);
+        let mean = initializer(vec![1], vec![0.]);
+        let variance = initializer(vec![1], vec![1.]);
+        let intermediate = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 2]));
+        let y = graph.create_named_value("Y", DataType::Float32, static_shape([1, 1, 1, 2]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(x), Some(w)],
+            vec![intermediate],
+        ));
+        let mut bn = Node::new(
+            NodeId(0),
+            "BatchNormalization",
+            vec![
+                Some(intermediate),
+                Some(scale),
+                Some(bias),
+                Some(mean),
+                Some(variance),
+            ],
+            vec![y],
+        );
+        bn.attributes
+            .insert("epsilon".into(), onnx_runtime_ir::Attribute::Float(0.));
+        graph.insert_node(bn);
+        graph.add_output(y);
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let optimized = optimize(&graph, &provider, &[], &[]).unwrap();
+        assert_eq!(optimized.num_nodes(), 1);
+        assert_eq!(optimized.outputs, [y]);
+        assert_eq!(optimized.value(y).name.as_deref(), Some("Y"));
+        let plan = crate::weights::WeightPlan::new(&graph, &optimized).unwrap();
+        assert_eq!(
+            plan.slots.len(),
+            2,
+            "retain only the folded weight and bias"
+        );
+        let cache = GraphViewCache::build(&optimized).unwrap();
+        let routing = ep::build_subgraph_routing(
+            &GraphView::new(&optimized, &cache),
+            &optimized,
+            &plan.slots,
+        )
+        .unwrap();
+        assert!(matches!(
+            routing.input_sources[0][1],
+            crate::compute::NodeInputSource::Weight(_)
+        ));
+        let node = optimized.nodes.iter().next().unwrap().1;
+        let weight = plan.slots[&node.inputs[1].unwrap()];
+        let bias = plan.slots[&node.inputs[2].unwrap()];
+        let mut kernel = provider
+            .get_kernel(node, &[vec![1, 1, 1, 2], vec![1, 1, 1, 1], vec![1]], 17)
+            .unwrap();
+        kernel.set_constant_inputs(&[false, true, true]);
+        let provider = ep::EpHandle::Shared(Arc::new(Mutex::new(Box::new(provider))));
+        let weights = plan.bind(&provider).unwrap();
+        drop(optimized);
+        drop(graph);
+        for values in [[-2f32, 3.], [4., -1.]] {
+            let mut result = [0f32; 2];
+            let input = TensorView::new(
+                DevicePtr(values.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let output = TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            kernel
+                .execute(
+                    &[
+                        input,
+                        weights.view(weight).unwrap(),
+                        weights.view(bias).unwrap(),
+                    ],
+                    &mut [output],
+                )
+                .unwrap();
+            assert_eq!(result, values.map(|x| 6. * x + 1.));
+        }
     }
 
     #[test]
@@ -209,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_boundary_storage_and_kernel_changes_with_reasons() {
+    fn admission_rejects_boundary_and_kernel_changes_but_allows_new_weights() {
         let graph = silu_graph(false);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
         let mut candidate = graph.clone();
@@ -228,11 +353,7 @@ mod tests {
                     .into(),
             ),
         );
-        assert!(
-            admit(&graph, &candidate, &provider, &[], &[])
-                .unwrap_err()
-                .contains("initializer storage")
-        );
+        assert!(admit(&graph, &candidate, &provider, &[], &[]).is_ok());
         let mut candidate = graph.clone();
         let node = candidate.nodes.keys().next().unwrap();
         candidate.node_mut(node).op_type = "NotRegistered".into();
