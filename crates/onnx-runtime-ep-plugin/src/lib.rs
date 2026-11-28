@@ -36,6 +36,7 @@ pub mod ep;
 pub mod factory;
 pub mod graph_reader;
 pub mod host_pool;
+mod initializer_metadata;
 pub mod kernel_ctx;
 pub mod pin;
 mod shared_shapes;

@@ -397,11 +397,13 @@ impl OutboundGraphReader {
                             "node #{i} graph attribute '{name}' is repeated; the ORT graph-name API cannot distinguish GRAPH-list elements losslessly; use native graph compilation"
                         ));
                     }
-                    let body = unsafe { Self::from_ort_graph_at_depth(body, depth + 1) }
+                    let body_reader = unsafe { Self::from_ort_graph_at_depth(body, depth + 1) }
                         .map_err(|reason| {
                             format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
-                        })?
-                        .graph;
+                        })?;
+                    // Graph-backed EP matching receives complete owned bodies,
+                    // including bounded constant facts from each lexical scope.
+                    let body = body_reader.into_owned_body();
                     ir_graph
                         .node_mut(nid)
                         .attributes
@@ -502,6 +504,11 @@ impl OutboundGraphReader {
             graph.mark_value_shape_unknown(value);
         }
         value
+    }
+
+    fn into_owned_body(self) -> Graph {
+        crate::initializer_metadata::seed_metadata(&self.graph, &self.initializer_metadata)
+            .into_owned()
     }
 
     /// Get the IR graph for capability discovery.
@@ -1658,6 +1665,128 @@ mod tests {
                 "dtype={dtype}, dims={dims:?}"
             );
         }
+    }
+
+    #[test]
+    fn owned_body_facts_are_scoped_and_preserve_formal_inputs() {
+        use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
+        for expected in [3f32, 7f32] {
+            let mut graph = Graph::new();
+            let scale = graph.create_named_value("scale", DataType::Float32, static_shape([]));
+            graph.add_input(scale);
+            let out = graph.create_value(DataType::Float32, static_shape([]));
+            let node = graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(scale)],
+                vec![out],
+            ));
+            graph.add_output(out);
+            let reader = OutboundGraphReader {
+                graph,
+                ort_index_to_node_id: vec![],
+                ort_node_ptrs: vec![],
+                initializer_metadata: HashMap::from([(
+                    "scale".into(),
+                    TensorData::from_raw(
+                        DataType::Float32,
+                        vec![],
+                        expected.to_le_bytes().to_vec(),
+                    ),
+                )]),
+                constant_initializer_names: HashSet::from(["scale".into()]),
+                absent_output_dtypes: HashMap::new(),
+            };
+            let body = reader.into_owned_body();
+            assert_eq!(body.inputs, [scale]);
+            assert_eq!(body.value(scale).name.as_deref(), Some("scale"));
+            assert!(!body.is_constant_initializer(scale));
+            let alias = body.node(node).inputs[0].unwrap();
+            assert_ne!(alias, scale);
+            let WeightRef::Inline(tensor) = &body.initializers[&alias] else {
+                panic!("owned fact");
+            };
+            assert_eq!(tensor.data.as_slice(), expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn owned_body_retains_constant_facts_for_whole_moe_matching() {
+        use onnx_runtime_ir::{TensorData, WeightRef, dequantize_packed::Format};
+        let mut graph = onnx_runtime_ort_testkit::routed_moe::fixture_banks(
+            2,
+            32,
+            32,
+            [None, Some(Format::Q4_0)],
+        )
+        .graph;
+        let inputs = graph.inputs.clone();
+        let outputs = graph.outputs.clone();
+        let mut metadata = HashMap::new();
+        for id in graph.nodes.keys().collect::<Vec<_>>() {
+            let node = graph.node(id);
+            if node.op_type != "Constant" {
+                continue;
+            }
+            let value = node.outputs[0].unwrap();
+            let tensor = match node.attributes.values().next().unwrap() {
+                Attribute::Ints(values) => TensorData::from_raw(
+                    DataType::Int64,
+                    vec![values.len()],
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+                Attribute::Float(value) => {
+                    TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+                }
+                Attribute::Tensor(tensor) => tensor.clone(),
+                other => panic!("unexpected fixture literal: {other:?}"),
+            };
+            let name = format!("literal_{}", value.0);
+            graph.value_mut(value).name = Some(name.clone());
+            metadata.insert(name, tensor);
+            graph.remove_node(id);
+        }
+        let reader = OutboundGraphReader {
+            graph,
+            initializer_metadata: metadata.clone(),
+            ort_index_to_node_id: vec![],
+            ort_node_ptrs: vec![],
+            constant_initializer_names: metadata.keys().cloned().collect(),
+            absent_output_dtypes: HashMap::new(),
+        };
+        assert!(
+            reader.to_ir_graph().initializers.is_empty(),
+            "the callback root boundary must remain unchanged"
+        );
+        let body = reader.into_owned_body();
+        assert_eq!(body.inputs, inputs);
+        assert_eq!(body.outputs, outputs);
+        body.validate().unwrap();
+        assert!(!body.initializers.is_empty());
+        for weight in body.initializers.values() {
+            let WeightRef::Inline(tensor) = weight else {
+                panic!("owned metadata must be inline");
+            };
+            assert!(
+                metadata
+                    .values()
+                    .any(|source| std::sync::Arc::ptr_eq(&source.data, &tensor.data)),
+                "owned subgraphs share immutable metadata payloads"
+            );
+        }
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let optimized =
+            crate::compile_optimizer::optimize(&body, &HashMap::new(), &provider, &[], &[])
+                .unwrap();
+        assert_eq!(
+            optimized.num_nodes(),
+            1,
+            "body facts must survive the reader for composed affine/packed MoE fusion"
+        );
+        assert_eq!(
+            optimized.nodes.values().next().unwrap().op_type,
+            onnx_runtime_ir::routed_moe::OP
+        );
     }
 
     #[test]
