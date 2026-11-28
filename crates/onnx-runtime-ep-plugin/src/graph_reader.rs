@@ -1050,13 +1050,15 @@ impl OutboundGraphReader {
                 )
             })?;
             offsets.push(size);
+            let mut strings = Vec::with_capacity(count);
             for pair in offsets.windows(2) {
-                tensor.strings.push(
+                strings.push(
                     data.get(pair[0]..pair[1])
                         .ok_or("string tensor attribute contains invalid offsets")?
                         .to_vec(),
                 );
             }
+            tensor.strings = strings.into();
         } else {
             let mut info = ptr::null();
             Self::check(unsafe {
@@ -1089,8 +1091,9 @@ impl OutboundGraphReader {
                 if data.is_null() {
                     return Err("nonempty tensor attribute has a null data pointer".into());
                 }
-                tensor.data =
-                    unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+                tensor.data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }
+                    .to_vec()
+                    .into();
             }
         }
         Ok(tensor)
