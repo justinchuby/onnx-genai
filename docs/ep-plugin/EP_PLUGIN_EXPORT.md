@@ -382,6 +382,20 @@ Unavailable metadata API facts are inspectable in `plugin.initializer_metadata`
 trace events. General source-weight import beyond this bounded metadata remains
 separate work.
 
+Recursive graph import retains each body's bounded immutable initializer facts
+as inline IR storage for graph-backed structural matching. The same promotion
+routine is used at Compile: it creates internal identities while retaining
+formal input/output IDs, order and lexical names. Both graph-attribute bodies
+and registered subgraphs receive the owned graph. Immutable payload owners are
+shared; no ORT pointer survives the callback, byte arrays stay excluded, and the
+callback root graph keeps its original bindings.
+
+The shared mock's real-ORT If test verifies whole-graph transport and dispatch.
+The production CPU plugin still needs a general control-flow graph compiler;
+retaining these facts supplies matching input rather than implementing that
+compiler. Large body-local initializer binding and parent-scope constant facts
+must be handled explicitly in that work.
+
 Opset-13+ Unsqueeze with runtime axes uses the native shape registry, including
 axis validation. Immutable axes may use the metadata-only rule; overridable
 initializer axes remain runtime operands. Planning specializes a temporary node
