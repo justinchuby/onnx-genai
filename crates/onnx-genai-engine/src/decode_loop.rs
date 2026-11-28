@@ -402,12 +402,15 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                 // Prepare every Host processor before committing the preview
                 // draw used by a failed/non-applicable device sampling attempt.
                 let mut prepared = chain.prepare(logits.len(), &context)?;
+                // Model probability snapshots may share this row. Acquire its
+                // writable replacement before committing any RNG preview/draw.
+                let writable_logits = logits.try_mut()?;
                 if let Some(rng_after) = forward.rng_after {
                     state.rng = rng_after;
                 }
                 if let Some(sampler) = state.custom_sampler.as_deref_mut() {
                     crate::processors::select_next_token_prepared_with_sampler(
-                        logits.try_mut()?,
+                        writable_logits,
                         &context,
                         chain,
                         sampler,
@@ -418,7 +421,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                         .rng_value
                         .unwrap_or_else(|| state.rng.value_for(options));
                     crate::processors::select_next_token_prepared(
-                        logits.try_mut()?,
+                        writable_logits,
                         &context,
                         options,
                         chain,
@@ -768,6 +771,170 @@ mod tests {
     use super::*;
     use crate::processors::build_processor_chain;
     use std::path::Path;
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation()
+    -> anyhow::Result<()> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use onnx_runtime_ir::{DataType, Graph, static_shape};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Probe(Arc<AtomicUsize>);
+        impl crate::LogitProcessor for Probe {
+            fn process(
+                &self,
+                logits: &mut [f32],
+                _: &ProcessorContext,
+                _: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                logits[0] += 100.0;
+                Ok(())
+            }
+            fn name(&self) -> &str {
+                "preflight_write_probe"
+            }
+        }
+        struct SamplerProbe(Arc<AtomicUsize>);
+        impl crate::Sampler for SamplerProbe {
+            fn sample(
+                &mut self,
+                _: &[f32],
+                _: &ProcessorContext,
+                _: &crate::ProcessorAllocationScope,
+            ) -> TokenId {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            fn name(&self) -> &str {
+                "preflight_sampler_probe"
+            }
+        }
+        let tokenizer = tokenizer()?;
+        for preview in [false, true] {
+            for custom_sampler in [false, true] {
+                let manager = ProcessMemoryManager::new()?;
+                let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    DeviceKey::HOST,
+                    0,
+                    65536,
+                    0,
+                )));
+                let domain = CpuBufferMemory::governed(&manager, books.clone())?;
+                let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+                    CpuMemoryResources::default().with_buffer_memory(domain)?,
+                )?);
+                let mut graph = Graph::new();
+                graph.opset_imports.insert(String::new(), 17);
+                let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
+                graph.add_input(input);
+                graph.add_output(input);
+                let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+                    graph,
+                    Arc::new(onnx_runtime_loader::WeightStore::new()),
+                    Path::new("."),
+                    cpu,
+                    None,
+                )?;
+                let allocator = session.host_tensor_allocator()?;
+                let scope = crate::ProcessorAllocationScope::host(
+                    books.clone(),
+                    &manager,
+                    allocator.clone(),
+                )?;
+                let mut backing = allocator.array::<f32>(3)?;
+                backing.as_mut_slice().copy_from_slice(&[0.0, 0.4, 1.0]);
+                let mut logits = crate::LogitsBatch::from_array(backing, 1, 3)?
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                manager.set_process_limit(Tier::Host, 12)?;
+                // This row has no external aliases: unique mutation succeeds
+                // at full quota. Only Model capture inside the working step
+                // introduces the alias that requires a new 12-byte COW owner.
+                assert_eq!(logits.try_mut()?, [0.0, 0.4, 1.0]);
+                assert_eq!(manager.process_used(Tier::Host), 12);
+                let writes = Arc::new(AtomicUsize::new(0));
+                let samples = Arc::new(AtomicUsize::new(0));
+                let mut chain = ProcessorChain::new(scope.clone());
+                chain.add(Box::new(Probe(writes.clone())));
+                let options = GenerateOptions {
+                    seed: Some(41),
+                    greedy: false,
+                    temperature: 1.0,
+                    top_logprobs: Some(1),
+                    logprob_source: crate::LogprobSource::Model,
+                    stop_on_eos: false,
+                    ..Default::default()
+                };
+                let mut state = DecodeLoopState::new(0, options.seed, options.top_logprobs, scope);
+                if custom_sampler {
+                    state.custom_sampler = Some(Box::new(SamplerProbe(samples.clone())));
+                }
+                let mut expected_rng = state.rng.clone();
+                let mut preview_rng = state.rng.clone();
+                let preview_value = preview_rng.value_for(&options);
+                let forward = ForwardOutcome {
+                    device_token: None,
+                    logits: Some(logits),
+                    rng_value: preview.then_some(preview_value),
+                    rng_after: preview.then_some(preview_rng),
+                };
+                let mut backend = MockBackend::new(false);
+                let mut publications = 0;
+                let error = select_and_commit_step(
+                    &mut backend,
+                    &mut state,
+                    &options,
+                    &chain,
+                    &tokenizer,
+                    forward,
+                    Some(&mut |_| {
+                        publications += 1;
+                        Ok(())
+                    }),
+                )
+                .unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("mutable Native logits row"),
+                    "preview={preview}, custom={custom_sampler}: {message}"
+                );
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                    "{message}"
+                );
+                let mut actual_rng = state.rng.clone();
+                for draw in 0..16 {
+                    assert_eq!(
+                        actual_rng.value_for(&options).to_bits(),
+                        expected_rng.value_for(&options).to_bits(),
+                        "working RNG changed at draw {draw}, preview={preview}, custom={custom_sampler}"
+                    );
+                }
+                assert_eq!(writes.load(Ordering::SeqCst), 0);
+                assert_eq!(samples.load(Ordering::SeqCst), 0);
+                assert_eq!(publications, 0);
+                assert!(backend.committed.is_empty());
+                assert!(state.generated_tokens.is_empty());
+                assert!(state.generated_text.is_empty());
+                assert_eq!(state.step, 0);
+                assert!(state.logprobs.as_ref().unwrap().is_empty());
+                assert_eq!(manager.process_used(Tier::Host), 0);
+                assert_eq!(books.used(Tier::Host), 0);
+            }
+        }
+        Ok(())
+    }
 
     #[derive(Clone, Copy)]
     enum SampledOutcome {

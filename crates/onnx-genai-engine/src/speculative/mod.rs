@@ -162,10 +162,12 @@ impl TargetInitializerMatrix {
         let bytes = source
             .bytes()
             .context("target initializer bytes are not available")?;
-        let expected = dtype.storage_bytes(
-            rows.checked_mul(cols)
-                .context("target initializer element count overflow")?,
-        );
+        let elements = rows.checked_mul(cols).with_context(|| format!(
+            "target initializer [{rows}, {cols}] element count overflows; reduce its declared matrix dimensions"
+        ))?;
+        let expected = dtype.checked_storage_bytes(elements).with_context(|| format!(
+            "target initializer [{rows}, {cols}] {dtype:?} requires an unaddressable byte count for {elements} elements; reduce its declared matrix dimensions"
+        ))?;
         if bytes.len() != expected {
             anyhow::bail!(
                 "target initializer byte length {} != expected {expected} for [{rows}, {cols}] {dtype:?}",
@@ -3607,6 +3609,40 @@ mod tests {
             vec![vec![2.0, 0.0], vec![4.0, 0.0]]
         );
         Ok(())
+    }
+
+    #[test]
+    fn target_initializer_byte_overflow_is_an_error_without_materializing_payload() {
+        let rows = usize::MAX / size_of::<f32>() + 1;
+        assert_eq!(rows.checked_mul(1), Some(rows));
+        let mut store = WeightStore::new();
+        store
+            .insert_named_initializer(
+                "oversized_dense".into(),
+                onnx_runtime_ir::ValueId(0),
+                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                    IrDataType::Float32,
+                    vec![rows, 1],
+                    Vec::new(),
+                ))),
+            )
+            .unwrap();
+        let source = Arc::new(store)
+            .named_initializer("oversized_dense")
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TargetInitializerMatrix::new(source, rows, 1)
+        }));
+        let error = outcome
+            .expect("metadata-only byte overflow must return Err, not panic")
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Float32")
+                && message.contains("byte count")
+                && message.contains("reduce its declared matrix dimensions"),
+            "{message}"
+        );
     }
 
     #[test]
