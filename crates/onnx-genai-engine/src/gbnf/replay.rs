@@ -1445,8 +1445,7 @@ mod tests {
     #[test]
     fn replay_full_token_masks_match_existing_grammar_backend() -> Result<()> {
         use crate::logits::{
-            Constraint, GrammarConstraintKind, LlguidanceConstraint, ProcessorContext,
-            TokenCandidate,
+            GrammarConstraintKind, LlguidanceConstraint, ProcessorContext, TokenCandidate,
         };
         let pieces = ["a", "b", "ab", "é", ""];
         for source in [

@@ -4084,7 +4084,6 @@ mod tests {
     macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
 
     use super::*;
-    use crate::logits::ProcessorTestApply as _;
     use crate::sampling::{sample_categorical, sample_greedy};
     use crate::token_candidate::ConstraintMaskTestExt as _;
 
@@ -5715,7 +5714,17 @@ mod tests {
         let logits = [0.75_f32.ln(), 0.25_f32.ln()];
         let entropy = -0.75_f32 * 0.75_f32.ln() - 0.25_f32 * 0.25_f32.ln();
         let expected = 0.5 + (entropy / 2_f32.ln()).powi(2);
-        assert!((processor.resolved_temperature(&logits, logits.len()) - expected).abs() < 1e-6);
+        let scope = test_scope();
+        let context = ProcessorContext::default();
+        let mut workspace = processor.prepare(logits.len(), &context, &scope).unwrap();
+        assert!(
+            (processor
+                .resolved_temperature(&logits, logits.len(), &mut workspace)
+                .unwrap()
+                - expected)
+                .abs()
+                < 1e-6
+        );
         let mut scaled = logits;
         processor
             .process_for_test(&mut scaled, &ProcessorContext::default())
@@ -5723,8 +5732,22 @@ mod tests {
         for (actual, original) in scaled.into_iter().zip(logits) {
             assert!((actual - original / expected).abs() < 1e-6);
         }
-        assert!((processor.resolved_temperature(&[3.0, 3.0], 2) - 1.5).abs() < 1e-6);
-        assert_eq!(processor.resolved_temperature(&[0.0, -1000.0], 2), 0.5);
+        let mut workspace = processor.prepare(2, &context, &scope).unwrap();
+        assert!(
+            (processor
+                .resolved_temperature(&[3.0, 3.0], 2, &mut workspace)
+                .unwrap()
+                - 1.5)
+                .abs()
+                < 1e-6
+        );
+        let mut workspace = processor.prepare(2, &context, &scope).unwrap();
+        assert_eq!(
+            processor
+                .resolved_temperature(&[0.0, -1000.0], 2, &mut workspace)
+                .unwrap(),
+            0.5
+        );
     }
 
     #[test]
@@ -5746,10 +5769,24 @@ mod tests {
             .process_for_test(&mut single, &ProcessorContext::default())
             .unwrap();
         assert_eq!(single, [7.0]);
+        let scope = test_scope();
+        let context = ProcessorContext::default();
         processor.dynamic.as_mut().unwrap().exponent = 0.0;
-        assert_eq!(processor.resolved_temperature(&[0.0, -1000.0], 2), 1.5);
+        let mut workspace = processor.prepare(2, &context, &scope).unwrap();
+        assert_eq!(
+            processor
+                .resolved_temperature(&[0.0, -1000.0], 2, &mut workspace)
+                .unwrap(),
+            1.5
+        );
         processor.dynamic.as_mut().unwrap().range = 0.0;
-        assert_eq!(processor.resolved_temperature(&[0.0, -1000.0], 2), 0.5);
+        let mut workspace = processor.prepare(2, &context, &scope).unwrap();
+        assert_eq!(
+            processor
+                .resolved_temperature(&[0.0, -1000.0], 2, &mut workspace)
+                .unwrap(),
+            0.5
+        );
     }
 
     #[test]
