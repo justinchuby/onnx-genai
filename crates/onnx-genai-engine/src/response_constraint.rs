@@ -1462,7 +1462,7 @@ mod tests {
         .unwrap();
         let eos = [TokenCandidate {
             token_id: 3,
-            text: "<eos>".into(),
+            text: "<eos>",
             is_eos: true,
         }];
         for (tokens, expected) in [(vec![], false), (vec![4], false), (vec![4, 5], true)] {

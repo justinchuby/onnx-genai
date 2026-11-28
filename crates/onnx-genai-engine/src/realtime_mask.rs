@@ -99,6 +99,10 @@ mod tests {
         let mask = RealtimeMask::finish(allowed, bytes).unwrap();
         assert_eq!(mask.wire.data_ptr_addr().unwrap(), pointer);
         assert_eq!(mask.wire.to_vec_bool().unwrap(), vec![false, true, true]);
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "Value is deliberately thread-affine; its no-copy offset alias API requires Arc ownership without making Value Send or Sync"
+        )]
         let wire = Arc::new(mask.wire_value().unwrap());
         assert_eq!(wire.data_ptr_addr().unwrap(), pointer);
         let alias = Value::alias_with_offset(wire.clone(), 1, &[2]).unwrap();

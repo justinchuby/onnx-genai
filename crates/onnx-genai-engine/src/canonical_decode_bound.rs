@@ -649,9 +649,11 @@ mod tests {
         )?;
         let tokenizer = Tokenizer::from_file(path)?;
         let scope = ProcessorAllocationScope::standalone(16384);
-        let mut options = crate::GenerateOptions::default();
-        options.minimum_indent = 2;
-        options.max_constraint_bytes = 1;
+        let options = crate::GenerateOptions {
+            minimum_indent: 2,
+            max_constraint_bytes: 1,
+            ..Default::default()
+        };
         let ids = [0, 1, 2, 3];
         let expected = crate::tokenization::decode_generation_output(
             &tokenizer,

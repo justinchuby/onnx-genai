@@ -366,22 +366,22 @@ mod tests {
                 holder: HolderId,
             ) -> Result<MemoryLease, MemoryError> {
                 let lease = self.inner.reserve(tier, bytes, role, holder)?;
-                if role == MemoryRole::Weights {
-                    if let Some(action) = self.action.lock().unwrap().take() {
-                        match action {
-                            Action::Replace(path) => {
-                                std::fs::rename(&path, path.with_extension("old")).unwrap();
-                                std::fs::write(
-                                    path,
-                                    [1.0_f32, 2.0, 3.0, 4.0]
-                                        .into_iter()
-                                        .flat_map(f32::to_le_bytes)
-                                        .collect::<Vec<_>>(),
-                                )
-                                .unwrap();
-                            }
-                            Action::Remove(path) => std::fs::remove_file(path).unwrap(),
+                if role == MemoryRole::Weights
+                    && let Some(action) = self.action.lock().unwrap().take()
+                {
+                    match action {
+                        Action::Replace(path) => {
+                            std::fs::rename(&path, path.with_extension("old")).unwrap();
+                            std::fs::write(
+                                path,
+                                [1.0_f32, 2.0, 3.0, 4.0]
+                                    .into_iter()
+                                    .flat_map(f32::to_le_bytes)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .unwrap();
                         }
+                        Action::Remove(path) => std::fs::remove_file(path).unwrap(),
                     }
                 }
                 Ok(lease)

@@ -445,6 +445,31 @@ impl crate::Engine {
     }
 }
 
+impl<T: ProcessorElement> std::ops::Deref for ProcessorArray<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+impl<'a, T: ProcessorElement> IntoIterator for &'a ProcessorArray<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<T: ProcessorElement + PartialEq> PartialEq for ProcessorArray<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,30 +1020,5 @@ pipeline:
             assert_eq!(local.process_used(Tier::Host), 0);
             assert!(local.snapshot().unwrap().external_capacities.is_empty());
         }
-    }
-}
-
-impl<T: ProcessorElement> std::ops::Deref for ProcessorArray<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-impl<'a, T: ProcessorElement> IntoIterator for &'a ProcessorArray<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
-    }
-}
-
-impl<T: ProcessorElement + PartialEq> PartialEq for ProcessorArray<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
-    fn as_ref(&self) -> &[T] {
-        self.as_slice()
     }
 }

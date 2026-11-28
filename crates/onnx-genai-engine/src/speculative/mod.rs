@@ -3091,7 +3091,9 @@ mod tests {
             let error =
                 build_quantized_draft_lm_head(Arc::clone(&store), "lm_head.weight", 32, request())
                     .err()
-                    .expect("scale conversion must fail before execution under real Host pressure");
+                    .context(
+                        "scale conversion must fail before execution under real Host pressure",
+                    )?;
             assert!(format!("{error:#}").contains("scales"));
             assert_eq!(governor.used(Tier::Host), 4089);
             drop(blocker);
@@ -3678,7 +3680,7 @@ mod tests {
             let error =
                 load_target_initializer_adapters(Arc::clone(&store), "missing", "head", 2, None)
                     .err()
-                    .expect("missing original name must fail");
+                    .context("missing original name must fail")?;
             assert!(error.to_string().contains("initializer 'missing'"));
             let (embedder, head, vocab) =
                 load_target_initializer_adapters(Arc::clone(&store), "embedding", "head", 2, None)?;

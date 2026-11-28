@@ -5870,7 +5870,7 @@ mod tests {
             );
         }
         let boundary = text_stop_boundary(
-            &context.generated_text,
+            context.generated_text,
             ["LATE", "END"].into_iter().enumerate(),
         );
         assert_eq!(boundary.matched_sequence, Some(1));
@@ -6077,12 +6077,12 @@ mod tests {
         let candidates = vec![
             TokenCandidate {
                 token_id: 0,
-                text: "\"".into(),
+                text: "\"",
                 is_eos: false,
             },
             TokenCandidate {
                 token_id: 1,
-                text: "x".into(),
+                text: "x",
                 is_eos: false,
             },
         ];
@@ -6258,7 +6258,7 @@ mod tests {
             let candidates = [
                 TokenCandidate {
                     token_id: 0,
-                    text: "\"".into(),
+                    text: "\"",
                     is_eos: false,
                 },
                 TokenCandidate {
@@ -6322,7 +6322,7 @@ mod tests {
             let candidates = [
                 TokenCandidate {
                     token_id: 0,
-                    text: suffix.into(),
+                    text: suffix,
                     is_eos: false,
                 },
                 TokenCandidate {
@@ -6531,7 +6531,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             .enumerate()
             .map(|(id, text)| TokenCandidate {
                 token_id: id as u32,
-                text: (*text).into(),
+                text: *text,
                 is_eos: id == 5,
             })
             .collect::<Vec<_>>();
