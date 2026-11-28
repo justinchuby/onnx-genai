@@ -19,6 +19,8 @@ fn cursor_fallback_fixture() -> anyhow::Result<PathBuf> {
 
 fn priority_config() -> EngineConfig {
     EngineConfig {
+        // These cases exercise ORT's multi-session scheduling capability.
+        decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
         scheduler: SchedulerConfig {
             max_batch_size: 1,
             max_total_tokens: 1024,
