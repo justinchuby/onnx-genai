@@ -36,7 +36,6 @@ enum Codec {
     Canonical(Box<Tokenizer>),
 }
 
-#[derive(Clone)]
 enum DecoderState {
     Bytes(ByteStreamState),
     Canonical(TokenTextDecoder),
@@ -54,6 +53,13 @@ impl Codec {
 }
 
 impl DecoderState {
+    fn try_clone(&self) -> anyhow::Result<Self> {
+        match self {
+            Self::Bytes(state) => Ok(Self::Bytes(state.clone())),
+            Self::Canonical(state) => state.try_clone().map(Self::Canonical),
+        }
+    }
+
     fn is_identity(&self) -> bool {
         matches!(self, Self::Bytes(state) if state.is_identity())
     }
@@ -551,7 +557,7 @@ impl ContentConstraint {
             return Ok(false);
         }
         let terminal = self.endings.contains(&id);
-        let mut fork = state.decoder.clone();
+        let mut fork = state.decoder.try_clone()?;
         let bytes = self.decode(&mut fork, id, terminal, true)?;
         let retained = match &fork {
             DecoderState::Bytes(decoder) => decoder.retained_bytes(),
@@ -928,7 +934,7 @@ impl ContentConstraint {
         if state.ended {
             return Ok(true);
         }
-        let mut decoder = state.decoder.clone();
+        let mut decoder = state.decoder.try_clone()?;
         let pending = match (&self.codec, &mut decoder) {
             (Codec::Bytes(_), DecoderState::Bytes(state)) => state.finish(self.max_bytes)?,
             (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => {
@@ -984,7 +990,7 @@ impl ContentConstraint {
                 if terminal {
                     text.push_str(&state.finish(tokenizer)?);
                 } else if preview {
-                    text.push_str(&state.clone().finish(tokenizer)?);
+                    text.push_str(&state.try_clone()?.finish(tokenizer)?);
                 }
                 Ok(text.into_bytes())
             }

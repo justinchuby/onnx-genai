@@ -765,10 +765,17 @@ fn literal_catalog_limit(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
 pub(crate) fn reserve_workspace(
     tokenizer: &Tokenizer,
     options: &crate::GenerateOptions,
-    authority: &dyn onnx_runtime_memory_governor::MemoryGovernor,
-) -> anyhow::Result<Option<onnx_runtime_memory_governor::MemoryLease>> {
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
     if !ByteStreamContract::requests_literal_stream(tokenizer)? {
         return Ok(None);
+    }
+    if options.max_constraint_bytes == 0 {
+        return Err(crate::ProcessorConfigurationError::classify(
+            anyhow::anyhow!(
+                "max_constraint_bytes must be positive for literal publication; configure a nonzero decoder byte budget before admission"
+            ),
+        ));
     }
     validate_literal_sizes(tokenizer).map_err(crate::ProcessorConfigurationError::classify)?;
     let map = u64::try_from(literal_catalog_limit(tokenizer)?)?
@@ -799,8 +806,10 @@ pub(crate) fn reserve_workspace(
         .and_then(|n| frontier.checked_mul(4).and_then(|f| n.checked_add(f)))
         .and_then(|n| n.checked_add(24 * 1024 * 1024))
         .context("literal decoder workspace reservation overflow")?;
-    let holder = crate::engine::Holder::DecoderTransforms;
-    let lease=onnx_runtime_memory_governor::MemoryGovernor::reserve(authority,onnx_runtime_memory_api::Tier::Host,bytes,holder.role(),holder.id()).with_context(||format!("reserve {bytes} host bytes for bounded contextual literal decoder before generation; shorten tokenizer/response buffer, free host memory or raise the host limit"))?;
+    // This is the real request's shared-process capacity admission, retained
+    // with the decoder state/catalogue. No unused byte array or authority-only
+    // lease stands in for the actual Vec/String workspace.
+    let lease=scope.reserve_external(bytes,crate::ProcessorAllocationRole::Scratch).with_context(||format!("reserve {bytes} host bytes for bounded contextual literal decoder before generation; shorten tokenizer/response buffer, free host memory or raise the host/process limit"))?;
     Ok(Some(lease))
 }
 
@@ -1080,6 +1089,13 @@ impl ByteStreamContract {
             kinds,
             transforms,
         }))
+    }
+
+    pub(crate) fn state_descriptor_bytes(&self) -> anyhow::Result<usize> {
+        self.transforms
+            .len()
+            .checked_mul(size_of::<StreamTransformState>())
+            .context("literal decoder state descriptor size overflows; reduce decoder stages")
     }
 
     pub(crate) fn has_literal_replace(&self) -> bool {
@@ -2353,5 +2369,79 @@ mod tests {
             assert_eq!((exceeded.retained, exceeded.limit), (4, 3));
             assert!(state == before, "rejected delta mutated decoder state");
         }
+    }
+    #[test]
+    fn literal_workspace_admission_enforces_actual_shared_process_quota_and_publisher_clone_lifetime()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
+            ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 32 * 1024 * 1024,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            128 * 1024 * 1024,
+            0,
+        )));
+        let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager)?;
+        let tokenizer = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":"a"},"content":"b"}]}),
+            &[],
+        );
+        let options = crate::GenerateOptions {
+            max_constraint_bytes: 32,
+            ..Default::default()
+        };
+        let blocker =
+            scope.allocate::<u8>(16 * 1024 * 1024, crate::ProcessorAllocationRole::Scratch)?;
+        let before = books.used(Tier::Host);
+        let capacity = manager.process_used(Tier::Host);
+        let error = reserve_workspace(&tokenizer, &options, &scope)
+            .err()
+            .context(
+                "workspace should be denied by process capacity despite remaining authority budget",
+            )?;
+        assert!(
+            format!("{error:#}").contains("bounded contextual literal decoder"),
+            "{error:#}"
+        );
+        assert_eq!(
+            books.used(Tier::Host),
+            before,
+            "denied process admission must roll back authority grant"
+        );
+        assert_eq!(manager.process_used(Tier::Host), capacity);
+        drop(blocker);
+        let workspace = reserve_workspace(&tokenizer, &options, &scope)?
+            .context("literal fixture must reserve its actual workspace")?;
+        let bytes = workspace.bytes();
+        assert!(bytes > 24 * 1024 * 1024);
+        assert_eq!(books.used(Tier::Host), bytes);
+        assert_eq!(manager.process_used(Tier::Host), bytes);
+        drop(workspace);
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer, &options, &scope,
+        )?
+        .context("literal fixture needs its admitted publication preparation")?;
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        decoder.bind_preparation(preparation);
+        let retained = decoder.try_clone()?;
+        drop(decoder);
+        drop(scope);
+        drop(tokenizer);
+        assert!(
+            manager.process_used(Tier::Host) > bytes,
+            "publisher fork retains the old catalogue envelope plus a genuinely distinct admitted mutable workspace"
+        );
+        drop(retained);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
     }
 }

@@ -2362,6 +2362,9 @@ pub struct GenerateResult {
     pub preserved_tokens: BTreeSet<TokenId>,
     /// Generated token ids, excluding prompt tokens.
     pub token_ids: crate::TokenIds,
+    /// Prepared token text for probability rendering or buffered publication.
+    /// Empty when no consumer requested fragments; read without retokenizing.
+    pub text_fragments: crate::TokenTextFragments,
     /// Termination reason.
     pub finish_reason: FinishReason,
     /// Tool calls parsed and committed by the generation transaction.
@@ -2374,7 +2377,7 @@ pub struct GenerateResult {
     /// executor exposes no retained token-cache contract; never input reuse.
     pub retained_cache_tokens: usize,
     /// Per-generated-token log probabilities, or `None` when not requested.
-    pub logprobs: Option<Vec<TokenLogprob>>,
+    pub logprobs: Option<crate::GenerationLogprobs>,
     /// Present when scheduler admission capped `max_new_tokens` below the
     /// requested value to keep the conservative KV byte reservation valid.
     pub budget_cap: Option<GenerationBudgetCap>,

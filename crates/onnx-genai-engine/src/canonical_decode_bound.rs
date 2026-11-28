@@ -2,10 +2,9 @@
 //! Bounds follow tokenizers 0.23.2 DecoderWrapper implementations, not model
 //! identities. Third-party regex/alignment/allocator bookkeeping remains an
 //! explicit opaque boundary; these are UTF-8, token-ID and String-slot payloads.
-//! Canonical replay still constructs its own literal ByteStreamContract on the
-//! first token. That owned vocabulary/spec compilation is a separate required
-//! admission/transfer slice, not part of these selected-token/string bounds or
-//! a third-party opaque allocation.
+//! Canonical replay takes an owned publication preparation: literal catalogue
+//! compilation and mutable replay state have separate actual process admission.
+//! Metadata-only contract constructors remain a separate ownership boundary.
 use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission, TokenId,
 };
@@ -165,6 +164,27 @@ pub(crate) fn publication_admission(
     )
 }
 
+fn prepared_replay(
+    tokenizer: &Tokenizer,
+    preserved: &std::collections::BTreeSet<TokenId>,
+    bound: usize,
+    scope: &ProcessorAllocationScope,
+    prepared: Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+) -> anyhow::Result<crate::tokenization::TokenTextDecoder> {
+    // This is a selected-ID canonical upper bound, not the unrelated constraint
+    // byte setting or a default number of authored realtime quanta.
+    let limit = std::num::NonZeroUsize::new(bound.max(1))
+        .context("canonical replay bound lost its positive addressability proof")?;
+    let prepared = crate::publication_decoder::PreparedPublicationDecoder::replay(
+        tokenizer, preserved, limit, scope, prepared,
+    )?;
+    let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved);
+    if let Some(prepared) = prepared {
+        decoder.bind_preparation(prepared);
+    }
+    Ok(decoder)
+}
+
 /// Preserve the existing indentation replay semantics while admitting all of
 /// its output/prefix storage before the opaque canonical decoder is entered.
 /// This is deliberately separate from incremental publication: buffered output
@@ -173,8 +193,10 @@ pub(crate) fn generation_text(
     tokenizer: &Tokenizer,
     ids: &[TokenId],
     options: &crate::GenerateOptions,
-    scope: &ProcessorAllocationScope,
+    context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<crate::Utf8Text> {
+    let scope = context.scope;
+    let prepared = context.prepared;
     if options.minimum_indent == 0 {
         return decode(
             tokenizer,
@@ -198,47 +220,89 @@ pub(crate) fn generation_text(
             mul(ids.len(), 2 * std::mem::size_of::<TokenId>())?,
         )?,
     )?;
+    let decoder = prepared_replay(
+        tokenizer,
+        &options.effective_preserved_tokens(),
+        live,
+        scope,
+        prepared,
+    )?;
     crate::Utf8Text::produce(
         scope,
         u64::try_from(bytes)?,
         ProcessorAllocationRole::Output,
-        || crate::tokenization::decode_generation_output(tokenizer, ids, options),
+        || crate::tokenization::decode_generation_output(tokenizer, ids, options, decoder),
     )
 }
 
 /// The actual opaque batch allocation and every moved String retain the same
 /// process/authority admission. Borrowing callbacks never detaches funding.
-pub(crate) enum TextFragments {
-    Empty,
-    Funded {
-        values: Vec<crate::Utf8Text>,
-        _admission: std::sync::Arc<ProcessorExternalAdmission>,
-    },
+struct FragmentBatch {
+    values: Vec<crate::Utf8Text>,
+    _admission: std::sync::Arc<ProcessorExternalAdmission>,
 }
-impl TextFragments {
-    fn as_slice(&self) -> &[crate::Utf8Text] {
-        match self {
-            Self::Empty => &[],
-            Self::Funded { values, .. } => values,
-        }
+/// Immutable committed per-token text. Clones share the actual String batch and
+/// retain its complete process/authority funding; no decoding is needed to read it.
+#[derive(Clone, Default)]
+pub struct TokenTextFragments(Option<std::sync::Arc<FragmentBatch>>);
+impl TokenTextFragments {
+    pub fn empty() -> Self {
+        Self(None)
     }
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, crate::Utf8Text> {
+    /// Resolve a bounded standalone consumer's token text under its explicit
+    /// allocation scope. Engine paths additionally reuse owned preparation.
+    pub fn prepare(
+        tokenizer: Option<&Tokenizer>,
+        ids: &[TokenId],
+        preserved: &std::collections::BTreeSet<TokenId>,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        fragments(
+            tokenizer,
+            ids,
+            preserved,
+            crate::publication_decoder::PublicationContext::scoped(scope),
+        )
+    }
+    pub fn as_slice(&self) -> &[crate::Utf8Text] {
+        self.0.as_ref().map_or(&[], |batch| batch.values.as_slice())
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, crate::Utf8Text> {
         self.as_slice().iter()
     }
-    pub(crate) fn get(&self, index: usize) -> Option<&crate::Utf8Text> {
+    pub fn get(&self, index: usize) -> Option<&crate::Utf8Text> {
         self.as_slice().get(index)
     }
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
 }
+impl std::fmt::Debug for TokenTextFragments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+impl PartialEq for TokenTextFragments {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for TokenTextFragments {}
 pub(crate) fn fragments(
     tokenizer: Option<&Tokenizer>,
     ids: &[TokenId],
     preserved: &std::collections::BTreeSet<TokenId>,
-    scope: &ProcessorAllocationScope,
-) -> anyhow::Result<TextFragments> {
+    context: crate::publication_decoder::PublicationContext<'_>,
+) -> anyhow::Result<TokenTextFragments> {
+    let scope = context.scope;
+    let prepared = context.prepared;
     // No token event can be delivered. Avoid reserving vocabulary or batch
     // capacity for an actually allocation-free empty publication.
     if ids.is_empty() {
-        return Ok(TextFragments::Empty);
+        return Ok(TokenTextFragments::empty());
     }
     let (output, live) = match tokenizer {
         Some(tokenizer) => payload_bounds(tokenizer, ids, scope)?,
@@ -255,7 +319,11 @@ pub(crate) fn fragments(
     )?;
     let bytes = add(live, add(mul(deltas, 8)?, add(slots, 64)?)?)?;
     let admission = std::sync::Arc::new(grant(scope, bytes, ProcessorAllocationRole::Output)?);
-    let strings = crate::tokenization::token_texts(tokenizer, ids, preserved)?;
+    let decoder = match tokenizer {
+        Some(tokenizer) => prepared_replay(tokenizer, preserved, live, scope, prepared)?,
+        None => crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved),
+    };
+    let strings = crate::tokenization::token_texts(tokenizer, ids, preserved, decoder)?;
     anyhow::ensure!(
         strings.len() == ids.len(),
         "canonical token replay emitted {} fragments for {} token IDs; preserve the one-fragment-per-token publication contract",
@@ -282,10 +350,12 @@ pub(crate) fn fragments(
             admission.clone(),
         )?);
     }
-    Ok(TextFragments::Funded {
-        values,
-        _admission: admission,
-    })
+    Ok(TokenTextFragments(Some(std::sync::Arc::new(
+        FragmentBatch {
+            values,
+            _admission: admission,
+        },
+    ))))
 }
 
 #[cfg(test)]
@@ -439,9 +509,22 @@ mod tests {
         let tokenizer = Tokenizer::from_file(path)?;
         let scope = ProcessorAllocationScope::standalone(8192);
         let pressure = scope.allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?;
-        assert!(fragments(Some(&tokenizer), &[0, 1], &Default::default(), &scope).is_err());
+        assert!(
+            fragments(
+                Some(&tokenizer),
+                &[0, 1],
+                &Default::default(),
+                crate::publication_decoder::PublicationContext::scoped(&scope)
+            )
+            .is_err()
+        );
         drop(pressure);
-        let batch = fragments(Some(&tokenizer), &[0, 1], &Default::default(), &scope)?;
+        let batch = fragments(
+            Some(&tokenizer),
+            &[0, 1],
+            &Default::default(),
+            crate::publication_decoder::PublicationContext::scoped(&scope),
+        )?;
         assert_eq!(batch.get(0).unwrap(), "");
         assert_eq!(batch.get(1).unwrap(), "ab");
         let last = batch.get(1).unwrap().clone();
@@ -480,8 +563,20 @@ mod tests {
         options.minimum_indent = 2;
         options.max_constraint_bytes = 1;
         let ids = [0, 1, 2, 3];
-        let expected = crate::tokenization::decode_generation_output(&tokenizer, &ids, &options)?;
-        let text = generation_text(&tokenizer, &ids, &options, &scope)?;
+        let expected = crate::tokenization::decode_generation_output(
+            &tokenizer,
+            &ids,
+            &options,
+            crate::tokenization::TokenTextDecoder::with_preserved_tokens(
+                &options.effective_preserved_tokens(),
+            ),
+        )?;
+        let text = generation_text(
+            &tokenizer,
+            &ids,
+            &options,
+            crate::publication_decoder::PublicationContext::scoped(&scope),
+        )?;
         assert_eq!(text, expected);
         assert!(
             text.len() > options.max_constraint_bytes,
@@ -510,7 +605,12 @@ mod tests {
         let tokenizer = Tokenizer::from_file(path)?;
         let scope = ProcessorAllocationScope::standalone(96 * 1024);
         let ids = vec![0; 256];
-        let batch = fragments(Some(&tokenizer), &ids, &Default::default(), &scope)?;
+        let batch = fragments(
+            Some(&tokenizer),
+            &ids,
+            &Default::default(),
+            crate::publication_decoder::PublicationContext::scoped(&scope),
+        )?;
         let text = batch.iter().map(|piece| piece.as_str()).collect::<String>();
         assert_eq!(text, "a".repeat(256));
         assert_eq!(batch.iter().count(), 256);

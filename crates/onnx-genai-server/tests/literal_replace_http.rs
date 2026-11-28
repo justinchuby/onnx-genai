@@ -437,3 +437,53 @@ async fn native_literal_tool_lark_masks_decoded_envelope_before_http_and_sse_pub
         }
     }
 }
+
+#[tokio::test]
+async fn native_literal_probability_results_without_callbacks_and_sse_render_precommitted_text_and_retry()
+ {
+    let (_root, router) = fixture(false);
+    for stream in [false, true, false] {
+        let body = json!({"model":"literal","messages":[{"role":"user","content":"hello"}],"response_format":{"type":"json_schema","json_schema":{"name":"seven","schema":{"const":7}}},"max_tokens":1,"temperature":0,"logit_bias":{"22":1000,"23":1001},"logprobs":true,"top_logprobs":2,"stream":stream,"stream_options":{"include_usage":true}});
+        let (status, wire) = request(router.clone(), body).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        if stream {
+            assert!(wire.contains("data: [DONE]"), "{wire}");
+            let mut text = String::new();
+            let mut scores = 0;
+            let mut count = None;
+            for data in wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+            {
+                let value: Value = serde_json::from_str(data).unwrap();
+                if let Some(delta) = value["choices"][0]["delta"]["content"].as_str() {
+                    text.push_str(delta);
+                }
+                if let Some(entries) = value["choices"][0]["logprobs"]["content"].as_array() {
+                    for entry in entries {
+                        assert_eq!(entry["token"], "7");
+                        assert!(entry["logprob"].as_f64().unwrap().is_finite());
+                        scores += 1;
+                    }
+                }
+                if let Some(tokens) = value["usage"]["completion_tokens"].as_u64() {
+                    count = Some(tokens);
+                }
+            }
+            assert_eq!(text, "7");
+            assert_eq!(scores, 1);
+            assert_eq!(count, Some(1));
+        } else {
+            let value: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(value["choices"][0]["message"]["content"], "7");
+            assert_eq!(value["usage"]["completion_tokens"], 1);
+            let entries = value["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["token"], "7");
+            assert!(entries[0]["logprob"].as_f64().unwrap().is_finite());
+        }
+    }
+}

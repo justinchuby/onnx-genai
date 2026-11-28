@@ -447,25 +447,23 @@ impl<'a> ContinuousBatchManager<'a> {
             anyhow::bail!("prompt must contain at least one token");
         }
         let max_context = self.max_context_for_request(&options);
-        let lease = crate::byte_stream::reserve_workspace(
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             self.tokenizer,
             &options,
-            self.allocation_scope.memory_governor(),
-        )?;
-        let decoder = crate::byte_stream::prepare_literal_output(
-            self.tokenizer,
-            &options.effective_preserved_tokens(),
+            &self.allocation_scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut chain = build_processor_chain(
             &options,
             Some(self.tokenizer),
             false,
-            decoder,
+            preparation
+                .as_ref()
+                .map(|prepared| prepared.contract().clone()),
             self.allocation_scope.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.retain_decoder_workspace(lease);
+        chain.bind_publication_preparation(preparation);
         if reached_context_limit(prompt_tokens.len(), max_context) {
             self.admissions
                 .push_back(ContinuousBatchAdmission::Assigned { handle });
@@ -479,7 +477,7 @@ impl<'a> ContinuousBatchManager<'a> {
                     0,
                     None,
                     &options,
-                    &self.allocation_scope,
+                    crate::publication_decoder::PublicationContext::from_chain(&chain),
                 )?,
             });
             return Ok(handle);
@@ -1166,7 +1164,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 row.state.prefix_cache_hit_len,
                 row.state.logprobs.as_deref(),
                 &row.options,
-                &self.allocation_scope,
+                crate::publication_decoder::PublicationContext::from_chain(&row.chain),
             )?;
             row.turn.stage_finished(row.handle, result);
             Ok((token_id, true))
@@ -2910,10 +2908,9 @@ mod tests {
                 .as_ref()
                 .expect("stream carries requested distribution");
             assert_eq!(probability.token_id, 4);
-            assert_eq!(
-                result.logprobs.as_ref().unwrap(),
-                &vec![probability.clone()]
-            );
+            let reporting = result.logprobs.as_ref().unwrap();
+            assert_eq!(reporting.len(), 1);
+            assert_eq!(reporting.first(), Some(probability));
             let expected = if source == crate::LogprobSource::Model {
                 -(8.0_f32).ln()
             } else {

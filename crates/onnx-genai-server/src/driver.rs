@@ -4314,6 +4314,7 @@ mod driver_delivery_tests {
         GenerateResult {
             timings: None,
             retained_cache_tokens: 0,
+            text_fragments: onnx_genai_engine::TokenTextFragments::empty(),
             preserved_tokens: Default::default(),
             text: fixture_text("done"),
             token_ids: onnx_genai_engine::TokenIds::copy_from(

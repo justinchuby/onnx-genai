@@ -328,17 +328,20 @@ pub struct PreparedProcessorChain {
 
 /// Ordered chain of logit processors.
 struct ProcessorChainIdentity;
+enum PublicationDecoderSource {
+    Bounded(std::sync::Arc<crate::byte_stream::ByteStreamContract>),
+    Prepared(std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>),
+}
 pub struct ProcessorChain {
     identity: std::sync::Arc<ProcessorChainIdentity>,
     allocation_scope: ProcessorAllocationScope,
-    publication_decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
     processors: Vec<Box<dyn LogitProcessor>>,
     device_transforms: Option<Vec<DeviceSamplingTransform>>,
     track_candidates: bool,
     track_candidate_ids: bool,
     optional_start: Option<usize>,
     selection_feedback: bool,
-    _decoder_workspace: Option<std::sync::Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    publication_decoder: Option<PublicationDecoderSource>,
 }
 
 impl ProcessorChain {
@@ -349,29 +352,38 @@ impl ProcessorChain {
         &mut self,
         decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
     ) {
-        self.publication_decoder = decoder;
+        self.publication_decoder = decoder.map(PublicationDecoderSource::Bounded);
     }
-    pub(crate) fn publication_workspace(
+    pub(crate) fn publication_preparation(
         &self,
-    ) -> Option<std::sync::Arc<onnx_runtime_memory_governor::MemoryLease>> {
-        self._decoder_workspace.clone()
+    ) -> Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
+        match self.publication_decoder.as_ref() {
+            Some(PublicationDecoderSource::Prepared(prepared)) => Some(prepared),
+            _ => None,
+        }
     }
     pub(crate) fn publication_decoder(
         &self,
     ) -> Option<&std::sync::Arc<crate::byte_stream::ByteStreamContract>> {
-        self.publication_decoder.as_ref()
+        self.publication_decoder
+            .as_ref()
+            .map(|decoder| match decoder {
+                PublicationDecoderSource::Bounded(contract) => contract,
+                PublicationDecoderSource::Prepared(prepared) => prepared.contract(),
+            })
     }
-    pub(crate) fn retain_decoder_workspace(
+    pub(crate) fn bind_publication_preparation(
         &mut self,
-        lease: Option<onnx_runtime_memory_governor::MemoryLease>,
+        decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
     ) {
-        self._decoder_workspace = lease.map(std::sync::Arc::new);
+        if let Some(decoder) = decoder {
+            self.publication_decoder = Some(PublicationDecoderSource::Prepared(decoder));
+        }
     }
     pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
             identity: std::sync::Arc::new(ProcessorChainIdentity),
             allocation_scope,
-            _decoder_workspace: None,
             publication_decoder: None,
             processors: Vec::new(),
             device_transforms: Some(Vec::new()),

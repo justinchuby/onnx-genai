@@ -3162,7 +3162,7 @@ fn chat_logprobs(
     };
     let logprobs = result
         .logprobs
-        .as_deref()
+        .as_ref()
         .context("engine did not return requested logprobs")?;
     if logprobs.len() != result.token_ids.len() {
         anyhow::bail!(
@@ -3215,7 +3215,7 @@ fn completion_logprobs(
     };
     let logprobs = result
         .logprobs
-        .as_deref()
+        .as_ref()
         .context("engine did not return requested logprobs")?;
     if logprobs.len() != result.token_ids.len() {
         anyhow::bail!(
@@ -3230,7 +3230,7 @@ fn completion_logprobs(
     let mut top_logprobs = Vec::with_capacity(logprobs.len());
     let mut text_offset = Vec::with_capacity(logprobs.len());
     let mut offset = 0;
-    for entry in logprobs {
+    for entry in logprobs.iter() {
         let token = decode_logprob_token(tokenizer, entry.token_id)?;
         text_offset.push(offset);
         offset += token.len();
@@ -3279,12 +3279,12 @@ async fn send_completion_logprob_chunks(
     let (id, created, model, choice_index) = response;
     let logprobs = completion_logprobs(result, tokenizer, Some(requested_top_logprobs))?
         .context("requested completion logprobs were not built")?;
-    let stream_text = onnx_genai_engine::tokenization::token_texts(
-        Some(tokenizer),
-        &result.token_ids,
-        &result.preserved_tokens,
-    )?;
-    let visible_text = truncate_tokens_at_stop(&stream_text, stop_sequences);
+    let prepared = result
+        .logprobs
+        .as_ref()
+        .context("requested completion probabilities are unavailable from the selected executor")?;
+    let visible_text =
+        truncate_tokens_at_stop(prepared.text_fragments().as_slice(), stop_sequences);
     for (index, text) in visible_text.into_iter().enumerate() {
         if text.is_empty() {
             continue;
@@ -3326,14 +3326,14 @@ async fn send_chat_logprob_chunks(
     // logprob entry aligned by index, rather than being dropped here.
     let prepare = || -> anyhow::Result<(Vec<String>, String)> {
         let mut gate = projection.start()?;
-        let plain = onnx_genai_engine::tokenization::token_texts(
-            Some(tokenizer),
-            &result.token_ids,
-            &result.preserved_tokens,
-        )?;
+        let prepared = result
+            .logprobs
+            .as_ref()
+            .context("requested chat probabilities are unavailable from the selected executor")?;
+        let plain = prepared.text_fragments().as_slice();
         let mut reasoning = String::new();
         let mut text = Vec::with_capacity(result.token_ids.len());
-        for plain in &plain {
+        for plain in plain {
             let delta = gate.push_text(plain)?;
             text.push(delta.content);
         }
@@ -3376,8 +3376,14 @@ async fn send_chat_logprob_chunks(
     Ok(true)
 }
 
-fn truncate_tokens_at_stop(tokens: &[String], stop_sequences: &[String]) -> Vec<String> {
-    let text = tokens.concat();
+fn truncate_tokens_at_stop(
+    tokens: &[onnx_genai_engine::Utf8Text],
+    stop_sequences: &[String],
+) -> Vec<String> {
+    let text = tokens
+        .iter()
+        .map(|token| token.as_str())
+        .collect::<String>();
     let cutoff = text_before_stop(&text, stop_sequences).len();
     let mut cursor = 0;
     let mut visible = Vec::new();
@@ -4210,6 +4216,7 @@ mod channel_gate_tests {
         let result = GenerateResult {
             timings: None,
             retained_cache_tokens: 0,
+            text_fragments: onnx_genai_engine::TokenTextFragments::empty(),
             preserved_tokens: Default::default(),
             text: fixture_text("</c><c>"),
             token_ids: onnx_genai_engine::TokenIds::empty(),

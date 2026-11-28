@@ -220,7 +220,7 @@ impl DecoderTurnParticipant {
     /// error reports a failed delivery of an already committed result, never an
     /// execution failure that would require retracting an irrevocable publication.
     fn publish_committed_tokens(
-        pieces: Option<&crate::canonical_decode_bound::TextFragments>,
+        pieces: Option<&crate::TokenTextFragments>,
         result: &GenerateResult,
         token_timings: &[(TokenId, Option<crate::config::GenerationTimings>)],
         callback: Option<&mut GenerateTokenCallback<'_>>,
@@ -1045,8 +1045,12 @@ impl Engine {
         &self,
         tokenizer: &Tokenizer,
         options: &GenerateOptions,
-    ) -> anyhow::Result<Option<onnx_runtime_memory_governor::MemoryLease>> {
-        crate::byte_stream::reserve_workspace(tokenizer, options, self.governor.memory())
+    ) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
+        crate::byte_stream::reserve_workspace(
+            tokenizer,
+            options,
+            &self.processor_allocation_scope()?,
+        )
     }
     fn build_governed_processor_chain(
         &self,
@@ -1054,21 +1058,22 @@ impl Engine {
         custom_sampler: bool,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
-        let lease = self.reserve_literal_decoder_workspace(tokenizer, options)?;
-        let decoder = crate::byte_stream::prepare_literal_output(
-            tokenizer,
-            &options.effective_preserved_tokens(),
+        let scope = self.processor_allocation_scope()?;
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer, options, &scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut chain = build_processor_chain(
             options,
             Some(tokenizer),
             custom_sampler,
-            decoder,
-            self.processor_allocation_scope()?,
+            preparation
+                .as_ref()
+                .map(|prepared| prepared.contract().clone()),
+            scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.retain_decoder_workspace(lease);
+        chain.bind_publication_preparation(preparation);
         Ok(chain)
     }
 
@@ -2784,7 +2789,9 @@ impl Engine {
                         Some(self.require_tokenizer()?),
                         &result.token_ids,
                         &result.preserved_tokens,
-                        &self.processor_allocation_scope()?,
+                        crate::publication_decoder::PublicationContext::scoped(
+                            &self.processor_allocation_scope()?,
+                        ),
                     )
                 })
                 .transpose()?;
@@ -3961,7 +3968,7 @@ impl Engine {
                 loop_state.prefix_cache_hit_len,
                 loop_state.logprobs.as_deref(),
                 &active.options,
-                active.chain.allocation_scope(),
+                crate::publication_decoder::PublicationContext::from_chain(&active.chain),
             )?)
         } else {
             // Borrowed before the disjoint mutable borrows the backend takes.
@@ -4025,7 +4032,7 @@ impl Engine {
                     loop_state.prefix_cache_hit_len,
                     loop_state.logprobs.as_deref(),
                     &active.options,
-                    active.chain.allocation_scope(),
+                    crate::publication_decoder::PublicationContext::from_chain(&active.chain),
                 )?),
                 None => None,
             }
@@ -4312,27 +4319,16 @@ impl Engine {
         logprobs: Option<&[crate::config::TokenLogprob]>,
         options: &GenerateOptions,
     ) -> anyhow::Result<GenerateResult> {
-        Ok(GenerateResult {
-            timings: None,
-            retained_cache_tokens: 0,
-            text: crate::canonical_decode_bound::generation_text(
-                self.require_tokenizer()?,
-                generated_tokens,
-                options,
-                &self.processor_allocation_scope()?,
-            )?,
-            preserved_tokens: options.effective_preserved_tokens(),
-            token_ids: crate::TokenIds::copy_from(
-                self.processor_allocation_scope()?,
-                generated_tokens,
-                crate::ProcessorAllocationRole::Output,
-            )?,
+        let scope = self.processor_allocation_scope()?;
+        crate::decode_loop::finish_result(
+            self.require_tokenizer()?,
+            generated_tokens,
             finish_reason,
-            tool_calls: Vec::new(),
             prefix_cache_hit_len,
-            logprobs: logprobs.map(<[crate::config::TokenLogprob]>::to_vec),
-            budget_cap: None,
-        })
+            logprobs,
+            options,
+            crate::publication_decoder::PublicationContext::scoped(&scope),
+        )
     }
 }
 

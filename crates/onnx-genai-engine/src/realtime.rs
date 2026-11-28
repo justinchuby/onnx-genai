@@ -68,7 +68,7 @@ struct RealtimeGrammar {
     vocabulary: usize,
     endings: Vec<u32>,
     text_ended: bool,
-    _decoder_workspace: Option<onnx_runtime_memory_governor::MemoryLease>,
+    _decoder_workspace: Option<crate::ProcessorExternalAdmission>,
 }
 enum RealtimeConstraint {
     Logical(Box<crate::response_constraint::ContentConstraint>),
@@ -243,17 +243,17 @@ impl RealtimeSession<'_> {
             preserved_tokens: preserved.clone(),
             ..Default::default()
         };
-        let lease = self
-            .engine
-            .reserve_literal_decoder_workspace(tokenizer, &options)?;
-        let contract = crate::byte_stream::prepare_literal_output(tokenizer, preserved)
-            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer,
+            &options,
+            &self.engine.processor_allocation_scope()?,
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved);
-        decoder.set_byte_limit(max_bytes.get());
-        if let Some(contract) = contract {
-            decoder.bind_literal_decoder(contract, max_bytes.get());
+        decoder.set_byte_limit(max_bytes.get())?;
+        if let Some(prepared) = preparation {
+            decoder.bind_preparation(prepared);
         }
-        decoder.retain_workspace(lease);
         Ok(decoder)
     }
 

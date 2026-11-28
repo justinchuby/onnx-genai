@@ -502,6 +502,7 @@ fn finish_candidate_tree_without_generation(
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
+        text_fragments: crate::TokenTextFragments::empty(),
         preserved_tokens: preserved_tokens.clone(),
         text: crate::Utf8Text::empty(),
         token_ids: crate::TokenIds::empty(),
@@ -580,7 +581,7 @@ struct CandidateTreeWorkflowHost<'a> {
     blocks: u64,
     finish_reason: FinishReason,
     text: crate::Utf8Text,
-    token_text: Option<crate::canonical_decode_bound::TextFragments>,
+    token_text: Option<crate::TokenTextFragments>,
     result_tokens: crate::TokenIds,
     allocation_scope: crate::ProcessorAllocationScope,
     replay_callbacks: bool,
@@ -1053,7 +1054,7 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                 tokenizer,
                 &self.authoritative_tokens,
                 self.options,
-                &self.allocation_scope,
+                crate::publication_decoder::PublicationContext::scoped(&self.allocation_scope),
             )?,
             None => crate::Utf8Text::empty(),
         };
@@ -1062,7 +1063,7 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                 self.tokenizer,
                 &self.authoritative_tokens,
                 &self.options.effective_preserved_tokens(),
-                &self.allocation_scope,
+                crate::publication_decoder::PublicationContext::scoped(&self.allocation_scope),
             )?);
         }
         self.finalize_staged_output("candidate-tree semantic commit")?;
@@ -1827,6 +1828,7 @@ impl WorkflowRuntime {
         Ok(GenerateResult {
             timings: None,
             retained_cache_tokens: 0,
+            text_fragments: host.token_text.unwrap_or_default(),
             preserved_tokens: options.effective_preserved_tokens(),
             text: host.text,
             token_ids: host.result_tokens,
@@ -2407,6 +2409,7 @@ impl WorkflowRuntime {
             return Ok(GenerateResult {
                 timings: None,
                 retained_cache_tokens: 0,
+                text_fragments: crate::TokenTextFragments::empty(),
                 preserved_tokens: options.effective_preserved_tokens(),
                 text: crate::Utf8Text::empty(),
                 token_ids: crate::TokenIds::empty(),
@@ -2732,7 +2735,7 @@ impl WorkflowRuntime {
                 tokenizer,
                 &generated,
                 options,
-                &allocation_scope,
+                crate::publication_decoder::PublicationContext::scoped(&allocation_scope),
             )?,
             None => crate::Utf8Text::empty(),
         };
@@ -2743,7 +2746,7 @@ impl WorkflowRuntime {
                     tokenizer,
                     &generated,
                     &options.effective_preserved_tokens(),
-                    &allocation_scope,
+                    crate::publication_decoder::PublicationContext::scoped(&allocation_scope),
                 )
             })
             .transpose()?;
@@ -2829,6 +2832,7 @@ impl WorkflowRuntime {
         Ok(GenerateResult {
             timings: None,
             retained_cache_tokens: 0,
+            text_fragments: fragments.unwrap_or_default(),
             preserved_tokens: options.effective_preserved_tokens(),
             text,
             token_ids: result_tokens,

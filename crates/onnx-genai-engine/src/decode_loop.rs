@@ -475,14 +475,13 @@ pub(crate) fn commit_selected_token(
         );
         state
             .text_decoder
-            .set_byte_limit(options.max_constraint_bytes);
-        if let Some(contract) = chain.publication_decoder() {
+            .set_byte_limit(options.max_constraint_bytes)?;
+        if let Some(prepared) = chain.publication_preparation() {
+            state.text_decoder.bind_preparation(prepared.clone());
+        } else if let Some(contract) = chain.publication_decoder() {
             state
                 .text_decoder
                 .bind_literal_decoder(contract.clone(), options.max_constraint_bytes);
-            state
-                .text_decoder
-                .retain_shared_workspace(chain.publication_workspace());
         }
     }
     state.generated_tokens.push(token_id);
@@ -574,16 +573,37 @@ pub(crate) fn finish_result(
     prefix_cache_hit_len: usize,
     logprobs: Option<&[TokenLogprob]>,
     options: &GenerateOptions,
-    scope: &crate::ProcessorAllocationScope,
+    context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<GenerateResult> {
+    let scope = context.scope;
+    let text_fragments = if logprobs.is_some() {
+        crate::canonical_decode_bound::fragments(
+            Some(tokenizer),
+            generated_tokens,
+            &options.effective_preserved_tokens(),
+            context,
+        )?
+    } else {
+        crate::TokenTextFragments::empty()
+    };
+    let logprobs = logprobs
+        .map(|entries| {
+            crate::GenerationLogprobs::prepare(
+                entries.to_vec(),
+                text_fragments.clone(),
+                generated_tokens,
+            )
+        })
+        .transpose()?;
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
+        text_fragments,
         text: crate::canonical_decode_bound::generation_text(
             tokenizer,
             generated_tokens,
             options,
-            scope,
+            context,
         )?,
         preserved_tokens: options.effective_preserved_tokens(),
         token_ids: crate::TokenIds::copy_from(
@@ -594,7 +614,7 @@ pub(crate) fn finish_result(
         finish_reason,
         tool_calls: Vec::new(),
         prefix_cache_hit_len,
-        logprobs: logprobs.map(<[TokenLogprob]>::to_vec),
+        logprobs,
         budget_cap: None,
     })
 }
@@ -940,7 +960,7 @@ mod tests {
                         0,
                         None,
                         &options,
-                        chain.allocation_scope(),
+                        crate::publication_decoder::PublicationContext::from_chain(&chain),
                     )?;
                     assert_eq!(result.token_ids, [3]);
                     assert_eq!(result.text, text);

@@ -436,7 +436,7 @@ fn tokenizer_file(path: &Path) -> PathBuf {
 fn generate(
     session: &mut NativeDecodeSession,
     prompt_tokens: &[u32],
-    _tokenizer: &Tokenizer,
+    tokenizer: &Tokenizer,
     tokens: usize,
     args: &Args,
 ) -> Result<onnx_genai_engine::TokenIds> {
@@ -450,7 +450,7 @@ fn generate(
     // otherwise the penalty/min-p run host-side on the output logits, outside
     // the captured graph replay.
     let chain = sampling_chain(args);
-    let result = native_session_generate(session, prompt_tokens, &options, &chain)?;
+    let result = native_session_generate(session, prompt_tokens, &options, &chain, tokenizer)?;
     Ok(result.token_ids)
 }
 
@@ -474,6 +474,7 @@ fn native_session_generate(
     prompt_tokens: &[u32],
     options: &GenerateOptions,
     chain: &ProcessorChain,
+    tokenizer: &Tokenizer,
 ) -> Result<GenerateResult> {
     if !options.greedy || !chain.preserves_argmax() {
         // `chain.preserves_argmax()` is the same eligibility test the engine's
@@ -550,12 +551,33 @@ fn native_session_generate(
                 .context("decode produced no logits")?
         };
     }
+    let token_ids = token_ids.freeze();
+    let text_fragments = if logprobs.is_some() {
+        onnx_genai_engine::TokenTextFragments::prepare(
+            Some(tokenizer),
+            &token_ids,
+            &Default::default(),
+            chain.allocation_scope(),
+        )?
+    } else {
+        onnx_genai_engine::TokenTextFragments::empty()
+    };
+    let logprobs = logprobs
+        .map(|entries| {
+            onnx_genai_engine::GenerationLogprobs::prepare(
+                entries,
+                text_fragments.clone(),
+                &token_ids,
+            )
+        })
+        .transpose()?;
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
+        text_fragments,
         preserved_tokens: Default::default(),
         text: onnx_genai_engine::Utf8Text::empty(),
-        token_ids: token_ids.freeze(),
+        token_ids,
         finish_reason: FinishReason::MaxTokens,
         tool_calls: Vec::new(),
         prefix_cache_hit_len: 0,
@@ -3847,10 +3869,12 @@ fn main() -> Result<()> {
             &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
                 1024 * 1024 * 1024,
             )),
+            &tokenizer,
         )?;
         let logprobs = result
             .logprobs
-            .and_then(|entries| entries.into_iter().next())
+            .as_ref()
+            .and_then(|entries| entries.first())
             .context("native generation did not return token-0 logprobs")?;
         let top: Vec<serde_json::Value> = logprobs
             .top

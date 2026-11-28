@@ -145,7 +145,7 @@ fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_
         "denial/retry must preserve the seeded request stream"
     );
     assert_eq!(retried.token_ids.len(), 1);
-    let model = retried.logprobs.as_ref().unwrap()[0].logprob;
+    let model = retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob;
     assert!(
         (model + std::f32::consts::LN_2).abs() < 1e-6,
         "raw duplicate logits must have model probability 1/2"
@@ -162,7 +162,13 @@ fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_
     } else {
         -normalizer as f32
     };
-    let actual = processed_result.logprobs.as_ref().unwrap()[0].logprob;
+    let actual = processed_result
+        .logprobs
+        .as_ref()
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .logprob;
     assert!(
         (actual - expected).abs() < 1e-6,
         "processed probabilities must include the +1 bias while Model preserves the original row"
@@ -351,13 +357,19 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
     } else {
         -normalizer as f32
     };
-    assert!((retried.logprobs.as_ref().unwrap()[0].logprob - expected_probability).abs() < 1e-6);
+    assert!(
+        (retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob - expected_probability).abs()
+            < 1e-6
+    );
     configured.options.logprob_source = crate::LogprobSource::Model;
     let (mut model, _) = managed_engine()?;
     let model_session = model.create_session()?;
     let raw = model.generate_in_session(model_session, configured)?;
     assert_eq!(raw.token_ids, retried.token_ids);
-    assert!((raw.logprobs.as_ref().unwrap()[0].logprob + std::f32::consts::LN_2).abs() < 1e-6);
+    assert!(
+        (raw.logprobs.as_ref().unwrap().get(0).unwrap().logprob + std::f32::consts::LN_2).abs()
+            < 1e-6
+    );
     Ok(())
 }
 
@@ -475,5 +487,50 @@ fn actual_native_late_commit_denial_releases_prepared_result_and_callback_owners
     assert_eq!(retried.token_ids, expected.token_ids);
     assert_eq!(retried.text, expected.text);
     assert_eq!(retried.logprobs, expected.logprobs);
+    Ok(())
+}
+
+#[test]
+fn actual_native_probability_result_without_callback_retains_prepared_text_capability_after_engine_drop()
+-> anyhow::Result<()> {
+    let (mut engine, context) = managed_engine()?;
+    let manager = engine.governor.process_memory_manager();
+    let session = engine.create_session()?;
+    let result = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;
+    let reporting = result
+        .logprobs
+        .as_ref()
+        .context("real Native scorer must return requested probability capability")?;
+    assert_eq!(reporting.len(), result.token_ids.len());
+    assert_eq!(reporting.text_fragments().len(), result.token_ids.len());
+    for (entry, id) in reporting.iter().zip(result.token_ids.iter()) {
+        assert_eq!(entry.token_id, *id);
+    }
+    let text = reporting
+        .text_fragments()
+        .iter()
+        .map(|piece| piece.as_str())
+        .collect::<String>();
+    assert_eq!(text, result.text);
+    let retained = reporting.clone();
+    let selected = retained.first().unwrap().token_id;
+    drop(result);
+    drop(engine);
+    drop(context);
+    assert_eq!(retained.first().unwrap().token_id, selected);
+    assert_eq!(
+        retained
+            .text_fragments()
+            .iter()
+            .map(|piece| piece.as_str())
+            .collect::<String>(),
+        text
+    );
+    assert!(
+        manager.process_used(Tier::Host) > 0,
+        "without any external callback, the actual prepared result batch must still retain process capacity"
+    );
+    drop(retained);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     Ok(())
 }

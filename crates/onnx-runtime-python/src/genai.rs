@@ -376,6 +376,7 @@ mod tests {
             tool_calls: vec![],
             prefix_cache_hit_len: 0,
             retained_cache_tokens: 0,
+            text_fragments: onnx_genai_engine::TokenTextFragments::empty(),
             logprobs: None,
             budget_cap: None,
         });

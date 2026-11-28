@@ -20,10 +20,12 @@ pub enum SpecialTokenHandling {
     Preserve,
 }
 
+pub(crate) const DEFAULT_STREAM_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+
 /// Request-local incremental detokenization state. Retains the decoder's
 /// necessary lookbehind rather than repeatedly decoding the whole generation.
-/// Cloning forks that lookbehind and token policy for isolated candidate decoding.
-#[derive(Default, Clone)]
+/// `try_clone` admits and forks prepared literal workspace for isolated decoding.
+#[derive(Default)]
 pub struct TokenTextDecoder {
     special_tokens: SpecialTokenHandling,
     preserved_tokens: Arc<BTreeSet<u32>>,
@@ -33,7 +35,7 @@ pub struct TokenTextDecoder {
     byte_stream: Option<LiteralTextState>,
     byte_stream_checked: bool,
     byte_limit: Option<usize>,
-    _workspace: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    _preparation: Option<Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
 }
 #[derive(Clone)]
 struct LiteralTextState {
@@ -56,17 +58,44 @@ impl LiteralTextState {
     }
 }
 impl TokenTextDecoder {
-    pub(crate) fn retain_shared_workspace(
-        &mut self,
-        lease: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
-    ) {
-        self._workspace = lease;
+    /// A prepared literal snapshot owns a separate admitted mutable workspace;
+    /// sharing the catalogue never makes a deep state copy allocation-free.
+    /// Canonical legacy state remains a separately tracked ownership boundary.
+    pub fn try_clone(&self) -> anyhow::Result<Self> {
+        let preparation = self
+            ._preparation
+            .as_ref()
+            .map(|prepared| prepared.fork_snapshot())
+            .transpose()?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(self.ids.len()).context("allocate incremental decoder snapshot token IDs; release retained snapshots or increase Host headroom")?;
+        ids.extend_from_slice(&self.ids);
+        let mut prefix = String::new();
+        prefix.try_reserve_exact(self.prefix.len()).context("allocate incremental decoder snapshot UTF-8 prefix; release retained snapshots or increase Host headroom")?;
+        prefix.push_str(&self.prefix);
+        Ok(Self {
+            special_tokens: self.special_tokens,
+            preserved_tokens: self.preserved_tokens.clone(),
+            ids,
+            prefix,
+            prefix_index: self.prefix_index,
+            byte_stream: self.byte_stream.clone(),
+            byte_stream_checked: self.byte_stream_checked,
+            byte_limit: self.byte_limit,
+            _preparation: preparation,
+        })
     }
-    pub(crate) fn retain_workspace(
+    pub(crate) fn bind_preparation(
         &mut self,
-        lease: Option<onnx_runtime_memory_governor::MemoryLease>,
+        prepared: Arc<crate::publication_decoder::PreparedPublicationDecoder>,
     ) {
-        self._workspace = lease.map(Arc::new);
+        self.bind_literal_decoder(prepared.contract().clone(), prepared.limit());
+        self._preparation = Some(prepared);
+    }
+    pub(crate) fn publication_preparation(
+        &self,
+    ) -> Option<&Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
+        self._preparation.as_ref()
     }
     pub(crate) fn bind_literal_decoder(
         &mut self,
@@ -81,9 +110,17 @@ impl TokenTextDecoder {
         });
         self.byte_stream_checked = true;
         self.byte_limit = Some(limit);
+        self._preparation = None;
     }
-    pub(crate) fn set_byte_limit(&mut self, limit: usize) {
+    pub(crate) fn set_byte_limit(&mut self, limit: usize) -> anyhow::Result<()> {
+        ensure!(
+            self._preparation
+                .as_ref()
+                .is_none_or(|prepared| limit <= prepared.limit()),
+            "literal publication byte limit {limit} exceeds its prepared workspace; prepare the larger decoder budget before binding it"
+        );
         self.byte_limit = Some(limit);
+        Ok(())
     }
     pub fn new(special_tokens: SpecialTokenHandling) -> Self {
         Self {
@@ -153,7 +190,7 @@ impl TokenTextDecoder {
                     piece,
                     next.contract.kinds[id as usize],
                     self.byte_limit
-                        .unwrap_or(4 * 1024 * 1024)
+                        .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
                         .saturating_sub(stream.published),
                 )?
                 .into_owned();
@@ -184,7 +221,7 @@ impl TokenTextDecoder {
             let mut next = stream.clone();
             let bytes = next.state.finish(
                 self.byte_limit
-                    .unwrap_or(4 * 1024 * 1024)
+                    .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
                     .saturating_sub(stream.published),
             )?;
             let text = next.text(&bytes, true)?;
@@ -253,12 +290,12 @@ pub(crate) fn decode_generation_output(
     tokenizer: &Tokenizer,
     ids: &[u32],
     options: &crate::GenerateOptions,
+    mut decoder: TokenTextDecoder,
 ) -> anyhow::Result<String> {
     let preserved = options.effective_preserved_tokens();
     if options.minimum_indent == 0 {
         return decode_output(tokenizer, ids, &preserved);
     }
-    let mut decoder = TokenTextDecoder::with_preserved_tokens(&preserved);
     let mut projection = crate::indentation::IndentationProjection::new(options.minimum_indent);
     let mut text = String::new();
     let mut cutoff = None;
@@ -286,6 +323,7 @@ pub fn token_texts(
     tokenizer: Option<&Tokenizer>,
     ids: &[u32],
     preserved: &BTreeSet<u32>,
+    mut decoder: TokenTextDecoder,
 ) -> anyhow::Result<Vec<String>> {
     let Some(tokenizer) = tokenizer else {
         return Ok(vec![String::new(); ids.len()]);
@@ -295,8 +333,7 @@ pub fn token_texts(
     // defer that batch's text to its last token instead of publishing a prefix
     // that the immutable final result would later have to retract.
     let final_text = decode_output(tokenizer, ids, preserved)?;
-    let attempt = || -> anyhow::Result<Vec<String>> {
-        let mut decoder = TokenTextDecoder::with_preserved_tokens(preserved);
+    let mut attempt = || -> anyhow::Result<Vec<String>> {
         let mut offset = 0;
         let mut pieces = Vec::with_capacity(ids.len());
         for id in ids {
@@ -489,7 +526,7 @@ mod tests {
             let mut text = String::new();
             text.push_str(&decoder.step(&tokenizer, 31).unwrap());
             assert_eq!(decoder.step(&tokenizer, 4).unwrap(), "");
-            let mut fork = decoder.clone();
+            let mut fork = decoder.try_clone().unwrap();
             text.push_str(&decoder.step(&tokenizer, 5).unwrap());
             text.push_str(&decoder.step(&tokenizer, 31).unwrap());
             text.push_str(&decoder.finish(&tokenizer).unwrap());
@@ -498,9 +535,14 @@ mod tests {
             assert_eq!(fork.finish(&tokenizer).unwrap(), "");
             assert_eq!(decode_output(&tokenizer, &ids, &preserved).unwrap(), text);
             assert_eq!(
-                token_texts(Some(&tokenizer), &ids, &preserved)
-                    .unwrap()
-                    .concat(),
+                token_texts(
+                    Some(&tokenizer),
+                    &ids,
+                    &preserved,
+                    TokenTextDecoder::with_preserved_tokens(&preserved)
+                )
+                .unwrap()
+                .concat(),
                 text
             );
             assert_eq!(
@@ -694,10 +736,13 @@ mod tests {
                 assert!(error.is::<NonMonotonicText>());
             }
             for ids in [vec![4], vec![4, 4], vec![4, 5, 4], vec![4, 5, 16]] {
-                let chunks = token_texts(Some(&tokenizer), &ids, &Default::default())
-                    .unwrap_or_else(|error| {
-                        panic!("byte_level={byte_level} ids={ids:?}: {error:#}")
-                    });
+                let chunks = token_texts(
+                    Some(&tokenizer),
+                    &ids,
+                    &Default::default(),
+                    TokenTextDecoder::with_preserved_tokens(&Default::default()),
+                )
+                .unwrap_or_else(|error| panic!("byte_level={byte_level} ids={ids:?}: {error:#}"));
                 assert_eq!(chunks.concat(), tokenizer.decode(&ids).unwrap(), "{ids:?}");
             }
         }
@@ -707,7 +752,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            token_texts(Some(&tokenizer), &[22, 22], &Default::default()).unwrap(),
+            token_texts(
+                Some(&tokenizer),
+                &[22, 22],
+                &Default::default(),
+                TokenTextDecoder::with_preserved_tokens(&Default::default())
+            )
+            .unwrap(),
             vec!["tok22", " tok22"]
         );
     }

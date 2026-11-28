@@ -1964,7 +1964,7 @@ mod tests {
         let logprobs = result.logprobs.as_ref().expect("logprobs requested");
 
         assert_eq!(logprobs.len(), result.token_ids.len());
-        for (token_id, token_logprob) in result.token_ids.iter().zip(logprobs) {
+        for (token_id, token_logprob) in result.token_ids.iter().zip(logprobs.iter()) {
             assert_eq!(*token_id, token_logprob.token_id);
             assert!(token_logprob.logprob <= 0.0);
             assert!(

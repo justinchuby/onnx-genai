@@ -257,7 +257,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 block.state.logprobs.as_deref(),
                 options,
-                chain.allocation_scope(),
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             ),
         };
         result.map(|mut result| {
@@ -316,7 +316,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
-                chain.allocation_scope(),
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             )?));
         }
         let context_len = prompt_len + state.generated_tokens.len();
@@ -328,7 +328,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
-                chain.allocation_scope(),
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             )?));
         }
 
@@ -475,7 +475,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
-                    chain.allocation_scope(),
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
                 )?));
             }
             pending.push(token);
@@ -664,7 +664,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
-                    chain.allocation_scope(),
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
                 )?));
             }
             if is_bonus {
