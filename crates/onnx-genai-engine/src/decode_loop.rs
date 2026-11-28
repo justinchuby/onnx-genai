@@ -927,14 +927,13 @@ mod tests {
                     events.push(token);
                     Ok(())
                 };
+                let chain = ProcessorChain::new(state.allocation_scope.clone());
                 let finish = commit_selected_token(
                     &mut state,
                     &[],
                     3,
                     &options,
-                    &ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
-                        1024 * 1024 * 1024,
-                    )),
+                    &chain,
                     &tokenizer,
                     Some(&mut callback),
                     None,
@@ -1024,7 +1023,10 @@ mod tests {
             Some(FinishReason::StopSequence { index: 0 })
         );
         assert_eq!(state.generated_text, "tok22 tok22");
-        assert_eq!(chunks.concat(), state.generated_text);
+        assert_eq!(
+            chunks.iter().map(|text| text.as_str()).collect::<String>(),
+            state.generated_text
+        );
         Ok(())
     }
     #[test]
@@ -1111,7 +1113,7 @@ mod tests {
     #[test]
     fn seeded_generation_reproduces_the_full_multi_token_stream() -> anyhow::Result<()> {
         let tokenizer = tokenizer()?;
-        let generate = |seed| -> anyhow::Result<Vec<TokenId>> {
+        let generate = |seed| -> anyhow::Result<crate::TokenIds> {
             let options = GenerateOptions {
                 max_new_tokens: 24,
                 greedy: false,

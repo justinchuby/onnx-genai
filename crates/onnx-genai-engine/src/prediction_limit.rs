@@ -80,9 +80,9 @@ impl LogitProcessor for PredictionTimeLimit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn context(text: &str, tokens: usize) -> ProcessorContext {
+    fn context<'a>(text: &'a str, tokens: &'a [u32]) -> ProcessorContext<'a> {
         ProcessorContext {
-            generated_tokens: &[1; tokens],
+            generated_tokens: tokens,
             generated_text: text,
             ..Default::default()
         }
@@ -91,23 +91,26 @@ mod tests {
     fn starts_at_first_token_and_stops_only_on_a_fresh_newline_after_expiry() {
         let limit = PredictionTimeLimit::new(Duration::from_millis(10), vec![]);
         let start = Instant::now();
-        assert_eq!(limit.signal_at(&context("", 0), start), None);
+        assert_eq!(limit.signal_at(&context("", &[1; 0]), start), None);
         let start = start + Duration::from_secs(60);
-        assert_eq!(limit.signal_at(&context("first\n", 1), start), None);
+        assert_eq!(limit.signal_at(&context("first\n", &[1; 1]), start), None);
         assert_eq!(
-            limit.signal_at(&context("first\n", 1), start + Duration::from_millis(20)),
+            limit.signal_at(
+                &context("first\n", &[1; 1]),
+                start + Duration::from_millis(20)
+            ),
             None
         );
         assert_eq!(
             limit.signal_at(
-                &context("first\nnext", 2),
+                &context("first\nnext", &[1; 2]),
                 start + Duration::from_millis(30)
             ),
             None
         );
         assert_eq!(
             limit.signal_at(
-                &context("first\nnext\n", 3),
+                &context("first\nnext\n", &[1; 3]),
                 start + Duration::from_millis(31)
             ),
             Some(ProcessorSignal::PredictionTimeLimit)
@@ -120,23 +123,29 @@ mod tests {
             Duration::from_millis(10),
             vec![StopSequence::Text("END\nTAIL".into())],
         );
-        assert_eq!(limit.signal_at(&context("head", 1), start), None);
+        assert_eq!(limit.signal_at(&context("head", &[1; 1]), start), None);
         assert_eq!(
-            limit.signal_at(&context("headEND\n", 2), start + Duration::from_millis(20)),
+            limit.signal_at(
+                &context("headEND\n", &[1; 2]),
+                start + Duration::from_millis(20)
+            ),
             None
         );
         assert_eq!(
-            limit.signal_at(&context("headEND\nX", 3), start + Duration::from_millis(30)),
+            limit.signal_at(
+                &context("headEND\nX", &[1; 3]),
+                start + Duration::from_millis(30)
+            ),
             Some(ProcessorSignal::PredictionTimeLimit)
         );
         let limit = PredictionTimeLimit::new(
             Duration::from_millis(10),
             vec![StopSequence::Text("END\nTAIL".into())],
         );
-        assert_eq!(limit.signal_at(&context("head", 1), start), None);
+        assert_eq!(limit.signal_at(&context("head", &[1; 1]), start), None);
         assert_eq!(
             limit.signal_at(
-                &context("headEND\nTAILsuffix\n", 2),
+                &context("headEND\nTAILsuffix\n", &[1; 2]),
                 start + Duration::from_millis(20)
             ),
             None
@@ -146,18 +155,21 @@ mod tests {
     fn deadline_is_strict_and_stop_word_newlines_are_not_emitted_newlines() {
         let start = Instant::now();
         let limit = PredictionTimeLimit::new(Duration::from_millis(10), vec![]);
-        assert_eq!(limit.signal_at(&context("x", 1), start), None);
+        assert_eq!(limit.signal_at(&context("x", &[1; 1]), start), None);
         assert_eq!(
-            limit.signal_at(&context("x\n", 2), start + Duration::from_millis(10)),
+            limit.signal_at(&context("x\n", &[1; 2]), start + Duration::from_millis(10)),
             None
         );
         let limit = PredictionTimeLimit::new(
             Duration::from_millis(10),
             vec![StopSequence::Text("END\n".into())],
         );
-        assert_eq!(limit.signal_at(&context("x", 1), start), None);
+        assert_eq!(limit.signal_at(&context("x", &[1; 1]), start), None);
         assert_eq!(
-            limit.signal_at(&context("xEND\n", 2), start + Duration::from_millis(20)),
+            limit.signal_at(
+                &context("xEND\n", &[1; 2]),
+                start + Duration::from_millis(20)
+            ),
             None
         );
     }

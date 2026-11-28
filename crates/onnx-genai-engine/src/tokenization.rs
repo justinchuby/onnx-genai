@@ -610,9 +610,9 @@ mod tests {
                     }
                 );
                 assert_eq!(live.step(&tokenizer, 4).unwrap(), "");
-                let mut terminal = live.clone();
+                let mut terminal = live.try_clone().unwrap();
                 assert_eq!(terminal.finish(&tokenizer).unwrap(), "�");
-                let mut accepted = live.clone();
+                let mut accepted = live.try_clone().unwrap();
                 assert_eq!(accepted.step(&tokenizer, 5).unwrap(), "é");
                 assert_eq!(live.step(&tokenizer, 5).unwrap(), "é");
                 assert_eq!(
@@ -629,7 +629,7 @@ mod tests {
         let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
         live.step(&tokenizer, 4).unwrap();
         assert_eq!(live.step(&tokenizer, 5).unwrap(), "é");
-        let mut rejected = live.clone();
+        let mut rejected = live.try_clone().unwrap();
         assert_eq!(rejected.step(&tokenizer, 16).unwrap(), "");
         assert!(
             rejected
@@ -650,8 +650,8 @@ mod tests {
         .unwrap();
         let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
         assert_eq!(live.step(&tokenizer, 4).unwrap(), "hello");
-        let mut first = live.clone();
-        let mut second = live.clone();
+        let mut first = live.try_clone().unwrap();
+        let mut second = live.try_clone().unwrap();
         assert_eq!(first.step(&tokenizer, 5).unwrap(), " world");
         assert_eq!(second.step(&tokenizer, 6).unwrap(), " the");
         assert_eq!(live.step(&tokenizer, 5).unwrap(), " world");

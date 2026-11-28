@@ -1969,7 +1969,7 @@ fn output_stops_commit_dflash_prefix_state_and_retry_like_a_budgeted_reference()
                     StopSequence::Text("END".into()),
                 ]
             } else {
-                vec![StopSequence::Tokens(prefix.clone())]
+                vec![StopSequence::Tokens(prefix.as_slice().to_vec())]
             };
             let reason = FinishReason::StopSequence {
                 index: usize::from(text_stop),

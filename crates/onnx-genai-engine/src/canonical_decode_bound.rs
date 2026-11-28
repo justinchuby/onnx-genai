@@ -527,13 +527,8 @@ mod tests {
         let scope = ProcessorAllocationScope::standalone(8192);
         let pressure = scope.allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?;
         assert!(
-            TokenTextFragments::prepare(
-                Some(&tokenizer),
-                &[0, 1],
-                &Default::default(),
-                crate::publication_decoder::PublicationContext::scoped(&scope)
-            )
-            .is_err()
+            TokenTextFragments::prepare(Some(&tokenizer), &[0, 1], &Default::default(), &scope)
+                .is_err()
         );
         drop(pressure);
         let batch =

@@ -2030,7 +2030,9 @@ mod tests {
             request
         }
 
-        fn two_turns(engine: &mut Engine) -> anyhow::Result<(Vec<TokenId>, Vec<TokenId>, usize)> {
+        fn two_turns(
+            engine: &mut Engine,
+        ) -> anyhow::Result<(crate::TokenIds, crate::TokenIds, usize)> {
             let session = engine.create_session()?;
             let first = engine.generate_in_session(session, request(vec![2, 4, 3]))?;
             let second = engine.generate_in_session(session, request(vec![5, 7]))?;
