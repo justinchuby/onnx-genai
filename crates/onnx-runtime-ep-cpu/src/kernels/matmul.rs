@@ -12423,6 +12423,9 @@ mod weight_cache_accounting {
             "AffineQuantizedGroupedMatMul" | "PackedGroupedMatMul" => NoWeightCache(
                 "decodes packed weights on demand in the dot product without prepacking",
             ),
+            onnx_runtime_ir::routed_moe::OP => NoWeightCache(
+                "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
+            ),
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
