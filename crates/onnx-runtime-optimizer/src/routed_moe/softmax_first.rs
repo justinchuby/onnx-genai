@@ -305,13 +305,33 @@ fn candidate(
     if dims(*selected).as_deref() != Some(&[tokens, k]) {
         return Err("incompatible TopK expert IDs");
     }
-    for (p, width) in [(&p1, inter2), (&p2, h)] {
-        let blocks = p.depth / p.block;
+    let [
+        BankEncoding::Affine {
+            block: first_block,
+            zero: first_zero,
+        },
+        BankEncoding::Affine {
+            block: down_block,
+            zero: down_zero,
+        },
+    ] = [&p1.encoding, &p2.encoding]
+    else {
+        return Err(
+            "softmax-first CUDA fusion requires affine UINT4 banks; retain packed projections",
+        );
+    };
+    let first_scale = p1.slots[1].ok_or("first affine projection is missing scales")?;
+    let down_scale = p2.slots[1].ok_or("down affine projection is missing scales")?;
+    for (p, width, block, scale) in [
+        (&p1, inter2, *first_block, first_scale),
+        (&p2, h, *down_block, down_scale),
+    ] {
+        let blocks = p.depth / block;
         if !p.depth.is_multiple_of(2)
             || dims(p.codes).as_deref() != Some(&[experts, width, p.depth / 2])
-            || !float(p.scale)
-            || dims(p.scale).as_deref() != Some(&[experts, width, blocks])
-            || p.zeros.is_some_and(|z| {
+            || !float(scale)
+            || dims(scale).as_deref() != Some(&[experts, width, blocks])
+            || p.slots[2].is_some_and(|z| {
                 g.value(z).dtype != DataType::Uint8
                     || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
             })
@@ -328,18 +348,18 @@ fn candidate(
         Some(x),
         Some(probabilities),
         Some(p1.codes),
-        Some(p1.scale),
-        p1.zeros,
+        Some(first_scale),
+        p1.slots[2],
         Some(p2.codes),
-        Some(p2.scale),
-        p2.zeros,
+        Some(down_scale),
+        p2.slots[2],
     ];
     node.attributes = [
         ("k", kh),
-        ("first_block", p1.block as i64),
-        ("first_zero", p1.zero),
-        ("down_block", p2.block as i64),
-        ("down_zero", p2.zero),
+        ("first_block", *first_block as i64),
+        ("first_zero", i64::from(*first_zero)),
+        ("down_block", *down_block as i64),
+        ("down_zero", i64::from(*down_zero)),
     ]
     .into_iter()
     .map(|(key, attr)| (key.into(), Attribute::Int(attr)))

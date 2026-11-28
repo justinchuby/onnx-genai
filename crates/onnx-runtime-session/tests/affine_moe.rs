@@ -1089,6 +1089,40 @@ mod softmax_first {
         assert!(reversed_masked.nodes.values().any(|n| n.op_type == "Where"));
     }
 
+    #[test]
+    fn softmax_first_keeps_packed_projections_outside_affine_cuda_target() {
+        let mut graph = fixture(2).graph;
+        let ctx = PassContext::new();
+        QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
+        let id = graph
+            .nodes
+            .values()
+            .find(|node| {
+                node.op_type == onnx_runtime_ir::quantized_grouped::OP
+                    && node.attr("depth").and_then(A::as_int) == Some(32)
+            })
+            .unwrap()
+            .id;
+        let codes = graph.node(id).inputs[1].unwrap();
+        // Use the canonical metadata parser just as a packed grouped projection does.
+        let mut projection = graph.node(id).clone();
+        projection.op_type = onnx_runtime_ir::quantized_grouped::PACKED_OP.into();
+        projection.inputs = vec![projection.inputs[0], Some(codes), projection.inputs[2]];
+        projection.attributes = [
+            ("format".into(), A::String(Format::Q8_0.name().into())),
+            ("shape".into(), A::Ints(vec![3, 16, 32])),
+        ]
+        .into();
+        let metadata =
+            onnx_runtime_ir::dequantize_packed::Metadata::from_node(&projection).unwrap();
+        graph.value_mut(codes).shape = static_shape([metadata.packed_bytes()]);
+        *graph.node_mut(id) = projection;
+        Fusion.run(&mut graph, &ctx).unwrap();
+        assert!(!graph.nodes.values().any(|node| node.op_type == OP));
+        assert!(graph.nodes.values().any(|node| node.id == id));
+        assert!(graph.nodes.values().any(|node| node.op_type == "TopK"));
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[cfg_attr(

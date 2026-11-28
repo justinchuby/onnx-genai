@@ -4700,7 +4700,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             required_input_layouts: match (op.domain.as_str(), op.op_type.as_str()) {
                 (
                     onnx_runtime_ir::RUNTIME_DOMAIN,
-                    onnx_runtime_optimizer::affine_moe::softmax_first::OP,
+                    onnx_runtime_optimizer::routed_moe::softmax_first::OP,
                 ) => Some(vec![TensorLayout::contiguous(); op.inputs.len()]),
                 (_, onnx_runtime_ep_api::mean_variance_normalization::OP) => {
                     Some(vec![TensorLayout::contiguous()])
@@ -4760,17 +4760,17 @@ impl ExecutionProvider for CudaExecutionProvider {
         let caps = self.runtime.capabilities();
         let mut passes = cuda_optimization_passes(Some(caps));
         if self.registry.supports(
-            onnx_runtime_optimizer::affine_moe::softmax_first::OP,
+            onnx_runtime_optimizer::routed_moe::softmax_first::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
         ) && caps.max_grid_dim_x() > 0
             && caps.max_threads_per_block()
-                >= onnx_runtime_optimizer::affine_moe::softmax_first::MAX_ROUTES_PER_TOKEN as u32
+                >= onnx_runtime_optimizer::routed_moe::softmax_first::MAX_ROUTES_PER_TOKEN as u32
         {
             // Before other passes rewrite the explicit SiLU and identity casts.
             passes.insert(
                 1,
-                Box::new(onnx_runtime_optimizer::affine_moe::softmax_first::Fusion),
+                Box::new(onnx_runtime_optimizer::routed_moe::softmax_first::Fusion),
             );
         }
         passes

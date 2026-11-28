@@ -4204,7 +4204,7 @@ mod tests {
             ),
             ("Celu", "", 28),
             (
-                onnx_runtime_optimizer::routed_moe::OP,
+                onnx_runtime_ir::routed_moe::OP,
                 onnx_runtime_ir::RUNTIME_DOMAIN,
                 1,
             ),
