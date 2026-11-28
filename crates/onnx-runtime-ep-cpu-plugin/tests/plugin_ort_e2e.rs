@@ -2854,6 +2854,10 @@ fn conformance_einsum_optimized_routes_and_large_arity_fallback_are_real() {
         find_ep_cdylib(),
         "conformance_einsum_optimized_routes_and_large_arity_fallback_are_real: EP cdylib not found"
     );
+    let _process = skip_if_missing!(
+        shared_ort_process(),
+        "conformance_einsum_optimized_routes_and_large_arity_fallback_are_real: ORT not found"
+    );
     let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen EP cdylib");
     let route_count: libloading::Symbol<'_, unsafe extern "C" fn(usize) -> usize> = unsafe {
         ep_lib
