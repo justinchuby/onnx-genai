@@ -58,7 +58,10 @@
         "replay",
         "browser",
         "literal_native_rollback",
-        "literal_native_cancel"
+        "literal_native_cancel",
+        "native_history_admission_retry",
+        "native_precommit_output_retry",
+        "native_unlimited_owned_history"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -128,12 +131,20 @@
         "literal_ws_transfer",
         "literal_native_regex",
         "literal_native_lark",
-        "literal_http_tool_lark"
+        "literal_http_tool_lark",
+        "native_primitive_process_owner",
+        "native_component_process_owner",
+        "native_output_owner_lifetime",
+        "gbnf_node_process_quota",
+        "native_unlimited_owned_history",
+        "probability_text_exact_identity",
+        "native_probability_text_owner"
       ],
       "remaining": [
         "Bounded nonempty literal Replace after proven fused byte decoders is source-linked; Regex/empty contextual Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
-        "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required."
+        "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
+        "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result."
       ]
     },
     {
@@ -187,7 +198,10 @@
         "signed_gguf_baked",
         "signed_peft_native",
         "signed_peft_rejection",
-        "signed_alpha_http"
+        "signed_alpha_http",
+        "cpu_weight_owner_release",
+        "native_auxiliary_scale_owner",
+        "initializer_catalog_lifetime"
       ],
       "remaining": [
         "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work."
@@ -211,10 +225,17 @@
         "cli_native_audio_pcm_policy",
         "native_opus_workflow",
         "literal_ws_empty_priority",
-        "literal_ws_transfer"
+        "literal_ws_transfer",
+        "native_primitive_process_owner",
+        "native_component_process_owner",
+        "native_output_owner_lifetime",
+        "cpu_weight_owner_release",
+        "native_auxiliary_scale_owner",
+        "initializer_catalog_lifetime"
       ],
       "remaining": [
-        "Bare GGUF import, filename quantization, selective sidecars; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance."
+        "Bare GGUF import, filename quantization, selective sidecars; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test."
       ]
     },
     {
@@ -1785,6 +1806,138 @@
       "test": "native_http_signed_source_alpha_preserves_catalogue_selection_generation_and_ranked_raw_embeddings",
       "execution_contract": "Actual synthetic Native CPU generation and raw embeddings through an in-process HTTP router; no browser, installed binary or device-fused claim",
       "assertions": "Scalar HF/GGUF, Q8 and K factor variants preserve signed-source catalogue/default/request selection, generation and independent ranked raw embeddings.",
+      "source_markers": []
+    },
+    "native_primitive_process_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/processor_memory.rs",
+      "target": "lib",
+      "test": "processor_memory::tests::native_primitive_workflow_scope_enforces_process_quota_and_keeps_last_owner",
+      "execution_contract": "Actual Native primitive-only Engine workflow plus process-manager payload accounting; no HTTP/browser/GPU claim",
+      "assertions": "A component-free workflow emits 99 without a decoder; its initialized token owner consumes exactly 8 process bytes, rejects an additional byte with typed MemoryError, permits retry after release and retains funding until the final owner drops.",
+      "source_markers": []
+    },
+    "native_component_process_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/processor_memory.rs",
+      "target": "lib",
+      "test": "processor_memory::tests::native_component_workflow_scope_enforces_process_quota_without_decoder_or_ort",
+      "execution_contract": "Actual synthetic Native CPU realtime component and Engine scope, without a decoder; no HTTP/browser/GPU claim",
+      "assertions": "The Native component executes and emits token 31; its real component-backed/funded scope enforces process quota, preserves content on refusal, supports release/retry and retains the final owner after Engine destruction.",
+      "source_markers": []
+    },
+    "native_output_owner_lifetime": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_result_and_callback_text_keep_their_process_owned_payloads_after_engine_drop",
+      "execution_contract": "Actual synthetic Native CPU generation and retained Rust callback/result payloads; no HTTP/foreign-ABI/RSS claim",
+      "assertions": "Generated IDs, result text and callback text match canonical decoding, remain readable after Engine destruction, retain actual process funding independently and refund it at the last payload drop.",
+      "source_markers": []
+    },
+    "native_history_admission_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/token_history.rs",
+      "target": "lib",
+      "test": "engine::token_history::tests::native_history_quota_failure_after_forward_preserves_boundary_and_same_engine_retry",
+      "execution_contract": "Actual synthetic Native CPU session with a real forward and pressure injected before logical-history publication; no device-cache/general-worker claim",
+      "assertions": "Typed history quota refusal publishes no callback, preserves logical history, Native KV snapshots, access stamp and session health, permits same-session retry, keeps prior snapshot content unchanged and refunds all retained owners.",
+      "source_markers": []
+    },
+    "gbnf_node_process_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/gbnf/replay.rs",
+      "target": "lib",
+      "test": "gbnf::replay::tests::actual_node_object_admission_refuses_before_range_fill_and_retries_on_same_process_scope",
+      "execution_contract": "GBNF compiler typed Node payload on actual Host/process quotas; not inference, arbitrary grammar heap or full parser governance",
+      "assertions": "Node storage is refused before class-range allocation while only the prior pressure owner remains charged; the same process scope compiles a corrected retry with independent range goldens and releases its compiled payload capacity on drop.",
+      "source_markers": []
+    },
+    "cpu_weight_owner_release": {
+      "kind": "rust",
+      "package": "onnx-runtime-ep-cpu",
+      "package_manifest": "crates/onnx-runtime-ep-cpu/Cargo.toml",
+      "source": "crates/onnx-runtime-ep-cpu/src/buffer_memory.rs",
+      "target": "lib",
+      "test": "buffer_memory::tests::owned_weight_bytes_are_initialized_role_correct_and_keep_domain_until_release",
+      "execution_contract": "CPU initialized weight-byte owner and actual Host/process accounting; no model inference, GPU or whole-RSS claim",
+      "assertions": "An 8-byte Weights owner starts initialized, preserves authored bytes and domain funding after the source domain drops, rejects excess capacity, and releases both authority and process charges with its allocation at final drop.",
+      "source_markers": []
+    },
+    "native_auxiliary_scale_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/speculative/mod.rs",
+      "target": "lib",
+      "test": "speculative::tests::native_half_scale_projection_uses_actual_host_domain_after_source_drop",
+      "execution_contract": "Actual Native CPU projection with independent F16/BF16 scale bits and explicit Host/process resources; no full speculative-worker governance",
+      "assertions": "Scale widening refuses under real pressure without changing the saved source; corrected admission survives source-store drop, produces exact independent logits [2,-4], records Weights ownership and refunds authority/process bytes at final release.",
+      "source_markers": []
+    },
+    "initializer_catalog_lifetime": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/src/weights.rs",
+      "target": "lib",
+      "test": "weights::tests::original_initializer_catalog_keeps_one_mapping_grant_until_last_handle",
+      "execution_contract": "Loader original-initializer catalogue with an explicit instrumented mapping-admission policy; no claim that this fixture measures process quota or executes a model",
+      "assertions": "Duplicate initializer identity is rejected; catalogue handles retain exact mapped bytes and pointer after source-store destruction, share one admission grant, and release that grant only when the last handle drops.",
+      "source_markers": []
+    },
+    "native_unlimited_owned_history": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/realtime.rs",
+      "target": "lib",
+      "test": "realtime::tests::native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries",
+      "execution_contract": "Actual synthetic Native CPU duplex quanta for Regex, RawLark and GBNF with explicit lossless tokenizer decoding; no websocket/browser/GPU claim",
+      "assertions": "Unlimited crosses the actual ordinary default and historical 512 boundary to 514 hello tokens then EOS. Typed history and later-stage pressure preserve owner pointers, state and charges, execute no Native component on refusal, release staged candidates and allow a real same-session audio retry.",
+      "source_markers": []
+    },
+    "probability_text_exact_identity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/generation_probabilities.rs",
+      "target": "lib",
+      "test": "generation_probabilities::tests::equal_length_wrong_token_text_batch_is_rejected_and_owned_identity_retry_shares_last_owner",
+      "execution_contract": "Rust checked probability/text capability with a real finite payload scope; no inference/HTTP or governed probability-SoA claim",
+      "assertions": "A same-length text batch for another token ID is rejected; the correct exact-ID batch reuses its funded token owner, shares immutable reporting/text without re-decoding, and retains funding until its last owner drops.",
+      "source_markers": []
+    },
+    "native_probability_text_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_probability_result_without_callback_retains_prepared_text_capability_after_engine_drop",
+      "execution_contract": "Actual synthetic Native CPU probability result without a callback; no HTTP/browser or governed numeric/top-K storage claim",
+      "assertions": "Committed token IDs, probability records and precommitted canonical text remain aligned and readable after Engine destruction; immutable reporting owners retain and finally refund their real text/ID process capacity.",
+      "source_markers": []
+    },
+    "native_precommit_output_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_late_commit_denial_releases_prepared_result_and_callback_owners_and_same_engine_retries",
+      "execution_contract": "Actual synthetic Native CPU generation with pressure after result/callback preparation but before durable commit; no arbitrary worker/model/device claim",
+      "assertions": "Pressure injected at the real BeforeSemanticCommit checkpoint publishes no callback and preserves zero physical/logical session lengths; same-Engine/session retry matches an independent cold Engine for token IDs, text and probability records.",
       "source_markers": []
     }
   },
