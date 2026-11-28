@@ -691,7 +691,10 @@ protects overlapping inputs. CPU's ORT-plugin registry continues to expose only
 projection-level targets; this whole-region target requires the standalone CPU
 registry. Its shape rule preserves symbolic X dimensions in Y without reading
 weight payloads; known non-FLOAT activation/router types, invalid ranks, and
-missing required input slots are rejected before output inference.
+missing required input slots are rejected before output inference. The plugin
+shape adapter delegates to this same metadata-only rule with no shape-value
+operands. This does not register the whole-region target in the ORT plugin or
+add compile-time graph rewriting there.
 
 Standalone CUDA instead installs the softmax-first rewrite: it keeps
 the standard Softmax, ranks its rounded FLOAT probabilities, and publishes the

@@ -647,3 +647,51 @@ fn malformed_dequantize_preserves_the_plugin_permissiveness_boundary() {
         "the plugin's pre-existing permissive sizing contract must remain unchanged"
     );
 }
+
+#[test]
+fn routed_moe_plugin_shapes_use_metadata_without_reading_payloads() {
+    let mut n = node(onnx_runtime_ir::routed_moe::OP, 8, &[], 1);
+    n.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    for slot in [3, 4, 6, 7] {
+        n.inputs[slot] = None;
+    }
+    let selected = ShapeInference::for_node(&n, &[], 1);
+    assert!(matches!(
+        selected,
+        ShapeInference::NativeRegistry {
+            shape_operands: [],
+            ..
+        }
+    ));
+    // Deliberately unreadable, unaligned payloads: only dtype and shape are live.
+    let unreadable = std::ptr::without_provenance::<u8>(1);
+    let inputs = [
+        view(DataType::Float32, &[2, 32], &[32, 1], unreadable),
+        view(DataType::Float32, &[2, 3], &[3, 1], unreadable),
+        view(DataType::Uint8, &[204], &[1], unreadable),
+        TensorView::absent(DataType::Undefined),
+        TensorView::absent(DataType::Undefined),
+        view(DataType::Uint8, &[204], &[1], unreadable),
+        TensorView::absent(DataType::Undefined),
+        TensorView::absent(DataType::Undefined),
+    ];
+    let infer = |bindings: &[TensorView<'_>]| {
+        onnx_runtime_ep_plugin::compute::infer_shapes_for_test(&selected, bindings)
+    };
+    assert_eq!(infer(&inputs).unwrap(), [vec![2, 32]]);
+    let mut rank_three = inputs;
+    rank_three[0] = view(DataType::Float32, &[1, 2, 32], &[64, 32, 1], unreadable);
+    assert_eq!(infer(&rank_three).unwrap(), [vec![1, 2, 32]]);
+    let mut invalid = inputs;
+    invalid[0] = view(DataType::Float16, &[2, 32], &[32, 1], unreadable);
+    let error = infer(&invalid).unwrap_err();
+    assert!(
+        error.contains("X input 0") && error.contains("FLOAT"),
+        "{error}"
+    );
+    n.domain = "example".into();
+    assert!(matches!(
+        ShapeInference::for_node(&n, &[], 1),
+        ShapeInference::Declined { .. }
+    ));
+}
