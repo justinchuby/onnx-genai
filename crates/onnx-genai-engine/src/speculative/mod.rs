@@ -3620,11 +3620,13 @@ mod tests {
             .insert_named_initializer(
                 "oversized_dense".into(),
                 onnx_runtime_ir::ValueId(0),
-                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
-                    IrDataType::Float32,
-                    vec![rows, 1],
-                    Vec::new(),
-                ))),
+                onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        IrDataType::Float32,
+                        vec![rows, 1],
+                        Vec::new(),
+                    ),
+                )),
             )
             .unwrap();
         let source = Arc::new(store)
