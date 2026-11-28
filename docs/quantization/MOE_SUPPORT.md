@@ -2,13 +2,13 @@
 
 **Status:** Standard ONNX GroupedMatMul is the primary representation for future
 MoE models. CPU supports grouped floating execution, private affine/packed
-projection targets and a supported closed affine routed-MoE fusion. Existing
+projection targets and a supported closed quantized routed-MoE fusion. Existing
 Microsoft `MoE`/`QMoE` inputs remain supported. CPU `BlockQuantizedMoE` has explicit
 `float32` and `q8_0` activation-arithmetic paths; it is no longer restricted to
 materializing dense f32 experts. See
 [packed activation arithmetic](PACKED_ACTIVATION_ARITHMETIC.md) for their precise
 format, admission and numerical contracts. CUDA supports grouped projections and
-its existing QMoE entry, but does not install whole-region AffineMoeFusion.
+its existing QMoE entry, but does not install whole-region RoutedMoeFusion.
 Broader streaming/scheduling integration remains ongoing.
 
 ## 1. Graph and execution contract
@@ -671,13 +671,26 @@ lexical captures prevent removal of observable intermediate values.
 | Standard dense GroupedMatMul-29 | Standard grouped kernel | supported | supported |
 | Eligible affine decode + GroupedMatMul | Private AffineQuantizedGroupedMatMul | supported | supported |
 | Eligible DequantizePacked-29 + GroupedMatMul | Private PackedGroupedMatMul | supported | supported |
-| Closed supported affine routed-MoE pattern | Private AffineRoutedMoE | whole-region fusion | retains projection-level execution; no whole-region target |
+| Closed supported affine/packed/mixed routed-MoE pattern | Private QuantizedRoutedMoE | whole-region fusion | retains projection-level execution; no whole-region target |
 | Microsoft MoE | Microsoft MoE entry | supported | no equivalent advertised entry |
 | Microsoft QMoE | Microsoft QMoE entry | supported | supported |
 
-QuantizedGroupedFusion precedes AffineMoeFusion on CPU. The latter is installed
+QuantizedGroupedFusion precedes RoutedMoeFusion on CPU. The latter is installed
 only when its private target is registered. CUDA does not install that whole-MoE
-rewrite. These capability statements do not claim every dense, packed or vendor
+rewrite. The whole-region target uses one shared routing/activation core and an
+explicit encoding per expert bank: affine UINT4 or canonical FLOAT32
+DequantizePacked. The two banks may use different encodings. Packed scale/zero
+slots are absent, and rounded FLOAT16/BFLOAT16 decode paths are not absorbed.
+The paired gate/up row count determines logical intermediate width; UINT4
+row padding is never treated as another feature. Both banks are checked against
+that logical geometry. Encoding dispatch occurs before the token/expert loops; packed dots share the
+canonical grouped decoder and keep source block/column accumulation order. The
+complete operation workspace binds before payload reads, and output staging
+protects overlapping inputs. CPU's ORT-plugin registry continues to expose only
+projection-level targets; this whole-region target requires the standalone CPU
+registry.
+
+These capability statements do not claim every dense, packed or vendor
 MoE graph can be normalized into one arithmetic implementation. CUDA execution
 still requires a CUDA device; Host tests and compile checks do not prove GPU
 numerics or performance.

@@ -38,12 +38,12 @@ impl Packed {
         if l.lanes == 0 {
             return Ok(());
         }
-        if !x[1].is_contiguous() {
-            return Err(error(
-                "packed weights must be contiguous; bind a contiguous encoded bank",
-            ));
-        }
-        validate_host_storage::<u8>(PACKED_OP, "packed weights", &x[1])?;
+        let bank = crate::kernels::packed_bank::Prepared::new(
+            PACKED_OP,
+            "packed weights",
+            &x[1],
+            &self.metadata,
+        )?;
         let route_source = RouteSource::new(Op::GroupedMatMul { transposed: true }, &x[2])
             .map_err(|e| error(format!("group_indices input 2: {e}")))?;
         let out = &y[0];
@@ -71,15 +71,7 @@ impl Packed {
                     .copy_into(l.groups, routes)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let Some(rows) = rows {
-                    // SAFETY: validated contiguous UINT8 bank with exact metadata
-                    // extent, Host/span proof and owner-provided live backing.
-                    let packed = std::slice::from_raw_parts(
-                        x[1].data_ptr::<u8>(),
-                        self.metadata.packed_bytes(),
-                    );
-                    let (width, bytes) = self.metadata.format().block();
-                    let blocks = l.k / width;
-                    let decode = crate::kernels::dequantize_packed::decoder(self.metadata.format());
+                    let bank = bank.read();
                     let mut values = [0f32; 256];
                     for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate()
                     {
@@ -87,18 +79,7 @@ impl Packed {
                         for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
                             let expert = routes[token * l.selections + selection];
                             for (column, out) in row.iter_mut().enumerate() {
-                                let packed_row = (expert * l.n + column) * blocks * bytes;
-                                let mut sum = 0f32;
-                                for block in 0..blocks {
-                                    let source = packed_row + block * bytes;
-                                    decode(&packed[source..source + bytes], &mut values[..width]);
-                                    let activation =
-                                        &activation[block * width..(block + 1) * width];
-                                    for (&a, &weight) in activation.iter().zip(&values[..width]) {
-                                        sum += a * weight;
-                                    }
-                                }
-                                *out = sum;
+                                *out = bank.dot(expert * l.n + column, activation, &mut values);
                             }
                         }
                     }

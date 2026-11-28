@@ -3933,7 +3933,7 @@ mod tests {
         );
         // The current CUDA QMoE would pick different ties, normalize over a
         // different set of logits, and multiply inactive contributions.
-        assert!(!passes.iter().any(|pass| pass.name() == "AffineMoeFusion"));
+        assert!(!passes.iter().any(|pass| pass.name() == "RoutedMoeFusion"));
     }
 
     /// Falsifiable guard against re-introducing the parallel-test env race this

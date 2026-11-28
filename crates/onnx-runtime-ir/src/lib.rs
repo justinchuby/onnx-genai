@@ -73,6 +73,7 @@ pub mod pattern;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
 pub mod roi_align;
+pub mod routed_moe;
 pub mod scatter;
 pub mod standard_math;
 pub mod topk;

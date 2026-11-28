@@ -634,7 +634,6 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 pub mod activations;
 pub mod add;
 pub(crate) mod affine_bank;
-pub(crate) mod affine_moe;
 pub mod attention;
 pub mod bit_cast;
 mod bit_packing;
@@ -669,6 +668,8 @@ pub mod gelu;
 pub mod gemm;
 pub mod group_query_attention;
 mod half_gemm;
+mod packed_bank;
+pub(crate) mod routed_moe;
 // The GEMV is an F16C/AVX2 kernel with no portable body: off x86 the decode
 // path is unchanged, so the module is not compiled at all rather than left as
 // dead code.

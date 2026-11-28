@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::affine_bank::AffineBank;
 use crate::kernels::testutil::{Owned, PreparedTestKernel};
 use onnx_runtime_ep_api::{DevicePtrMut, WorkspaceRequirement};
 use onnx_runtime_ir::DeviceId;
@@ -7,14 +8,14 @@ fn workspace_bytes(floats: usize, experts: usize) -> usize {
     (floats * size_of::<f32>()).next_multiple_of(align_of::<usize>()) + experts * size_of::<usize>()
 }
 
-fn kernel(k: usize) -> AffineMoe {
-    AffineMoe {
+fn kernel(k: usize) -> RoutedMoe {
+    RoutedMoe {
         k,
         alpha: 1.3,
         beta: 0.2,
         limit: 7.,
-        first: BankFormat { block: 2, zero: 7 },
-        down: BankFormat { block: 2, zero: 7 },
+        first: BankFormat::Affine { block: 2, zero: 7 },
+        down: BankFormat::Affine { block: 2, zero: 7 },
     }
 }
 fn fixture() -> [Owned; 8] {
@@ -36,7 +37,7 @@ fn fixture() -> [Owned; 8] {
     ]
 }
 fn requirement(
-    k: &AffineMoe,
+    k: &RoutedMoe,
     inputs: &[TensorView],
     outputs: &[TensorMut],
 ) -> WorkspaceRequirement {
@@ -57,13 +58,21 @@ fn requirement(
         outputs,
         &metadata,
         &facts,
-        Some(WorkspacePreparation::Ready(WorkspaceRequirement::NONE)),
+        Some(WorkspacePreparation::Deferred),
     )
     .unwrap()
     .require_ready()
     .unwrap()
 }
-fn reference(kernel: &AffineMoe, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+fn reference(kernel: &RoutedMoe, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+    let (first_block, first_zero) = match &kernel.first {
+        BankFormat::Affine { block, zero } => (*block, *zero),
+        _ => panic!("affine-only frozen oracle"),
+    };
+    let (down_block, down_zero) = match &kernel.down {
+        BankFormat::Affine { block, zero } => (*block, *zero),
+        _ => panic!("affine-only frozen oracle"),
+    };
     let [x, router, w1, s1, z1, w2, s2, z2] = inputs else {
         return Err(error(
             "expected activation, router and two packed expert banks (each with an optional zero-point slot)",
@@ -75,17 +84,10 @@ fn reference(kernel: &AffineMoe, inputs: &[TensorView], outputs: &mut [TensorMut
     let &[tokens, experts] = router.shape else {
         return Err(error("router must be [tokens, experts]"));
     };
-    let &[_, _, packed_intermediate] = w2.shape else {
-        return Err(error(
-            "second packed bank must be [experts, hidden, packed_intermediate]",
-        ));
+    let &[_, inter2, _] = w1.shape else {
+        return Err(error("first expert bank must have rank three"));
     };
-    let intermediate = packed_intermediate
-        .checked_mul(2)
-        .ok_or_else(|| error("intermediate width overflows"))?;
-    let inter2 = intermediate
-        .checked_mul(2)
-        .ok_or_else(|| error("interleaved width overflows"))?;
+    let intermediate = inter2 / 2;
     let Some((&hidden, leading)) = x.shape.split_last() else {
         return Err(error("input has no hidden axis"));
     };
@@ -110,8 +112,8 @@ fn reference(kernel: &AffineMoe, inputs: &[TensorView], outputs: &mut [TensorMut
         s1,
         (!z1.is_absent()).then_some(z1),
         [experts, inter2, hidden],
-        kernel.first.block,
-        kernel.first.zero,
+        first_block,
+        first_zero,
     )
     .and_then(|bank| bank.validate())
     .map_err(|cause| error(format!("first expert bank (inputs 2..4): {cause}")))?;
@@ -120,8 +122,8 @@ fn reference(kernel: &AffineMoe, inputs: &[TensorView], outputs: &mut [TensorMut
         s2,
         (!z2.is_absent()).then_some(z2),
         [experts, hidden, intermediate],
-        kernel.down.block,
-        kernel.down.zero,
+        down_block,
+        down_zero,
     )
     .and_then(|bank| bank.validate())
     .map_err(|cause| error(format!("down expert bank (inputs 5..7): {cause}")))?;
@@ -310,7 +312,7 @@ fn affine_moe_refuses_before_data_reads_or_partial_workspace_initialization() {
     inputs[7].device = DeviceId::cuda(0);
     assert!(requirement_error(&k, &inputs, &mut out).contains("Host"));
 }
-fn requirement_error(k: &AffineMoe, inputs: &[TensorView], out: &mut Owned) -> String {
+fn requirement_error(k: &RoutedMoe, inputs: &[TensorView], out: &mut Owned) -> String {
     let metadata = inputs
         .iter()
         .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
@@ -491,7 +493,7 @@ fn missing_actuals_keep_complete_conservative_budget_and_stale_metadata_fails() 
             &[],
             &metadata,
             &facts,
-            Some(WorkspacePreparation::Ready(WorkspaceRequirement::NONE)),
+            Some(WorkspacePreparation::Deferred),
         )
         .unwrap()
         .require_ready()
@@ -541,5 +543,40 @@ fn affine_moe_publishes_only_logical_output_elements_for_reversed_padded_y() {
         if !offsets.contains(&n) {
             assert_eq!(value, 123.);
         }
+    }
+}
+
+#[test]
+fn affine_moe_odd_intermediate_ignores_packed_padding() {
+    let mut k = kernel(2);
+    k.down = BankFormat::Affine { block: 1, zero: 7 };
+    let mut f = fixture();
+    f[2] = Owned::u8(&[3, 6, 2], &[0x89; 36]);
+    f[3] = Owned::f32(&[3, 6, 2], &[0.125; 36]);
+    f[4] = Owned::u8(&[3, 6, 1], &[0x77; 18]);
+    f[5] = Owned::u8(&[3, 4, 2], &[0xf8; 24]);
+    f[6] = Owned::f32(&[3, 4, 3], &[0.25; 36]);
+    f[7] = Owned::u8(&[3, 4, 2], &[0x77; 24]);
+    let mut expected = Owned::zeros_f32(&[2, 4]);
+    reference(
+        &k,
+        &f.iter().map(Owned::view).collect::<Vec<_>>(),
+        &mut [expected.view_mut()],
+    )
+    .unwrap();
+    for padding in [0x08, 0x78, 0xf8] {
+        f[5] = Owned::u8(
+            &[3, 4, 2],
+            &(0..24)
+                .map(|n| if n % 2 == 1 { padding } else { 0xf8 })
+                .collect::<Vec<_>>(),
+        );
+        let mut actual = Owned::zeros_f32(&[2, 4]);
+        k.execute_prepared(
+            &f.iter().map(Owned::view).collect::<Vec<_>>(),
+            &mut [actual.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(bits(actual.to_f32()), bits(expected.to_f32()));
     }
 }

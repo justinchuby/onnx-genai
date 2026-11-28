@@ -116,12 +116,12 @@ impl CpuExecutionProvider {
         let mut ep = Self::shared_kernels(resources);
         ep.registry.register(
             onnx_runtime_ep_api::OpKey::new(
-                onnx_runtime_optimizer::affine_moe::OP,
+                onnx_runtime_ir::routed_moe::OP,
                 onnx_runtime_ir::RUNTIME_DOMAIN,
                 1,
             ),
             onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-            Box::new(crate::kernels::affine_moe::Factory),
+            Box::new(crate::kernels::routed_moe::Factory),
         );
         ep
     }
@@ -641,13 +641,13 @@ impl ExecutionProvider for CpuExecutionProvider {
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
         let mut passes = cpu_optimization_passes();
         if self.registry.supports(
-            onnx_runtime_optimizer::affine_moe::OP,
+            onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
         ) {
             // Run after the affine grouped projection rewrite.
             passes.push(Box::new(
-                onnx_runtime_optimizer::affine_moe::AffineMoeFusion,
+                onnx_runtime_optimizer::routed_moe::RoutedMoeFusion,
             ));
         }
         passes
