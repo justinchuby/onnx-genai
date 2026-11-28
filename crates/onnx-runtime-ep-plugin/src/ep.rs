@@ -1048,6 +1048,7 @@ fn ep_compile_inner(
         let optimized = match exported.ep.with(|ep| {
             crate::compile_optimizer::optimize(
                 reader.to_ir_graph(),
+                reader.initializer_metadata(),
                 ep,
                 &exported.registry_entries,
                 exported.operator_exclusions,
@@ -2063,9 +2064,10 @@ mod tests {
             ("Compress", 2),
             ("HannWindow", 1),
             ("Reshape", 2),
+            ("Unsqueeze", 2),
             ("Slice", 3),
         ] {
-            let node = Node::new(
+            let mut node = Node::new(
                 NodeId(0),
                 op,
                 (0..inputs)
@@ -2073,6 +2075,9 @@ mod tests {
                     .collect(),
                 vec![ValueId(100)],
             );
+            if op == "Unsqueeze" {
+                node.version = Some(13);
+            }
             let shapes = vec![vec![Some(1)]; inputs];
             let strategy = crate::compute::ShapeInference::for_node(&node, &shapes, 1);
             assert!(

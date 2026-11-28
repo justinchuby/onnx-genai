@@ -353,8 +353,24 @@ is dropped. Unused generated weights need no retained allocation. A rewrite may
 not replace an original ORT boundary input with initializer storage, preserving
 overridable-input semantics. Non-inline or unsupported payloads are declined
 with a trace reason. These decisions run at Compile, without adding inference-time
-admission/refund calls. Importing source weight bytes for additional rewrite
-patterns remains separate from this binding path.
+admission/refund calls.
+
+The graph reader copies at most 512 bytes per immutable Float32/Int64 initializer
+with at most 64 dimensions. This is an optimization metadata budget, not an
+execution tensor limit. ORT constant provenance is checked before obtaining the
+initializer value, and host accessibility is checked before reading payload
+bytes. Large expert banks, other dtypes and overridable defaults remain under
+ORT ownership. Compile gives copied metadata internal initializer identities,
+rewiring positional uses while retaining original input/output IDs, ordering and
+lexical capture names. Unadmitted proposals never publish these bindings.
+Unavailable metadata API facts are inspectable in `plugin.initializer_metadata`
+trace events. General source-weight import beyond this bounded metadata remains
+separate work.
+
+Opset-13+ Unsqueeze with runtime axes uses the native shape registry, including
+axis validation. Immutable axes may use the metadata-only rule; overridable
+initializer axes remain runtime operands. Device plugins retain the existing
+host-value-reading shape-rule rejection.
 - Integration: ORT loads `libonnx_runtime_ep_cpu_plugin.so`, registers it,
   finds `cpu_ep` via `GetEpDevices`, runs Add/MatMul/broadcast/int32 models,
   outputs verified correct.

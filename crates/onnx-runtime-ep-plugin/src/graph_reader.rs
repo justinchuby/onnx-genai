@@ -11,6 +11,47 @@ use std::ptr;
 use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
 
+// A cold-path optimization budget, not a restriction on executable tensors.
+const MAX_METADATA_BYTES: usize = 512;
+const MAX_METADATA_RANK: usize = 64;
+#[derive(Debug, PartialEq, Eq)]
+struct MetadataLayout {
+    dtype: DataType,
+    dims: Vec<usize>,
+    bytes: usize,
+}
+fn metadata_layout(dtype: ort::ONNXTensorElementDataType, dims: &[i64]) -> Option<MetadataLayout> {
+    if dims.len() > MAX_METADATA_RANK {
+        return None;
+    }
+    let dtype = match dtype {
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => DataType::Int64,
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => DataType::Float32,
+        _ => return None,
+    };
+    let dims = dims
+        .iter()
+        .map(|&dim| usize::try_from(dim).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let count = dims
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
+    let bytes = count.checked_mul(dtype.byte_size())?;
+    (bytes <= MAX_METADATA_BYTES).then_some(MetadataLayout { dtype, dims, bytes })
+}
+
+fn trace_metadata_failure(kind: &str, reason: &str) {
+    if let Some(trace) = onnx_runtime_tracer::global_context().filter(|trace| trace.is_enabled()) {
+        let mut span = trace.span("plugin.initializer_metadata", "optimize");
+        span.set_args(
+            onnx_runtime_tracer::Args::new()
+                .with("kind", kind.to_string())
+                .with("reason", reason.to_string())
+                .with("available", false),
+        );
+    }
+}
+
 /// A reader that extracts nxrt IR from an ORT `OrtGraph*`.
 pub struct OutboundGraphReader {
     graph: Graph,
@@ -19,9 +60,9 @@ pub struct OutboundGraphReader {
     /// The original ORT node pointers, kept for passing back to
     /// `EpGraphSupportInfo_AddNodesToFuse`.
     ort_node_ptrs: Vec<*const ort::OrtNode>,
-    /// Owned copies of small int64 initializer tensors, keyed by value name.
-    /// Used to resolve opset-13 Unsqueeze/Squeeze axes from constant inputs.
-    initializer_int64: HashMap<String, Vec<i64>>,
+    /// Bounded host-readable numeric metadata, proven immutable by ORT.
+    /// Expert banks and overridable defaults are never copied into this map.
+    initializer_metadata: HashMap<String, onnx_runtime_ir::TensorData>,
     /// Names of every **constant** initializer in this graph, whatever its
     /// dtype.
     ///
@@ -256,11 +297,15 @@ impl OutboundGraphReader {
             node_input_names.push(in_names);
         }
 
-        // Read initializers and copy small int64 tensors into owned data.
-        let initializer_int64 =
-            unsafe { Self::read_initializers_int64(api, graph_ptr).unwrap_or_default() };
         let constant_initializer_names =
-            unsafe { Self::read_constant_initializer_names(api, graph_ptr).unwrap_or_default() };
+            unsafe { Self::read_constant_initializer_names(api, graph_ptr) }
+                .inspect_err(|reason| trace_metadata_failure("constant provenance", reason))
+                .unwrap_or_default();
+        let initializer_metadata = unsafe {
+            Self::read_initializer_metadata(api, graph_ptr, &constant_initializer_names)
+                .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
+                .unwrap_or_default()
+        };
 
         let mut absent_output_dtypes = HashMap::new();
 
@@ -317,10 +362,24 @@ impl OutboundGraphReader {
                 && since_version >= 13
                 && !node.attributes.contains_key("axes")
                 && let Some(axes_input_name) = node_input_names[i].get(1)
-                && let Some(axes_data) = initializer_int64.get(axes_input_name)
+                && let Some(axes_data) = initializer_metadata.get(axes_input_name)
+                && axes_data.dtype == DataType::Int64
+                && axes_data.dims.len() == 1
             {
-                node.attributes
-                    .insert("axes".to_string(), Attribute::Ints(axes_data.clone()));
+                node.attributes.insert(
+                    "axes".to_string(),
+                    Attribute::Ints(
+                        axes_data
+                            .data
+                            .chunks_exact(8)
+                            .map(|bytes| {
+                                i64::from_le_bytes(
+                                    bytes.try_into().expect("validated int64 metadata"),
+                                )
+                            })
+                            .collect(),
+                    ),
+                );
             }
 
             let nid = ir_graph.insert_node(node);
@@ -450,7 +509,7 @@ impl OutboundGraphReader {
             graph: ir_graph,
             ort_index_to_node_id,
             ort_node_ptrs: ort_nodes,
-            initializer_int64,
+            initializer_metadata,
             constant_initializer_names,
             absent_output_dtypes,
         })
@@ -502,9 +561,9 @@ impl OutboundGraphReader {
         &self.constant_initializer_names
     }
 
-    /// Access the owned int64 initializer data (copied from ORT during construction).
-    pub fn initializer_int64(&self) -> &HashMap<String, Vec<i64>> {
-        &self.initializer_int64
+    /// Owned immutable numeric metadata copied within the callback's lifetime.
+    pub fn initializer_metadata(&self) -> &HashMap<String, onnx_runtime_ir::TensorData> {
+        &self.initializer_metadata
     }
 
     /// Map our internal `NodeId` back to the ORT node's index in the original
@@ -1115,8 +1174,8 @@ impl OutboundGraphReader {
     /// Read the names of every **constant** initializer, of any dtype, without
     /// touching the tensor data.
     ///
-    /// `read_initializers_int64` deliberately copies only small int64 tensors,
-    /// because it exists to resolve constant axes. Constant-weight detection
+    /// `read_initializer_metadata` copies only bounded immutable numeric tensors,
+    /// for axes and rewrite matching. Constant-weight detection
     /// needs the opposite: every initializer, including a 1 GB `MatMulNBits`
     /// `B`, and none of the bytes.
     ///
@@ -1178,142 +1237,214 @@ impl OutboundGraphReader {
         Ok(names)
     }
 
-    /// Read graph initializers and extract small int64 tensors as owned data.
-    /// This copies the data during the callback frame; no ORT pointers are cached.
-    unsafe fn read_initializers_int64(
+    /// Own only bounded numeric metadata during the callback. Constant-name
+    /// provenance and host memory are checked before any payload pointer is read.
+    unsafe fn read_initializer_metadata(
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
-    ) -> Result<HashMap<String, Vec<i64>>, String> {
-        let get_num = unsafe { (*api).Graph_GetNumInitializers }
-            .ok_or("OrtApi.Graph_GetNumInitializers is null")?;
-        let mut num_init = 0usize;
-        let status = unsafe { get_num(graph, &mut num_init) };
-        Self::check(status)?;
-
-        if num_init == 0 {
+        constants: &HashSet<String>,
+    ) -> Result<HashMap<String, onnx_runtime_ir::TensorData>, String> {
+        if constants.is_empty() {
             return Ok(HashMap::new());
         }
-
-        let get_inits = unsafe { (*api).Graph_GetInitializers }
-            .ok_or("OrtApi.Graph_GetInitializers is null")?;
-        let mut init_infos: Vec<*const ort::OrtValueInfo> = vec![ptr::null(); num_init];
-        let status = unsafe { get_inits(graph, init_infos.as_mut_ptr(), num_init) };
-        Self::check(status)?;
-
-        let get_init_val = unsafe { (*api).ValueInfo_GetInitializerValue }
-            .ok_or("OrtApi.ValueInfo_GetInitializerValue is null")?;
-        let get_name =
-            unsafe { (*api).GetValueInfoName }.ok_or("OrtApi.GetValueInfoName is null")?;
-
-        let get_type_info =
-            unsafe { (*api).GetValueInfoTypeInfo }.ok_or("OrtApi.GetValueInfoTypeInfo is null")?;
-        let cast_tensor = unsafe { (*api).CastTypeInfoToTensorInfo }
-            .ok_or("OrtApi.CastTypeInfoToTensorInfo is null")?;
-        let get_elem_type =
-            unsafe { (*api).GetTensorElementType }.ok_or("OrtApi.GetTensorElementType is null")?;
-        let get_dims_count =
-            unsafe { (*api).GetDimensionsCount }.ok_or("OrtApi.GetDimensionsCount is null")?;
-        let get_data = unsafe { (*api).GetTensorData }.ok_or("OrtApi.GetTensorData is null")?;
-        let get_tensor_shape = unsafe { (*api).GetTensorTypeAndShape }
-            .ok_or("OrtApi.GetTensorTypeAndShape is null")?;
-        let get_shape_elem_count = unsafe { (*api).GetTensorShapeElementCount }
-            .ok_or("OrtApi.GetTensorShapeElementCount is null")?;
-
+        let mut count = 0;
+        Self::check(unsafe {
+            ((*api)
+                .Graph_GetNumInitializers
+                .ok_or("Graph_GetNumInitializers is null")?)(graph, &mut count)
+        })?;
+        let mut infos = vec![ptr::null(); count];
+        if count > 0 {
+            Self::check(unsafe {
+                ((*api)
+                    .Graph_GetInitializers
+                    .ok_or("Graph_GetInitializers is null")?)(
+                    graph, infos.as_mut_ptr(), count
+                )
+            })?;
+        }
         let mut result = HashMap::new();
-
-        for &info in &init_infos {
+        for info in infos {
             if info.is_null() {
                 continue;
             }
-
-            // Get name.
-            let mut name_ptr: *const std::ffi::c_char = ptr::null();
-            let status = unsafe { get_name(info, &mut name_ptr) };
-            if !status.is_null() || name_ptr.is_null() {
-                Self::check(status).ok();
+            let mut name = ptr::null();
+            Self::check(unsafe {
+                ((*api).GetValueInfoName.ok_or("GetValueInfoName is null")?)(info, &mut name)
+            })?;
+            if name.is_null() {
                 continue;
             }
-            let name = unsafe { CStr::from_ptr(name_ptr) }
+            let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if name.is_empty() {
+            if !constants.contains(&name) {
                 continue;
             }
-
-            // Check if this is an int64 tensor and small enough to copy.
-            let mut type_info: *const ort::OrtTypeInfo = ptr::null();
-            let status = unsafe { get_type_info(info, &mut type_info) };
-            if !status.is_null() || type_info.is_null() {
-                Self::check(status).ok();
-                continue;
+            if let Some(tensor) = unsafe { Self::read_numeric_metadata(api, info) }
+                .map_err(|reason| format!("initializer '{name}' metadata: {reason}"))?
+            {
+                result.insert(name, tensor);
             }
-            let mut tensor_info: *const ort::OrtTensorTypeAndShapeInfo = ptr::null();
-            let status = unsafe { cast_tensor(type_info, &mut tensor_info) };
-            if !status.is_null() || tensor_info.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-            let mut elem_type: ort::ONNXTensorElementDataType = 0;
-            let status = unsafe { get_elem_type(tensor_info, &mut elem_type) };
-            if !status.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-            // Only copy int64 tensors (used for axes, shapes, etc.)
-            if elem_type != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 {
-                continue;
-            }
-            let mut dims_count = 0usize;
-            let status = unsafe { get_dims_count(tensor_info, &mut dims_count) };
-            if !status.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-            // Only copy 1-D tensors with ≤ 64 elements (shape/axes metadata).
-            if dims_count > 1 {
-                continue;
-            }
-
-            // Get the initializer OrtValue.
-            let mut ort_value: *const ort::OrtValue = ptr::null();
-            let status = unsafe { get_init_val(info, &mut ort_value) };
-            if !status.is_null() || ort_value.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-
-            // Get element count from the value's shape info.
-            let mut val_shape: *mut ort::OrtTensorTypeAndShapeInfo = ptr::null_mut();
-            let status = unsafe { get_tensor_shape(ort_value.cast_mut(), &mut val_shape) };
-            if !status.is_null() || val_shape.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-            let mut elem_count = 0usize;
-            let status = unsafe { get_shape_elem_count(val_shape, &mut elem_count) };
-            // Release shape info.
-            if let Some(rel) = unsafe { (*api).ReleaseTensorTypeAndShapeInfo } {
-                unsafe { rel(val_shape) };
-            }
-            if !status.is_null() || elem_count == 0 || elem_count > 64 {
-                Self::check(status).ok();
-                continue;
-            }
-
-            // Read raw data.
-            let mut data_ptr: *const std::ffi::c_void = ptr::null();
-            let status = unsafe { get_data(ort_value, &mut data_ptr) };
-            if !status.is_null() || data_ptr.is_null() {
-                Self::check(status).ok();
-                continue;
-            }
-
-            // Copy into owned Vec<i64>.
-            let slice = unsafe { std::slice::from_raw_parts(data_ptr.cast::<i64>(), elem_count) };
-            result.insert(name, slice.to_vec());
         }
-
         Ok(result)
+    }
+
+    unsafe fn read_metadata_layout(
+        api: *const ort::OrtApi,
+        info: *const ort::OrtTensorTypeAndShapeInfo,
+    ) -> Result<Option<MetadataLayout>, String> {
+        let mut dtype = 0;
+        Self::check(unsafe {
+            ((*api)
+                .GetTensorElementType
+                .ok_or("GetTensorElementType is null")?)(info, &mut dtype)
+        })?;
+        if !matches!(
+            dtype,
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+        ) {
+            return Ok(None);
+        }
+        let mut rank = 0;
+        Self::check(unsafe {
+            ((*api)
+                .GetDimensionsCount
+                .ok_or("GetDimensionsCount is null")?)(info, &mut rank)
+        })?;
+        if rank > MAX_METADATA_RANK {
+            return Ok(None);
+        }
+        let mut dims = vec![0; rank];
+        if rank > 0 {
+            Self::check(unsafe {
+                ((*api).GetDimensions.ok_or("GetDimensions is null")?)(
+                    info,
+                    dims.as_mut_ptr(),
+                    rank,
+                )
+            })?;
+        }
+        Ok(metadata_layout(dtype, &dims))
+    }
+
+    unsafe fn read_numeric_metadata(
+        api: *const ort::OrtApi,
+        info: *const ort::OrtValueInfo,
+    ) -> Result<Option<onnx_runtime_ir::TensorData>, String> {
+        let mut type_info = ptr::null();
+        Self::check(unsafe {
+            ((*api)
+                .GetValueInfoTypeInfo
+                .ok_or("GetValueInfoTypeInfo is null")?)(info, &mut type_info)
+        })?;
+        if type_info.is_null() {
+            return Err("null type information; provide tensor initializer metadata".into());
+        }
+        let mut tensor_info = ptr::null();
+        Self::check(unsafe {
+            ((*api)
+                .CastTypeInfoToTensorInfo
+                .ok_or("CastTypeInfoToTensorInfo is null")?)(type_info, &mut tensor_info)
+        })?;
+        if tensor_info.is_null() {
+            return Ok(None);
+        }
+        let Some(layout) = (unsafe { Self::read_metadata_layout(api, tensor_info) })? else {
+            return Ok(None);
+        };
+        // This check precedes GetInitializerValue: large expert banks are not
+        // materialized just to discover that their bytes are unnecessary.
+        let mut value = ptr::null();
+        Self::check(unsafe {
+            ((*api)
+                .ValueInfo_GetInitializerValue
+                .ok_or("ValueInfo_GetInitializerValue is null")?)(info, &mut value)
+        })?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let mut memory = ptr::null();
+        Self::check(unsafe {
+            ((*api)
+                .GetTensorMemoryInfo
+                .ok_or("GetTensorMemoryInfo is null")?)(value, &mut memory)
+        })?;
+        if memory.is_null() {
+            return Err(
+                "null tensor memory information; provide host-readable initializer storage".into(),
+            );
+        }
+        let mut device = 0;
+        unsafe {
+            ((*api)
+                .MemoryInfoGetDeviceType
+                .ok_or("MemoryInfoGetDeviceType is null")?)(memory, &mut device)
+        };
+        if device != ort::OrtMemoryInfoDeviceType_CPU {
+            return Ok(None);
+        }
+        let release = unsafe { (*api).ReleaseTensorTypeAndShapeInfo }
+            .ok_or("ReleaseTensorTypeAndShapeInfo is null")?;
+        let mut shape = ptr::null_mut();
+        Self::check(unsafe {
+            ((*api)
+                .GetTensorTypeAndShape
+                .ok_or("GetTensorTypeAndShape is null")?)(value.cast_mut(), &mut shape)
+        })?;
+        if shape.is_null() {
+            return Err("null initializer shape; provide live shape metadata".into());
+        }
+        struct ShapeGuard(
+            *mut ort::OrtTensorTypeAndShapeInfo,
+            unsafe extern "C" fn(*mut ort::OrtTensorTypeAndShapeInfo),
+        );
+        impl Drop for ShapeGuard {
+            fn drop(&mut self) {
+                unsafe { (self.1)(self.0) }
+            }
+        }
+        let shape = ShapeGuard(shape, release);
+        if unsafe { Self::read_metadata_layout(api, shape.0) }?.as_ref() != Some(&layout) {
+            return Err("initializer storage type/shape differs from its declaration; correct the initializer metadata".into());
+        }
+        let mut bytes = Vec::with_capacity(layout.bytes);
+        if layout.bytes > 0 {
+            let mut data = ptr::null();
+            Self::check(unsafe {
+                ((*api).GetTensorData.ok_or("GetTensorData is null")?)(value, &mut data)
+            })?;
+            if data.is_null() {
+                return Err(
+                    "nonempty initializer has null data; provide valid host storage".into(),
+                );
+            }
+            let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), layout.bytes) };
+            match layout.dtype {
+                DataType::Int64 => {
+                    for chunk in raw.chunks_exact(8) {
+                        bytes.extend(
+                            i64::from_ne_bytes(chunk.try_into().expect("int64 element"))
+                                .to_le_bytes(),
+                        );
+                    }
+                }
+                DataType::Float32 => {
+                    for chunk in raw.chunks_exact(4) {
+                        bytes.extend(
+                            f32::from_ne_bytes(chunk.try_into().expect("float32 element"))
+                                .to_le_bytes(),
+                        );
+                    }
+                }
+                _ => unreachable!("metadata policy admits only int64 and float32"),
+            }
+        }
+        Ok(Some(onnx_runtime_ir::TensorData::from_raw(
+            layout.dtype,
+            layout.dims,
+            bytes,
+        )))
     }
 
     /// Check an OrtStatus and convert to Result, extracting the error message.
@@ -1352,6 +1483,179 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metadata_import_does_not_touch_large_or_device_payloads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fixture {
+            dims: Vec<i64>,
+            device: ort::OrtMemoryInfoDeviceType,
+            data: Vec<u8>,
+            initializer_reads: AtomicUsize,
+            data_reads: AtomicUsize,
+        }
+        unsafe extern "C" fn type_info(
+            value: *const ort::OrtValueInfo,
+            out: *mut *const ort::OrtTypeInfo,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = value.cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn tensor_info(
+            value: *const ort::OrtTypeInfo,
+            out: *mut *const ort::OrtTensorTypeAndShapeInfo,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = value.cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn dtype(
+            _: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut ort::ONNXTensorElementDataType,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn rank(
+            value: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = (*value.cast::<Fixture>()).dims.len() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn dims(
+            value: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut i64,
+            count: usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                ptr::copy_nonoverlapping((*value.cast::<Fixture>()).dims.as_ptr(), out, count)
+            };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn initializer(
+            value: *const ort::OrtValueInfo,
+            out: *mut *const ort::OrtValue,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                (*value.cast::<Fixture>())
+                    .initializer_reads
+                    .fetch_add(1, Ordering::Relaxed);
+                *out = value.cast();
+            };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn memory(
+            value: *const ort::OrtValue,
+            out: *mut *const ort::OrtMemoryInfo,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = value.cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn device(
+            value: *const ort::OrtMemoryInfo,
+            out: *mut ort::OrtMemoryInfoDeviceType,
+        ) {
+            unsafe { *out = (*value.cast::<Fixture>()).device };
+        }
+        unsafe extern "C" fn shape(
+            value: *const ort::OrtValue,
+            out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = value.cast_mut().cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release(_: *mut ort::OrtTensorTypeAndShapeInfo) {}
+        unsafe extern "C" fn data(
+            value: *const ort::OrtValue,
+            out: *mut *const std::ffi::c_void,
+        ) -> *mut ort::OrtStatus {
+            let fixture = unsafe { &*value.cast::<Fixture>() };
+            fixture.data_reads.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                *out = if fixture.data.len() >= 5 {
+                    fixture.data.as_ptr().add(1).cast()
+                } else {
+                    ptr::null()
+                }
+            };
+            ptr::null_mut()
+        }
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.GetValueInfoTypeInfo = Some(type_info);
+        api.CastTypeInfoToTensorInfo = Some(tensor_info);
+        api.GetTensorElementType = Some(dtype);
+        api.GetDimensionsCount = Some(rank);
+        api.GetDimensions = Some(dims);
+        api.ValueInfo_GetInitializerValue = Some(initializer);
+        api.GetTensorMemoryInfo = Some(memory);
+        api.MemoryInfoGetDeviceType = Some(device);
+        api.GetTensorTypeAndShape = Some(shape);
+        api.ReleaseTensorTypeAndShapeInfo = Some(release);
+        api.GetTensorData = Some(data);
+        for (dims, device, expected_reads) in [
+            (vec![129], ort::OrtMemoryInfoDeviceType_CPU, 0),
+            (vec![1], ort::OrtMemoryInfoDeviceType_GPU, 1),
+        ] {
+            let fixture = Fixture {
+                dims,
+                device,
+                data: vec![],
+                initializer_reads: AtomicUsize::new(0),
+                data_reads: AtomicUsize::new(0),
+            };
+            let tensor = unsafe {
+                OutboundGraphReader::read_numeric_metadata(
+                    &api,
+                    (&fixture as *const Fixture).cast(),
+                )
+            }
+            .unwrap();
+            assert!(tensor.is_none());
+            assert_eq!(
+                fixture.initializer_reads.load(Ordering::Relaxed),
+                expected_reads
+            );
+            assert_eq!(fixture.data_reads.load(Ordering::Relaxed), 0);
+        }
+        let fixture = Fixture {
+            dims: vec![],
+            device: ort::OrtMemoryInfoDeviceType_CPU,
+            data: [vec![0], 7.5f32.to_ne_bytes().to_vec()].concat(),
+            initializer_reads: AtomicUsize::new(0),
+            data_reads: AtomicUsize::new(0),
+        };
+        let tensor = unsafe {
+            OutboundGraphReader::read_numeric_metadata(&api, (&fixture as *const Fixture).cast())
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(fixture.data_reads.load(Ordering::Relaxed), 1);
+        drop(fixture);
+        assert_eq!(tensor.data.as_slice(), 7.5f32.to_le_bytes());
+    }
+
+    #[test]
+    fn compile_metadata_policy_bounds_bytes_rank_and_dtype() {
+        let float = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        let int = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        assert_eq!(metadata_layout(float, &[]).unwrap().bytes, 4);
+        assert_eq!(metadata_layout(int, &[64]).unwrap().bytes, 512);
+        assert_eq!(metadata_layout(float, &[1, 1, 1, 128]).unwrap().bytes, 512);
+        assert_eq!(metadata_layout(int, &[0]).unwrap().bytes, 0);
+        for (dtype, dims) in [
+            (float, vec![129]),
+            (int, vec![65]),
+            (int, vec![-1]),
+            (int, vec![i64::MAX, i64::MAX]),
+            (float, vec![1; MAX_METADATA_RANK + 1]),
+            (ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, vec![1]),
+        ] {
+            assert!(
+                metadata_layout(dtype, &dims).is_none(),
+                "dtype={dtype}, dims={dims:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rewritten_nodes_do_not_inherit_unrelated_absent_output_types() {
         let mut graph = Graph::new();
         let y = graph.create_value(DataType::Float32, vec![]);
@@ -1362,7 +1666,7 @@ mod tests {
             graph,
             ort_index_to_node_id: vec![],
             ort_node_ptrs: vec![],
-            initializer_int64: HashMap::new(),
+            initializer_metadata: HashMap::new(),
             constant_initializer_names: HashSet::new(),
             absent_output_dtypes: HashMap::from([((id, 1), DataType::Int64)]),
         };
