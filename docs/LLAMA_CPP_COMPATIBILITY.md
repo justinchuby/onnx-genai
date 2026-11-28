@@ -947,10 +947,14 @@ routing and one raw-clock owner for pre-skip/final-granule trimming. CLI file/st
 transcription and feature-bound `generate --audio` propagate configured finite PCM
 policies. Engine-backed admission intersects them with a live host-ledger
 snapshot; this is not a PCM memory lease or an atomic concurrent-memory guarantee.
-WebM/MP4 Opus, cropped/nonzero-origin Ogg and code 3 packets with 32–48 frames
-remain explicitly unsupported; see the full
+Ogg and WebM/Matroska Opus have distinct bounded presentation contracts.
+WebM/Matroska concatenates valid packet intervals using exact priming/discard
+trims; it does not render an A/V timeline or certify browser-produced files.
+MP4 Opus remains unsupported pending identification-header and edit-list
+presentation support. Cropped/nonzero-origin Ogg and Ogg code 3 packets with
+32–48 frames also remain unsupported; see the full
 [encoded-audio contract](AUDIO_PREPROCESSING.md#encoded-audio-formats) for all
-capability and resource limits. Additional DSP operations, window/mel conventions
+container, capability and resource limits. Additional DSP operations, window/mel conventions
 and codecs remain open; this does not imply full audio parity.
 
 File transcription now executes declared one-pass CTC/greedy acoustic workflows
