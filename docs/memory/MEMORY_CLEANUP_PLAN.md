@@ -3454,3 +3454,16 @@ sub-byte dtypes remain rejected. Failures report the output slot, dtype and
 shape through ORT status before kernel submission. No quota request, owner,
 cache or compatibility API is added; nodes without omitted outputs skip this
 work. ABI tests exercise both Compute paths without allocating huge buffers.
+
+
+### Preserve positional types for discarded optional outputs
+
+Compile no longer guesses an omitted output's dtype from another output of the
+same node. Scratch-backed slots require their own imported ORT type fact;
+missing or undefined types fail at Compile with node and output-slot context.
+Present outputs retain their own SSA types. Kernel-sized output implementations
+do not materialize unrequested slots, so those slots may remain untyped without
+allocating scratch. This distinction follows the storage contract rather than
+an operator allowlist, and adds no inference-time type inference or resource
+admission. Mixed Float32/Int64/Bool tests pin positional typing; the real ORT
+Unique regression preserves kernel-sized omitted-output behavior.

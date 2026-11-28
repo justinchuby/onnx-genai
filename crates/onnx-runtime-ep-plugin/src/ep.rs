@@ -1013,6 +1013,29 @@ pub(super) fn shape_inference_reads_runtime_values(
     }
 }
 
+/// Preserve each output's own type. An omitted operand has no SSA value, so
+/// only the imported type fact for that exact schema/slot can type its scratch.
+fn compiled_output_dtypes(
+    node: &onnx_runtime_ir::Node,
+    graph: &onnx_runtime_ir::Graph,
+    requires_scratch: bool,
+    absent_dtype: impl Fn(usize) -> Option<DataType>,
+) -> Result<Vec<DataType>, String> {
+    node.outputs.iter().enumerate().map(|(slot, value)| {
+        if let Some(value) = value {
+            return Ok(graph.value(*value).dtype);
+        }
+        let dtype = absent_dtype(slot).unwrap_or(DataType::Undefined);
+        if !requires_scratch || dtype != DataType::Undefined {
+            return Ok(dtype);
+        }
+        Err(format!(
+            "node #{} ('{}::{}') absent output slot {slot} has no declared element type; expose this slot's ORT type information before compiling scratch storage",
+            node.id.0, node.domain, node.op_type,
+        ))
+    }).collect()
+}
+
 /// Compile: for each claimed subgraph, create kernels and wrap them as
 /// `OrtNodeComputeInfo` callbacks.
 unsafe extern "C" fn ep_compile(
@@ -1269,53 +1292,24 @@ fn ep_compile_inner(
                     // Absent optional outputs now carry their actual ORT-declared
                     // dtype (not Undefined) so scratch buffers are sized correctly.
                     let node_output_vals = view.node_outputs(node_idx);
-                    let mut output_dtypes: Vec<DataType> = node_output_vals
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, value)| {
-                            value.map_or_else(
-                                || {
-                                    reader
-                                        .absent_output_dtype(node, slot)
-                                        .unwrap_or(DataType::Undefined)
-                                },
-                                |val_idx| view.value(val_idx).dtype,
-                            )
-                        })
-                        .collect();
+                    let output_dtypes = match compiled_output_dtypes(
+                        node,
+                        ir_graph,
+                        !kernel.has_kernel_sized_outputs(),
+                        |slot| reader.absent_output_dtype(node, slot),
+                    ) {
+                        Ok(dtypes) => dtypes,
+                        Err(reason) => {
+                            cleanup_partial_infos(out_infos, i);
+                            return fail_status(&format!("Compile: {reason}"));
+                        }
+                    };
                     let absent_output_slots: std::collections::HashSet<usize> = node_output_vals
                         .iter()
                         .enumerate()
                         .filter(|(_, slot)| slot.is_none())
                         .map(|(slot, _)| slot)
                         .collect();
-
-                    // Resolve Undefined dtypes for absent output slots: if ORT
-                    // didn't provide type info, propagate from the first present
-                    // output of the same node (ONNX type constraints share types
-                    // across outputs). This is NOT input-based inference — it uses
-                    // present outputs of the same node.
-                    if absent_output_slots
-                        .iter()
-                        .any(|&s| output_dtypes.get(s).copied() == Some(DataType::Undefined))
-                    {
-                        let present_dtype = output_dtypes
-                            .iter()
-                            .enumerate()
-                            .find(|(i, dt)| {
-                                !absent_output_slots.contains(i) && **dt != DataType::Undefined
-                            })
-                            .map(|(_, dt)| *dt);
-                        if let Some(dt) = present_dtype {
-                            for &slot in &absent_output_slots {
-                                if output_dtypes[slot] == DataType::Undefined {
-                                    output_dtypes[slot] = dt;
-                                }
-                            }
-                        }
-                        // If no present output has a known dtype, the fail-closed
-                        // path in compute.rs will reject the scratch allocation.
-                    }
 
                     // Determine shape inference strategy using full node
                     // attributes (wired to Deckard's 22 rules).
@@ -2413,6 +2407,41 @@ mod tests {
             result.registry.is_none(),
             "must return None registry without host API"
         );
+    }
+
+    #[test]
+    fn absent_output_types_are_positional_and_never_copied_from_present_outputs() {
+        let (mut graph, id) = graph_with_node(
+            "TypedOutputs",
+            "test",
+            &[],
+            &[DataType::Float32, DataType::Int64, DataType::Bool],
+        );
+        graph.node_mut(id).outputs[1] = None;
+        graph.node_mut(id).outputs[2] = None;
+        let node = graph.node(id);
+        let dtypes = compiled_output_dtypes(node, &graph, true, |slot| match slot {
+            1 => Some(DataType::Int64),
+            2 => Some(DataType::Bool),
+            _ => panic!("present output must use its SSA value"),
+        })
+        .unwrap();
+        assert_eq!(dtypes, [DataType::Float32, DataType::Int64, DataType::Bool]);
+        let omitted = compiled_output_dtypes(node, &graph, false, |_| None).unwrap();
+        assert_eq!(
+            omitted,
+            [DataType::Float32, DataType::Undefined, DataType::Undefined],
+            "kernel-sized outputs do not allocate scratch for unrequested slots"
+        );
+        for missing in [None, Some(DataType::Undefined)] {
+            let error = compiled_output_dtypes(node, &graph, true, |_| missing).unwrap_err();
+            assert!(
+                error.contains("test::TypedOutputs")
+                    && error.contains("absent output slot 1")
+                    && error.contains("ORT type information"),
+                "{error}"
+            );
+        }
     }
 
     // ─── dtype filter tests ─────────────────────────────────────────────────
