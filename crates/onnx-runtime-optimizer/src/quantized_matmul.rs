@@ -136,14 +136,14 @@ fn lower_gguf(
     if !owned && matches!(source, WeightRef::Inline(_)) {
         return;
     }
-    let mut weight = if owned {
-        graph.initializers.remove(&p.weight).expect("checked above")
-    } else {
-        source.clone()
-    };
+    let mut weight = source.clone();
     match &mut weight {
+        WeightRef::Unresolved { .. } => return,
         WeightRef::Inline(t) => std::sync::Arc::make_mut(t).dims = p.packed_shape.to_vec(),
         WeightRef::External { dims, .. } => *dims = p.packed_shape.to_vec(),
+    }
+    if owned {
+        graph.initializers.remove(&p.weight).expect("checked above");
     }
     let packed = graph.create_value(DataType::Uint8, static_shape(p.packed_shape));
     graph.set_initializer(packed, weight);

@@ -314,6 +314,7 @@ fn weight_type(weight: &WeightRef) -> String {
 fn weight_kind(weight: &WeightRef) -> &'static str {
     match weight {
         WeightRef::Inline(_) => "inline",
+        WeightRef::Unresolved { .. } => "unresolved",
         WeightRef::External { .. } => "external",
     }
 }
@@ -449,6 +450,25 @@ mod tests {
         g.add_output(y);
         let text = to_text(&Model::new(g));
         assert!(text.contains("Y = LeakyRelu <alpha = 0.1>(X)"), "{text}");
+    }
+
+    #[test]
+    fn unresolved_initializer_references_round_trip_without_fabricated_data() {
+        let mut graph = Graph::new();
+        let weight = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
+        graph.set_initializer(
+            weight,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![2],
+            },
+        );
+        let text = to_text(&Model::new(graph));
+        assert!(text.contains("<unresolved data omitted>"), "{text}");
+        let restored = crate::text::from_text(&text).unwrap();
+        assert!(
+            matches!(restored.graph.initializers.values().next(), Some(WeightRef::Unresolved { dtype: DataType::Float32, dims }) if dims == &[2])
+        );
     }
 
     #[test]
