@@ -223,11 +223,10 @@ mod tests {
         let weight = candidate.create_value(DataType::Float32, static_shape([1]));
         candidate.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![1],
-                1f32.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![1], 1f32.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
         assert!(
             admit(&graph, &candidate, &provider, &[], &[])

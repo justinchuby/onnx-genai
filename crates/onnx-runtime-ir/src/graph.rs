@@ -1392,8 +1392,14 @@ mod tests {
         let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
         let mut body = Graph::new();
         let value = body.create_value(DataType::Uint8, crate::static_shape([16]));
-        let tensor = crate::TensorData::from_raw(DataType::Uint8, vec![16], vec![7; 16]);
-        let lifetime = Arc::downgrade(&tensor.data);
+        let tensor = Arc::new(crate::TensorData::from_raw(
+            DataType::Uint8,
+            vec![16],
+            vec![7; 16],
+        ));
+        // The initializer owns this descriptor and its immutable physical bytes;
+        // no independent byte owner escapes the executable body in this test.
+        let lifetime = Arc::downgrade(&tensor);
         body.set_initializer(value, crate::WeightRef::Inline(tensor));
         graph.subgraphs.insert((owner, "then_branch".into()), body);
         assert!(lifetime.upgrade().is_some());
