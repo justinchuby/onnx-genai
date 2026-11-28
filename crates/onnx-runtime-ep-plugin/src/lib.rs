@@ -41,6 +41,7 @@ pub mod pin;
 mod shared_shapes;
 pub mod status;
 pub mod transfer;
+mod weights;
 mod workspace;
 
 pub use ep::ExportedEp;
