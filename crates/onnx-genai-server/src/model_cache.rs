@@ -1062,6 +1062,7 @@ pub(crate) mod tests {
             .unwrap();
         drop(package);
         drop(cache);
+        std::fs::create_dir(root.path().join(".nxrt-trash-empty")).unwrap();
         let (cache, published, pending) = ModelCache::open(
             root.path(),
             CacheLimits {

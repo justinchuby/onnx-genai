@@ -22,6 +22,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+static IDENTIFIER_CONTINUE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^\w$").expect("valid identifier character pattern"));
 
 /// Symbols that constitute package-shape dispatch.
 const BANNED: &[&str] = &[
@@ -76,15 +80,14 @@ fn tracked_rust_sources(root: &Path) -> Vec<String> {
 }
 
 fn identifier_occurrences(source: &str, symbol: &str) -> usize {
-    let bytes = source.as_bytes();
     source
         .match_indices(symbol)
         .filter(|(start, matched)| {
             let start = *start;
             let end = start + matched.len();
-            let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-            (start == 0 || !identifier(bytes[start - 1]))
-                && (end == bytes.len() || !identifier(bytes[end]))
+            let identifier = |character: char| IDENTIFIER_CONTINUE.is_match(&character.to_string());
+            (start == 0 || !source[..start].chars().next_back().is_some_and(identifier))
+                && (end == source.len() || !source[end..].chars().next().is_some_and(identifier))
         })
         .count()
 }
@@ -132,6 +135,14 @@ fn shape_dispatch_scan_matches_identifiers_not_prefixes() {
     assert_eq!(
         identifier_occurrences("fn canonical_decoder() {}", "canonical_decode"),
         0
+    );
+    assert_eq!(
+        identifier_occurrences("fn canonical_decodeβ() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
+        identifier_occurrences("// canonical_decode→workflow", "canonical_decode"),
+        1
     );
     assert_eq!(
         identifier_occurrences("if engine.is_workflow() {}", "is_workflow"),
