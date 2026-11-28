@@ -1044,7 +1044,10 @@ impl Constraint for LlguidanceConstraint {
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<crate::PreparedConstraint> {
         let inner = self.inner.lock().map_err(|_| {
-            anyhow::anyhow!("llguidance parser lock is poisoned; rebuild this request")
+            anyhow::anyhow!(
+                "{} parser lock is poisoned; restart this generation with a fresh grammar state",
+                self.name()
+            )
         })?;
         anyhow::ensure!(
             context.generated_tokens.len() <= self.max_history_tokens,
@@ -6486,9 +6489,11 @@ mod tests {
         let error = constraint
             .mask_owned_for_test(&ProcessorContext::default(), &[])
             .unwrap_err();
+        let diagnostic = format!("{error:#}");
         assert!(
-            error.to_string().contains("parser lock is poisoned")
-                && error.to_string().contains("fresh grammar state")
+            diagnostic.contains("parser lock is poisoned")
+                && diagnostic.contains("restart this generation with a fresh grammar state"),
+            "{diagnostic}"
         );
     }
 

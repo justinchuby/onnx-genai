@@ -501,7 +501,13 @@ mod tests {
             &scope,
             crate::ProcessorAllocationRole::Scratch,
         )?;
-        assert_eq!(decoded.as_str(), "X");
+        // Upstream's regex Pattern deliberately reports no match on empty
+        // input: Fuse creates an empty string, but Replace does not insert X.
+        let decoder = tokenizer.inner().get_decoder().unwrap();
+        assert_eq!(decoder.decode(vec![]).unwrap(), "");
+        assert_eq!(decoder.decode(vec![String::new()]).unwrap(), "");
+        assert_eq!(tokenizer.inner().decode(&[], true).unwrap(), "");
+        assert_eq!(decoded.as_str(), "");
         assert_eq!(decoded.as_str(), tokenizer.decode(&[])?);
         drop(decoded);
         assert_eq!(
@@ -512,6 +518,66 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn nonempty_empty_spelling_ids_fund_decoder_created_output_and_retry_after_denial()
+    -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("tokenizer.json");
+        // WordPiece inserts a separator before the second empty spelling;
+        // the later stages turn that genuinely produced byte into X.
+        let config = serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Sequence","decoders":[{"type":"WordPiece","prefix":"##","cleanup":false},{"type":"Fuse"},{"type":"Replace","pattern":{"String":" "},"content":"X"}]},"model":{"type":"BPE","vocab":{"":0},"merges":[]}});
+        std::fs::write(&path, serde_json::to_vec(&config)?)?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        assert_eq!(tokenizer.inner().id_to_token(0).as_deref(), Some(""));
+        let ids = [0, 0];
+        let decoder = tokenizer.inner().get_decoder().unwrap();
+        assert_eq!(decoder.decode(vec![String::new()]).unwrap(), "");
+        assert_eq!(
+            decoder.decode(vec![String::new(), String::new()]).unwrap(),
+            "X"
+        );
+        assert_eq!(tokenizer.inner().decode(&ids, true).unwrap(), "X");
+        let scope = ProcessorAllocationScope::standalone(2048);
+        let pressure = scope.allocate::<u8>(2048, ProcessorAllocationRole::Scratch)?;
+        let error = match decode(
+            &tokenizer,
+            &ids,
+            &Default::default(),
+            &scope,
+            ProcessorAllocationRole::Scratch,
+        ) {
+            Ok(_) => anyhow::bail!("decoder-created output must be admitted before decoding"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("canonical speculative tokenizer input/output"),
+            "{error:#}"
+        );
+        drop(pressure);
+        let decoded = decode(
+            &tokenizer,
+            &ids,
+            &Default::default(),
+            &scope,
+            ProcessorAllocationRole::Scratch,
+        )?;
+        assert_eq!(decoded.as_str(), "X");
+        assert!(
+            scope
+                .allocate::<u8>(2048, ProcessorAllocationRole::Scratch)
+                .is_err(),
+            "the decoded output must retain its admission"
+        );
+        drop(decoded);
+        assert_eq!(
+            scope
+                .allocate::<u8>(2048, ProcessorAllocationRole::Scratch)?
+                .len(),
+            2048
+        );
+        Ok(())
+    }
+
     #[test]
     fn buffered_fragment_owners_preserve_nonmonotonic_canonical_fallback_and_release_whole_batch()
     -> anyhow::Result<()> {
