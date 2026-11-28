@@ -844,6 +844,7 @@ mod tests {
                 usize::try_from(memory.available(Tier::Host))?,
                 crate::ProcessorAllocationRole::Scratch,
             )?;
+            let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
                     RealtimeInput::Audio(&[0.25]),
@@ -851,9 +852,23 @@ mod tests {
                     crate::GenerationControl::new(),
                 )
                 .unwrap_err();
+            let message = format!("{failure:#}");
             assert!(
-                format!("{failure:#}").contains("processor payload"),
-                "{failure:#}"
+                message.contains("History")
+                    && message.contains("processor")
+                    && message.contains("payload"),
+                "history allocation refusal: {failure:#}"
+            );
+            assert!(
+                failure
+                    .chain()
+                    .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                "history refusal must retain its typed memory cause: {failure:#}"
+            );
+            assert_eq!(
+                session.engine.native_component_run_count().unwrap(),
+                runs_before_refusal,
+                "history preflight refusal must precede every Native component invocation"
             );
             assert!(
                 session.health == SessionHealth::Ready,
@@ -879,6 +894,7 @@ mod tests {
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             let pressured = memory.used(Tier::Host);
+            let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
                     RealtimeInput::Audio(&[0.25]),
@@ -889,6 +905,17 @@ mod tests {
             assert!(
                 format!("{failure:#}").contains("processor"),
                 "later-stage refusal: {failure:#}"
+            );
+            assert!(
+                failure
+                    .chain()
+                    .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                "later-stage refusal must retain its typed memory cause: {failure:#}"
+            );
+            assert_eq!(
+                session.engine.native_component_run_count().unwrap(),
+                runs_before_refusal,
+                "later-stage preflight refusal must precede every Native component invocation"
             );
             assert_eq!(
                 memory.used(Tier::Host),
@@ -906,6 +933,10 @@ mod tests {
                 RealtimeTokenBudget::Unlimited,
                 crate::GenerationControl::new(),
             )?;
+            assert!(
+                session.engine.native_component_run_count().unwrap() > runs_before_refusal,
+                "the valid retry must execute actual Native components after both preflight refusals"
+            );
             assert_eq!(
                 retry.audio,
                 [0.25],
