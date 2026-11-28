@@ -36,7 +36,7 @@ fn model_with_dtypes(
     encode_model(&Model::new(&graph)).expect("encode Compress model")
 }
 
-fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, SessionError> {
+fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, Box<SessionError>> {
     InferenceSession::builder()
         .model_bytes(bytes)
         .device(DevicePreference::Explicit {
@@ -44,6 +44,7 @@ fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, SessionError
             index: device.index,
         })
         .build()
+        .map_err(Box::new)
 }
 
 fn bf16_bytes(bits: &[u16]) -> Vec<u8> {
