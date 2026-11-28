@@ -100,7 +100,7 @@ fn build_engine(dir: &Path) -> anyhow::Result<Engine> {
     )
 }
 
-fn decode(engine: &mut Engine) -> anyhow::Result<Vec<u32>> {
+fn decode(engine: &mut Engine) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(PROMPT.to_vec()));
     request.options = GenerateOptions {
         max_new_tokens: MAX_NEW_TOKENS,
@@ -124,7 +124,7 @@ fn decode(engine: &mut Engine) -> anyhow::Result<Vec<u32>> {
 /// mode: `true` uses the shipped **default** (env unset → capture-on), `false`
 /// uses the `=0` opt-out (eager owned path). Returns
 /// `(tokens, captured_step_input_decodes)`.
-fn run(dir: &Path, capture: bool) -> anyhow::Result<(Vec<u32>, u64)> {
+fn run(dir: &Path, capture: bool) -> anyhow::Result<(onnx_genai_engine::TokenIds, u64)> {
     unsafe {
         std::env::set_var(NATIVE_DECODER_ENV, "decoder");
         std::env::set_var(NATIVE_DECODER_DEVICE_ENV, "cuda:0");

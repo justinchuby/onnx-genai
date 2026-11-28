@@ -514,11 +514,9 @@ mod route_tests {
             let numel: usize = dims.iter().product();
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float16,
-                    dims,
-                    vec![0u8; numel * 2],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float16, dims, vec![0u8; numel * 2]).into(),
+                ),
             );
         }
         let predicted = crate::kernels::matmul::weight_transpose_cache_predicted_bytes(&graph);

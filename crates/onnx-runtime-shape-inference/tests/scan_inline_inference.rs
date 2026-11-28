@@ -21,11 +21,9 @@ use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
 
 fn zero_weight(dims: &[usize]) -> WeightRef {
     let numel: usize = dims.iter().product();
-    WeightRef::Inline(TensorData::from_raw(
-        DataType::Float32,
-        dims.to_vec(),
-        vec![0u8; numel * 4],
-    ))
+    WeightRef::Inline(
+        TensorData::from_raw(DataType::Float32, dims.to_vec(), vec![0u8; numel * 4]).into(),
+    )
 }
 
 /// Straight-line LinearAttention-like body with a lexical capture (`w`), a

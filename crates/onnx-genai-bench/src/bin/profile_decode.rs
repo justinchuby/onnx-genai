@@ -21,7 +21,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use onnx_genai_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest};
+use onnx_genai_engine::{
+    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+};
 use onnx_genai_ort::{ChatMessage, ChatTemplate, SessionOptions, Tokenizer, profile};
 
 #[derive(Debug, Clone, Copy)]
@@ -189,13 +191,17 @@ fn resolve_prompt(args: &Args) -> String {
 }
 
 fn build_engine(args: &Args) -> Engine {
+    let config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Ort,
+        ..Default::default()
+    };
     match args.threads {
         Some(n) => Engine::from_dir_with_session_options(
             &args.model,
-            EngineConfig::default(),
+            config,
             SessionOptions::default().with_intra_op_threads(n),
         ),
-        None => Engine::from_dir(&args.model, EngineConfig::default()),
+        None => Engine::from_dir(&args.model, config),
     }
     .expect("model must load")
 }
@@ -292,7 +298,8 @@ fn main() {
             run_timed_generation(&mut engine, tokenized_request(&args, &prompt_tokens))
                 .expect("measured generate");
         total_tokens += result.token_ids.len() as u64;
-        last_text = result.text.clone();
+        // The report owns its display string at this output boundary.
+        last_text = result.text.as_str().to_owned();
         println!(
             "run {}: tokens={} ttft_ms={:.3} total_ms={:.3} decode_tok_s={:.2} e2e_tok_s={:.2}",
             run + 1,

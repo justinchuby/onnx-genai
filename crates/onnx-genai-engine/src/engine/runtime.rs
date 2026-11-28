@@ -220,7 +220,7 @@ impl DecoderTurnParticipant {
     /// error reports a failed delivery of an already committed result, never an
     /// execution failure that would require retracting an irrevocable publication.
     fn publish_committed_tokens(
-        tokenizer: &onnx_genai_ort::Tokenizer,
+        pieces: Option<&crate::TokenTextFragments>,
         result: &GenerateResult,
         token_timings: &[(TokenId, Option<crate::config::GenerationTimings>)],
         callback: Option<&mut GenerateTokenCallback<'_>>,
@@ -228,12 +228,16 @@ impl DecoderTurnParticipant {
         let Some(callback) = callback else {
             return Ok(());
         };
-        let pieces = crate::tokenization::token_texts(
-            Some(tokenizer),
-            &result.token_ids,
-            &result.preserved_tokens,
+        let pieces = pieces.context(
+            "committed decoder callback fragments were not admitted before semantic commit",
         )?;
-        for (index, (token_id, text)) in result.token_ids.iter().copied().zip(pieces).enumerate() {
+        for (index, (token_id, text)) in result
+            .token_ids
+            .iter()
+            .copied()
+            .zip(pieces.iter())
+            .enumerate()
+        {
             callback(crate::config::GenerateToken {
                 timings: token_timings.get(index).and_then(|(_, sample)| *sample),
                 logprob: result
@@ -242,7 +246,7 @@ impl DecoderTurnParticipant {
                     .and_then(|values| values.get(index))
                     .cloned(),
                 token_id,
-                text,
+                text: text.clone(),
                 finish_reason: (index + 1 == result.token_ids.len())
                     .then(|| result.finish_reason.clone()),
             })?;
@@ -1041,8 +1045,12 @@ impl Engine {
         &self,
         tokenizer: &Tokenizer,
         options: &GenerateOptions,
-    ) -> anyhow::Result<Option<onnx_runtime_memory_governor::MemoryLease>> {
-        crate::byte_stream::reserve_workspace(tokenizer, options, self.governor.memory())
+    ) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
+        crate::byte_stream::reserve_workspace(
+            tokenizer,
+            options,
+            &self.processor_allocation_scope()?,
+        )
     }
     fn build_governed_processor_chain(
         &self,
@@ -1050,15 +1058,22 @@ impl Engine {
         custom_sampler: bool,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
-        let lease = self.reserve_literal_decoder_workspace(tokenizer, options)?;
-        let decoder = crate::byte_stream::prepare_literal_output(
-            tokenizer,
-            &options.effective_preserved_tokens(),
+        let scope = self.processor_allocation_scope()?;
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer, options, &scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut chain = build_processor_chain(options, Some(tokenizer), custom_sampler, decoder)
-            .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.retain_decoder_workspace(lease);
+        let mut chain = build_processor_chain(
+            options,
+            Some(tokenizer),
+            custom_sampler,
+            preparation
+                .as_ref()
+                .map(|prepared| prepared.contract().clone()),
+            scope,
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+        chain.bind_publication_preparation(preparation);
         Ok(chain)
     }
 
@@ -1395,7 +1410,7 @@ impl Engine {
         self.native_sessions.insert(
             id,
             NativeSessionState {
-                tokens: NativeTokenHistory::default(),
+                tokens: TokenIds::default(),
                 last_access,
                 generation: 1,
                 poison: None,
@@ -2679,7 +2694,7 @@ impl Engine {
                 self.prepare_session_prefix(session_id, &mut state, &prompt_tokens)?
             };
             let mut loop_state =
-                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs);
+                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs,chain.allocation_scope().clone());
             let has_custom_sampler = custom_sampler.is_some();
             loop_state.custom_sampler = custom_sampler.take();
 
@@ -2766,8 +2781,24 @@ impl Engine {
             }
             Ok(result)
         });
+        let result = result.and_then(|result| {
+            let fragments = callback
+                .as_ref()
+                .map(|_| {
+                    crate::canonical_decode_bound::fragments(
+                        Some(self.require_tokenizer()?),
+                        result.token_ids.clone(),
+                        &result.preserved_tokens,
+                        crate::publication_decoder::PublicationContext::scoped(
+                            &self.processor_allocation_scope()?,
+                        ),
+                    )
+                })
+                .transpose()?;
+            Ok((result, fragments))
+        });
         let result = match result {
-            Ok(result) => {
+            Ok((result, fragments)) => {
                 let _outcome = turn.commit()?;
                 if let Some(control) = &control {
                     control.finish_commit();
@@ -2781,7 +2812,7 @@ impl Engine {
                         "committed decoder turn could not publish optional prefix-cache state"
                     );
                 }
-                Ok(result)
+                Ok((result, fragments))
             }
             Err(error) => {
                 if let Some(control) = &control {
@@ -2810,9 +2841,9 @@ impl Engine {
         };
         self.sessions.insert(session_id, state);
         self.scheduler.complete(session_id);
-        result.and_then(|result| {
+        result.and_then(|(result, fragments)| {
             DecoderTurnParticipant::publish_committed_tokens(
-                self.require_tokenizer()?,
+                fragments.as_ref(),
                 &result,
                 &token_timings,
                 callback,
@@ -3804,8 +3835,12 @@ impl Engine {
             } else {
                 self.prepare_session_prefix(request.session_id, &mut state, &prompt_tokens)?
             };
-            let mut loop_state =
-                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs);
+            let mut loop_state = DecodeLoopState::new(
+                prefix_cache_hit_len,
+                options.seed,
+                options.top_logprobs,
+                chain.allocation_scope().clone(),
+            );
             let (cursor, setup_finish) = {
                 let tokenizer = self
                     .tokenizer
@@ -3909,6 +3944,7 @@ impl Engine {
         active: &mut ActiveGenerate,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let mut loop_state = DecodeLoopState {
+            allocation_scope: active.chain.allocation_scope().clone(),
             clock: active.clock.clone(),
             generated_tokens: std::mem::take(&mut active.generated_tokens),
             generated_text: std::mem::take(&mut active.generated_text),
@@ -3932,6 +3968,7 @@ impl Engine {
                 loop_state.prefix_cache_hit_len,
                 loop_state.logprobs.as_deref(),
                 &active.options,
+                crate::publication_decoder::PublicationContext::from_chain(&active.chain),
             )?)
         } else {
             // Borrowed before the disjoint mutable borrows the backend takes.
@@ -3995,6 +4032,7 @@ impl Engine {
                     loop_state.prefix_cache_hit_len,
                     loop_state.logprobs.as_deref(),
                     &active.options,
+                    crate::publication_decoder::PublicationContext::from_chain(&active.chain),
                 )?),
                 None => None,
             }
@@ -4281,22 +4319,16 @@ impl Engine {
         logprobs: Option<&[crate::config::TokenLogprob]>,
         options: &GenerateOptions,
     ) -> anyhow::Result<GenerateResult> {
-        Ok(GenerateResult {
-            timings: None,
-            retained_cache_tokens: 0,
-            text: crate::tokenization::decode_generation_output(
-                self.require_tokenizer()?,
-                generated_tokens,
-                options,
-            )?,
-            preserved_tokens: options.effective_preserved_tokens(),
-            token_ids: generated_tokens.to_vec(),
+        let scope = self.processor_allocation_scope()?;
+        crate::decode_loop::finish_result(
+            self.require_tokenizer()?,
+            generated_tokens,
             finish_reason,
-            tool_calls: Vec::new(),
             prefix_cache_hit_len,
-            logprobs: logprobs.map(<[crate::config::TokenLogprob]>::to_vec),
-            budget_cap: None,
-        })
+            logprobs,
+            options,
+            crate::publication_decoder::PublicationContext::scoped(&scope),
+        )
     }
 }
 
@@ -7471,7 +7503,9 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut options = GenerateOptions {
             greedy: true,
             temperature: 0.0,

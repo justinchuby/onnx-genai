@@ -2098,11 +2098,14 @@ fn expert_group_unsupported_member_metadata_rejects_whole_group_before_mutation(
     // at plan-build time. No allocator is wired for fc2 either, modeling
     // "missing required metadata" for this member.
     let catalog_fc2_for_apply = WeightRegionCatalog::classify(
-        &WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            vec![n_experts, 512, gran / 512],
-            vec![0u8; n_experts * gran],
-        )),
+        &WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Uint8,
+                vec![n_experts, 512, gran / 512],
+                vec![0u8; n_experts * gran],
+            )
+            .into(),
+        ),
         catalog_fc2_for_plan.layout().clone(),
     );
     assert!(!catalog_fc2_for_apply.is_pageable());

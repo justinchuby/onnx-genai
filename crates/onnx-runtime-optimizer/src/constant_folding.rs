@@ -150,7 +150,7 @@ impl OptimizationPass for ConstantFolding {
                 let v = graph.value_mut(out);
                 v.dtype = dtype;
                 v.shape = static_shape(dims);
-                graph.set_initializer(out, WeightRef::Inline(tensor));
+                graph.set_initializer(out, WeightRef::Inline(tensor.into()));
 
                 for consumer in dependents.remove(&out).unwrap_or_default() {
                     let Some(count) = unresolved.get_mut(&consumer) else {
@@ -455,13 +455,11 @@ fn fold_reshape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorDat
     if checked_numel(&resolved)? != numel {
         return None;
     }
-    Some(TensorData {
-        name: None,
-        dtype: data.dtype,
-        dims: resolved,
-        data: std::sync::Arc::clone(&data.data),
-        strings: std::sync::Arc::clone(&data.strings),
-    })
+    // Reshape changes metadata only; retain the same immutable physical bytes.
+    let mut reshaped = data.clone();
+    reshaped.name = None;
+    reshaped.dims = resolved;
+    Some(reshaped)
 }
 
 /// Resolve ONNX `Reshape` target dims: `0` copies the input dim at that
@@ -606,7 +604,7 @@ mod tests {
     fn const_init(graph: &mut Graph, name: &str, dims: Vec<usize>, vals: &[i64]) -> ValueId {
         let shape = static_shape(dims.clone());
         let v = graph.create_named_value(name, DataType::Int64, shape);
-        graph.set_initializer(v, WeightRef::Inline(int64_tensor(dims, vals)));
+        graph.set_initializer(v, WeightRef::Inline(int64_tensor(dims, vals).into()));
         v
     }
 
@@ -646,7 +644,7 @@ mod tests {
                     let v = graph.value_mut(out);
                     v.dtype = dtype;
                     v.shape = static_shape(dims);
-                    graph.set_initializer(out, WeightRef::Inline(tensor));
+                    graph.set_initializer(out, WeightRef::Inline(tensor.into()));
                     changed = true;
                 }
             }
@@ -1100,11 +1098,9 @@ mod tests {
             let v = g.create_named_value(name, DataType::Float32, static_shape([2]));
             g.set_initializer(
                 v,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![2],
-                    vec![0u8; 8],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![2], vec![0u8; 8]).into(),
+                ),
             );
             v
         };
@@ -1134,7 +1130,7 @@ mod tests {
         let v = graph.create_named_value(name, dtype, shape);
         graph.set_initializer(
             v,
-            WeightRef::Inline(TensorData::from_raw(dtype, dims, data)),
+            WeightRef::Inline(TensorData::from_raw(dtype, dims, data).into()),
         );
         v
     }
@@ -1157,14 +1153,22 @@ mod tests {
         ));
         g.add_output(out);
 
+        let original = g.clone();
+        let source = inline_const(&original, data).unwrap();
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("Reshape folded to initializer");
-        assert!(std::sync::Arc::ptr_eq(
-            &t.data,
-            &inline_const(&g, data).unwrap().data
-        ));
+        assert_eq!(
+            t.data.as_ptr(),
+            inline_const(&g, data).unwrap().data.as_ptr()
+        );
         assert_eq!(t.dims, vec![6]);
-        assert_eq!(t.data.as_slice(), (0u8..6).collect::<Vec<_>>());
+        assert_eq!(t.data, (0u8..6).collect::<Vec<_>>());
+        assert_eq!(
+            t.data.as_ptr(),
+            source.data.as_ptr(),
+            "metadata-only reshape must share physical bytes"
+        );
+        assert_eq!(source.dims, vec![2, 3]);
         assert!(g.validate().is_ok());
     }
 
@@ -1230,10 +1234,18 @@ mod tests {
         g.insert_node(node);
         g.add_output(out);
 
+        let original = g.clone();
+        let source = inline_const(&original, data).unwrap();
         ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
         let t = inline_const(&g, out).expect("Transpose folded to initializer");
         assert_eq!(t.dims, vec![3, 2]);
-        assert_eq!(t.data.as_slice(), vec![0, 3, 1, 4, 2, 5]);
+        assert_eq!(t.data, vec![0, 3, 1, 4, 2, 5]);
+        assert_eq!(source.data, vec![0, 1, 2, 3, 4, 5]);
+        assert_ne!(
+            t.data.as_ptr(),
+            source.data.as_ptr(),
+            "physical reordering requires a fresh immutable payload"
+        );
     }
 
     #[test]

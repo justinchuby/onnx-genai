@@ -132,7 +132,12 @@ impl IndentationLimit {
     }
 }
 impl crate::logits::LogitProcessor for IndentationLimit {
-    fn process(&self, _: &mut [f32], _: &crate::logits::ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        _: &mut [f32],
+        _: &crate::logits::ProcessorContext,
+        _workspace: &mut crate::ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     fn only_observes_committed_output(&self) -> bool {
@@ -164,7 +169,7 @@ impl crate::logits::LogitProcessor for IndentationLimit {
         }
         state.signal = state
             .projection
-            .observe(&context.generated_text, &self.stops)
+            .observe(context.generated_text, &self.stops)
             .map(
                 |visible_bytes| crate::logits::ProcessorSignal::IndentationLimit { visible_bytes },
             );
@@ -234,22 +239,22 @@ mod tests {
 mod processor_tests {
     use super::*;
     use crate::logits::{LogitProcessor, ProcessorContext, ProcessorSignal, StopSequence};
-    fn context(text: &str, count: usize) -> ProcessorContext {
+    fn context<'a>(text: &'a str, tokens: &'a [u32]) -> ProcessorContext<'a> {
         ProcessorContext {
-            generated_text: text.into(),
-            generated_tokens: vec![0; count],
+            generated_text: text,
+            generated_tokens: tokens,
             ..Default::default()
         }
     }
     #[test]
     fn repeated_observation_and_eof_completion_do_not_advance_scan_twice() {
         let limit = IndentationLimit::new(2, vec![]);
-        assert_eq!(limit.signal(&context("head\n", 1)), None);
-        assert_eq!(limit.signal(&context("head\n ", 2)), None);
-        assert_eq!(limit.signal(&context("head\n ", 2)), None);
-        assert_eq!(limit.signal(&context("head\n bad", 2)), None);
+        assert_eq!(limit.signal(&context("head\n", &[0; 1])), None);
+        assert_eq!(limit.signal(&context("head\n ", &[0; 2])), None);
+        assert_eq!(limit.signal(&context("head\n ", &[0; 2])), None);
+        assert_eq!(limit.signal(&context("head\n bad", &[0; 2])), None);
         assert_eq!(
-            limit.signal(&context("head\n bad", 3)),
+            limit.signal(&context("head\n bad", &[0; 3])),
             Some(ProcessorSignal::IndentationLimit { visible_bytes: 6 })
         );
     }
@@ -273,21 +278,24 @@ mod processor_tests {
             stop_on_eos: true,
             ..Default::default()
         };
-        let mut chain = crate::logits::ProcessorChain::new();
+        let mut chain = crate::logits::ProcessorChain::new(
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        );
         crate::processors::append_output_observers(&mut chain, &options);
         for (text, count) in [("head\n", 1), ("head\n ", 2), ("head\n bad", 3)] {
+            let tokens = vec![0; count];
             assert_eq!(
                 crate::processors::finish_reason_after_token(
                     0,
                     &options,
                     &chain,
-                    &context(text, count)
+                    &context(text, &tokens)
                 ),
                 Some(crate::FinishReason::EosToken)
             );
         }
         assert_eq!(
-            chain.signal(&context("head\n bad", 3)),
+            chain.signal(&context("head\n bad", &[0; 3])),
             Some(ProcessorSignal::IndentationLimit { visible_bytes: 6 })
         );
     }

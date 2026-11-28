@@ -1348,7 +1348,10 @@ fn fault_at(boundary: GenerationBoundary) -> GenerationControl {
     })
 }
 
-fn clean_second_turn(root: &Path, request: GenerateRequest) -> anyhow::Result<Vec<u32>> {
+fn clean_second_turn(
+    root: &Path,
+    request: GenerateRequest,
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut engine = Engine::from_dir(root, ort_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, request.clone())?;
@@ -1966,7 +1969,7 @@ fn output_stops_commit_dflash_prefix_state_and_retry_like_a_budgeted_reference()
                     StopSequence::Text("END".into()),
                 ]
             } else {
-                vec![StopSequence::Tokens(prefix.clone())]
+                vec![StopSequence::Tokens(prefix.as_slice().to_vec())]
             };
             let reason = FinishReason::StopSequence {
                 index: usize::from(text_stop),

@@ -914,7 +914,7 @@ mod tests {
         let value = graph.create_named_value("W", DataType::Float32, static_shape([1]));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![1], vec![0; 4])),
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![1], vec![0; 4]).into()),
         );
 
         assert!(
@@ -935,21 +935,15 @@ mod tests {
         );
         graph.set_initializer(
             symbolic,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![2, 3],
-                vec![0; 24],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![2, 3], vec![0; 24]).into(),
+            ),
         );
         let unknown = graph.create_named_value("unknown", DataType::Float32, Vec::new());
         graph.mark_value_shape_unknown(unknown);
         graph.set_initializer(
             unknown,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![4],
-                vec![0; 16],
-            )),
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![4], vec![0; 16]).into()),
         );
 
         assert!(
@@ -966,11 +960,9 @@ mod tests {
             let value = graph.create_named_value("W", DataType::Float32, static_shape([2, 3]));
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    dims.clone(),
-                    Vec::new(),
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, dims.clone(), Vec::new()).into(),
+                ),
             );
 
             let violations = rule.check(&Model::new(graph), &ValidationContext::default());
@@ -991,7 +983,7 @@ mod tests {
         let value = graph.create_named_value("W", DataType::Float32, static_shape([1]));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], vec![0; 8])),
+            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1], vec![0; 8]).into()),
         );
 
         let violations = rule.check(&Model::new(graph), &ValidationContext::default());

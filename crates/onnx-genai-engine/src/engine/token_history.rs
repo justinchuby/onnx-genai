@@ -4,71 +4,16 @@ use super::*;
 #[cfg(test)]
 use onnx_runtime_memory_governor::MemoryGovernor;
 
-#[derive(Clone, Default)]
-pub(crate) struct NativeTokenHistory {
-    storage: Option<Arc<HistoryStorage>>,
-    length: usize,
-}
-struct HistoryStorage {
-    data: crate::ProcessorArray<TokenId>,
-}
-
-impl NativeTokenHistory {
-    pub(crate) fn as_slice(&self) -> &[TokenId] {
-        self.storage
-            .as_ref()
-            .map_or(&[], |storage| &storage.data.as_slice()[..self.length])
-    }
-    pub(crate) fn truncate(&mut self, length: usize) {
-        self.length = self.length.min(length);
-    }
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-impl std::ops::Deref for NativeTokenHistory {
-    type Target = [TokenId];
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-impl std::fmt::Debug for NativeTokenHistory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.as_slice().fmt(f)
-    }
-}
-impl PartialEq for NativeTokenHistory {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-impl Eq for NativeTokenHistory {}
 impl Engine {
     pub(super) fn admit_native_token_history(
         &self,
         prompt: &[TokenId],
         generated: &[TokenId],
-    ) -> anyhow::Result<NativeTokenHistory> {
-        let length = prompt
-            .len()
-            .checked_add(generated.len())
-            .context("Native logical history length overflows; shorten prompt or generation")?;
-        if length == 0 {
-            return Ok(NativeTokenHistory::default());
+    ) -> anyhow::Result<TokenIds> {
+        if prompt.is_empty() && generated.is_empty() {
+            return Ok(TokenIds::empty());
         }
-        let mut data = self.processor_allocation_scope()?.allocate::<TokenId>(length, crate::ProcessorAllocationRole::History).context("admit Native logical history before publication; release retained sessions/snapshots or increase Host headroom")?;
-        data.as_mut_slice()[..prompt.len()].copy_from_slice(prompt);
-        data.as_mut_slice()[prompt.len()..].copy_from_slice(generated);
-        Ok(NativeTokenHistory {
-            storage: Some(Arc::new(HistoryStorage { data })),
-            length,
-        })
-    }
-}
-
-impl AsRef<[TokenId]> for NativeTokenHistory {
-    fn as_ref(&self) -> &[TokenId] {
-        self.as_slice()
+        TokenIds::copy_from_slices(self.processor_allocation_scope()?,prompt,generated,crate::ProcessorAllocationRole::History).context("admit Native logical history before publication; release retained sessions/snapshots or increase Host headroom")
     }
 }
 
@@ -123,6 +68,9 @@ mod tests {
         let control = crate::GenerationControl::new().with_checkpoint(move |boundary| {
             if boundary == crate::GenerationBoundary::AfterDecoderForward {
                 observed.fetch_add(1, Ordering::SeqCst);
+            }
+            if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+                assert!(observed.load(Ordering::SeqCst) > 0, "history pressure follows a real Native forward and prepared result/callback payloads");
                 let mut guard = pressure.lock().unwrap();
                 if guard.is_none() {
                     let bytes = authority.available(Tier::Host).saturating_sub(1);
@@ -184,6 +132,12 @@ mod tests {
         );
         drop(prior);
         drop(engine);
+        assert_eq!(result.token_ids.as_slice(), [1]);
+        assert!(
+            memory.used(Tier::Host) > 0,
+            "the returned token payload retains its funding after the Engine drops"
+        );
+        drop(result);
         assert_eq!(memory.used(Tier::Host), 0);
         Ok(())
     }

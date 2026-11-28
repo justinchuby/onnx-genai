@@ -25,15 +25,15 @@ impl KernelFactory for ConstantFactory {
 #[derive(Debug)]
 pub struct ConstantKernel {
     runtime: Arc<CudaRuntime>,
-    bytes: Option<Arc<Vec<u8>>>,
+    bytes: Option<onnx_runtime_ir::TensorBytes>,
     warmed: AtomicBool,
 }
 
-fn decode_value(node: &Node) -> Option<Arc<Vec<u8>>> {
+fn decode_value(node: &Node) -> Option<onnx_runtime_ir::TensorBytes> {
     if let Some(Attribute::Tensor(tensor)) = node.attr("value") {
-        return Some(Arc::clone(&tensor.data));
+        return Some(tensor.data.clone());
     }
-    decode_numeric_bytes(node).map(Arc::new)
+    decode_numeric_bytes(node).map(Into::into)
 }
 
 fn decode_numeric_bytes(node: &Node) -> Option<Vec<u8>> {
@@ -131,7 +131,7 @@ mod tests {
         node.attributes
             .insert("value".into(), Attribute::Tensor(tensor.clone()));
         let bytes = decode_value(&node).unwrap();
-        assert!(Arc::ptr_eq(&bytes, &tensor.data));
+        assert_eq!(bytes.as_ptr(), tensor.data.as_ptr());
         drop(node);
         assert_eq!(bytes.as_slice(), [1, 2, 3]);
     }

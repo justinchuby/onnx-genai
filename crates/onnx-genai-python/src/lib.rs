@@ -36,10 +36,8 @@ fn finish_reason_name(reason: &FinishReason) -> String {
 
 #[pyclass(module = "onnx_genai", name = "GenerateResult", frozen)]
 struct GenerateResult {
-    #[pyo3(get)]
-    text: String,
-    #[pyo3(get)]
-    token_ids: Vec<u32>,
+    text: onnx_genai_engine::Utf8Text,
+    token_ids: onnx_genai_engine::TokenIds,
     #[pyo3(get)]
     finish_reason: String,
     #[pyo3(get)]
@@ -59,6 +57,15 @@ impl From<RustGenerateResult> for GenerateResult {
 
 #[pymethods]
 impl GenerateResult {
+    /// Conversion to Python-owned strings/lists is the explicit foreign boundary.
+    #[getter]
+    fn text(&self) -> &str {
+        self.text.as_str()
+    }
+    #[getter]
+    fn token_ids(&self) -> Vec<u32> {
+        self.token_ids.as_slice().to_vec()
+    }
     fn __repr__(&self) -> String {
         format!(
             "GenerateResult(text={:?}, token_ids={}, finish_reason={:?}, \
@@ -402,7 +409,7 @@ impl Engine {
                         callback.call1(
                             py,
                             (
-                                token.text,
+                                token.text.as_str(),
                                 token.token_id,
                                 token.finish_reason.as_ref().map(finish_reason_name),
                             ),

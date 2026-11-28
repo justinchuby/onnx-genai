@@ -1,4 +1,6 @@
 //! Token-protocol reasoning budgets shared by all host sampling paths.
+#[cfg(test)]
+use crate::logits::ProcessorTestApply as _;
 use crate::{
     byte_stream::{ByteStreamContract, ByteStreamState},
     logits::{LogitProcessor, ProcessorContext, TokenId},
@@ -77,6 +79,23 @@ impl fmt::Debug for ReasoningBudget {
     }
 }
 impl ReasoningBudget {
+    /// Closing markers replay hidden generated tokens once. Only the initial
+    /// assistant prefill can contribute tokens not counted in generated history:
+    /// at most one incomplete closer prefix. Every later activation resets the
+    /// end matcher, so later closers cannot duplicate earlier visible tokens.
+    pub(crate) fn visible_history_upper_bound(&self, generated: usize) -> anyhow::Result<usize> {
+        let closer_prefix = self
+            .contract
+            .end
+            .sequences
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        generated.checked_add(self.contract.prefix.len().min(closer_prefix))
+            .context("reasoning-visible history bound overflows; shorten generated history or the declared assistant prefill/closing protocol")
+    }
     pub fn resolve(tokenizer: &Tokenizer, mut spec: ReasoningBudgetSpec) -> anyhow::Result<Self> {
         ensure!(
             (spec.initially_active || !spec.start_sequences.is_empty())
@@ -494,6 +513,9 @@ impl GrammarCursor {
             failed: false,
         })
     }
+    pub(crate) fn visible_history_upper_bound(&self, generated: usize) -> anyhow::Result<usize> {
+        self.budget.visible_history_upper_bound(generated)
+    }
     fn apply(&self) -> bool {
         matches!(self.machine.phase, Phase::Idle | Phase::Done)
     }
@@ -588,12 +610,17 @@ impl BudgetProcessor {
     }
 }
 impl LogitProcessor for BudgetProcessor {
-    fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
+    fn process(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        _workspace: &mut crate::ProcessorWorkspace,
+    ) -> anyhow::Result<()> {
         let mut state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("reasoning budget state is poisoned; restart this completion")
         })?;
         let result = (|| {
-            self.synchronize(&mut state, &context.generated_tokens)?;
+            self.synchronize(&mut state, context.generated_tokens)?;
             if let Some(id) = state
                 .checkpoints
                 .last()
@@ -736,10 +763,10 @@ mod tests {
     fn mask(processor: &BudgetProcessor, history: &[u32]) -> Vec<f32> {
         let mut logits = vec![1.0; 32];
         processor
-            .process(
+            .process_for_test(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: history.into(),
+                    generated_tokens: history,
                     ..Default::default()
                 },
             )
@@ -869,10 +896,10 @@ mod tests {
         forced(mask(&processor, &[]), 25);
         forced(mask(&processor, &[25]), 23);
         let error = processor
-            .process(
+            .process_for_test(
                 &mut [0.0; 32],
                 &ProcessorContext {
-                    generated_tokens: vec![6],
+                    generated_tokens: &[6],
                     ..Default::default()
                 },
             )
@@ -882,7 +909,7 @@ mod tests {
         let mut logits = vec![0.0; 32];
         logits[25] = f32::NEG_INFINITY;
         let error = processor
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap_err();
         assert!(format!("{error:#}").contains("rejected by prior logits/bias/grammar"));
         forced(mask(&processor, &[]), 25);
@@ -895,7 +922,14 @@ mod tests {
             reasoning_budget: Some(ReasoningBudget::resolve(&tokenizer, spec(Some(0))).unwrap()),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.names().contains(&"reasoning_budget"));
         assert!(!chain.preserves_argmax());
         let mut logits = vec![1.0; 32];
@@ -990,7 +1024,14 @@ mod tests {
                 eos_token_id: Some(3),
                 ..Default::default()
             };
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut logits = vec![1.0; 32];
             chain
                 .process(&mut logits, &ProcessorContext::default())
@@ -1002,7 +1043,7 @@ mod tests {
                 .process(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: vec![23],
+                        generated_tokens: &[23],
                         ..Default::default()
                     },
                 )

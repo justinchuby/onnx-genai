@@ -240,7 +240,7 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
         native_device: Some(native_device),
         ..EngineConfig::default()
     };
-    let generate = |engine: &mut Engine| -> anyhow::Result<Vec<u32>> {
+    let generate = |engine: &mut Engine| -> anyhow::Result<onnx_genai_engine::TokenIds> {
         Ok(engine
             .generate(greedy_request(
                 GeneratePrompt::Text("Hello".to_string()),
@@ -323,7 +323,7 @@ fn engine_native_scalar_gqa_runs_without_metadata_permission() -> anyhow::Result
         native_device: Some(native_device),
         ..EngineConfig::default()
     };
-    let generate = |engine: &mut Engine| -> anyhow::Result<Vec<u32>> {
+    let generate = |engine: &mut Engine| -> anyhow::Result<onnx_genai_engine::TokenIds> {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
         request.options.max_new_tokens = 4;
         request.options.temperature = 0.0;
@@ -752,7 +752,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-scalar-gqa");
 
-    let generate = |max_len: &str| -> anyhow::Result<(Vec<u32>, usize)> {
+    let generate = |max_len: &str| -> anyhow::Result<(onnx_genai_engine::TokenIds, usize)> {
         // SAFETY: both arms set the variable explicitly and it is removed at
         // the end, so no unset-vs-set race exists between them.
         unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", max_len) };

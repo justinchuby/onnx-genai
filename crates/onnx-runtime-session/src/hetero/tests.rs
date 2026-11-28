@@ -383,19 +383,25 @@ fn assert_byte_identical(a: &[Tensor], b: &[Tensor]) {
 }
 
 fn inline_f32(dims: &[usize], data: &[f32]) -> WeightRef {
-    WeightRef::Inline(TensorData::from_raw(
-        DataType::Float32,
-        dims.to_vec(),
-        data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    ))
+    WeightRef::Inline(
+        TensorData::from_raw(
+            DataType::Float32,
+            dims.to_vec(),
+            data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .into(),
+    )
 }
 
 fn inline_i64(dims: &[usize], data: &[i64]) -> WeightRef {
-    WeightRef::Inline(TensorData::from_raw(
-        DataType::Int64,
-        dims.to_vec(),
-        data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    ))
+    WeightRef::Inline(
+        TensorData::from_raw(
+            DataType::Int64,
+            dims.to_vec(),
+            data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .into(),
+    )
 }
 
 fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFunction {

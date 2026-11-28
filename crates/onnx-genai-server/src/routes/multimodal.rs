@@ -138,7 +138,7 @@ pub(crate) async fn audio_transcriptions(
             cached: 0,
             audio_frames: Some(result.frames),
         };
-        return transcription_response(result.text, usage, &response_format, stream);
+        return transcription_response(&result.text, usage, &response_format, stream);
     }
     let spec = handle
         .multimodal
@@ -222,7 +222,7 @@ pub(crate) async fn audio_transcriptions(
         cached: result.prefix_cache_hit_len,
         audio_frames: None,
     };
-    transcription_response(transcript.text, usage, &response_format, false)
+    transcription_response(&transcript.text, usage, &response_format, false)
 }
 #[derive(Clone, Copy)]
 struct TranscriptionUsage {
@@ -267,7 +267,7 @@ fn transcript_delta(delta: &str) -> Result<serde_json::Value, ApiError> {
     })
 }
 fn transcription_response(
-    text: String,
+    text: &str,
     usage: TranscriptionUsage,
     response_format: &str,
     stream: bool,
@@ -276,16 +276,22 @@ fn transcription_response(
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         if !text.is_empty() {
             events.push(Ok(
-                Event::default().data(transcript_delta(&text)?.to_string())
+                Event::default().data(transcript_delta(text)?.to_string())
             ));
         }
-        events.push(Ok(Event::default().data(usage.done(&text)?.to_string())));
+        events.push(Ok(Event::default().data(usage.done(text)?.to_string())));
         events.push(Ok(Event::default().data("[DONE]")));
         return Ok(Sse::new(tokio_stream::iter(events)).into_response());
     }
     match response_format {
-        "json" => Ok(Json(usage.done(&text)?).into_response()),
-        "text" => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()),
+        "json" => Ok(Json(usage.done(text)?).into_response()),
+        // Axum's final HTTP-body allocation is the transport ownership boundary;
+        // keep the engine text borrowed through this explicit serialization.
+        "text" => Ok((
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text.to_owned(),
+        )
+            .into_response()),
         _ => unreachable!("response format validated before transcription"),
     }
 }
@@ -340,6 +346,15 @@ fn transcription_stream(
 }
 #[cfg(test)]
 mod tests {
+    fn fixture_text(text: &str) -> onnx_genai_engine::Utf8Text {
+        onnx_genai_engine::Utf8Text::copy_from(
+            onnx_genai_engine::ProcessorAllocationScope::standalone(text.len() as u64),
+            text,
+            onnx_genai_engine::ProcessorAllocationRole::Output,
+        )
+        .unwrap()
+    }
+
     use super::*;
     use std::time::Duration;
     use tokio_stream::StreamExt;
@@ -358,7 +373,7 @@ mod tests {
             .send(DriverEvent::Token(onnx_genai_engine::GenerateToken {
                 timings: None,
                 token_id: 1,
-                text: "first".into(),
+                text: fixture_text("first"),
                 finish_reason: None,
                 logprob: None,
             }))

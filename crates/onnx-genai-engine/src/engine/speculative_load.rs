@@ -2,24 +2,6 @@
 
 use super::*;
 
-pub(crate) fn read_f32_weights(path: &Path) -> anyhow::Result<Vec<f32>> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Failed to read f32 weights from '{}'", path.display()))?;
-    if bytes.len() % std::mem::size_of::<f32>() != 0 {
-        anyhow::bail!(
-            "f32 weight file '{}' has byte length {}, which is not divisible by 4",
-            path.display(),
-            bytes.len()
-        );
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect())
-}
-
 /// Stable, opaque model identity derived from the model directory name.
 ///
 /// Used only to namespace connector cache keys when the caller does not supply

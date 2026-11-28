@@ -585,6 +585,8 @@ pub struct SessionBuilder {
     model_path: Option<PathBuf>,
     model_bytes: Option<Vec<u8>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
+    external_mapping_admission:
+        Option<std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     device: DevicePreference,
     execution_providers: Option<ExecutionProviderOrder>,
     fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
@@ -598,6 +600,16 @@ pub struct SessionBuilder {
 impl SessionBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Require admission before opening or mapping each unique external weight file.
+    /// The mapping retains its returned lease until the final shared store is dropped.
+    pub fn external_weight_mapping_admission(
+        mut self,
+        admission: std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>,
+    ) -> Self {
+        self.external_mapping_admission = Some(admission);
+        self
     }
 
     pub fn model(mut self, path: impl AsRef<Path>) -> Self {
@@ -835,6 +847,7 @@ impl SessionBuilder {
                         &model_dir,
                         &self.keyed_weight_files,
                         &keep_as_op,
+                        self.external_mapping_admission.clone(),
                     )?;
                     (g, w, model_dir, metadata)
                 }
@@ -856,6 +869,7 @@ impl SessionBuilder {
                         ".",
                         &self.keyed_weight_files,
                         &keep_as_op,
+                        self.external_mapping_admission.clone(),
                     )?;
                     (g, w, PathBuf::from("."), metadata)
                 }
@@ -1271,6 +1285,13 @@ fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) 
 }
 
 impl InferenceSession {
+    /// Original canonical initializer owners, independent of optimized graph
+    /// liveness. Sharing this store retains existing mapping grants and inline
+    /// payloads; it does not admit additional payload allocations.
+    pub fn initializer_store(&self) -> &std::sync::Arc<onnx_runtime_loader::WeightStore> {
+        self.exec.weights()
+    }
+
     /// Primary entry point: load a model with auto device detection.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder().model(path).build()

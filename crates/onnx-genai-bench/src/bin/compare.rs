@@ -842,10 +842,10 @@ fn total_model_file_bytes(model_dir: &Path) -> Result<u64> {
 fn initializer_byte_size(tensor: &proto::onnx::TensorProto) -> u64 {
     // Check external_data for an explicit length field
     for entry in &tensor.external_data {
-        if entry.key == "length" {
-            if let Ok(len) = entry.value.parse::<u64>() {
-                return len;
-            }
+        if entry.key == "length"
+            && let Ok(len) = entry.value.parse::<u64>()
+        {
+            return len;
         }
     }
     // Fallback: compute from dims × element size

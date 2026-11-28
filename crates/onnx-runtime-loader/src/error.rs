@@ -27,6 +27,25 @@ pub enum LoaderError {
         source: std::io::Error,
     },
 
+    #[error(
+        "external weight {path}: {operation} failed: {source}; check the payload path/permissions and retry with intact immutable backing"
+    )]
+    ExternalMappingIo {
+        path: PathBuf,
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "external weight {path} requires {bytes} backing bytes before opening: {source}; release Host headroom or choose smaller weight files"
+    )]
+    ExternalMappingAdmission {
+        path: PathBuf,
+        bytes: u64,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[error("failed to parse ONNX protobuf: {0}")]
     ProtobufParse(String),
 

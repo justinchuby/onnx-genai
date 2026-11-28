@@ -684,7 +684,7 @@ impl ResourceGovernor {
         breakdown: VramBreakdown,
         kv_config: ModelKvConfig,
     ) -> Result<Self, ResourceError> {
-        let resolved_limits = resolve_limits(&limits, &capacities)?;
+        let resolved_limits = limits.resolve(&capacities)?;
         let derived_budget = derive_kv_budget(
             kv_hot_tier_ceiling(&resolved_limits),
             &breakdown,
@@ -722,7 +722,7 @@ impl ResourceGovernor {
         state: &mut GovernorState,
         limits: ResourceLimits,
     ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let new_limits = resolve_limits(&limits, &self.capacities)?;
+        let new_limits = limits.resolve(&self.capacities)?;
         let derived_budget = derive_kv_budget(
             kv_hot_tier_ceiling(&new_limits),
             &self.breakdown,
@@ -820,38 +820,39 @@ fn capacity_snapshot(capacity: &dyn CapacityProvider, limit: u64) -> TierSnapsho
     TierSnapshot::new(used, limit)
 }
 
-fn resolve_limits(
-    limits: &ResourceLimits,
-    capacities: &CapacityProviders,
-) -> Result<ResolvedLimits, ResourceError> {
-    let disk_spill_bytes = match limits.disk_spill_limit {
-        None => None,
-        Some(limit) => {
-            let capacity = capacities
-                .disk_spill
-                .as_deref()
-                .ok_or(ResourceError::MissingDiskCapacityProvider)?;
-            // Disk spill is opt-in; a fraction of an unmeasured filesystem is
-            // still unmeasurable, so refuse rather than fabricate.
-            Some(
-                resolve_limit(limit, capacity, "disk spill")?
-                    .ok_or(ResourceError::UnmeasuredCapacity { tier: "disk spill" })?,
-            )
-        }
-    };
+impl ResourceLimits {
+    /// Resolve measured limits once before acquiring model payloads. Reusing
+    /// these capacity providers keeps planning and final policy on one basis.
+    pub fn resolve(&self, capacities: &CapacityProviders) -> Result<ResolvedLimits, ResourceError> {
+        let disk_spill_bytes = match self.disk_spill_limit {
+            None => None,
+            Some(limit) => {
+                let capacity = capacities
+                    .disk_spill
+                    .as_deref()
+                    .ok_or(ResourceError::MissingDiskCapacityProvider)?;
+                // Disk spill is opt-in; a fraction of an unmeasured filesystem is
+                // still unmeasurable, so refuse rather than fabricate.
+                Some(
+                    resolve_limit(limit, capacity, "disk spill")?
+                        .ok_or(ResourceError::UnmeasuredCapacity { tier: "disk spill" })?,
+                )
+            }
+        };
 
-    Ok(ResolvedLimits {
-        // VRAM may legitimately be unknown (no device to query); the device KV
-        // budget derivation treats `None` as "no device ceiling".
-        vram_bytes: resolve_limit(limits.vram_limit, capacities.vram.as_ref(), "vram")?,
-        host_ram_bytes: resolve_limit(
-            limits.host_ram_limit,
-            capacities.host_ram.as_ref(),
-            "host RAM",
-        )?
-        .ok_or(ResourceError::UnmeasuredCapacity { tier: "host RAM" })?,
-        disk_spill_bytes,
-    })
+        Ok(ResolvedLimits {
+            // VRAM may legitimately be unknown (no device to query); the device KV
+            // budget derivation treats `None` as "no device ceiling".
+            vram_bytes: resolve_limit(self.vram_limit, capacities.vram.as_ref(), "vram")?,
+            host_ram_bytes: resolve_limit(
+                self.host_ram_limit,
+                capacities.host_ram.as_ref(),
+                "host RAM",
+            )?
+            .ok_or(ResourceError::UnmeasuredCapacity { tier: "host RAM" })?,
+            disk_spill_bytes,
+        })
+    }
 }
 
 #[cfg(test)]

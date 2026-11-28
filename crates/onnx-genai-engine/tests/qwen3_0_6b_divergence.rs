@@ -116,7 +116,9 @@ fn qwen3_0_6b_int4_native_decode_keeps_high_precision_argmax() -> anyhow::Result
     let result = engine.generate_native_from_token_ids(
         &DIVERGENCE_PREFIX,
         &options,
-        &ProcessorChain::new(),
+        &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        )),
         &tokenizer,
     )?;
 
@@ -251,7 +253,9 @@ fn qwen3_0_6b_int4_native_token0_keeps_high_precision_argmax() -> anyhow::Result
     let result = engine.generate_native_from_token_ids(
         &HELLO_PROMPT_IDS,
         &options,
-        &ProcessorChain::new(),
+        &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        )),
         &tokenizer,
     )?;
 

@@ -610,7 +610,7 @@ fn parse_initializer(
         }
     };
     let weight = if kind == "<inline data omitted>" {
-        WeightRef::Inline(placeholder_tensor(typed.dtype, dims, line)?)
+        WeightRef::Inline(placeholder_tensor(typed.dtype, dims, line)?.into())
     } else if kind == "<external data omitted>" {
         let numel = checked_numel(&dims, line)?;
         let length = typed
@@ -1002,7 +1002,7 @@ mod tests {
         graph.add_input(x);
         graph.set_initializer(
             w,
-            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8])),
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into()),
         );
         let mut node = Node::new(NodeId(0), "Decorated", vec![Some(x), Some(w)], vec![y]);
         node.attributes.insert("axis".into(), Attribute::Int(-1));

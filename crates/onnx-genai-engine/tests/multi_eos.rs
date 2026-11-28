@@ -95,7 +95,7 @@ fn request(tokens: usize) -> GenerateRequest {
 
 /// The tokens this fixture greedily produces, so a test can pick a real one to
 /// declare terminal rather than hoping an arbitrary id appears.
-fn greedy_prefix(length: usize) -> anyhow::Result<Vec<u32>> {
+fn greedy_prefix(length: usize) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut engine = Engine::from_dir(&decoder_package(), EngineConfig::default())?;
     let mut probe = request(length);
     probe.options.stop_on_eos = false;

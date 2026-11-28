@@ -144,8 +144,8 @@ struct ResponseStream<'a> {
     header: String,
 }
 
-struct ResponseOutput {
-    text: String,
+struct ResponseOutput<'a> {
+    text: std::borrow::Cow<'a, str>,
     is_reasoning: bool,
     include_in_reply: bool,
 }
@@ -159,9 +159,9 @@ impl<'a> ResponseStream<'a> {
         }
     }
 
-    fn push(&mut self, token: &GenerateToken) -> ResponseOutput {
+    fn push<'b>(&mut self, token: &'b GenerateToken) -> ResponseOutput<'b> {
         let empty = || ResponseOutput {
-            text: String::new(),
+            text: std::borrow::Cow::Borrowed(""),
             is_reasoning: false,
             include_in_reply: false,
         };
@@ -169,7 +169,7 @@ impl<'a> ResponseStream<'a> {
             self.state = ResponseState::Header;
             self.header.clear();
             return ResponseOutput {
-                text: self.config.start_token.clone(),
+                text: std::borrow::Cow::Owned(self.config.start_token.clone()),
                 is_reasoning: false,
                 include_in_reply: false,
             };
@@ -183,7 +183,7 @@ impl<'a> ResponseStream<'a> {
             let was_reasoning = self.state == ResponseState::Reasoning;
             self.state = ResponseState::Other;
             return ResponseOutput {
-                text: format!("{close_token}\n"),
+                text: std::borrow::Cow::Owned(format!("{close_token}\n")),
                 is_reasoning: was_reasoning,
                 include_in_reply: false,
             };
@@ -199,7 +199,7 @@ impl<'a> ResponseStream<'a> {
                 ResponseState::Other
             };
             return ResponseOutput {
-                text: format!("{}\n", self.config.message_token),
+                text: std::borrow::Cow::Owned(format!("{}\n", self.config.message_token)),
                 is_reasoning: self.state == ResponseState::Reasoning,
                 include_in_reply: false,
             };
@@ -208,18 +208,18 @@ impl<'a> ResponseStream<'a> {
             ResponseState::Header => {
                 self.header.push_str(&token.text);
                 ResponseOutput {
-                    text: token.text.clone(),
+                    text: std::borrow::Cow::Borrowed(token.text.as_str()),
                     is_reasoning: false,
                     include_in_reply: false,
                 }
             }
             ResponseState::Content => ResponseOutput {
-                text: token.text.clone(),
+                text: std::borrow::Cow::Borrowed(token.text.as_str()),
                 is_reasoning: false,
                 include_in_reply: true,
             },
             ResponseState::Reasoning => ResponseOutput {
-                text: token.text.clone(),
+                text: std::borrow::Cow::Borrowed(token.text.as_str()),
                 is_reasoning: true,
                 include_in_reply: false,
             },
@@ -414,14 +414,16 @@ fn emit_reasoning_segment(
     Ok(())
 }
 
-fn visible_token_text(token: &GenerateToken, reasoning: Option<&ReasoningConfig>) -> String {
+fn visible_token_text<'a>(
+    token: &'a GenerateToken,
+    reasoning: Option<&'a ReasoningConfig>,
+) -> &'a str {
     if !token.text.is_empty() {
-        return token.text.clone();
+        return token.text.as_str();
     }
     reasoning
         .and_then(|config| config.marker_text_for_token(token.token_id))
         .unwrap_or_default()
-        .to_string()
 }
 
 fn should_emit_stats_line(show_stats: bool, show_profile: bool) -> bool {
@@ -512,7 +514,7 @@ pub(super) fn run_generation_turn(
         timings.token();
         let response_output = response_stream.as_mut().map(|tracker| tracker.push(&token));
         let token_text = if let Some(response_output) = response_output.as_ref() {
-            response_output.text.clone()
+            response_output.text.as_ref()
         } else {
             visible_token_text(&token, reasoning)
         };
@@ -520,19 +522,19 @@ pub(super) fn run_generation_turn(
             .as_ref()
             .is_none_or(|response_output| response_output.include_in_reply)
         {
-            output.push_str(&token_text);
+            output.push_str(token_text);
         }
         if stream {
             let segments = if let Some(response_output) = response_output {
                 vec![ReasoningChunk {
-                    text: response_output.text,
+                    text: response_output.text.into_owned(),
                     is_reasoning: response_output.is_reasoning,
                 }]
             } else if let Some(tracker) = reasoning_stream.as_mut() {
-                tracker.push_segments(&token_text)
+                tracker.push_segments(token_text)
             } else {
                 vec![ReasoningChunk {
-                    text: token_text,
+                    text: token_text.to_owned(),
                     is_reasoning: false,
                 }]
             };
@@ -609,6 +611,15 @@ pub(super) fn run_generation_turn(
 
 #[cfg(test)]
 mod tests {
+    fn fixture_text(text: &str) -> onnx_genai_engine::Utf8Text {
+        onnx_genai_engine::Utf8Text::copy_from(
+            onnx_genai_engine::ProcessorAllocationScope::standalone(text.len() as u64),
+            text,
+            onnx_genai_engine::ProcessorAllocationRole::Output,
+        )
+        .unwrap()
+    }
+
     use super::*;
     use std::fs;
 
@@ -620,17 +631,19 @@ mod tests {
         };
         let tokens = [(10, " to=user"), (23, ""), (13, "answer"), (8, "")];
         let mut stream = ResponseStream::new(&config);
-        let reply = tokens
+        let owned_tokens: Vec<_> = tokens
             .into_iter()
-            .map(|(token_id, text)| {
-                stream.push(&GenerateToken {
-                    timings: None,
-                    logprob: None,
-                    token_id,
-                    text: text.to_string(),
-                    finish_reason: None,
-                })
+            .map(|(token_id, text)| GenerateToken {
+                timings: None,
+                logprob: None,
+                token_id,
+                text: fixture_text(text),
+                finish_reason: None,
             })
+            .collect();
+        let reply = owned_tokens
+            .iter()
+            .map(|token| stream.push(token))
             .filter(|output| output.include_in_reply)
             .map(|output| output.text)
             .collect::<String>();
@@ -710,26 +723,28 @@ mod tests {
             (8, ""),
         ];
         let mut stream = ResponseStream::new(&config);
-        let outputs = tokens
+        let owned_tokens: Vec<_> = tokens
             .into_iter()
-            .map(|(token_id, text)| {
-                stream.push(&GenerateToken {
-                    timings: None,
-                    logprob: None,
-                    token_id,
-                    text: text.to_string(),
-                    finish_reason: None,
-                })
+            .map(|(token_id, text)| GenerateToken {
+                timings: None,
+                logprob: None,
+                token_id,
+                text: fixture_text(text),
+                finish_reason: None,
             })
+            .collect();
+        let outputs = owned_tokens
+            .iter()
+            .map(|token| stream.push(token))
             .collect::<Vec<_>>();
         let displayed = outputs
             .iter()
-            .map(|output| output.text.as_str())
+            .map(|output| output.text.as_ref())
             .collect::<String>();
         let reply = outputs
             .iter()
             .filter(|output| output.include_in_reply)
-            .map(|output| output.text.as_str())
+            .map(|output| output.text.as_ref())
             .collect::<String>();
 
         assert_eq!(
@@ -820,14 +835,14 @@ mod tests {
             timings: None,
             logprob: None,
             token_id: 151667,
-            text: String::new(),
+            text: onnx_genai_engine::Utf8Text::empty(),
             finish_reason: None,
         };
 
         assert_eq!(visible_token_text(&token, Some(&config)), "<think>");
 
         let mut stream = ReasoningStream::new(config.markers.clone(), config.opened_by_template);
-        let chunks = stream.push_segments(&visible_token_text(&token, Some(&config)));
+        let chunks = stream.push_segments(visible_token_text(&token, Some(&config)));
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].text, "<think>");
         assert!(chunks[0].is_reasoning);
@@ -845,7 +860,7 @@ mod tests {
             timings: None,
             logprob: None,
             token_id: 151645,
-            text: String::new(),
+            text: onnx_genai_engine::Utf8Text::empty(),
             finish_reason: None,
         };
 

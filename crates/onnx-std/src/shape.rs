@@ -82,11 +82,9 @@ mod tests {
         }
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![values.len()],
-                bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![values.len()], bytes).into(),
+            ),
         );
         value
     }
@@ -95,11 +93,10 @@ mod tests {
         let id = graph.create_named_value(name, DataType::Int64, Vec::<Dim>::new());
         graph.set_initializer(
             id,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                Vec::new(),
-                value.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, Vec::new(), value.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
         id
     }

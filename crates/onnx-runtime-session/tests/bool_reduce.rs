@@ -12,11 +12,9 @@ fn extrema_graph(op: &str, opset: u64, width: usize, dtype: DataType) -> Graph {
     graph.add_input(data);
     graph.set_initializer(
         axes,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            1i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     graph.insert_node(Node::new(
         NodeId(0),

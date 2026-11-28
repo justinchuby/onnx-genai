@@ -22,11 +22,9 @@ fn graph(format: Format, expose_decoded: bool) -> Graph {
     let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([encoded.len()]));
     graph.set_initializer(
         packed,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            vec![encoded.len()],
-            encoded,
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Uint8, vec![encoded.len()], encoded).into(),
+        ),
     );
     let decoded =
         graph.create_named_value("decoded", DataType::Float32, static_shape([groups, n, k]));

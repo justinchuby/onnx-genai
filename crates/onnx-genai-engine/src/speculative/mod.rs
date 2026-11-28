@@ -22,7 +22,8 @@ use crate::kv_bridge::{
     RewindRequest, RewindRunnerPolicy, common_prefix_len, mirror_present_kv_to_pages,
     rewind_draft_state_to_len, rewind_target_state_to_len, trim_overmaterialized_target_kv,
 };
-use crate::logits::{ProcessorChain, ProcessorContext};
+use crate::logits::ProcessorChain;
+use crate::model_f32_weights::F32Weights;
 use crate::processors::select_next_token_with_rng;
 use crate::sampling::SamplingRng;
 use crate::session::{DraftModel, DraftSession, EngineSession};
@@ -36,8 +37,11 @@ use onnx_genai_metadata::decoder_workflow::IterationPolicy;
 use onnx_genai_ort::{
     Eagle3DecodeOptions, Eagle3DecodeSession, MtpDecodeOptions, MtpDecodeSession, Session,
 };
-use onnx_runtime_ir::{DataType as IrDataType, WeightRef};
+use onnx_runtime_ir::DataType as IrDataType;
+#[cfg(feature = "native-backend")]
+use onnx_runtime_ir::WeightRef;
 use onnx_runtime_loader::WeightStore;
+#[cfg(feature = "native-backend")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -66,14 +70,25 @@ pub trait LmHead {
 /// Dense target embedding table in row-major `[vocab, hidden]` order.
 #[derive(Debug, Clone)]
 pub struct LinearEmbedder {
-    weight: Vec<f32>,
+    weight: F32Weights,
     vocab: usize,
     hidden: usize,
 }
 
 impl LinearEmbedder {
+    /// Transfer existing standalone values without model-specific admission.
     pub fn new(weight: Vec<f32>, vocab: usize, hidden: usize) -> anyhow::Result<Self> {
-        if weight.len() != vocab * hidden {
+        Self::from_weights(F32Weights::standalone(weight), vocab, hidden)
+    }
+    pub(crate) fn from_weights(
+        weight: F32Weights,
+        vocab: usize,
+        hidden: usize,
+    ) -> anyhow::Result<Self> {
+        let elements = vocab
+            .checked_mul(hidden)
+            .context("embedder matrix geometry overflows; reduce vocab/hidden dimensions")?;
+        if weight.len() != elements {
             anyhow::bail!(
                 "embedder weight length {} != vocab {vocab} * hidden {hidden}",
                 weight.len()
@@ -117,27 +132,25 @@ impl TokenEmbedder for LinearEmbedder {
 /// Dense target LM-head projection in row-major `[hidden, vocab]` order.
 #[derive(Debug, Clone)]
 pub struct LinearLmHead {
-    weight: Vec<f32>,
+    weight: F32Weights,
     hidden: usize,
     vocab: usize,
 }
 
 #[derive(Debug, Clone)]
 struct TargetInitializerMatrix {
-    store: Arc<WeightStore>,
-    weight: WeightRef,
+    source: onnx_runtime_loader::NamedInitializer,
     rows: usize,
     cols: usize,
 }
 
 impl TargetInitializerMatrix {
     fn new(
-        store: Arc<WeightStore>,
-        weight: WeightRef,
+        source: onnx_runtime_loader::NamedInitializer,
         rows: usize,
         cols: usize,
     ) -> anyhow::Result<Self> {
-        let dtype = weight.dtype();
+        let dtype = source.weight().dtype();
         if !matches!(
             dtype,
             IrDataType::Float32 | IrDataType::Float16 | IrDataType::BFloat16
@@ -146,25 +159,22 @@ impl TargetInitializerMatrix {
                 "MTP target initializer dtype {dtype:?} is not supported; Phase 1 supports Float32, Float16, and BFloat16 shared weights"
             );
         }
-        let bytes = store
-            .bytes(&weight)
+        let bytes = source
+            .bytes()
             .context("target initializer bytes are not available")?;
-        let expected = dtype.storage_bytes(
-            rows.checked_mul(cols)
-                .context("target initializer element count overflow")?,
-        );
+        let elements = rows.checked_mul(cols).with_context(|| format!(
+            "target initializer [{rows}, {cols}] element count overflows; reduce its declared matrix dimensions"
+        ))?;
+        let expected = dtype.checked_storage_bytes(elements).with_context(|| format!(
+            "target initializer [{rows}, {cols}] {dtype:?} requires an unaddressable byte count for {elements} elements; reduce its declared matrix dimensions"
+        ))?;
         if bytes.len() != expected {
             anyhow::bail!(
                 "target initializer byte length {} != expected {expected} for [{rows}, {cols}] {dtype:?}",
                 bytes.len()
             );
         }
-        Ok(Self {
-            store,
-            weight,
-            rows,
-            cols,
-        })
+        Ok(Self { source, rows, cols })
     }
 
     fn value(&self, row: usize, col: usize) -> anyhow::Result<f32> {
@@ -173,10 +183,10 @@ impl TargetInitializerMatrix {
             .and_then(|start| start.checked_add(col))
             .context("target initializer index overflow")?;
         let bytes = self
-            .store
-            .bytes(&self.weight)
+            .source
+            .bytes()
             .context("target initializer bytes are not available")?;
-        Ok(match self.weight.dtype() {
+        Ok(match self.source.weight().dtype() {
             IrDataType::Float32 => {
                 let start = index * 4;
                 f32::from_le_bytes(bytes[start..start + 4].try_into().expect("four bytes"))
@@ -360,20 +370,23 @@ impl LmHead for MtpLmHead {
 /// decode step (during proposal), so it never affects CUDA-graph capture of the
 /// target decode step.
 #[derive(Debug, Clone, Copy)]
-// An ORT-only build still threads `Option<DraftProjectionDevice>` through the
-// adapter loader, but only the native path ever constructs one; outside that
-// feature, constructions are limited to tests.
 #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) enum DraftProjectionDevice {
-    /// Project on the CPU int4 `MatMulNBits` kernel (used by unit tests and the
-    /// native CPU backend).
-    Cpu { retain_caches: bool },
-    /// Project on the native CUDA int4 `MatMulNBits` kernel at the given ordinal.
+    Cpu,
     Cuda {
         #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
         index: u32,
-        retain_caches: bool,
     },
+}
+
+/// Exact Host resources are supplied by the Engine or explicitly standalone
+/// caller, independently of which device executes the projection.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+pub(crate) struct DraftProjection {
+    pub device: DraftProjectionDevice,
+    #[cfg(feature = "native-backend")]
+    pub cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
 }
 
 fn is_dense_float_dtype(dtype: IrDataType) -> bool {
@@ -384,33 +397,22 @@ fn is_dense_float_dtype(dtype: IrDataType) -> bool {
 }
 
 pub(crate) fn load_target_initializer_adapters(
-    model_path: &Path,
+    store: Arc<WeightStore>,
     embedding_name: &str,
     lm_head_name: &str,
     hidden_size: usize,
-    projection: Option<DraftProjectionDevice>,
-    keyed_weight_files: &[onnx_runtime_loader::KeyedWeightFile],
+    projection: Option<DraftProjection>,
 ) -> anyhow::Result<(MtpEmbedder, MtpLmHead, usize)> {
-    let (graph, store) =
-        onnx_runtime_loader::load_model_with_keyed_weights(model_path, keyed_weight_files)
-            .with_context(|| {
-                format!(
-                    "Failed to load target initializers from '{}'",
-                    model_path.display()
-                )
-            })?;
-    let find_weight = |name: &str| -> anyhow::Result<WeightRef> {
-        graph
-            .initializers
-            .iter()
-            .find_map(|(&value_id, weight)| {
-                (graph.value(value_id).name.as_deref() == Some(name)).then(|| weight.clone())
-            })
-            .with_context(|| format!("target model initializer '{name}' was not found"))
+    let find_weight = |name: &str| {
+        store.named_initializer(name).with_context(|| {
+            format!(
+                "target model initializer '{name}' was not found in its original source catalog"
+            )
+        })
     };
     let embedding_weight = find_weight(embedding_name)?;
     let lm_head_weight = find_weight(lm_head_name)?;
-    let embedding_dims = embedding_weight.dims();
+    let embedding_dims = embedding_weight.weight().dims();
     if embedding_dims.len() != 2 || embedding_dims[1] != hidden_size {
         anyhow::bail!(
             "target embedding initializer '{embedding_name}' shape {embedding_dims:?} must be [vocab, {hidden_size}]"
@@ -418,14 +420,9 @@ pub(crate) fn load_target_initializer_adapters(
     }
     let vocab_size = embedding_dims[0];
     let embedder = TargetInitializerEmbedder {
-        matrix: TargetInitializerMatrix::new(
-            Arc::clone(&store),
-            embedding_weight,
-            vocab_size,
-            hidden_size,
-        )?,
+        matrix: TargetInitializerMatrix::new(embedding_weight, vocab_size, hidden_size)?,
     };
-    let lm_head_dims = lm_head_weight.dims();
+    let lm_head_dims = lm_head_weight.weight().dims();
     // The MTP draft head reuses the target's shared LM-head to project its hidden
     // state into draft logits. A *dense* [vocab, hidden] / [hidden, vocab] weight
     // (f32/f16/bf16) is projected host-side by `TargetInitializerLmHead`. An int4
@@ -435,11 +432,10 @@ pub(crate) fn load_target_initializer_adapters(
     // projected on the GPU (or CPU) via a standalone single-node MatMulNBits
     // session that reuses the target's own quantised initializers zero-copy —
     // running *outside* the captured decode step, so capture-safety is preserved.
-    if lm_head_dims.len() != 2 || !is_dense_float_dtype(lm_head_weight.dtype()) {
+    if lm_head_dims.len() != 2 || !is_dense_float_dtype(lm_head_weight.weight().dtype()) {
         #[cfg(feature = "native-backend")]
         if let Some(projection) = projection {
             let (lm_head, head_vocab) = build_quantized_draft_lm_head(
-                &graph,
                 Arc::clone(&store),
                 lm_head_name,
                 hidden_size,
@@ -461,7 +457,7 @@ pub(crate) fn load_target_initializer_adapters(
              which is not a dense f32/f16/bf16 [vocab, hidden] matrix. A quantised (e.g. int4 \
              MatMulNBits) shared LM-head requires a GPU/CPU projection device (only the native \
              backend supplies one); it cannot be dequantised host-side.",
-            lm_head_weight.dtype()
+            lm_head_weight.weight().dtype()
         );
     }
     let _ = projection;
@@ -483,7 +479,7 @@ pub(crate) fn load_target_initializer_adapters(
         );
     };
     let lm_head = TargetInitializerLmHead {
-        matrix: TargetInitializerMatrix::new(store, lm_head_weight, rows, cols)?,
+        matrix: TargetInitializerMatrix::new(lm_head_weight, rows, cols)?,
         layout,
         hidden: hidden_size,
         vocab: vocab_size,
@@ -599,12 +595,76 @@ impl LmHead for QuantizedDraftLmHead {
 /// same [`WeightStore`], which is handed to the projection session so its mmap
 /// stays alive.
 #[cfg(feature = "native-backend")]
+#[derive(Debug)]
+struct ProjectionScaleBytes(onnx_runtime_ep_cpu::CpuOwnedBytes);
+#[cfg(feature = "native-backend")]
+impl onnx_runtime_ir::TensorByteStorage for ProjectionScaleBytes {
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[cfg(feature = "native-backend")]
+fn widen_projection_scales(
+    source: &WeightRef,
+    raw: &[u8],
+    name: &str,
+    resources: &onnx_runtime_ep_cpu::CpuMemoryResources,
+) -> anyhow::Result<WeightRef> {
+    let dtype = source.dtype();
+    anyhow::ensure!(
+        matches!(dtype, IrDataType::Float16 | IrDataType::BFloat16),
+        "quantised LM-head scales '{name}' require Float16 or BFloat16 widening, got {dtype:?}; pass an explicit supported source dtype"
+    );
+    let expected=onnx_runtime_ir::checked_expected_bytes(dtype,source.dims()).with_context(||format!("quantised LM-head scales '{name}' shape {:?} overflows its source byte length; repair initializer geometry",source.dims()))?;
+    anyhow::ensure!(
+        raw.len() == expected,
+        "quantised LM-head scales '{name}' byte length {} does not match {expected} bytes for {:?} {dtype:?}; repair initializer payload",
+        raw.len(),
+        source.dims()
+    );
+    let output_bytes=raw.len().checked_mul(2).with_context(||format!("quantised LM-head scales '{name}' F32 output length overflows; reduce the source geometry"))?;
+    // Actual manager allocation/admission precedes conversion. The immutable
+    // IR owner keeps the complete Weights-role capacity and original domain.
+    let bytes = if let Some(domain) = resources.buffer_memory() {
+        let mut bytes=domain.owned_bytes(output_bytes,onnx_runtime_memory_api::MemoryRole::Weights).with_context(||format!("admit {output_bytes} Host weight bytes before converting quantised LM-head scales '{name}' from {dtype:?} to Float32; release Host/process headroom"))?;
+        fill_projection_scales(dtype, raw, bytes.as_mut_slice());
+        onnx_runtime_ir::TensorBytes::from_storage(ProjectionScaleBytes(bytes))
+    } else {
+        // Explicit standalone resources retain existing no-policy semantics.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(output_bytes).with_context(||format!("allocate {output_bytes} standalone bytes for quantised LM-head scales '{name}'; release memory or provide governed CPU resources"))?;
+        bytes.resize(output_bytes, 0);
+        fill_projection_scales(dtype, raw, &mut bytes);
+        bytes.into()
+    };
+    Ok(WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+        name: None,
+        dtype: IrDataType::Float32,
+        dims: source.dims().to_vec(),
+        data: bytes,
+        strings: Vec::new().into(),
+    })))
+}
+
+#[cfg(feature = "native-backend")]
+fn fill_projection_scales(dtype: IrDataType, raw: &[u8], target: &mut [u8]) {
+    for (source, destination) in raw.chunks_exact(2).zip(target.chunks_exact_mut(4)) {
+        let bits = u16::from_le_bytes([source[0], source[1]]);
+        let value = match dtype {
+            IrDataType::BFloat16 => half::bf16::from_bits(bits).to_f32(),
+            _ => half::f16::from_bits(bits).to_f32(),
+        };
+        destination.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+#[cfg(feature = "native-backend")]
 fn build_quantized_draft_lm_head(
-    graph: &onnx_runtime_ir::Graph,
     store: Arc<WeightStore>,
     lm_head_name: &str,
     hidden_size: usize,
-    projection: DraftProjectionDevice,
+    projection: DraftProjection,
 ) -> anyhow::Result<(QuantizedDraftLmHead, usize)> {
     use onnx_runtime_ir::{Attribute, Node, NodeId, static_shape};
 
@@ -616,9 +676,9 @@ fn build_quantized_draft_lm_head(
     // the projection session's EP re-run the quantised GEMV. `weight`/`scales`
     // are required; `zero_points` is optional (symmetric quantisation).
     let find_initializer = |name: &str| -> Option<WeightRef> {
-        graph.initializers.iter().find_map(|(&vid, weight)| {
-            (graph.value(vid).name.as_deref() == Some(name)).then(|| weight.clone())
-        })
+        store
+            .named_initializer(name)
+            .map(|source| source.weight().clone())
     };
     let weight_ref = find_initializer(lm_head_name)
         .with_context(|| format!("shared LM-head initializer '{lm_head_name}' was not found"))?;
@@ -675,41 +735,30 @@ fn build_quantized_draft_lm_head(
              weight-derived [N={n}, k_blocks={k_blocks}]"
         );
     }
-    // The MatMulNBits CUDA kernel requires Float32 scales; the exported artifact
-    // stores them as BFloat16 (or Float16). Convert once, at build time, into an
-    // inline Float32 initializer so the reconstructed projection node satisfies
-    // the kernel's dtype contract. Float32 scales are passed through untouched.
+    if !is_dense_float_dtype(scales_ref.dtype()) {
+        anyhow::bail!(
+            "quantised LM-head scales '{scales_name}' has unsupported dtype {:?}; expected Float32, BFloat16, or Float16",
+            scales_ref.dtype()
+        );
+    }
+    // Both converted constants and CPU execution/fallback use the exact same
+    // resources, not a newly-created default Host budget.
+    let cpu_resources = projection.cpu_resources;
+    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
+        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+            cpu_resources.clone(),
+        )
+        .context("initialize draft projection CPU and fallback resources")?,
+    );
     let scales_ref = match scales_ref.dtype() {
         IrDataType::Float32 => scales_ref,
-        dtype @ (IrDataType::BFloat16 | IrDataType::Float16) => {
+        IrDataType::BFloat16 | IrDataType::Float16 => {
             let raw = store.bytes(&scales_ref).with_context(|| {
                 format!("resolve bytes for quantised LM-head scales '{scales_name}'")
             })?;
-            if raw.len() % 2 != 0 {
-                anyhow::bail!(
-                    "quantised LM-head scales '{scales_name}' byte length {} is not 2-byte aligned",
-                    raw.len()
-                );
-            }
-            let mut f32_bytes = Vec::with_capacity(raw.len() * 2);
-            for chunk in raw.chunks_exact(2) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                let value = match dtype {
-                    IrDataType::BFloat16 => half::bf16::from_bits(bits).to_f32(),
-                    _ => half::f16::from_bits(bits).to_f32(),
-                };
-                f32_bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                IrDataType::Float32,
-                scales_dims.to_vec(),
-                f32_bytes,
-            ))
+            widen_projection_scales(&scales_ref, raw, &scales_name, &cpu_resources)?
         }
-        other => anyhow::bail!(
-            "quantised LM-head scales '{scales_name}' has unsupported dtype {other:?}; \
-             expected Float32, BFloat16, or Float16"
-        ),
+        _ => unreachable!("validated supported scale dtype"),
     };
     let mut projection_graph = onnx_runtime_ir::Graph::default();
     projection_graph
@@ -763,21 +812,10 @@ fn build_quantized_draft_lm_head(
     projection_graph.insert_node(projection_node);
     projection_graph.add_output(logits_value);
 
-    let retain_caches = match projection {
-        DraftProjectionDevice::Cpu { retain_caches }
-        | DraftProjectionDevice::Cuda { retain_caches, .. } => retain_caches,
-    };
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-            onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(retain_caches)),
-        )
-        .context("initialize draft projection CPU and fallback cache policy")?,
-    );
-    let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match projection {
-        DraftProjectionDevice::Cpu { .. } => Arc::clone(&cpu),
+    let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match projection.device {
+        DraftProjectionDevice::Cpu => Arc::clone(&cpu),
         #[cfg(feature = "native-cuda")]
-        DraftProjectionDevice::Cuda { index, .. } => Arc::new(
+        DraftProjectionDevice::Cuda { index } => Arc::new(
             onnx_runtime_ep_cuda::CudaExecutionProvider::initialized(index)
                 .context("initialize CUDA EP for int4 draft LM-head projection")?,
         ),
@@ -806,8 +844,19 @@ fn build_quantized_draft_lm_head(
 }
 
 impl LinearLmHead {
+    /// Transfer existing standalone values without model-specific admission.
     pub fn new(weight: Vec<f32>, hidden: usize, vocab: usize) -> anyhow::Result<Self> {
-        if weight.len() != hidden * vocab {
+        Self::from_weights(F32Weights::standalone(weight), hidden, vocab)
+    }
+    pub(crate) fn from_weights(
+        weight: F32Weights,
+        hidden: usize,
+        vocab: usize,
+    ) -> anyhow::Result<Self> {
+        let elements = hidden
+            .checked_mul(vocab)
+            .context("lm-head matrix geometry overflows; reduce hidden/vocab dimensions")?;
+        if weight.len() != elements {
             anyhow::bail!(
                 "lm-head weight length {} != hidden {hidden} * vocab {vocab}",
                 weight.len()
@@ -2341,25 +2390,23 @@ impl Engine {
         let mut replacement = None;
         let mut candidate_logprobs = options.top_logprobs.map(|_| Vec::new());
         for idx in 0..draft_tokens.len() {
-            let mut context = ProcessorContext {
-                prompt_tokens: state.tokens[..base_len].to_vec(),
-                generated_tokens: generated_tokens
-                    .iter()
-                    .copied()
-                    .chain(draft_tokens[..idx].iter().copied())
-                    .collect(),
-                generated_text: crate::tokenization::decode_output(
-                    self.require_tokenizer()?,
-                    &generated_tokens
-                        .iter()
-                        .copied()
-                        .chain(draft_tokens[..idx].iter().copied())
-                        .collect::<Vec<_>>(),
-                    &options.effective_preserved_tokens(),
-                )
-                .context("decode speculative output history with preserved_tokens")?,
-                step: step + idx,
-            };
+            let mut history = crate::processor_history::ProcessorHistory::new(
+                chain.allocation_scope().clone(),
+                options.max_new_tokens,
+                options.max_constraint_bytes,
+            );
+            history.append_tokens(generated_tokens)?;
+            history.append_tokens(&draft_tokens[..idx])?;
+            let decoded = crate::canonical_decode_bound::decode(
+                self.require_tokenizer()?,
+                history.tokens(),
+                &options.effective_preserved_tokens(),
+                chain.allocation_scope(),
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            history.append_text(decoded.as_str())?;
+            drop(decoded);
+            let context = history.view(&state.tokens[..base_len], step + idx);
             let probabilities = ProbabilitySnapshot::capture(options, &target_logits[idx])?;
             let target_token = select_next_token_with_rng(
                 target_logits[idx].try_mut()?,
@@ -2381,7 +2428,6 @@ impl Engine {
                 accepted += 1;
             } else {
                 replacement = Some(target_token);
-                context.generated_tokens.push(target_token);
                 break;
             }
         }
@@ -2442,25 +2488,23 @@ impl Engine {
         } else if generated_tokens.len() + commit_tokens.len() < options.max_new_tokens
             && !reached_context_limit(base_len + commit_tokens.len(), max_context)
         {
-            let mut context = ProcessorContext {
-                prompt_tokens: state.tokens[..base_len].to_vec(),
-                generated_tokens: generated_tokens
-                    .iter()
-                    .copied()
-                    .chain(draft_tokens.iter().copied())
-                    .collect(),
-                generated_text: crate::tokenization::decode_output(
-                    self.require_tokenizer()?,
-                    &generated_tokens
-                        .iter()
-                        .copied()
-                        .chain(draft_tokens.iter().copied())
-                        .collect::<Vec<_>>(),
-                    &options.effective_preserved_tokens(),
-                )
-                .context("decode speculative output history with preserved_tokens")?,
-                step: step + draft_tokens.len(),
-            };
+            let mut history = crate::processor_history::ProcessorHistory::new(
+                chain.allocation_scope().clone(),
+                options.max_new_tokens,
+                options.max_constraint_bytes,
+            );
+            history.append_tokens(generated_tokens)?;
+            history.append_tokens(draft_tokens)?;
+            let decoded = crate::canonical_decode_bound::decode(
+                self.require_tokenizer()?,
+                history.tokens(),
+                &options.effective_preserved_tokens(),
+                chain.allocation_scope(),
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            history.append_text(decoded.as_str())?;
+            drop(decoded);
+            let context = history.view(&state.tokens[..base_len], step + draft_tokens.len());
             let probabilities = ProbabilitySnapshot::capture(
                 options,
                 target_logits
@@ -2490,7 +2534,6 @@ impl Engine {
                     ),
                 );
             }
-            context.generated_tokens.push(token);
             commit_tokens.push(token);
         }
         Ok((commit_tokens, commit_logprobs))
@@ -2534,6 +2577,7 @@ impl Engine {
             self.scheduler.advance(session_id);
             let prompt_tokens = state.tokens[..base_len.min(state.tokens.len())].to_vec();
             let mut commit_state = DecodeLoopState {
+                allocation_scope: chain.allocation_scope().clone(),
                 clock: Default::default(),
                 generated_tokens: std::mem::take(generated_tokens),
                 generated_text: std::mem::take(generated_text),
@@ -2645,6 +2689,456 @@ mod tests {
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_engine_auxiliary_half_scales_refuse_retry_and_outlive_engine() -> anyhow::Result<()> {
+        use crate::{
+            DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineConfig, EngineDecodeBackend,
+            GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice,
+            ResourceLimit, ResourceLimits,
+        };
+        use onnx_runtime_loader::proto::onnx;
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+        use prost::Message;
+        struct Policy(ProcessMemoryManager);
+        impl MemoryAuthorityProvider for Policy {
+            fn process_memory_manager(&self) -> ProcessMemoryManager {
+                self.0.clone()
+            }
+            fn validate_limit(
+                &self,
+                _: &DeviceCompatibilityDomain,
+                _: ResourceLimit,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn authority(
+                &self,
+                domain: &DeviceCompatibilityDomain,
+                bytes: u64,
+            ) -> anyhow::Result<DeviceMemoryAuthority> {
+                Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
+            }
+        }
+        fn copy_fixture(source: &Path, target: &Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(target)?;
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    copy_fixture(&entry.path(), &target.join(entry.file_name()))?;
+                } else {
+                    std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+                }
+            }
+            Ok(())
+        }
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+        let directory = tempfile::tempdir()?;
+        copy_fixture(&fixture, directory.path())?;
+        let metadata_path = directory.path().join("inference_metadata.yaml");
+        let mut yaml: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
+        let n = usize::try_from(yaml["model"]["vocab_size"].as_u64().unwrap())?;
+        let k = usize::try_from(
+            yaml["speculative"]["proposal_execution"]["hidden_size"]
+                .as_u64()
+                .unwrap(),
+        )?;
+        assert!(n > 0 && k >= 16 && k.is_power_of_two());
+        let previous =
+            yaml["speculative"]["proposal_execution"]["weights"]["lm_head"]["initializer"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        yaml["speculative"]["proposal_execution"]["weights"]["lm_head"]["initializer"] =
+            "aux_lm_head.weight".into();
+        let mut replaced = 0;
+        for shared in yaml["speculative"]["shared_weights"]
+            .as_sequence_mut()
+            .unwrap()
+        {
+            if shared["initializer"].as_str() == Some(previous.as_str()) {
+                shared["initializer"] = "aux_lm_head.weight".into();
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 1);
+        std::fs::write(&metadata_path, serde_yaml::to_string(&yaml)?)?;
+        // Keep the target computation untouched. The canonical original source
+        // catalog must retain these declared auxiliary initializers even after
+        // execution preparation drops graph-unreferenced values.
+        let raw = onnx_runtime_loader::read_model_binary(fixture.join("model.onnx.textproto"))?;
+        let mut model = onnx::ModelProto::decode(raw.as_slice())?;
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializer.push(onnx::TensorProto {
+            name: "aux_lm_head.weight".into(),
+            data_type: IrDataType::Uint8.to_onnx(),
+            dims: vec![i64::try_from(n)?, 1, i64::try_from(k / 2)?],
+            raw_data: vec![0x88; n * k / 2],
+            ..Default::default()
+        });
+        graph.initializer.push(onnx::TensorProto {
+            name: "aux_lm_head.scales".into(),
+            data_type: IrDataType::Float16.to_onnx(),
+            dims: vec![i64::try_from(n)?, 1],
+            raw_data: [0x00, 0x3c].repeat(n),
+            ..Default::default()
+        });
+        std::fs::write(directory.path().join("model.onnx"), model.encode_to_vec())?;
+        let metadata = onnx_genai_metadata::load_metadata(&metadata_path)?;
+        let resolved = crate::config::ResolvedMtpConfig::from_canonical_metadata(
+            &metadata,
+            directory.path(),
+            n,
+            1,
+        )?;
+        let config = |mode| EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            speculative_mode: mode,
+            num_speculative_tokens: 1,
+            limits: ResourceLimits {
+                host_ram_limit: ResourceLimit::Bytes(8 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let request = || {
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
+            request.options.max_new_tokens = 2;
+            request.options.greedy = true;
+            request.options.stop_on_eos = false;
+            request
+        };
+        let mut plain = Engine::from_dir(directory.path(), config(SpeculativeMode::None))?;
+        let expected = plain.generate(request())?.token_ids;
+        assert_eq!(expected.len(), 2);
+        drop(plain);
+        let converted_bytes = u64::try_from(n * 4)?;
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: converted_bytes - 1,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?;
+        let policy = Arc::new(Policy(manager.clone()));
+        let error = Engine::from_dir_with_memory_authority_provider(
+            directory.path(),
+            config(SpeculativeMode::Mtp(resolved.public_config.clone())),
+            policy.clone(),
+        )
+        .err()
+        .expect("actual Engine caller must refuse converted scale capacity");
+        assert!(
+            format!("{error:#}")
+                .contains("before converting quantised LM-head scales 'aux_lm_head.scales'"),
+            "{error:#}"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.allocations.is_empty());
+        manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
+        let mut engine = Engine::from_dir_with_memory_authority_provider(
+            directory.path(),
+            config(SpeculativeMode::Mtp(resolved.public_config)),
+            policy,
+        )?;
+        assert!(
+            engine
+                .governor()
+                .process_memory_manager()
+                .is_same_instance(&manager)
+        );
+        assert!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .any(|a| a.role == MemoryRole::Weights && a.charged_bytes == converted_bytes)
+        );
+        assert_eq!(engine.generate(request())?.token_ids, expected);
+        let retained = engine
+            .mtp
+            .as_ref()
+            .expect("canonical MTP loaded")
+            .lm_head
+            .clone();
+        assert!(matches!(&retained, MtpLmHead::Quantized(_)));
+        drop(engine);
+        assert!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .any(|a| a.role == MemoryRole::Weights && a.charged_bytes == converted_bytes)
+        );
+        let mut logits = vec![1.0; n];
+        retained.logits(&vec![1.0; k], &mut logits)?;
+        assert_eq!(
+            logits,
+            vec![0.0; n],
+            "wire nibble 8 equals the implicit zero point; the retained actual Native projection remains executable"
+        );
+        drop(retained);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.allocations.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn projection_scale_resources(
+        limit: u64,
+    ) -> (
+        onnx_runtime_ep_cpu::CpuMemoryResources,
+        onnx_runtime_memory_governor::ProcessMemoryManager,
+        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    ) {
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            limit,
+            0,
+        )));
+        let domain =
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        (
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(domain)
+                .unwrap(),
+            manager,
+            governor,
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn half_projection_scales_admit_before_conversion_and_retain_final_physical_owner()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        for (dtype, raw) in [
+            (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
+            (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
+        ] {
+            let (resources, manager, governor) = projection_scale_resources(16);
+            let blocker = resources
+                .buffer_memory()
+                .unwrap()
+                .owned_bytes(9, MemoryRole::Activation)?;
+            let source = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                dtype,
+                vec![2],
+                raw.clone(),
+            )));
+            let error =
+                widen_projection_scales(&source, &raw, "scale-wire", &resources).unwrap_err();
+            assert!(format!("{error:#}").contains("scale-wire"));
+            assert_eq!(governor.used(Tier::Host), 9);
+            assert_eq!(manager.process_used(Tier::Host), 9);
+            assert!(
+                resources
+                    .buffer_memory()
+                    .unwrap()
+                    .owned_bytes(usize::MAX, MemoryRole::Weights)
+                    .is_err()
+            );
+            drop(blocker);
+            let converted = widen_projection_scales(&source, &raw, "scale-wire", &resources)?;
+            let WeightRef::Inline(converted_tensor) = &converted else {
+                unreachable!()
+            };
+            assert_eq!(converted_tensor.dtype, IrDataType::Float32);
+            assert_eq!(
+                converted_tensor.data,
+                [1.0_f32.to_le_bytes(), (-2.0_f32).to_le_bytes()].concat()
+            );
+            let retained = converted_tensor.data.clone();
+            let pointer = retained.as_ptr();
+            let WeightRef::Inline(original) = &source else {
+                unreachable!()
+            };
+            assert_eq!(original.dtype, dtype);
+            assert_eq!(original.data, raw);
+            assert_eq!(manager.snapshot()?.allocations[0].role, MemoryRole::Weights);
+            drop(converted);
+            drop(source);
+            drop(resources);
+            assert_eq!(retained.as_ptr(), pointer);
+            assert_eq!(governor.used(Tier::Host), 8);
+            assert_eq!(manager.process_used(Tier::Host), 8);
+            drop(retained);
+            assert_eq!(governor.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn half_projection_scale_validation_and_nonfinite_bits_preserve_source_semantics()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let (resources, manager, governor) = projection_scale_resources(16);
+        for (dtype, raw) in [
+            (
+                IrDataType::Float16,
+                vec![0x00, 0x7c, 0x00, 0xfc, 0x00, 0x7e],
+            ),
+            (
+                IrDataType::BFloat16,
+                vec![0x80, 0x7f, 0x80, 0xff, 0xc0, 0x7f],
+            ),
+        ] {
+            let source = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                dtype,
+                vec![3],
+                raw.clone(),
+            )));
+            let converted = widen_projection_scales(&source, &raw, "nonfinite-scales", &resources)?;
+            let WeightRef::Inline(converted) = converted else {
+                unreachable!()
+            };
+            assert_eq!(
+                converted.data,
+                [
+                    0x7f80_0000_u32.to_le_bytes(),
+                    0xff80_0000_u32.to_le_bytes(),
+                    0x7fc0_0000_u32.to_le_bytes()
+                ]
+                .concat()
+            );
+            drop(converted);
+        }
+        let wrong = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            IrDataType::Float16,
+            vec![2],
+            vec![0; 3],
+        )));
+        assert!(
+            widen_projection_scales(&wrong, &[0; 3], "bad-length", &resources)
+                .unwrap_err()
+                .to_string()
+                .contains("bad-length")
+        );
+        let overflow = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            IrDataType::Float16,
+            vec![usize::MAX],
+            vec![],
+        )));
+        assert!(
+            widen_projection_scales(&overflow, &[], "bad-shape", &resources)
+                .unwrap_err()
+                .to_string()
+                .contains("bad-shape")
+        );
+        let wrong_dtype = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            IrDataType::Float32,
+            vec![1],
+            vec![0; 4],
+        )));
+        assert!(
+            widen_projection_scales(&wrong_dtype, &[0; 4], "bad-dtype", &resources)
+                .unwrap_err()
+                .to_string()
+                .contains("bad-dtype")
+        );
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn native_half_scale_projection_uses_actual_host_domain_after_source_drop() -> anyhow::Result<()>
+    {
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        for (dtype, raw) in [
+            (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
+            (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
+        ] {
+            let (resources, manager, governor) = projection_scale_resources(4096);
+            let mut store = WeightStore::new();
+            store.insert_named_initializer(
+                "lm_head.weight".into(),
+                onnx_runtime_ir::ValueId(0),
+                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                    IrDataType::Uint8,
+                    vec![2, 1, 16],
+                    vec![0xaa; 32],
+                ))),
+            )?;
+            store.insert_named_initializer(
+                "lm_head.scales".into(),
+                onnx_runtime_ir::ValueId(1),
+                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                    dtype,
+                    vec![2, 1],
+                    raw.clone(),
+                ))),
+            )?;
+            let store = Arc::new(store);
+            let blocker = resources
+                .buffer_memory()
+                .unwrap()
+                .owned_bytes(4089, MemoryRole::Activation)?;
+            let request = || DraftProjection {
+                device: DraftProjectionDevice::Cpu,
+                cpu_resources: resources.clone(),
+            };
+            let error =
+                build_quantized_draft_lm_head(Arc::clone(&store), "lm_head.weight", 32, request())
+                    .err()
+                    .context(
+                        "scale conversion must fail before execution under real Host pressure",
+                    )?;
+            assert!(format!("{error:#}").contains("scales"));
+            assert_eq!(governor.used(Tier::Host), 4089);
+            drop(blocker);
+            let (head, vocab) =
+                build_quantized_draft_lm_head(Arc::clone(&store), "lm_head.weight", 32, request())?;
+            assert_eq!(vocab, 2);
+            assert_eq!(
+                store
+                    .named_initializer("lm_head.scales")
+                    .unwrap()
+                    .weight()
+                    .dtype(),
+                dtype
+            );
+            assert_eq!(
+                store
+                    .named_initializer("lm_head.scales")
+                    .unwrap()
+                    .bytes()
+                    .unwrap(),
+                raw
+            );
+            drop(store);
+            let mut hidden = [0.0; 32];
+            hidden[0] = 1.0;
+            let mut logits = [0.0; 2];
+            head.logits(&hidden, &mut logits)?;
+            // Wire nibble 0xa minus the schema's implicit zero point 8 is 2;
+            // the two independent scale wire values are +1 and -2.
+            assert_eq!(logits, [2.0, -4.0]);
+            assert!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .any(|a| a.role == MemoryRole::Weights)
+            );
+            drop(head);
+            drop(resources);
+            assert_eq!(governor.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+        }
+        Ok(())
+    }
+
     /// The int4 draft LM-head projection primitive must reproduce a `MatMulNBits`
     /// GEMV from the target's own quantised initializers, argmax-correctly, on
     /// the CPU int4 kernel — the GPU path shares this exact builder. A one-hot
@@ -2685,11 +3179,9 @@ mod tests {
         );
         graph.set_initializer(
             weight_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n, k_blocks, blob],
-                weight,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![n, k_blocks, blob], weight).into(),
+            ),
         );
         let scales_value = graph.create_named_value(
             "lm_head.scales",
@@ -2698,11 +3190,14 @@ mod tests {
         );
         graph.set_initializer(
             scales_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![n, k_blocks],
-                scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![n, k_blocks],
+                    scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+                .into(),
+            ),
         );
         let logits_value =
             graph.create_named_value("logits", DataType::Float32, static_shape([1, n]));
@@ -2723,17 +3218,35 @@ mod tests {
             .insert("block_size".to_string(), Attribute::Int(block_size));
         graph.insert_node(node);
 
+        let mut store = WeightStore::new();
+        for (value, weight) in std::mem::take(&mut graph.initializers) {
+            store.insert_named_initializer(
+                graph.value(value).name.clone().unwrap(),
+                value,
+                weight,
+            )?;
+        }
+        drop(graph);
+        let store = Arc::new(store);
+        let weak_source = Arc::downgrade(&store);
         let (lm_head, vocab) = build_quantized_draft_lm_head(
-            &graph,
-            Arc::new(WeightStore::new()),
+            Arc::clone(&store),
             "lm_head.weight",
             k,
-            DraftProjectionDevice::Cpu {
-                retain_caches: true,
+            DraftProjection {
+                device: DraftProjectionDevice::Cpu,
+                cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                    .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(true)),
             },
         )?;
         assert_eq!(vocab, n);
         assert_eq!(lm_head.vocab_size(), n);
+        assert!(Arc::ptr_eq(
+            lm_head.session.lock().unwrap().initializer_store(),
+            &store
+        ));
+        drop(store);
+        assert!(weak_source.upgrade().is_some());
 
         // One-hot hidden at k=0 selects each column's lead weight.
         let mut hidden = vec![0.0f32; k];
@@ -2755,6 +3268,8 @@ mod tests {
                 );
             }
         }
+        drop(lm_head);
+        assert!(weak_source.upgrade().is_none());
         Ok(())
     }
 
@@ -2790,7 +3305,9 @@ mod tests {
     #[test]
     fn speculative_proposer_trait_supports_non_draft_sources() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = StubProposer {
             tokens: vec![3, 5],
             accepted: None,
@@ -2825,7 +3342,9 @@ mod tests {
     #[test]
     fn ngram_proposer_copies_most_recent_matching_continuation() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = NgramProposer::new(2, 4)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
             width: 3,
@@ -2856,7 +3375,9 @@ mod tests {
         );
 
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = |tokens| SpeculativeProposerContext {
             width: 4,
             context_tokens: tokens,
@@ -2880,7 +3401,9 @@ mod tests {
     #[test]
     fn ngram_proposer_respects_request_and_config_widths() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let tokens = [1, 2, 3, 4, 1, 2];
         let mut proposer = NgramProposer::new(2, 2)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
@@ -2967,7 +3490,9 @@ mod tests {
         LmHead::logits(&lm_head, &hidden, &mut logits)?;
         let guaranteed = argmax(&logits).context("target logits were empty")? as TokenId;
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = MtpProposer::new(&head, MtpDecodeOptions::default(), embedder, lm_head)?;
 
         fn assert_speculative_proposer<T: SpeculativeProposer>(_proposer: &T) {}
@@ -3060,7 +3585,9 @@ mod tests {
             },
         )?;
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let target_hc = vec![0.0; 4];
 
         let proposal = proposer.propose(&SpeculativeProposerContext {
@@ -3087,16 +3614,109 @@ mod tests {
     }
 
     #[test]
+    fn target_initializer_byte_overflow_is_an_error_without_materializing_payload() {
+        let rows = usize::MAX / size_of::<f32>() + 1;
+        assert_eq!(rows.checked_mul(1), Some(rows));
+        let mut store = WeightStore::new();
+        store
+            .insert_named_initializer(
+                "oversized_dense".into(),
+                onnx_runtime_ir::ValueId(0),
+                onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        IrDataType::Float32,
+                        vec![rows, 1],
+                        Vec::new(),
+                    ),
+                )),
+            )
+            .unwrap();
+        let source = Arc::new(store)
+            .named_initializer("oversized_dense")
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TargetInitializerMatrix::new(source, rows, 1)
+        }));
+        let error = outcome
+            .expect("metadata-only byte overflow must return Err, not panic")
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Float32")
+                && message.contains("byte count")
+                && message.contains("reduce its declared matrix dimensions"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn mtp_dense_catalog_preserves_all_float_storage_and_source_lifetime() -> anyhow::Result<()> {
+        use onnx_runtime_ir::{DataType, TensorData, ValueId, WeightRef};
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let bytes = [1.0_f32, 2.0, 3.0, 4.0]
+                .into_iter()
+                .flat_map(|value| match dtype {
+                    DataType::Float32 => value.to_le_bytes().to_vec(),
+                    DataType::Float16 => half::f16::from_f32(value).to_le_bytes().to_vec(),
+                    DataType::BFloat16 => half::bf16::from_f32(value).to_le_bytes().to_vec(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let payload = Arc::new(TensorData::from_raw(dtype, vec![2, 2], bytes));
+            let pointer = payload.data.as_ptr();
+            let mut store = WeightStore::new();
+            store.insert_named_initializer(
+                "embedding".into(),
+                ValueId(0),
+                WeightRef::Inline(Arc::clone(&payload)),
+            )?;
+            store.insert_named_initializer(
+                "head".into(),
+                ValueId(1),
+                WeightRef::Inline(payload),
+            )?;
+            let store = Arc::new(store);
+            let weak_source = Arc::downgrade(&store);
+            let error =
+                load_target_initializer_adapters(Arc::clone(&store), "missing", "head", 2, None)
+                    .err()
+                    .context("missing original name must fail")?;
+            assert!(error.to_string().contains("initializer 'missing'"));
+            let (embedder, head, vocab) =
+                load_target_initializer_adapters(Arc::clone(&store), "embedding", "head", 2, None)?;
+            assert_eq!(vocab, 2);
+            drop(store);
+            let MtpEmbedder::TargetInitializer(ref source) = embedder else {
+                panic!("catalog embedder")
+            };
+            assert_eq!(source.matrix.source.bytes().unwrap().as_ptr(), pointer);
+            let mut embedding = [0.0; 2];
+            embedder.embed(1, &mut embedding)?;
+            assert_eq!(embedding, [3.0, 4.0]);
+            let mut logits = [0.0; 2];
+            head.logits(&[1.0, 2.0], &mut logits)?;
+            assert_eq!(logits, [7.0, 10.0], "{dtype:?}");
+            drop(embedder);
+            assert!(weak_source.upgrade().is_some());
+            drop(head);
+            assert!(weak_source.upgrade().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mtp_package_references_borrow_target_initializers() -> anyhow::Result<()> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+        let (graph, store) =
+            onnx_runtime_loader::load_model_with_weights(fixture.join("model.onnx.textproto"))?;
+        drop(graph);
         let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(
-            &fixture.join("model.onnx.textproto"),
+            store,
             "transformer.wte.weight",
             "lm_head.weight_t",
             16,
             None,
-            &[],
         )?;
         assert_eq!(vocab_size, 32);
 
@@ -3147,7 +3767,9 @@ mod tests {
             lcg_weights(0x3000_0003, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let mut proposer = Eagle3Proposer::new(&head, Eagle3DecodeOptions::default(), embedder)?;
         let proposal = proposer.propose(&SpeculativeProposerContext {
             width: 4,
@@ -3185,7 +3807,9 @@ mod tests {
             lcg_weights(0x3000_0003, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = SpeculativeProposerContext {
             width: 2,
             context_tokens: &[1, 2],
@@ -3269,7 +3893,9 @@ mod tests {
             lcg_weights(0x6000_0006, HIDDEN),
         ];
         let options = GenerateOptions::default();
-        let chain = ProcessorChain::new();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         let context = SpeculativeProposerContext {
             width: 3,
             context_tokens: &[4, 5, 6],

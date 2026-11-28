@@ -9,10 +9,7 @@ use crate::config::{
     TokenLogprob,
 };
 use crate::logits::{ProcessorChain, ProcessorContext, TokenId};
-use crate::processors::{
-    finish_reason_after_token, select_next_token, select_next_token_with_rng,
-    select_next_token_with_sampler,
-};
+use crate::processors::finish_reason_after_token;
 use crate::sampling::{Sampler, SamplingRng};
 use onnx_genai_ort::Tokenizer;
 
@@ -162,6 +159,7 @@ impl GenerationClock {
 }
 
 pub(crate) struct DecodeLoopState {
+    pub(crate) allocation_scope: crate::ProcessorAllocationScope,
     pub(crate) clock: GenerationClock,
     pub(crate) generated_tokens: Vec<TokenId>,
     pub(crate) generated_text: String,
@@ -183,16 +181,24 @@ impl DecodeLoopState {
         prefix_cache_hit_len: usize,
         seed: Option<u64>,
         top_logprobs: Option<usize>,
+        allocation_scope: crate::ProcessorAllocationScope,
     ) -> Self {
-        Self::with_rng(prefix_cache_hit_len, SamplingRng::new(seed), top_logprobs)
+        Self::with_rng(
+            prefix_cache_hit_len,
+            SamplingRng::new(seed),
+            top_logprobs,
+            allocation_scope,
+        )
     }
 
     pub(crate) fn with_rng(
         prefix_cache_hit_len: usize,
         rng: SamplingRng,
         top_logprobs: Option<usize>,
+        allocation_scope: crate::ProcessorAllocationScope,
     ) -> Self {
         Self {
+            allocation_scope,
             clock: GenerationClock::default(),
             generated_tokens: Vec::new(),
             generated_text: String::new(),
@@ -263,6 +269,8 @@ pub(crate) struct ForwardOutcome {
     /// RNG draw already consumed by an attempted device sample, reused by the
     /// host fallback so a seeded run samples identically either way.
     pub(crate) rng_value: Option<f32>,
+    /// Preview draw is committed only after host processor admission succeeds.
+    rng_after: Option<SamplingRng>,
 }
 
 /// Run one decoder forward pass, taking the device fast path when it applies.
@@ -302,8 +310,10 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
             device_token: Some(backend.next_token_greedy()?),
             logits: None,
             rng_value: None,
+            rng_after: None,
         });
     }
+    let mut preview_rng = state.rng.clone();
     let sampled_params =
         matches!(plan, crate::processors::DeviceSamplingPlan::Sampled).then(|| {
             onnx_genai_ort::DeviceSampleParams {
@@ -312,7 +322,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
                 top_p: options.top_p,
                 min_p: options.min_p,
                 greedy: false,
-                rng_value: state.rng.value_for(options),
+                rng_value: preview_rng.value_for(options),
             }
         });
     if let Some(params) = sampled_params.as_ref() {
@@ -325,10 +335,12 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         // must stay armed for the single-token steps that can device-sample.
         match result {
             Ok(Some(token)) => {
+                state.rng = preview_rng;
                 return Ok(ForwardOutcome {
                     device_token: Some(token),
                     logits: None,
                     rng_value: Some(params.rng_value),
+                    rng_after: None,
                 });
             }
             Ok(None) => {}
@@ -343,6 +355,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         device_token: None,
         logits: Some(logits),
         rng_value: sampled_params.as_ref().map(|params| params.rng_value),
+        rng_after: sampled_params.is_some().then_some(preview_rng),
     })
 }
 
@@ -374,9 +387,9 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                 ProcessorContext::default()
             } else {
                 ProcessorContext {
-                    prompt_tokens: backend.processor_prompt_tokens().to_vec(),
-                    generated_tokens: state.generated_tokens.clone(),
-                    generated_text: state.generated_text.clone(),
+                    prompt_tokens: backend.processor_prompt_tokens(),
+                    generated_tokens: &state.generated_tokens,
+                    generated_text: &state.generated_text,
                     step: state.step,
                 }
             };
@@ -386,29 +399,34 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
             let probabilities = ProbabilitySnapshot::capture(options, &logits)?;
             let token_id = {
                 let _span = onnx_genai_ort::prof_span!("loop.sampling");
-                if chain.is_empty() {
-                    let token = if let Some(sampler) = state.custom_sampler.as_deref_mut() {
-                        sampler.sample(&logits, &context)
-                    } else {
-                        let value = forward
-                            .rng_value
-                            .unwrap_or_else(|| state.rng.value_for(options));
-                        crate::sampling::default_sampler_for_options(options, value)
-                            .sample(&logits, &context)
-                    };
-                    chain.on_selected(token, &context)?;
-                    token
-                } else if let Some(sampler) = state.custom_sampler.as_deref_mut() {
-                    select_next_token_with_sampler(logits.try_mut()?, &context, chain, sampler)?
-                } else if let Some(rng_value) = forward.rng_value {
-                    select_next_token(logits.try_mut()?, &context, options, chain, rng_value)?
+                // Prepare every Host processor before committing the preview
+                // draw used by a failed/non-applicable device sampling attempt.
+                let mut prepared = chain.prepare(logits.len(), &context)?;
+                // Model probability snapshots may share this row. Acquire its
+                // writable replacement before committing any RNG preview/draw.
+                let writable_logits = logits.try_mut()?;
+                if let Some(rng_after) = forward.rng_after {
+                    state.rng = rng_after;
+                }
+                if let Some(sampler) = state.custom_sampler.as_deref_mut() {
+                    crate::processors::select_next_token_prepared_with_sampler(
+                        writable_logits,
+                        &context,
+                        chain,
+                        sampler,
+                        &mut prepared,
+                    )?
                 } else {
-                    select_next_token_with_rng(
-                        logits.try_mut()?,
+                    let value = forward
+                        .rng_value
+                        .unwrap_or_else(|| state.rng.value_for(options));
+                    crate::processors::select_next_token_prepared(
+                        writable_logits,
                         &context,
                         options,
                         chain,
-                        &mut state.rng,
+                        value,
+                        &mut prepared,
                     )?
                 }
             };
@@ -460,14 +478,13 @@ pub(crate) fn commit_selected_token(
         );
         state
             .text_decoder
-            .set_byte_limit(options.max_constraint_bytes);
-        if let Some(contract) = chain.publication_decoder() {
+            .set_byte_limit(options.max_constraint_bytes)?;
+        if let Some(prepared) = chain.publication_preparation() {
+            state.text_decoder.bind_preparation(prepared.clone());
+        } else if let Some(contract) = chain.publication_decoder() {
             state
                 .text_decoder
                 .bind_literal_decoder(contract.clone(), options.max_constraint_bytes);
-            state
-                .text_decoder
-                .retain_shared_workspace(chain.publication_workspace());
         }
     }
     state.generated_tokens.push(token_id);
@@ -482,6 +499,15 @@ pub(crate) fn commit_selected_token(
         || !chain.is_empty()
         || state.custom_sampler.is_some()
         || chain.publication_decoder().is_some();
+    let publication_admission = if decode_text {
+        Some(crate::canonical_decode_bound::publication_admission(
+            tokenizer,
+            &state.generated_tokens,
+            &state.allocation_scope,
+        )?)
+    } else {
+        None
+    };
     let mut token_text = if decode_text {
         let _span = onnx_genai_ort::prof_span!("loop.detokenize");
         state.text_decoder.step(tokenizer, token_id)?
@@ -492,13 +518,13 @@ pub(crate) fn commit_selected_token(
         commit_span.set_arg("token", token_text.clone());
     }
     state.generated_text.push_str(&token_text);
-    let mut context = if chain.is_empty() {
+    let context = if chain.is_empty() {
         ProcessorContext::default()
     } else {
         ProcessorContext {
-            prompt_tokens: prompt_tokens.to_vec(),
-            generated_tokens: state.generated_tokens.clone(),
-            generated_text: state.generated_text.clone(),
+            prompt_tokens,
+            generated_tokens: &state.generated_tokens,
+            generated_text: &state.generated_text,
             step: state.step,
         }
     };
@@ -508,7 +534,12 @@ pub(crate) fn commit_selected_token(
         state.generated_text.push_str(&tail);
         token_text.push_str(&tail);
         if !tail.is_empty() && finish_reason.is_none() && !chain.is_empty() {
-            context.generated_text.push_str(&tail);
+            let context = ProcessorContext {
+                prompt_tokens,
+                generated_tokens: &state.generated_tokens,
+                generated_text: &state.generated_text,
+                step: state.step,
+            };
             finish_reason = finish_reason_after_token(token_id, options, chain, &context);
         }
     }
@@ -527,7 +558,10 @@ pub(crate) fn commit_selected_token(
                 .and_then(|values| values.last())
                 .cloned(),
             token_id,
-            text: token_text,
+            text: match publication_admission {
+                Some(admission) => crate::Utf8Text::from_admitted_string(token_text, admission)?,
+                None => crate::Utf8Text::empty(),
+            },
             finish_reason: finish_reason.clone(),
         })?;
     }
@@ -542,17 +576,49 @@ pub(crate) fn finish_result(
     prefix_cache_hit_len: usize,
     logprobs: Option<&[TokenLogprob]>,
     options: &GenerateOptions,
+    context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<GenerateResult> {
+    let scope = context.scope;
+    let token_ids = crate::TokenIds::copy_from(
+        scope.clone(),
+        generated_tokens,
+        crate::ProcessorAllocationRole::Output,
+    )?;
+    let text_fragments = if logprobs.is_some() {
+        crate::canonical_decode_bound::fragments(
+            Some(tokenizer),
+            token_ids.clone(),
+            &options.effective_preserved_tokens(),
+            context,
+        )?
+    } else {
+        crate::TokenTextFragments::empty()
+    };
+    let logprobs = logprobs
+        .map(|entries| {
+            crate::GenerationLogprobs::prepare(
+                entries.to_vec(),
+                text_fragments.clone(),
+                generated_tokens,
+            )
+        })
+        .transpose()?;
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
-        text: crate::tokenization::decode_generation_output(tokenizer, generated_tokens, options)?,
+        text_fragments,
+        text: crate::canonical_decode_bound::generation_text(
+            tokenizer,
+            generated_tokens,
+            options,
+            context,
+        )?,
         preserved_tokens: options.effective_preserved_tokens(),
-        token_ids: generated_tokens.to_vec(),
+        token_ids,
         finish_reason,
         tool_calls: Vec::new(),
         prefix_cache_hit_len,
-        logprobs: logprobs.map(<[TokenLogprob]>::to_vec),
+        logprobs,
         budget_cap: None,
     })
 }
@@ -706,6 +772,180 @@ mod tests {
     use crate::processors::build_processor_chain;
     use std::path::Path;
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation()
+    -> anyhow::Result<()> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use onnx_runtime_ir::{DataType, Graph, static_shape};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Probe(Arc<AtomicUsize>);
+        impl crate::LogitProcessor for Probe {
+            fn process(
+                &self,
+                logits: &mut [f32],
+                _: &ProcessorContext,
+                _: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                logits[0] += 100.0;
+                Ok(())
+            }
+            fn name(&self) -> &str {
+                "preflight_write_probe"
+            }
+        }
+        struct SamplerProbe(Arc<AtomicUsize>);
+        impl crate::Sampler for SamplerProbe {
+            fn sample(
+                &mut self,
+                _: &[f32],
+                _: &ProcessorContext,
+                _: &crate::ProcessorAllocationScope,
+            ) -> TokenId {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            fn name(&self) -> &str {
+                "preflight_sampler_probe"
+            }
+        }
+        let tokenizer = tokenizer()?;
+        for preview in [false, true] {
+            for custom_sampler in [false, true] {
+                let manager = ProcessMemoryManager::new()?;
+                let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    DeviceKey::HOST,
+                    0,
+                    65536,
+                    0,
+                )));
+                let domain = CpuBufferMemory::governed(&manager, books.clone())?;
+                let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+                    CpuMemoryResources::default().with_buffer_memory(domain)?,
+                )?);
+                let mut graph = Graph::new();
+                graph.opset_imports.insert(String::new(), 17);
+                let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
+                graph.add_input(input);
+                graph.add_output(input);
+                let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+                    graph,
+                    Arc::new(onnx_runtime_loader::WeightStore::new()),
+                    Path::new("."),
+                    cpu,
+                    None,
+                )?;
+                let allocator = session.host_tensor_allocator()?;
+                let scope = crate::ProcessorAllocationScope::host(
+                    books.clone(),
+                    &manager,
+                    allocator.clone(),
+                )?;
+                let host_baseline = manager.process_used(Tier::Host);
+                let ledger_baseline = books.used(Tier::Host);
+                let mut backing = allocator.array::<f32>(3)?;
+                backing.as_mut_slice().copy_from_slice(&[0.0, 0.4, 1.0]);
+                let mut logits = crate::LogitsBatch::from_array(backing, 1, 3)?
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                let full_quota = host_baseline + 12;
+                assert_eq!(manager.process_used(Tier::Host), full_quota);
+                manager.set_process_limit(Tier::Host, full_quota)?;
+                // This row has no external aliases: unique mutation succeeds
+                // at full quota. Only Model capture inside the working step
+                // introduces the alias that requires a new 12-byte COW owner.
+                assert_eq!(logits.try_mut()?, [0.0, 0.4, 1.0]);
+                assert_eq!(manager.process_used(Tier::Host), full_quota);
+                let writes = Arc::new(AtomicUsize::new(0));
+                let samples = Arc::new(AtomicUsize::new(0));
+                let mut chain = ProcessorChain::new(scope.clone());
+                chain.add(Box::new(Probe(writes.clone())));
+                let options = GenerateOptions {
+                    seed: Some(41),
+                    greedy: false,
+                    temperature: 1.0,
+                    top_logprobs: Some(1),
+                    logprob_source: crate::LogprobSource::Model,
+                    stop_on_eos: false,
+                    ..Default::default()
+                };
+                let mut state = DecodeLoopState::new(0, options.seed, options.top_logprobs, scope);
+                if custom_sampler {
+                    state.custom_sampler = Some(Box::new(SamplerProbe(samples.clone())));
+                }
+                let mut expected_rng = state.rng.clone();
+                let mut preview_rng = state.rng.clone();
+                let preview_value = preview_rng.value_for(&options);
+                let forward = ForwardOutcome {
+                    device_token: None,
+                    logits: Some(logits),
+                    rng_value: preview.then_some(preview_value),
+                    rng_after: preview.then_some(preview_rng),
+                };
+                let mut backend = MockBackend::new(false);
+                let mut publications = 0;
+                let error = select_and_commit_step(
+                    &mut backend,
+                    &mut state,
+                    &options,
+                    &chain,
+                    &tokenizer,
+                    forward,
+                    Some(&mut |_| {
+                        publications += 1;
+                        Ok(())
+                    }),
+                )
+                .unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("mutable Native logits row"),
+                    "preview={preview}, custom={custom_sampler}: {message}"
+                );
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                    "{message}"
+                );
+                let mut actual_rng = state.rng.clone();
+                for draw in 0..16 {
+                    assert_eq!(
+                        actual_rng.value_for(&options).to_bits(),
+                        expected_rng.value_for(&options).to_bits(),
+                        "working RNG changed at draw {draw}, preview={preview}, custom={custom_sampler}"
+                    );
+                }
+                assert_eq!(writes.load(Ordering::SeqCst), 0);
+                assert_eq!(samples.load(Ordering::SeqCst), 0);
+                assert_eq!(publications, 0);
+                assert!(backend.committed.is_empty());
+                assert!(state.generated_tokens.is_empty());
+                assert!(state.generated_text.is_empty());
+                assert_eq!(state.step, 0);
+                assert!(state.logprobs.as_ref().unwrap().is_empty());
+                assert_eq!(manager.process_used(Tier::Host), host_baseline);
+                assert_eq!(books.used(Tier::Host), ledger_baseline);
+                drop(state);
+                drop(chain);
+                drop(allocator);
+                drop(session);
+                assert_eq!(manager.process_used(Tier::Host), 0);
+                assert_eq!(books.used(Tier::Host), 0);
+            }
+        }
+        Ok(())
+    }
+
     #[derive(Clone, Copy)]
     enum SampledOutcome {
         HardError,
@@ -853,18 +1093,24 @@ mod tests {
                     max_new_tokens: 2,
                     ..Default::default()
                 };
-                let mut state = DecodeLoopState::new(0, None, None);
+                let mut state = DecodeLoopState::new(
+                    0,
+                    None,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                );
                 let mut events = Vec::new();
                 let mut callback = |token| {
                     events.push(token);
                     Ok(())
                 };
+                let chain = ProcessorChain::new(state.allocation_scope.clone());
                 let finish = commit_selected_token(
                     &mut state,
                     &[],
                     3,
                     &options,
-                    &ProcessorChain::new(),
+                    &chain,
                     &tokenizer,
                     Some(&mut callback),
                     None,
@@ -891,6 +1137,7 @@ mod tests {
                         0,
                         None,
                         &options,
+                        crate::publication_decoder::PublicationContext::from_chain(&chain),
                     )?;
                     assert_eq!(result.token_ids, [3]);
                     assert_eq!(result.text, text);
@@ -908,8 +1155,19 @@ mod tests {
             stop_sequences: vec![crate::logits::StopSequence::Text("tok22 tok22".into())],
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None)?;
-        let mut state = DecodeLoopState::new(0, None, None);
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
+        let mut state = DecodeLoopState::new(
+            0,
+            None,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let mut chunks = Vec::new();
         let mut callback = |token: GenerateToken| {
             chunks.push(token.text);
@@ -942,7 +1200,10 @@ mod tests {
             Some(FinishReason::StopSequence { index: 0 })
         );
         assert_eq!(state.generated_text, "tok22 tok22");
-        assert_eq!(chunks.concat(), state.generated_text);
+        assert_eq!(
+            chunks.iter().map(|text| text.as_str()).collect::<String>(),
+            state.generated_text
+        );
         Ok(())
     }
     #[test]
@@ -967,11 +1228,22 @@ mod tests {
             seed: Some(17),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let tokenizer = tokenizer()?;
 
         let mut fallback_backend = MockBackend::new(true);
-        let mut fallback_state = DecodeLoopState::new(0, options.seed, None);
+        let mut fallback_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let fallback = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut fallback_backend,
@@ -988,7 +1260,12 @@ mod tests {
         )?;
 
         let mut host_backend = MockBackend::new(false);
-        let mut host_state = DecodeLoopState::new(0, options.seed, None);
+        let mut host_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let host = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut host_backend,
@@ -1013,7 +1290,7 @@ mod tests {
     #[test]
     fn seeded_generation_reproduces_the_full_multi_token_stream() -> anyhow::Result<()> {
         let tokenizer = tokenizer()?;
-        let generate = |seed| -> anyhow::Result<Vec<TokenId>> {
+        let generate = |seed| -> anyhow::Result<crate::TokenIds> {
             let options = GenerateOptions {
                 max_new_tokens: 24,
                 greedy: false,
@@ -1021,13 +1298,24 @@ mod tests {
                 seed: Some(seed),
                 ..Default::default()
             };
-            let chain = build_processor_chain(&options, None, false, None)?;
+            let chain = build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )?;
             let mut backend = MockBackend::with_logits(
                 false,
                 SampledOutcome::HardError,
                 vec![vec![0.0; 8]; options.max_new_tokens],
             );
-            let mut state = DecodeLoopState::new(0, options.seed, None);
+            let mut state = DecodeLoopState::new(
+                0,
+                options.seed,
+                None,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+            );
             Ok(crate::pipeline::generation::generate_with_decode_core(
                 &canonical_runtime(),
                 &mut backend,
@@ -1077,11 +1365,22 @@ mod tests {
             seed: Some(17),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let tokenizer = tokenizer()?;
 
         let mut na_backend = MockBackend::with_outcome(true, SampledOutcome::NotApplicable);
-        let mut na_state = DecodeLoopState::new(0, options.seed, None);
+        let mut na_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let na = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut na_backend,
@@ -1098,7 +1397,12 @@ mod tests {
         )?;
 
         let mut host_backend = MockBackend::new(false);
-        let mut host_state = DecodeLoopState::new(0, options.seed, None);
+        let mut host_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let host = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut host_backend,
@@ -1142,12 +1446,23 @@ mod tests {
             seed: Some(17),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let tokenizer = tokenizer()?;
 
         // `HardError` outcome would panic-latch if ever reached; assert it isn't.
         let mut backend = MockBackend::with_outcome(false, SampledOutcome::HardError);
-        let mut state = DecodeLoopState::new(0, options.seed, None);
+        let mut state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let result = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut backend,
@@ -1178,13 +1493,24 @@ mod tests {
             stop_on_eos: false,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         assert!(chain.is_empty());
         let tokenizer = tokenizer()?;
 
         let canonical = canonical_runtime();
         let mut plain_backend = MockBackend::new(false);
-        let mut plain_state = DecodeLoopState::new(0, options.seed, None);
+        let mut plain_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let plain = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut plain_backend,
@@ -1208,7 +1534,12 @@ mod tests {
         };
         let canonical = canonical_runtime();
         let mut streamed_backend = MockBackend::new(false);
-        let mut streamed_state = DecodeLoopState::new(0, options.seed, None);
+        let mut streamed_state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let streamed = crate::pipeline::generation::generate_with_decode_core(
             &canonical,
             &mut streamed_backend,
@@ -1273,10 +1604,21 @@ mod tests {
             stop_on_eos: false,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
-        let mut state = DecodeLoopState::new(0, options.seed, None);
+        let mut state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let mut observer = tagged_json_observer(crate::ToolCallPolicy::Auto);
         let mut delivered = Vec::new();
         let mut callback = |token: GenerateToken| {
@@ -1325,10 +1667,21 @@ mod tests {
             stop_on_eos: false,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
-        let mut state = DecodeLoopState::new(0, options.seed, None);
+        let mut state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let mut observer = tagged_json_observer(crate::ToolCallPolicy::Required);
         let mut delivered = Vec::new();
         let mut callback = |token: GenerateToken| {
@@ -1371,10 +1724,21 @@ mod tests {
             stop_on_eos: false,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
-        let mut state = DecodeLoopState::new(0, options.seed, None);
+        let mut state = DecodeLoopState::new(
+            0,
+            options.seed,
+            None,
+            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        );
         let mut observer = tagged_json_observer(crate::ToolCallPolicy::Auto);
         let mut deliveries = 0;
         let mut callback = |_token: GenerateToken| {

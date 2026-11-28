@@ -90,11 +90,9 @@ fn f32_init(g: &mut Graph, name: &str, dims: &[usize], data: &[f32]) -> ValueId 
     let vid = g.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            dims.to_vec(),
-            f32_bytes(data),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, dims.to_vec(), f32_bytes(data)).into(),
+        ),
     );
     vid
 }
@@ -103,11 +101,9 @@ fn i64_init(g: &mut Graph, name: &str, dims: &[usize], data: &[i64]) -> ValueId 
     let vid = g.create_named_value(name, DataType::Int64, static_shape(dims.iter().copied()));
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            dims.to_vec(),
-            i64_bytes(data),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, dims.to_vec(), i64_bytes(data)).into(),
+        ),
     );
     vid
 }
@@ -340,7 +336,7 @@ fn non_f32_dtypes_permute_correctly_through_the_gather() {
         let vid = g.create_named_value("data", dtype, static_shape(shape.iter().copied()));
         g.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes.clone())),
+            WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes.clone()).into()),
         );
         g.opset_imports.entry(String::new()).or_insert(17);
         let out_dims = vec![2usize, 3, 130, 17];

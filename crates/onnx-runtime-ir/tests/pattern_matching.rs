@@ -1905,11 +1905,9 @@ fn constants_preserve_dtype_rank_immutability_and_storage_errors() {
     let constant = graph.create_value(DataType::Int64, vec![]);
     graph.set_initializer(
         constant,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            3i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 3i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     let (root, _) = op(&mut graph, "Add", &[Some(x), Some(constant)], 1);
     for (text, expected) in [
@@ -1939,7 +1937,7 @@ fn constants_preserve_dtype_rank_immutability_and_storage_errors() {
     graph.set_inputs(vec![x]);
     graph.set_initializer(
         constant,
-        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![], vec![1])),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![], vec![1]).into()),
     );
     assert_eq!(
         MatchSession::new(&graph)
@@ -2437,11 +2435,10 @@ fn domains_comments_strings_and_float_literal_zero_equality() {
     let scalar = graph.create_value(DataType::Float32, vec![]);
     graph.set_initializer(
         scalar,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            (-0.0f32).to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], (-0.0f32).to_le_bytes().to_vec())
+                .into(),
+        ),
     );
     let (root, _) = op(&mut graph, "Add", &[Some(x), Some(scalar)], 1);
     assert!(
@@ -2647,7 +2644,7 @@ fn whole_graph_extra_header_inputs_bind_structural_leaves_like_ort() {
     let weight = graph.create_value(DataType::Float32, vec![2.into()]);
     graph.set_initializer(
         weight,
-        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8])),
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into()),
     );
     let (_, output) = op(&mut graph, "Add", &[Some(x), Some(weight)], 1);
     graph.set_outputs(output);

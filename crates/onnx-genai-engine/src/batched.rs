@@ -163,17 +163,6 @@ impl ContinuousBatchTurn {
     }
 }
 
-impl ContinuousBatchRow {
-    fn processor_context(&self) -> ProcessorContext {
-        ProcessorContext {
-            prompt_tokens: self.context_tokens.clone(),
-            generated_tokens: self.state.generated_tokens.clone(),
-            generated_text: self.state.generated_text.clone(),
-            step: self.state.step,
-        }
-    }
-}
-
 /// Operator-facing description of how many sequences the engine's decode path
 /// can advance in a single shared forward pass.
 ///
@@ -244,7 +233,7 @@ impl BatchingCapability {
 pub struct ContinuousBatchManager<'a> {
     decode: Box<dyn BatchedDecodeSession<'a> + 'a>,
     tokenizer: &'a Tokenizer,
-    memory: Option<crate::memory_authority::EngineMemoryGovernor>,
+    allocation_scope: crate::ProcessorAllocationScope,
     /// Every token id this model ends on, resolved once when the manager is
     /// built. Held here because the manager cannot reach the package's workflow
     /// itself, and reading only the tokenizer's first id is what made a
@@ -385,7 +374,7 @@ impl<'a> ContinuousBatchManager<'a> {
         metadata_max_context: Option<usize>,
         max_batch: usize,
         runtime: Rc<WorkflowRuntime>,
-        memory: Option<crate::memory_authority::EngineMemoryGovernor>,
+        allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
         if max_batch == 0 {
             anyhow::bail!("continuous batch max_batch must be greater than zero");
@@ -405,7 +394,7 @@ impl<'a> ContinuousBatchManager<'a> {
         Ok(Self {
             decode,
             tokenizer,
-            memory,
+            allocation_scope,
             end_tokens,
             metadata_max_context,
             static_max_len,
@@ -458,20 +447,23 @@ impl<'a> ContinuousBatchManager<'a> {
             anyhow::bail!("prompt must contain at least one token");
         }
         let max_context = self.max_context_for_request(&options);
-        let lease = self
-            .memory
-            .as_ref()
-            .map(|memory| crate::byte_stream::reserve_workspace(self.tokenizer, &options, memory))
-            .transpose()?
-            .flatten();
-        let decoder = crate::byte_stream::prepare_literal_output(
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             self.tokenizer,
-            &options.effective_preserved_tokens(),
+            &options,
+            &self.allocation_scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut chain = build_processor_chain(&options, Some(self.tokenizer), false, decoder)
-            .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.retain_decoder_workspace(lease);
+        let mut chain = build_processor_chain(
+            &options,
+            Some(self.tokenizer),
+            false,
+            preparation
+                .as_ref()
+                .map(|prepared| prepared.contract().clone()),
+            self.allocation_scope.clone(),
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+        chain.bind_publication_preparation(preparation);
         if reached_context_limit(prompt_tokens.len(), max_context) {
             self.admissions
                 .push_back(ContinuousBatchAdmission::Assigned { handle });
@@ -485,6 +477,7 @@ impl<'a> ContinuousBatchManager<'a> {
                     0,
                     None,
                     &options,
+                    crate::publication_decoder::PublicationContext::from_chain(&chain),
                 )?,
             });
             return Ok(handle);
@@ -1060,7 +1053,12 @@ impl<'a> ContinuousBatchManager<'a> {
             .assign_row(row_index)
             .map_err(|e| anyhow::anyhow!("Failed to assign continuous row: {e}"))?;
         let rng = SamplingRng::for_row(pending.options.seed, row_index);
-        let loop_state = DecodeLoopState::with_rng(0, rng, pending.options.top_logprobs);
+        let loop_state = DecodeLoopState::with_rng(
+            0,
+            rng,
+            pending.options.top_logprobs,
+            pending.chain.allocation_scope().clone(),
+        );
         let baseline = ContinuousBatchRowBaseline::capture(&pending.prompt_tokens, &loop_state)?;
         let backend = self.decode.snapshot_row(row_index).map_err(|error| {
             anyhow::anyhow!(
@@ -1103,7 +1101,12 @@ impl<'a> ContinuousBatchManager<'a> {
             // so the seeded stream matches the host path.
             RowPending::DeviceToken(token_id) => token_id,
             RowPending::HostLogits(mut logits) => {
-                let context = row.processor_context();
+                let context = ProcessorContext {
+                    prompt_tokens: &row.context_tokens,
+                    generated_tokens: &row.state.generated_tokens,
+                    generated_text: &row.state.generated_text,
+                    step: row.state.step,
+                };
                 let probabilities = ProbabilitySnapshot::capture(&row.options, &logits)?;
                 let token_id = select_next_token_with_rng(
                     logits.try_mut()?,
@@ -1161,6 +1164,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 row.state.prefix_cache_hit_len,
                 row.state.logprobs.as_deref(),
                 &row.options,
+                crate::publication_decoder::PublicationContext::from_chain(&row.chain),
             )?;
             row.turn.stage_finished(row.handle, result);
             Ok((token_id, true))
@@ -1208,6 +1212,7 @@ impl<'a> ContinuousBatchManager<'a> {
         match plan {
             crate::processors::DeviceSamplingPlan::Greedy
             | crate::processors::DeviceSamplingPlan::Sampled => {
+                let mut preview_rng = row.state.rng.clone();
                 let params = onnx_genai_ort::DeviceSampleParams {
                     temperature: row.options.temperature,
                     top_k: row.options.top_k,
@@ -1217,9 +1222,10 @@ impl<'a> ContinuousBatchManager<'a> {
                     // Draw from the same request RNG as the host categorical path
                     // so the seeded token stream is identical whether the row is
                     // routed to the device or the host.
-                    rng_value: row.state.rng.value_for(&row.options),
+                    rng_value: preview_rng.value_for(&row.options),
                 };
                 let token = device_sample_row(logits, buf_index, &params)?;
+                row.state.rng = preview_rng;
                 row.pending = Some(RowPending::DeviceToken(token));
                 self.routed_stats.rows_device_sampled += 1;
                 self.routed_stats.token_id_bytes += u128::from(TOKEN_ID_BYTES);
@@ -1579,7 +1585,7 @@ impl Engine {
         // the precondition is checked once, here, rather than once per caller
         // where a new caller could forget it.
         self.assert_batched_generation_declared()?;
-        let memory = self.governor.memory().clone();
+        let allocation_scope = self.processor_allocation_scope()?;
         // The authored document this batch iterates. Built before the session
         // borrows below because it is read from the package's declared
         // workflow, which the manager cannot reach once it holds a mutable
@@ -1629,7 +1635,7 @@ impl Engine {
                 metadata_max_context,
                 max_batch,
                 runtime,
-                Some(memory.clone()),
+                allocation_scope.clone(),
             );
         }
         #[cfg(not(feature = "native-backend"))]
@@ -1726,7 +1732,7 @@ impl Engine {
             metadata_max_context,
             max_batch,
             runtime,
-            Some(memory.clone()),
+            allocation_scope.clone(),
         )
     }
 
@@ -2554,7 +2560,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let handle = manager
@@ -2592,7 +2598,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let handle = manager
@@ -2617,7 +2623,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let handle = manager
@@ -2858,7 +2864,7 @@ mod tests {
                 None,
                 1,
                 batch_runtime(),
-                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             )
             .unwrap();
             let mut request = greedy_req(1);
@@ -2902,10 +2908,9 @@ mod tests {
                 .as_ref()
                 .expect("stream carries requested distribution");
             assert_eq!(probability.token_id, 4);
-            assert_eq!(
-                result.logprobs.as_ref().unwrap(),
-                &vec![probability.clone()]
-            );
+            let reporting = result.logprobs.as_ref().unwrap();
+            assert_eq!(reporting.len(), 1);
+            assert_eq!(reporting.first(), Some(probability));
             let expected = if source == crate::LogprobSource::Model {
                 -(8.0_f32).ln()
             } else {
@@ -2942,7 +2947,7 @@ mod tests {
             None,
             4,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
 
@@ -2998,7 +3003,7 @@ mod tests {
             None,
             2,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         for _ in 0..2 {
@@ -3028,7 +3033,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let mut request = greedy_req(1);
@@ -3085,7 +3090,7 @@ mod tests {
             None,
             2,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let mut first_request = greedy_req(1);
@@ -3170,7 +3175,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let mut request = greedy_req(1);
@@ -3251,7 +3256,7 @@ mod tests {
             None,
             2,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
 
@@ -3335,7 +3340,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )?;
         let mut request = greedy_req(1);
         request.options.max_prediction_time = Some(std::time::Duration::from_millis(1));
@@ -3417,7 +3422,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
 
@@ -3477,7 +3482,7 @@ mod tests {
             None,
             3,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let mut host_manager = ContinuousBatchManager::new(
@@ -3487,7 +3492,7 @@ mod tests {
             None,
             3,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         for req in build_requests() {
@@ -3562,7 +3567,7 @@ mod tests {
             None,
             3,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         for _ in 0..3 {
@@ -3604,7 +3609,7 @@ mod tests {
             None,
             8,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         manager.submit(capped_greedy_req(1, 3)).unwrap();
@@ -3635,7 +3640,7 @@ mod tests {
             None,
             3,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         manager.submit(capped_greedy_req(1, 1)).unwrap();
@@ -3673,7 +3678,7 @@ mod tests {
             None,
             2,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let short = manager.submit(capped_greedy_req(1, 1)).unwrap();
@@ -3718,7 +3723,7 @@ mod tests {
             None,
             1,
             batch_runtime(),
-            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let occupancy = manager.occupancy();

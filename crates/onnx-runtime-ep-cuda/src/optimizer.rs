@@ -1473,7 +1473,7 @@ impl OptimizationPass for CudaFoldConstantTranspose {
             value.dtype = plan.dtype;
             value.shape = static_shape(plan.out_dims.clone());
             let tensor = TensorData::from_raw(plan.dtype, plan.out_dims, plan.bytes);
-            graph.set_initializer(plan.output, WeightRef::Inline(tensor));
+            graph.set_initializer(plan.output, WeightRef::Inline(tensor.into()));
         }
 
         if changed {
@@ -1687,7 +1687,7 @@ impl OptimizationPass for CudaFoldConstantCast {
             value.dtype = plan.dtype;
             value.shape = static_shape(plan.dims.clone());
             let tensor = TensorData::from_raw(plan.dtype, plan.dims, plan.bytes);
-            graph.set_initializer(plan.output, WeightRef::Inline(tensor));
+            graph.set_initializer(plan.output, WeightRef::Inline(tensor.into()));
         }
 
         if changed {
@@ -3447,33 +3447,25 @@ impl CudaQkvProjectionFusion {
         let fused_weight = graph.create_value(weight_dtype, static_shape(weight_dims.clone()));
         graph.set_initializer(
             fused_weight,
-            WeightRef::Inline(TensorData::from_raw(
-                weight_dtype,
-                weight_dims,
-                weight_bytes,
-            )),
+            WeightRef::Inline(TensorData::from_raw(weight_dtype, weight_dims, weight_bytes).into()),
         );
 
         let scale_len = scale_bytes.len() / scale_dtype.byte_size().max(1);
         let fused_scales = graph.create_value(scale_dtype, static_shape(vec![scale_len]));
         graph.set_initializer(
             fused_scales,
-            WeightRef::Inline(TensorData::from_raw(
-                scale_dtype,
-                vec![scale_len],
-                scale_bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(scale_dtype, vec![scale_len], scale_bytes).into(),
+            ),
         );
 
         let fused_zero = zero_bytes.map(|bytes| {
             let value = graph.create_value(DataType::Uint8, static_shape(vec![bytes.len()]));
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Uint8,
-                    vec![bytes.len()],
-                    bytes,
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![bytes.len()], bytes).into(),
+                ),
             );
             value
         });
@@ -3701,20 +3693,16 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
                 let x = graph.create_value(out.dtype, shape.clone());
                 graph.set_initializer(
                     x,
-                    WeightRef::Inline(TensorData::from_raw(
-                        out.dtype,
-                        out.out_dims.clone(),
-                        out.x_bytes,
-                    )),
+                    WeightRef::Inline(
+                        TensorData::from_raw(out.dtype, out.out_dims.clone(), out.x_bytes).into(),
+                    ),
                 );
                 let y = graph.create_value(out.dtype, shape.clone());
                 graph.set_initializer(
                     y,
-                    WeightRef::Inline(TensorData::from_raw(
-                        out.dtype,
-                        out.out_dims.clone(),
-                        out.y_bytes,
-                    )),
+                    WeightRef::Inline(
+                        TensorData::from_raw(out.dtype, out.out_dims.clone(), out.y_bytes).into(),
+                    ),
                 );
 
                 let value = graph.value_mut(out.value);
@@ -4005,11 +3993,14 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", gamma_dtype, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                gamma_dtype,
-                vec![hidden],
-                vec![0u8; hidden * gamma_dtype.byte_size()],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    gamma_dtype,
+                    vec![hidden],
+                    vec![0u8; hidden * gamma_dtype.byte_size()],
+                )
+                .into(),
+            ),
         );
         let normalized = value(&mut graph, "normalized", DataType::BFloat16, hidden);
         let mut norm = Node::new(
@@ -4656,11 +4647,9 @@ mod tests {
         }
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![rows, cols],
-                bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![rows, cols], bytes).into(),
+            ),
         );
 
         let transposed = graph.create_named_value(
@@ -4753,7 +4742,7 @@ mod tests {
         let weight = graph.create_named_value("weight", src_dtype, vec![Dim::Static(n)]);
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(src_dtype, vec![n], src_bytes)),
+            WeightRef::Inline(TensorData::from_raw(src_dtype, vec![n], src_bytes).into()),
         );
 
         let cast_out = graph.create_named_value("cast_out", dst_dtype, vec![Dim::Static(n)]);
@@ -4881,11 +4870,9 @@ mod tests {
         let weight = graph.create_named_value("weight", DataType::Int4, vec![Dim::Static(4)]);
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int4,
-                vec![4],
-                vec![0x21, 0x43],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int4, vec![4], vec![0x21, 0x43]).into(),
+            ),
         );
         let cast_out =
             graph.create_named_value("cast_out", DataType::Float32, vec![Dim::Static(4)]);
@@ -4974,11 +4961,9 @@ mod tests {
             graph.create_named_value("w", DataType::Int4, vec![Dim::Static(4), Dim::Static(4)]);
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int4,
-                vec![4, 4],
-                vec![0u8; 8],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int4, vec![4, 4], vec![0u8; 8]).into(),
+            ),
         );
         let out =
             graph.create_named_value("wt", DataType::Int4, vec![Dim::Static(4), Dim::Static(4)]);
@@ -5027,11 +5012,9 @@ mod tests {
         }
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![rows, mid, cols],
-                bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![rows, mid, cols], bytes).into(),
+            ),
         );
         let out = graph.create_named_value(
             "wt",
@@ -5104,24 +5087,25 @@ mod tests {
         graph.add_input(x);
         graph.set_initializer(
             packed,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n * (k / 32) * 16],
-                vec![0u8; n * (k / 32) * 16],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![n * (k / 32) * 16],
+                    vec![0u8; n * (k / 32) * 16],
+                )
+                .into(),
+            ),
         );
         graph.set_initializer(
             scales,
-            WeightRef::Inline(TensorData::from_raw(
-                dtype,
-                vec![n * (k / 32)],
-                vec![0u8; n * (k / 32) * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(dtype, vec![n * (k / 32)], vec![0u8; n * (k / 32) * 2]).into(),
+            ),
         );
         if bias_is_initializer {
             graph.set_initializer(
                 bias,
-                WeightRef::Inline(TensorData::from_raw(dtype, vec![n], vec![0u8; n * 2])),
+                WeightRef::Inline(TensorData::from_raw(dtype, vec![n], vec![0u8; n * 2]).into()),
             );
         } else {
             graph.add_input(bias);
@@ -5169,31 +5153,30 @@ mod tests {
         graph.add_input(x);
         graph.set_initializer(
             packed,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n * (k / 32) * 16],
-                vec![0u8; n * (k / 32) * 16],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![n * (k / 32) * 16],
+                    vec![0u8; n * (k / 32) * 16],
+                )
+                .into(),
+            ),
         );
         graph.set_initializer(
             scales,
-            WeightRef::Inline(TensorData::from_raw(
-                dtype,
-                vec![n * (k / 32)],
-                vec![0u8; n * (k / 32) * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(dtype, vec![n * (k / 32)], vec![0u8; n * (k / 32) * 2]).into(),
+            ),
         );
         graph.set_initializer(
             extra,
-            WeightRef::Inline(TensorData::from_raw(
-                extra_dtype,
-                vec![extra_elems],
-                vec![0u8; extra_bytes],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(extra_dtype, vec![extra_elems], vec![0u8; extra_bytes]).into(),
+            ),
         );
         graph.set_initializer(
             bias,
-            WeightRef::Inline(TensorData::from_raw(dtype, vec![n], vec![0u8; n * 2])),
+            WeightRef::Inline(TensorData::from_raw(dtype, vec![n], vec![0u8; n * 2]).into()),
         );
         let mut inputs = vec![Some(x), Some(packed), Some(scales)];
         while inputs.len() < slot {
@@ -5332,19 +5315,25 @@ mod tests {
         let out = value(graph, &format!("{tag}_out"), dtype, n);
         graph.set_initializer(
             packed,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![n * (k / 32) * 16],
-                vec![0u8; n * (k / 32) * 16],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![n * (k / 32) * 16],
+                    vec![0u8; n * (k / 32) * 16],
+                )
+                .into(),
+            ),
         );
         graph.set_initializer(
             scales,
-            WeightRef::Inline(TensorData::from_raw(
-                dtype,
-                vec![n * (k / 32)],
-                vec![0u8; n * (k / 32) * scale_bytes],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    dtype,
+                    vec![n * (k / 32)],
+                    vec![0u8; n * (k / 32) * scale_bytes],
+                )
+                .into(),
+            ),
         );
         graph.insert_node(matmul_nbits(
             vec![Some(x), Some(packed), Some(scales)],
@@ -5748,11 +5737,10 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float16, norm_size);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![norm_size],
-                vec![0u8; norm_size * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![norm_size], vec![0u8; norm_size * 2])
+                    .into(),
+            ),
         );
 
         let normalized = value(&mut graph, "normalized", DataType::Float16, norm_size);
@@ -5992,11 +5980,9 @@ mod tests {
         let bias = vec1d(&mut graph, "norm_bias", DataType::Float16, hidden);
         graph.set_initializer(
             bias,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![hidden],
-                vec![0u8; hidden * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![hidden], vec![0u8; hidden * 2]).into(),
+            ),
         );
         let skip_id = graph
             .nodes
@@ -6291,11 +6277,9 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float16, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![hidden],
-                vec![0u8; hidden * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![hidden], vec![0u8; hidden * 2]).into(),
+            ),
         );
 
         let normalized = value(&mut graph, "normalized", DataType::Float16, hidden);
@@ -6449,11 +6433,10 @@ mod tests {
         for g in [gamma0, gamma1] {
             graph.set_initializer(
                 g,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float16,
-                    vec![hidden],
-                    vec![0u8; hidden * 2],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float16, vec![hidden], vec![0u8; hidden * 2])
+                        .into(),
+                ),
             );
         }
 
@@ -6574,11 +6557,9 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float32, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![hidden],
-                vec![0u8; hidden * 4],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![hidden], vec![0u8; hidden * 4]).into(),
+            ),
         );
 
         let in0 = cast_node(&mut graph, "in0", residual, DataType::Float32, hidden);
@@ -6671,11 +6652,9 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float16, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float16,
-                vec![hidden],
-                vec![0u8; hidden * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![hidden], vec![0u8; hidden * 2]).into(),
+            ),
         );
         let norm_out = value(&mut graph, "norm_out", DataType::Float16, hidden);
         let mut skip = Node::new(
@@ -6737,11 +6716,9 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float32, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![hidden],
-                vec![0u8; hidden * 4],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![hidden], vec![0u8; hidden * 4]).into(),
+            ),
         );
 
         let in0 = cast_node(&mut graph, "in0", residual, DataType::Float32, hidden);
@@ -6821,11 +6798,10 @@ mod tests {
         for g in [gamma_a, gamma_b] {
             graph.set_initializer(
                 g,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![hidden],
-                    vec![0u8; hidden * 4],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![hidden], vec![0u8; hidden * 4])
+                        .into(),
+                ),
             );
         }
 
@@ -6902,11 +6878,9 @@ mod tests {
         let scale = vec1d(&mut graph, "scale", DataType::Float32, hidden);
         graph.set_initializer(
             scale,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![hidden],
-                vec![0u8; hidden * 4],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![hidden], vec![0u8; hidden * 4]).into(),
+            ),
         );
 
         let x_f32 = cast_node(&mut graph, "x_f32", x_bf16, DataType::Float32, hidden);
@@ -7054,11 +7028,10 @@ mod tests {
         let scale = vec1d(&mut graph, "scale", DataType::BFloat16, hidden);
         graph.set_initializer(
             scale,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::BFloat16,
-                vec![hidden],
-                vec![0u8; hidden * 2],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::BFloat16, vec![hidden], vec![0u8; hidden * 2])
+                    .into(),
+            ),
         );
         let norm_out = value(&mut graph, "norm_out", DataType::BFloat16, hidden);
         let mut rms = Node::new(
@@ -7104,11 +7077,9 @@ mod tests {
         let gamma = vec1d(&mut graph, "gamma", DataType::Float32, hidden);
         graph.set_initializer(
             gamma,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![hidden],
-                vec![0u8; hidden * 4],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![hidden], vec![0u8; hidden * 4]).into(),
+            ),
         );
 
         let in0 = cast_node(&mut graph, "in0", a, DataType::Float32, hidden);
@@ -7194,11 +7165,14 @@ mod tests {
             let thr = graph.create_named_value("threshold", DataType::Int64, Vec::new());
             graph.set_initializer(
                 thr,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Int64,
-                    Vec::new(),
-                    threshold.to_le_bytes().to_vec(),
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        Vec::new(),
+                        threshold.to_le_bytes().to_vec(),
+                    )
+                    .into(),
+                ),
             );
             let cond = graph.create_named_value("cond", DataType::Bool, Vec::new());
             graph.insert_node(Node::new(
@@ -7458,11 +7432,14 @@ mod tests {
             );
             graph.set_initializer(
                 w,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Uint8,
-                    vec![n, n_blocks, blob],
-                    vec![fill; n * n_blocks * blob],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Uint8,
+                        vec![n, n_blocks, blob],
+                        vec![fill; n * n_blocks * blob],
+                    )
+                    .into(),
+                ),
             );
             let s = graph.create_named_value(
                 format!("{tag}.scales"),
@@ -7471,11 +7448,14 @@ mod tests {
             );
             graph.set_initializer(
                 s,
-                WeightRef::Inline(TensorData::from_raw(
-                    dt,
-                    vec![n * n_blocks],
-                    vec![fill.wrapping_add(1); n * n_blocks * 2],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        dt,
+                        vec![n * n_blocks],
+                        vec![fill.wrapping_add(1); n * n_blocks * 2],
+                    )
+                    .into(),
+                ),
             );
             let mut inputs = vec![Some(x), Some(w), Some(s)];
             if with_zp {
@@ -7487,11 +7467,14 @@ mod tests {
                 );
                 graph.set_initializer(
                     z,
-                    WeightRef::Inline(TensorData::from_raw(
-                        DataType::Uint8,
-                        vec![zp_bytes],
-                        vec![fill.wrapping_add(2); zp_bytes],
-                    )),
+                    WeightRef::Inline(
+                        TensorData::from_raw(
+                            DataType::Uint8,
+                            vec![zp_bytes],
+                            vec![fill.wrapping_add(2); zp_bytes],
+                        )
+                        .into(),
+                    ),
                 );
                 inputs.push(Some(z));
             }
@@ -7850,11 +7833,14 @@ mod tests {
         for init in [dt_bias, coeff_init] {
             graph.set_initializer(
                 init,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![heads],
-                    vec![0u8; heads * DataType::Float32.byte_size()],
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Float32,
+                        vec![heads],
+                        vec![0u8; heads * DataType::Float32.byte_size()],
+                    )
+                    .into(),
+                ),
             );
         }
         let neg_exp_a = if neg_exp_from_a_log {

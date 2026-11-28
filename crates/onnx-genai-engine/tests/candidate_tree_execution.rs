@@ -1524,7 +1524,9 @@ fn candidate_output_authority_matches_s4_result_callback_and_tool_observer() -> 
     )?;
     assert_eq!(result.token_ids, vec![2]);
     assert_eq!(result.text, tool);
-    assert_eq!(callback, vec![(2, tool.to_string())]);
+    assert_eq!(callback.len(), 1);
+    assert_eq!(callback[0].0, 2);
+    assert_eq!(callback[0].1, tool);
     assert_eq!(
         result
             .tool_calls
@@ -2373,7 +2375,7 @@ fn composed_control_at(
 }
 
 struct ComposedSecondTurn {
-    tokens: Vec<u32>,
+    tokens: onnx_genai_engine::TokenIds,
     candidates: Vec<u32>,
     setup_state: Vec<i64>,
     branch_state: Vec<i64>,
@@ -2503,7 +2505,7 @@ fn assert_composed_controlled_retry(
     Ok(())
 }
 
-fn clean_second_turn(root: &Path) -> anyhow::Result<(Vec<u32>, Vec<u32>)> {
+fn clean_second_turn(root: &Path) -> anyhow::Result<(onnx_genai_engine::TokenIds, Vec<u32>)> {
     let mut engine = Engine::from_dir(root, ort_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, greedy_request(1))?;
@@ -2834,7 +2836,7 @@ fn output_stops_commit_candidate_tree_prefix_state_and_retry_like_a_budgeted_ref
                     StopSequence::Text("END".into()),
                 ]
             } else {
-                vec![StopSequence::Tokens(prefix.clone())]
+                vec![StopSequence::Tokens(prefix.as_slice().to_vec())]
             };
             let reason = FinishReason::StopSequence {
                 index: usize::from(text_stop),

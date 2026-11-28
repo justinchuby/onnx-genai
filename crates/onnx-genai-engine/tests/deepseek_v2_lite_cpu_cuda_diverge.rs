@@ -13,7 +13,10 @@ use onnx_genai_engine::{
 const PROMPT: &str = "Hello";
 const TOKENS: usize = 8;
 
-fn generate(model_dir: &std::path::Path, device: NativeDecodeDevice) -> anyhow::Result<Vec<u32>> {
+fn generate(
+    model_dir: &std::path::Path,
+    device: NativeDecodeDevice,
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {

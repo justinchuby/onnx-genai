@@ -1,4 +1,5 @@
 //! Native, session-owned realtime execution. Transport framing lives in server.
+use crate::realtime_mask::RealtimeMask;
 use crate::{
     Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, SessionId,
 };
@@ -60,60 +61,127 @@ pub struct RealtimeSession<'a> {
 }
 
 struct RealtimeGrammar {
+    allocation_scope: crate::ProcessorAllocationScope,
+    terminal_mask: RealtimeMask,
     constraint: RealtimeConstraint,
-    context: crate::logits::ProcessorContext,
+    history: crate::processor_history::ProcessorHistory,
     vocabulary: usize,
     endings: Vec<u32>,
     text_ended: bool,
-    _decoder_workspace: Option<onnx_runtime_memory_governor::MemoryLease>,
+    _decoder_workspace: Option<crate::ProcessorExternalAdmission>,
 }
 enum RealtimeConstraint {
     Logical(Box<crate::response_constraint::ContentConstraint>),
-    Raw(crate::ProcessorChain),
+    Raw(Box<dyn crate::logits::Constraint>),
+}
+struct PreparedRealtimeFinish {
+    constraint: crate::PreparedConstraint,
+    allowed: Option<crate::ProcessorArray<bool>>,
 }
 impl RealtimeGrammar {
-    fn mask(&self) -> anyhow::Result<Vec<bool>> {
+    fn mask(&self) -> anyhow::Result<RealtimeMask> {
         if self.text_ended {
-            return Ok(vec![false; self.vocabulary]);
+            return self.terminal_mask.try_clone();
         }
+        // Both the semantic mask and its serialized workflow backing are
+        // admitted before any constraint/parser or sampler state changes.
+        let (mut allowed, bytes) = RealtimeMask::allocate(
+            &self.allocation_scope,
+            self.vocabulary,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
         match &self.constraint {
             RealtimeConstraint::Logical(constraint) => {
                 use crate::logits::Constraint as _;
-                let candidates = (0..self.vocabulary)
-                    .map(|id| crate::logits::TokenCandidate {
-                        token_id: id as u32,
-                        text: String::new(),
-                        is_eos: self.endings.contains(&(id as u32)),
-                    })
-                    .collect::<Vec<_>>();
-                let mask = constraint.allowed_next_tokens(&self.context, &candidates)?;
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                let context = self.history.view(&[], self.history.tokens().len());
+                let mut prepared = constraint.prepare(&context, &self.allocation_scope)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared,
+                )?;
                 ensure!(
-                    mask.iter().any(|allowed| *allowed) || constraint.can_finish(&self.context)?,
+                    allowed.iter().any(|allowed| *allowed)
+                        || constraint.can_finish(
+                            &self.history.view(&[], self.history.tokens().len()),
+                            &self.allocation_scope
+                        )?,
                     "realtime grammar admits no token before logical completion; repair the grammar or tokenizer vocabulary"
                 );
-                Ok(mask)
             }
-            RealtimeConstraint::Raw(chain) => {
-                let mut logits = vec![0.0; self.vocabulary];
-                chain.process(&mut logits, &self.context)?;
-                Ok(logits.into_iter().map(|value| value.is_finite()).collect())
+            RealtimeConstraint::Raw(constraint) => {
+                let context = self.history.view(&[], self.history.tokens().len());
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                let mut prepared = constraint.prepare(&context, &self.allocation_scope)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared,
+                )?;
+                ensure!(
+                    allowed.iter().any(|allowed| *allowed),
+                    "realtime raw grammar admits no selectable token; repair the grammar or tokenizer vocabulary"
+                );
+            }
+        }
+        RealtimeMask::finish(allowed, bytes)
+    }
+    fn prepare_finish(&self) -> anyhow::Result<PreparedRealtimeFinish> {
+        use crate::logits::Constraint as _;
+        let context = self.history.view(&[], self.history.tokens().len());
+        match &self.constraint {
+            RealtimeConstraint::Logical(constraint) => Ok(PreparedRealtimeFinish {
+                constraint: constraint.prepare_advance(&context, &self.allocation_scope)?,
+                allowed: None,
+            }),
+            RealtimeConstraint::Raw(constraint) => {
+                let allowed = self
+                    .allocation_scope
+                    .allocate(self.vocabulary, crate::ProcessorAllocationRole::Scratch)?;
+                let constraint = constraint.prepare_advance(&context, &self.allocation_scope)?;
+                Ok(PreparedRealtimeFinish {
+                    constraint,
+                    allowed: Some(allowed),
+                })
             }
         }
     }
-    fn can_finish(&self) -> anyhow::Result<bool> {
+    fn finish_prepared(&self, prepared: &mut PreparedRealtimeFinish) -> anyhow::Result<bool> {
         if self.text_ended {
             return Ok(true);
         }
+        let context = self.history.view(&[], self.history.tokens().len());
+        prepared.constraint.bind_successor(&context)?;
         match &self.constraint {
-            RealtimeConstraint::Logical(constraint) => constraint.can_finish(&self.context),
-            RealtimeConstraint::Raw(_) => {
-                let next = self.mask()?;
+            RealtimeConstraint::Logical(constraint) => {
+                constraint.can_finish_prepared(&context, &mut prepared.constraint)
+            }
+            RealtimeConstraint::Raw(constraint) => {
+                let allowed = prepared.allowed.as_mut().context("raw realtime completion lost its pre-admitted mask; prepare before the Native quantum")?;
+                let candidates =
+                    crate::TokenCandidateSource::vocabulary(&[], &self.endings, self.vocabulary)?;
+                constraint.allowed_next_tokens(
+                    &context,
+                    candidates,
+                    allowed.as_mut_slice(),
+                    &mut prepared.constraint,
+                )?;
                 Ok(self
                     .endings
                     .iter()
-                    .any(|id| next.get(*id as usize) == Some(&true)))
+                    .any(|id| allowed.get(*id as usize) == Some(&true)))
             }
         }
+    }
+    #[cfg(all(test, feature = "native-backend"))]
+    fn can_finish(&self) -> anyhow::Result<bool> {
+        let mut prepared = self.prepare_finish()?;
+        self.finish_prepared(&mut prepared)
     }
 }
 
@@ -175,17 +243,17 @@ impl RealtimeSession<'_> {
             preserved_tokens: preserved.clone(),
             ..Default::default()
         };
-        let lease = self
-            .engine
-            .reserve_literal_decoder_workspace(tokenizer, &options)?;
-        let contract = crate::byte_stream::prepare_literal_output(tokenizer, preserved)
-            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer,
+            &options,
+            &self.engine.processor_allocation_scope()?,
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved);
-        decoder.set_byte_limit(max_bytes.get());
-        if let Some(contract) = contract {
-            decoder.bind_literal_decoder(contract, max_bytes.get());
+        decoder.set_byte_limit(max_bytes.get())?;
+        if let Some(prepared) = preparation {
+            decoder.bind_preparation(prepared);
         }
-        decoder.retain_workspace(lease);
         Ok(decoder)
     }
 
@@ -204,6 +272,7 @@ impl RealtimeSession<'_> {
             let tokenizer = self.engine.workflow_runtime().package_tokenizer().context("realtime constrained sampling requires the workflow package tokenizer; declare and load its tokenizer artifact")?;
             let endings = self.contract.ending_tokens().to_vec();
             let mut options = GenerateOptions {
+                max_new_tokens: usize::MAX,
                 greedy: true,
                 constraint: Some(constraint),
                 eos_token_id: endings.first().copied(),
@@ -304,28 +373,40 @@ impl RealtimeSession<'_> {
                     !endings.is_empty(),
                     "raw realtime grammar requires package tokenizer EOS IDs to prove token grammar completion"
                 );
-                RealtimeConstraint::Raw(crate::processors::build_processor_chain(
-                    &options,
-                    Some(tokenizer),
-                    false,
-                    None,
-                )?)
+                RealtimeConstraint::Raw(
+                    crate::processors::build_constraint(
+                        &options,
+                        tokenizer,
+                        None,
+                        &self.engine.processor_allocation_scope()?,
+                    )?
+                    .constraint,
+                )
             };
+            let allocation_scope = self.engine.processor_allocation_scope()?;
+            let vocabulary = usize::try_from(
+                tokenizer
+                    .inner()
+                    .get_vocab(true)
+                    .values()
+                    .copied()
+                    .max()
+                    .context("realtime constraint tokenizer vocabulary is empty")?,
+            )?
+            .checked_add(1)
+            .context("realtime tokenizer ID span exceeds address space")?;
+            let terminal_mask = RealtimeMask::blank(&allocation_scope, vocabulary)?;
             let grammar = RealtimeGrammar {
+                allocation_scope: allocation_scope.clone(),
+                terminal_mask,
                 _decoder_workspace: decoder_workspace,
                 constraint,
-                context: Default::default(),
-                vocabulary: usize::try_from(
-                    tokenizer
-                        .inner()
-                        .get_vocab(true)
-                        .values()
-                        .copied()
-                        .max()
-                        .context("realtime constraint tokenizer vocabulary is empty")?,
-                )?
-                .checked_add(1)
-                .context("realtime tokenizer ID span exceeds address space")?,
+                history: crate::processor_history::ProcessorHistory::new(
+                    allocation_scope,
+                    usize::MAX,
+                    options.max_constraint_bytes,
+                ),
+                vocabulary,
                 endings,
                 text_ended: false,
             };
@@ -423,6 +504,32 @@ impl RealtimeSession<'_> {
             self.health == SessionHealth::Ready,
             "realtime session requires native reset after a failed quantum; configure a fresh conditioning context or close the session before submitting more input"
         );
+        // A constrained authored quantum can emit at most one text token.
+        // Realtime Unlimited is not the ordinary generation default token cap.
+        // Admit future capacity before mask/parser/native state can advance.
+        let mut prepared_history = self
+            .grammar
+            .as_ref()
+            .map(|grammar| {
+                let additional = usize::from(
+                    operation != RealtimeOperation::Cancel
+                        && !matches!(budget, RealtimeTokenBudget::Remaining(0)),
+                );
+                grammar.history.prepare_tokens(additional)
+            })
+            .transpose()?;
+        // Completion can be reported by this Native quantum. Admit its
+        // synchronization/mask before even the current mask changes parser state.
+        let mut prepared_finish = self
+            .grammar
+            .as_ref()
+            .filter(|grammar| {
+                !grammar.text_ended
+                    && operation != RealtimeOperation::Cancel
+                    && !matches!(budget, RealtimeTokenBudget::Remaining(0))
+            })
+            .map(RealtimeGrammar::prepare_finish)
+            .transpose()?;
         let mask = self
             .grammar
             .as_ref()
@@ -431,7 +538,7 @@ impl RealtimeSession<'_> {
                     // Terminal control must remain executable even if an unfinished
                     // grammar has no continuation in this tokenizer's vocabulary.
                     // No text/EOS is permitted; the normal output guard still runs.
-                    Ok(vec![false; grammar.vocabulary])
+                    grammar.terminal_mask.try_clone()
                 } else {
                     grammar.mask()
                 }
@@ -470,16 +577,14 @@ impl RealtimeSession<'_> {
             )?,
         );
         if let Some(endpoint) = &inputs.token_mask {
-            let mask = mask.as_deref().unwrap_or(&[]);
-            request = request.with_input(
-                endpoint,
-                Value::from_raw_bytes(
-                    mask.iter().map(|allowed| u8::from(*allowed)).collect(),
-                    &[i64::try_from(mask.len())?],
-                    onnx_genai_ort::DataType::Bool,
-                )?,
-            );
+            let value = if let Some(mask) = &mask {
+                mask.wire_value()?
+            } else {
+                Value::from_raw_bytes(Vec::new(), &[0], onnx_genai_ort::DataType::Bool)?
+            };
+            request = request.with_input(endpoint, value);
         }
+
         let execution = self.engine.run_pipeline_outputs(request).with_context(|| {
             format!(
                 "realtime profile '{}' failed {operation:?} quantum",
@@ -581,8 +686,7 @@ impl RealtimeSession<'_> {
             }
             let done = done.to_vec_bool()?[0];
             if let Some(grammar) = self.grammar.as_mut() {
-                grammar.context.generated_tokens.extend_from_slice(&tokens);
-                grammar.context.step = grammar.context.generated_tokens.len();
+                grammar.history.commit_tokens(prepared_history.take().context("realtime grammar lost its staged history admission; prepare before invoking the native quantum")?,&tokens)?;
                 grammar.text_ended |= tokens
                     .last()
                     .is_some_and(|token| grammar.endings.contains(token));
@@ -592,7 +696,9 @@ impl RealtimeSession<'_> {
                     && !grammar.text_ended
                     && !at_response_limit
                 {
-                    let complete = grammar.can_finish()?;
+                    let complete = grammar.finish_prepared(prepared_finish.as_mut().context(
+                        "realtime completion was not pre-admitted; prepare before invoking Native",
+                    )?)?;
                     ensure!(
                         complete,
                         "realtime workflow completed before its constrained grammar accepted an ending; continue sampling or cancel explicitly"
@@ -629,6 +735,367 @@ impl Drop for RealtimeSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in ["tokenizer.json", "inference_metadata.yaml"] {
+            std::fs::copy(root.join(file), package.path().join(file))?;
+        }
+        let tokenizer_path = package.path().join("tokenizer.json");
+        let mut tokenizer_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        tokenizer_json["decoder"] = serde_json::json!({
+            "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
+        });
+        std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        // The canonical upstream tokenizer, not a host-side concatenation,
+        // proves this fixture's explicit lossless saved-decoder semantics.
+        assert_eq!(
+            tokenizer
+                .inner()
+                .decode(&[4, 4], true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "hellohello"
+        );
+        assert_eq!(tokenizer.decode(&vec![4; 514])?, "hello".repeat(514));
+        assert_eq!(tokenizer.decode_with_special_tokens(&[4, 3])?, "hello<eos>");
+        let original =
+            "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }";
+        let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?;
+        anyhow::ensure!(
+            graph.contains(original),
+            "continuous fixture must replace the actual authored completion node"
+        );
+        let graph = graph.replace(
+            original,
+            "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }",
+        );
+        std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
+        for constraint in [
+            crate::GenerateConstraint::Regex {
+                pattern: "(?:hello){514}".into(),
+                prefix: String::new(),
+            },
+            crate::GenerateConstraint::RawLark {
+                grammar: format!("%llguidance {{}}\nstart: {:?}", "hello".repeat(514)),
+            },
+            crate::GenerateConstraint::Gbnf {
+                grammar: format!("root ::= {:?}", "hello".repeat(514)),
+                activation: None,
+            },
+        ] {
+            let config = crate::EngineConfig {
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..crate::fixture_engine_config()
+            };
+            let mut engine = Engine::from_dir(package.path(), config)?;
+            let scope = engine.processor_allocation_scope()?;
+            let memory = engine.governor.memory().clone();
+            let (mut session, initial) = engine.open_realtime_session(
+                RealtimeMode::Duplex,
+                &[],
+                crate::GenerationControl::new(),
+            )?;
+            assert!(!initial.done);
+            session.set_constraint(Some(constraint))?;
+            let default_tokens = crate::GenerateOptions::default().max_new_tokens;
+            let history_boundary = 512;
+            assert!(
+                default_tokens < history_boundary,
+                "the real ordinary default ({default_tokens}) must be crossed before the historical 512-token boundary"
+            );
+            for index in 0..history_boundary {
+                let output = session.step(
+                    RealtimeInput::Generate(&[]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )?;
+                assert_eq!(
+                    output.tokens,
+                    [4],
+                    "native masked selection at quantum {index}"
+                );
+                assert_eq!(output.output_tokens, 1);
+                assert!(!output.done);
+                if index + 1 == default_tokens {
+                    assert_eq!(
+                        session.grammar.as_ref().unwrap().history.tokens().len(),
+                        default_tokens,
+                        "actual ordinary default boundary remains resumable under Unlimited"
+                    );
+                }
+            }
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), history_boundary);
+            assert!(history.iter().all(|token| *token == 4));
+            let pointer = history.as_ptr();
+            let before = memory.used(Tier::Host);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(memory.available(Tier::Host))?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            #[cfg(feature = "native-backend")]
+            let runs_before_refusal = session.engine.native_component_run_count().unwrap();
+            let failure = session
+                .step(
+                    RealtimeInput::Audio(&[0.25]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )
+                .unwrap_err();
+            let message = format!("{failure:#}");
+            assert!(
+                message.contains("History")
+                    && message.contains("processor")
+                    && message.contains("payload"),
+                "history allocation refusal: {failure:#}"
+            );
+            assert!(
+                failure
+                    .chain()
+                    .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                "history refusal must retain its typed memory cause: {failure:#}"
+            );
+            #[cfg(feature = "native-backend")]
+            assert_eq!(
+                session.engine.native_component_run_count().unwrap(),
+                runs_before_refusal,
+                "history preflight refusal must precede every Native component invocation"
+            );
+            assert!(
+                session.health == SessionHealth::Ready,
+                "pre-quantum capacity refusal must not poison native state"
+            );
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), history_boundary);
+            assert_eq!(history.as_ptr(), pointer);
+            drop(pressure);
+            assert_eq!(
+                memory.used(Tier::Host),
+                before,
+                "failed capacity staging releases its grant"
+            );
+            // The candidate token owner fits; the following mask/constraint
+            // preparation must refuse and release that uncommitted candidate.
+            let replacement_bytes =
+                u64::try_from(2 * history_boundary * std::mem::size_of::<crate::TokenId>())?;
+            let available = memory.available(Tier::Host);
+            assert!(available > replacement_bytes);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(available - replacement_bytes)?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let pressured = memory.used(Tier::Host);
+            #[cfg(feature = "native-backend")]
+            let runs_before_refusal = session.engine.native_component_run_count().unwrap();
+            let failure = session
+                .step(
+                    RealtimeInput::Audio(&[0.25]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("processor"),
+                "later-stage refusal: {failure:#}"
+            );
+            assert!(
+                failure
+                    .chain()
+                    .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                "later-stage refusal must retain its typed memory cause: {failure:#}"
+            );
+            #[cfg(feature = "native-backend")]
+            assert_eq!(
+                session.engine.native_component_run_count().unwrap(),
+                runs_before_refusal,
+                "later-stage preflight refusal must precede every Native component invocation"
+            );
+            assert_eq!(
+                memory.used(Tier::Host),
+                pressured,
+                "later-stage refusal releases the separately prepared history candidate"
+            );
+            let history = session.grammar.as_ref().unwrap().history.tokens();
+            assert_eq!(history.len(), history_boundary);
+            assert_eq!(history.as_ptr(), pointer);
+            assert!(session.health == SessionHealth::Ready);
+            drop(pressure);
+            assert_eq!(memory.used(Tier::Host), before);
+            let retry = session.step(
+                RealtimeInput::Audio(&[0.25]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            #[cfg(feature = "native-backend")]
+            assert!(
+                session.engine.native_component_run_count().unwrap() > runs_before_refusal,
+                "the valid retry must execute actual Native components after both preflight refusals"
+            );
+            assert_eq!(
+                retry.audio,
+                [0.25],
+                "denied audio quantum must not have advanced the actual native accumulator"
+            );
+            assert!(retry.tokens.is_empty());
+            assert!(!retry.done);
+            let following = session.step(
+                RealtimeInput::Audio(&[0.25]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(following.audio, [0.5]);
+            for index in history_boundary..history_boundary + 2 {
+                let output = session.step(
+                    RealtimeInput::Generate(&[]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )?;
+                assert_eq!(
+                    output.tokens,
+                    [4],
+                    "actual native selection beyond ordinary cap at {index}"
+                );
+                assert!(!output.done);
+            }
+            assert_eq!(
+                session.grammar.as_ref().unwrap().history.tokens().len(),
+                history_boundary + 2
+            );
+            let eos = session.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(
+                eos.tokens,
+                [3],
+                "exact514-token grammar must retain the entire pre/post-denial prefix before admitting EOS"
+            );
+            assert!(!eos.done);
+            assert!(session.grammar.as_ref().unwrap().text_ended);
+            let cancelled = session.step(
+                RealtimeInput::Cancel,
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert!(cancelled.done);
+            assert!(session.grammar.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_realtime_completion_consumes_prepared_owners_under_exhausted_host_quota()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in ["tokenizer.json", "inference_metadata.yaml"] {
+            std::fs::copy(root.join(file), package.path().join(file))?;
+        }
+        let tokenizer_path = package.path().join("tokenizer.json");
+        let mut tokenizer_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        tokenizer_json["decoder"] = serde_json::json!({
+            "type": "Sequence", "decoders": [{"type":"ByteFallback"}, {"type":"Fuse"}]
+        });
+        std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer_json)?)?;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(&tokenizer_path)?;
+        // The canonical upstream tokenizer, not a host-side concatenation,
+        // proves this fixture's explicit lossless saved-decoder semantics.
+        assert_eq!(
+            tokenizer
+                .inner()
+                .decode(&[4, 4], true)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "hellohello"
+        );
+        assert_eq!(tokenizer.decode(&vec![4; 514])?, "hello".repeat(514));
+        assert_eq!(tokenizer.decode_with_special_tokens(&[4, 3])?, "hello<eos>");
+        // Keep the response active after its actual Native token. This permits
+        // retaining the exact prepared completion owner across the forward and
+        // independently exhausting every remaining Host byte before consuming it.
+        let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?.replace(
+            "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }",
+            "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }",
+        );
+        std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
+        for constraint in [
+            crate::GenerateConstraint::Regex {
+                pattern: "hello".into(),
+                prefix: String::new(),
+            },
+            crate::GenerateConstraint::RawLark {
+                grammar: "%llguidance {}\nstart: \"hello\"".into(),
+            },
+            crate::GenerateConstraint::Gbnf {
+                grammar: "root ::= \"hello\"".into(),
+                activation: None,
+            },
+        ] {
+            let config = crate::EngineConfig {
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..crate::fixture_engine_config()
+            };
+            let mut engine = Engine::from_dir(package.path(), config)?;
+            let scope = engine.processor_allocation_scope()?;
+            let memory = engine.governor.memory().clone();
+            let (mut session, _) = engine.open_realtime_session(
+                RealtimeMode::Realtime,
+                &[],
+                crate::GenerationControl::new(),
+            )?;
+            session.set_constraint(Some(constraint))?;
+            let mut prepared = session.grammar.as_ref().unwrap().prepare_finish()?;
+            let output = session.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(output.tokens, [4]);
+            assert!(!output.done);
+            let pressure = scope.allocate::<u8>(
+                usize::try_from(memory.available(Tier::Host))?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let full = memory.used(Tier::Host);
+            assert_eq!(memory.available(Tier::Host), 0);
+            let grammar = session.grammar.as_mut().unwrap();
+            assert!(grammar.finish_prepared(&mut prepared)?);
+            let after_completion = memory.used(Tier::Host);
+            assert!(
+                after_completion <= full,
+                "completion consumes existing owners without fresh Host admission; replacing an earlier history owner may refund its capacity"
+            );
+            grammar.text_ended = true;
+            let terminal = grammar.mask()?;
+            assert!(terminal.iter().all(|allowed| !allowed));
+            assert_eq!(
+                memory.used(Tier::Host),
+                after_completion,
+                "terminal mask reuses standing physical backing under pressure"
+            );
+            drop(terminal);
+            drop(pressure);
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_realtime_rejects_ignored_masks_and_premature_completion_until_reset()

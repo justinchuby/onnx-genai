@@ -1545,12 +1545,12 @@ impl ProcessorConfigurationError {
     }
 }
 
-/// Whether compilation owns contextual decoder state which a real serving
-/// worker must reserve before acknowledging stream admission.
+/// Whether processor compilation owns retained payloads which a real serving
+/// worker must admit in its actual allocation domain before stream acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessorAdmissionRequirement {
     RequestLocal,
-    OwnedContextualDecoder,
+    DriverOwnedProcessors,
 }
 
 impl GenerateOptions {
@@ -1559,8 +1559,10 @@ impl GenerateOptions {
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<ProcessorAdmissionRequirement> {
         Ok(
-            if crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)? {
-                ProcessorAdmissionRequirement::OwnedContextualDecoder
+            if self.constraint.is_some()
+                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+            {
+                ProcessorAdmissionRequirement::DriverOwnedProcessors
             } else {
                 ProcessorAdmissionRequirement::RequestLocal
             },
@@ -1569,7 +1571,17 @@ impl GenerateOptions {
     /// Resolve request-local processor capabilities before admitting generation.
     /// The decoder builds its own mutable chain when execution starts.
     pub fn validate_processors(&self, tokenizer: &onnx_genai_ort::Tokenizer) -> anyhow::Result<()> {
-        crate::processors::build_processor_chain(self, Some(tokenizer), false, None).map(drop)
+        // Standalone preflight owns its allocations under an explicit finite
+        // request-derived bound. Engine execution supplies its actual domain.
+        let bytes=self.max_constraint_bytes.checked_add(self.max_new_tokens.checked_mul(16).context("processor validation history bound overflow; shorten max_new_tokens")?).and_then(|bytes|bytes.checked_add(tokenizer.inner().get_vocab_size(true).checked_mul(64)?)).context("processor validation payload bound overflow; shorten generation or tokenizer vocabulary")?;
+        crate::processors::build_processor_chain(
+            self,
+            Some(tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(u64::try_from(bytes)?),
+        )
+        .map(drop)
     }
 
     /// Validate explicit token biases against the admitted model vocabulary.
@@ -2344,12 +2356,15 @@ pub struct GenerationBudgetCap {
 pub struct GenerateResult {
     /// Measured decoder work, absent when the executor has no timing contract.
     pub timings: Option<GenerationTimings>,
-    /// Detokenized generated text.
-    pub text: String,
+    /// Detokenized generated text with retained Host/process allocation ownership.
+    pub text: crate::Utf8Text,
     /// Resolved output policy used when reconstructing per-token publication.
     pub preserved_tokens: BTreeSet<TokenId>,
     /// Generated token ids, excluding prompt tokens.
-    pub token_ids: Vec<TokenId>,
+    pub token_ids: crate::TokenIds,
+    /// Prepared token text for probability rendering or buffered publication.
+    /// Empty when no consumer requested fragments; read without retokenizing.
+    pub text_fragments: crate::TokenTextFragments,
     /// Termination reason.
     pub finish_reason: FinishReason,
     /// Tool calls parsed and committed by the generation transaction.
@@ -2362,7 +2377,7 @@ pub struct GenerateResult {
     /// executor exposes no retained token-cache contract; never input reuse.
     pub retained_cache_tokens: usize,
     /// Per-generated-token log probabilities, or `None` when not requested.
-    pub logprobs: Option<Vec<TokenLogprob>>,
+    pub logprobs: Option<crate::GenerationLogprobs>,
     /// Present when scheduler admission capped `max_new_tokens` below the
     /// requested value to keep the conservative KV byte reservation valid.
     pub budget_cap: Option<GenerationBudgetCap>,
@@ -2420,7 +2435,7 @@ pub struct GenerateToken {
     /// Incrementally decoded text, including required decoder lookbehind.
     /// May be empty while a UTF-8 sequence is incomplete; terminal delivery
     /// includes any pending text. Staged output may defer a changing prefix.
-    pub text: String,
+    pub text: crate::Utf8Text,
     pub finish_reason: Option<FinishReason>,
 }
 
@@ -2723,5 +2738,36 @@ mod processor_error_classification_tests {
             "unsupported declared pattern"
         ));
         assert!(configuration.is::<super::ProcessorConfigurationError>());
+    }
+}
+
+#[cfg(test)]
+mod processor_admission_tests {
+    use super::*;
+    #[test]
+    fn constraints_require_actual_driver_scope_while_standalone_validation_still_checks_semantics()
+    -> anyhow::Result<()> {
+        let tokenizer = onnx_genai_ort::Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        ))?;
+        let mut options = GenerateOptions::default();
+        assert_eq!(
+            options.processor_admission_requirement(&tokenizer)?,
+            ProcessorAdmissionRequirement::RequestLocal
+        );
+        options.constraint = Some(GenerateConstraint::Regex {
+            pattern: "[".into(),
+            prefix: String::new(),
+        });
+        assert_eq!(
+            options.processor_admission_requirement(&tokenizer)?,
+            ProcessorAdmissionRequirement::DriverOwnedProcessors
+        );
+        assert!(
+            options.validate_processors(&tokenizer).is_err(),
+            "standalone callers retain actual grammar validation; only serving defers to its owned pre-SSE driver handshake"
+        );
+        Ok(())
     }
 }

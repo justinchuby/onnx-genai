@@ -101,7 +101,9 @@ pub fn assert_oracle_argmax(
     let top = &result
         .logprobs
         .as_ref()
-        .expect("top_logprobs requested but absent")[index]
+        .expect("top_logprobs requested but absent")
+        .get(index)
+        .expect("scored token must exist")
         .top;
     assert_eq!(
         top.first().map(|(token, _)| *token),

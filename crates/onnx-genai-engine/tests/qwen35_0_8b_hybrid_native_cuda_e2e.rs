@@ -78,7 +78,10 @@ fn model_dir() -> Option<PathBuf> {
 /// `native_decoder_device` is `Some`, the autoregressive `decoder` component is
 /// pinned to the native backend on that device; otherwise the whole pipeline
 /// runs on ORT.
-fn generate(dir: &Path, native_decoder_device: Option<&str>) -> anyhow::Result<Vec<u32>> {
+fn generate(
+    dir: &Path,
+    native_decoder_device: Option<&str>,
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     match native_decoder_device {
         Some(device) => unsafe {
             std::env::set_var(NATIVE_DECODER_ENV, "decoder");

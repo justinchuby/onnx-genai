@@ -317,11 +317,7 @@ fn initializer(graph: &mut Graph, name: &str, dims: &[usize], values: Vec<f32>) 
     let bytes = values.into_iter().flat_map(f32::to_le_bytes).collect();
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            dims.to_vec(),
-            bytes,
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims.to_vec(), bytes).into()),
     );
     value
 }

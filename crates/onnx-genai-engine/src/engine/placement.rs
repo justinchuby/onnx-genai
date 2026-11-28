@@ -311,7 +311,7 @@ mod tests {
         let value = graph.create_value(dtype, static_shape(dims.iter().copied()));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(dtype, dims, Vec::new())),
+            WeightRef::Inline(TensorData::from_raw(dtype, dims, Vec::new()).into()),
         );
         value
     }

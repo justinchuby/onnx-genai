@@ -70,7 +70,7 @@ fn model(root: &Fixture, inline: bool) -> InferenceSession {
     graph.set_initializer(
         weight,
         if inline {
-            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2, 2], bytes))
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2, 2], bytes).into())
         } else {
             WeightRef::External {
                 path,

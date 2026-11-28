@@ -208,6 +208,31 @@ pub(crate) struct NativeComponentSet {
 }
 
 impl NativeComponentSet {
+    /// Prefer an actual component domain matching the caller's physical Host
+    /// books and process manager. A foreign domain is left explicit so the
+    /// caller can apply its existing externally-funded Host staging policy.
+    pub(crate) fn host_tensor_allocator(
+        &self,
+        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
+        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        let mut foreign = None;
+        for (name, component) in &self.components {
+            let allocator = crate::native_decode::host_tensors_for_session(&component.session)
+                .with_context(|| format!("resolve processor Host allocation from Native workflow component '{name}'; inspect its configured execution provider and Host memory resources"))?;
+            if allocator
+                .host_payload_funding()
+                .is_some_and(|funding| funding.matches(authority, manager))
+            {
+                return Ok(Some(allocator));
+            }
+            if foreign.is_none() {
+                foreign = Some(allocator);
+            }
+        }
+        Ok(foreign)
+    }
+
     /// Load a native session for every component model file in the package,
     /// bound to the resolved native `device` (and its execution provider) —
     /// **not** ORT and **not** an auto-detected CPU EP.
@@ -220,6 +245,7 @@ impl NativeComponentSet {
         graph_weights: &crate::keyed_weights::GraphWeightFiles,
         device: &NativeDecodeDevice,
         cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::with_capacity(model_paths.len());
         for (component, path) in model_paths {
@@ -230,6 +256,7 @@ impl NativeComponentSet {
                 files.map_or(&[][..], |files| files.containers.as_slice()),
                 device,
                 cpu_resources.clone(),
+                mapping_admission.clone(),
             )?;
             let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
             components.insert(
@@ -765,6 +792,7 @@ fn load_native_component(
     keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
 ) -> anyhow::Result<InferenceSession> {
     let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
@@ -775,6 +803,9 @@ fn load_native_component(
     let mut builder = InferenceSession::builder()
         .model(path)
         .fallback_execution_provider(Arc::clone(&cpu));
+    if let Some(admission) = mapping_admission {
+        builder = builder.external_weight_mapping_admission(admission);
+    }
     for file in keyed_weight_files {
         builder = builder.keyed_weight_file(file.clone());
     }
@@ -853,12 +884,14 @@ impl NativeMtpHead {
         graph_weights: &crate::keyed_weights::GraphWeightFiles,
         device: &NativeDecodeDevice,
         resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     ) -> anyhow::Result<Arc<Self>> {
         let components = NativeComponentSet::load(
             &BTreeMap::from([("mtp_head".into(), path.to_owned())]),
             graph_weights,
             device,
             resources,
+            mapping_admission,
         )?;
         let compiled = &components
             .components
@@ -957,6 +990,151 @@ mod mtp_execution_tests {
     };
 
     #[test]
+    fn native_mtp_head_mapping_admits_before_load_and_survives_head_handle_drop()
+    -> anyhow::Result<()> {
+        use onnx_runtime_loader::proto::onnx;
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        use prost::Message;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
+        let root = tempfile::tempdir()?;
+        let mut model =
+            onnx::ModelProto::decode(onnx_runtime_loader::read_model_binary(&source)?.as_slice())?;
+        let tensor = model
+            .graph
+            .as_mut()
+            .context("MTP fixture graph")?
+            .initializer
+            .iter_mut()
+            .find(|tensor| {
+                tensor.data_type == 1 && !tensor.raw_data.is_empty() && !tensor.dims.is_empty()
+            })
+            .context("MTP fixture float initializer")?;
+        let mut payload = std::mem::take(&mut tensor.raw_data);
+        let referenced = payload.len();
+        payload.extend_from_slice(&[0_u8; 31]);
+        let mapped = u64::try_from(payload.len())?;
+        tensor.data_location = onnx::tensor_proto::DataLocation::External as i32;
+        tensor.external_data = [
+            ("location", "head.weights.bin".to_string()),
+            ("offset", "0".to_string()),
+            ("length", referenced.to_string()),
+        ]
+        .into_iter()
+        .map(|(key, value)| onnx::StringStringEntryProto {
+            key: key.into(),
+            value,
+        })
+        .collect();
+        let path = root.path().join("head.onnx");
+        std::fs::write(root.path().join("head.weights.bin"), payload)?;
+        std::fs::write(&path, model.encode_to_vec())?;
+        let governor = crate::engine::EngineResourceGovernor::new(
+            crate::ResourceLimits {
+                host_ram_limit: crate::ResourceLimit::Bytes(16 * 1024 * 1024),
+                vram_limit: crate::ResourceLimit::Bytes(1024),
+                ..Default::default()
+            },
+            false,
+            onnx_genai_scheduler::ModelKvConfig::known(1, 1),
+            0,
+        )?;
+        let books = governor.memory().clone();
+        let manager = governor.process_memory_manager();
+        let resources =
+            governor.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false));
+        let admission = crate::engine::fixed_weights::fixed_host_mapping_admission(
+            manager.clone(),
+            Arc::new(books.clone()),
+        )?;
+        manager.set_process_limit(Tier::Host, mapped - 1)?;
+        let failure = match NativeMtpHead::load(
+            &path,
+            &crate::keyed_weights::GraphWeightFiles::default(),
+            &NativeDecodeDevice::Cpu,
+            resources.clone(),
+            Some(Arc::clone(&admission)),
+        ) {
+            Ok(_) => {
+                anyhow::bail!("MTP head mapping must pay its full backing capacity before load")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            failure.chain().any(|cause| matches!(
+                cause.downcast_ref::<onnx_runtime_session::SessionError>(),
+                Some(onnx_runtime_session::SessionError::Load(
+                    onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
+                ))
+            )),
+            "{failure:#}"
+        );
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.external_capacities.is_empty());
+        manager.set_process_limit(Tier::Host, 16 * 1024 * 1024)?;
+        let head = NativeMtpHead::load(
+            &path,
+            &crate::keyed_weights::GraphWeightFiles::default(),
+            &NativeDecodeDevice::Cpu,
+            resources,
+            Some(admission),
+        )?;
+        let weak = Arc::downgrade(&head);
+        let mut native =
+            MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
+        let reference_head = NativeMtpHead::load(
+            &source,
+            &crate::keyed_weights::GraphWeightFiles::default(),
+            &NativeDecodeDevice::Cpu,
+            // Compare storage policies under the same numerical execution
+            // policy: retained prepacking may select a different GEMM route.
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),
+            None,
+        )?;
+        let mut reference = MtpDecodeSession::from_executor(
+            reference_head.executor(),
+            MtpDecodeOptions::default(),
+        )?;
+        drop(head);
+        drop(governor);
+        assert!(
+            weak.upgrade().is_some(),
+            "real executor must retain the admitted head"
+        );
+        let snapshot = manager.snapshot()?;
+        assert_eq!(snapshot.external_capacities.len(), 1);
+        assert_eq!(
+            snapshot.external_capacities[0].bytes, mapped,
+            "unreferenced tail still occupies admitted mapped capacity"
+        );
+        assert!(books.used(Tier::Host) >= mapped);
+        let h = native.signature().hidden_size;
+        assert!(h > 0);
+        let mut states = [vec![0.1; h], vec![0.1; h]];
+        for position in 0..3 {
+            let expected = reference.step_with_state(&vec![0.25; h], &states[0], position)?;
+            let actual = native.step_with_state(&vec![0.25; h], &states[1], position)?;
+            assert_eq!(actual.hidden.len(), h);
+            assert!(actual.hidden.iter().all(|value| value.is_finite()));
+            assert_eq!(
+                actual.hidden, expected.hidden,
+                "external mapping must preserve actual head execution at {position}"
+            );
+            assert_eq!(actual.state, expected.state);
+            states = [expected.state, actual.state];
+        }
+        drop(native);
+        assert!(weak.upgrade().is_none());
+        assert!(manager.snapshot()?.external_capacities.is_empty());
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+
+    #[test]
     fn keyed_containers_execute_mtp_head_graphs() -> anyhow::Result<()> {
         use prost::Message;
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1002,6 +1180,7 @@ mod mtp_execution_tests {
                     &bindings,
                     &NativeDecodeDevice::Cpu,
                     onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                    None,
                 )?;
                 sessions.push(MtpDecodeSession::from_executor(
                     head.executor(),
@@ -1074,6 +1253,7 @@ mod mtp_execution_tests {
                 &crate::keyed_weights::GraphWeightFiles::default(),
                 &NativeDecodeDevice::Cpu,
                 onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                None,
             )?;
             let mut native = MtpDecodeSession::from_executor(head.executor(), options.clone())?;
             let h = native.signature().hidden_size;
