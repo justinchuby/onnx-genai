@@ -29,6 +29,7 @@ fn engine(fixture: &Path, speculative_mode: SpeculativeMode) -> anyhow::Result<E
     Engine::from_dir_with_session_options(
         fixture,
         EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             speculative_mode,
             ..Default::default()
         },
