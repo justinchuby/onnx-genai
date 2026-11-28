@@ -2688,6 +2688,201 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
 
     #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_engine_auxiliary_half_scales_refuse_retry_and_outlive_engine() -> anyhow::Result<()> {
+        use crate::{
+            DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineConfig, EngineDecodeBackend,
+            GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice,
+            ResourceLimit, ResourceLimits,
+        };
+        use onnx_runtime_loader::proto::onnx;
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+        use prost::Message;
+        struct Policy(ProcessMemoryManager);
+        impl MemoryAuthorityProvider for Policy {
+            fn process_memory_manager(&self) -> ProcessMemoryManager {
+                self.0.clone()
+            }
+            fn validate_limit(
+                &self,
+                _: &DeviceCompatibilityDomain,
+                _: ResourceLimit,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn authority(
+                &self,
+                domain: &DeviceCompatibilityDomain,
+                bytes: u64,
+            ) -> anyhow::Result<DeviceMemoryAuthority> {
+                Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
+            }
+        }
+        fn copy_fixture(source: &Path, target: &Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(target)?;
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    copy_fixture(&entry.path(), &target.join(entry.file_name()))?;
+                } else {
+                    std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+                }
+            }
+            Ok(())
+        }
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+        let directory = tempfile::tempdir()?;
+        copy_fixture(&fixture, directory.path())?;
+        let metadata_path = directory.path().join("inference_metadata.yaml");
+        let mut yaml: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
+        let n = usize::try_from(yaml["model"]["vocab_size"].as_u64().unwrap())?;
+        let k = usize::try_from(
+            yaml["speculative"]["proposal_execution"]["hidden_size"]
+                .as_u64()
+                .unwrap(),
+        )?;
+        assert!(n > 0 && k >= 16 && k.is_power_of_two());
+        let previous =
+            yaml["speculative"]["proposal_execution"]["weights"]["lm_head"]["initializer"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        yaml["speculative"]["proposal_execution"]["weights"]["lm_head"]["initializer"] =
+            "aux_lm_head.weight".into();
+        let mut replaced = 0;
+        for shared in yaml["speculative"]["shared_weights"]
+            .as_sequence_mut()
+            .unwrap()
+        {
+            if shared["initializer"].as_str() == Some(previous.as_str()) {
+                shared["initializer"] = "aux_lm_head.weight".into();
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 1);
+        std::fs::write(&metadata_path, serde_yaml::to_string(&yaml)?)?;
+        // Keep the target computation untouched. The canonical original source
+        // catalog must retain these declared auxiliary initializers even after
+        // execution preparation drops graph-unreferenced values.
+        let raw = onnx_runtime_loader::read_model_binary(fixture.join("model.onnx.textproto"))?;
+        let mut model = onnx::ModelProto::decode(raw.as_slice())?;
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializer.push(onnx::TensorProto {
+            name: "aux_lm_head.weight".into(),
+            data_type: IrDataType::Uint8.to_onnx(),
+            dims: vec![i64::try_from(n)?, 1, i64::try_from(k / 2)?],
+            raw_data: vec![0x88; n * k / 2],
+            ..Default::default()
+        });
+        graph.initializer.push(onnx::TensorProto {
+            name: "aux_lm_head.scales".into(),
+            data_type: IrDataType::Float16.to_onnx(),
+            dims: vec![i64::try_from(n)?, 1],
+            raw_data: [0x00, 0x3c].repeat(n),
+            ..Default::default()
+        });
+        std::fs::write(directory.path().join("model.onnx"), model.encode_to_vec())?;
+        let metadata = onnx_genai_metadata::load_metadata(&metadata_path)?;
+        let resolved = crate::config::ResolvedMtpConfig::from_canonical_metadata(
+            &metadata,
+            directory.path(),
+            n,
+            1,
+        )?;
+        let config = |mode| EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            speculative_mode: mode,
+            num_speculative_tokens: 1,
+            limits: ResourceLimits {
+                host_ram_limit: ResourceLimit::Bytes(8 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let request = || {
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
+            request.options.max_new_tokens = 2;
+            request.options.greedy = true;
+            request.options.stop_on_eos = false;
+            request
+        };
+        let mut plain = Engine::from_dir(directory.path(), config(SpeculativeMode::None))?;
+        let expected = plain.generate(request())?.token_ids;
+        assert_eq!(expected.len(), 2);
+        drop(plain);
+        let converted_bytes = u64::try_from(n * 4)?;
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: converted_bytes - 1,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?;
+        let policy = Arc::new(Policy(manager.clone()));
+        let error = Engine::from_dir_with_memory_authority_provider(
+            directory.path(),
+            config(SpeculativeMode::Mtp(resolved.public_config.clone())),
+            policy.clone(),
+        )
+        .err()
+        .expect("actual Engine caller must refuse converted scale capacity");
+        assert!(
+            format!("{error:#}")
+                .contains("before converting quantised LM-head scales 'aux_lm_head.scales'"),
+            "{error:#}"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.allocations.is_empty());
+        manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
+        let mut engine = Engine::from_dir_with_memory_authority_provider(
+            directory.path(),
+            config(SpeculativeMode::Mtp(resolved.public_config)),
+            policy,
+        )?;
+        assert!(
+            engine
+                .governor()
+                .process_memory_manager()
+                .is_same_instance(&manager)
+        );
+        assert!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .any(|a| a.role == MemoryRole::Weights && a.charged_bytes == converted_bytes)
+        );
+        assert_eq!(engine.generate(request())?.token_ids, expected);
+        let retained = engine
+            .mtp
+            .as_ref()
+            .expect("canonical MTP loaded")
+            .lm_head
+            .clone();
+        assert!(matches!(&retained, MtpLmHead::Quantized(_)));
+        drop(engine);
+        assert!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .any(|a| a.role == MemoryRole::Weights && a.charged_bytes == converted_bytes)
+        );
+        let mut logits = vec![1.0; n];
+        retained.logits(&vec![1.0; k], &mut logits)?;
+        assert_eq!(
+            logits,
+            vec![0.0; n],
+            "wire nibble 8 equals the implicit zero point; the retained actual Native projection remains executable"
+        );
+        drop(retained);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.allocations.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
     fn projection_scale_resources(
         limit: u64,
     ) -> (

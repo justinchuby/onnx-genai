@@ -1596,12 +1596,15 @@ impl Engine {
             },
             &native_device,
             governor.cpu_memory_resources(cache_retention.clone()),
-            crate::speculative::DraftProjection {
-                device: match native_device.cuda_index() {
-                    Some(index) => crate::speculative::DraftProjectionDevice::Cuda { index },
-                    None => crate::speculative::DraftProjectionDevice::Cpu,
-                },
-                cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
+            || {
+                Ok(crate::speculative::DraftProjection {
+                    device: match native_device.cuda_index() {
+                        Some(index) => crate::speculative::DraftProjectionDevice::Cuda { index },
+                        None => crate::speculative::DraftProjectionDevice::Cpu,
+                    },
+                    cpu_resources: governor
+                        .auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                })
             },
             config.num_speculative_tokens,
             matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
@@ -3009,7 +3012,7 @@ fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
     resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    draft_projection: crate::speculative::DraftProjection,
+    draft_projection: impl FnOnce() -> anyhow::Result<crate::speculative::DraftProjection>,
     requested_drafts: usize,
     enabled: bool,
 ) -> anyhow::Result<Option<MtpModel>> {
@@ -3054,7 +3057,10 @@ fn load_native_mtp_proposer(
     )?;
     validate_resolved_mtp_config(&resolved)?;
     validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
-    let weight_allocator = F32WeightAllocator::from_cpu_resources(&resources);
+    // Resolve managed auxiliary resources only after the metadata has enabled
+    // and validated this proposer. Plain Native loads need no auxiliary domain.
+    let draft_projection = draft_projection()?;
+    let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
     let head = MtpHeadModel::Native(
         crate::pipeline::NativeMtpHead::load(
             &resolved.public_config.head_model,

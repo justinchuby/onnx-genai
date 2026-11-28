@@ -195,6 +195,10 @@ pub struct EngineResourceGovernor {
     plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
     #[cfg(feature = "native-backend")]
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    // Auxiliary constants/projection own one explicit managed Host domain.
+    // Ordinary Native activation funding remains its separate migration.
+    #[cfg(feature = "native-backend")]
+    auxiliary_buffers: std::sync::Mutex<Option<onnx_runtime_ep_cpu::CpuBufferMemory>>,
 }
 
 /// Real Host/Disk books created before weight-planning payloads can be opened.
@@ -649,6 +653,8 @@ impl EngineResourceGovernor {
             plan: Arc::new(std::sync::Mutex::new(plan)),
             #[cfg(feature = "native-backend")]
             cpu_resources,
+            #[cfg(feature = "native-backend")]
+            auxiliary_buffers: std::sync::Mutex::new(None),
         })
     }
 
@@ -817,6 +823,34 @@ impl EngineResourceGovernor {
                 kv_pool_bytes,
             },
         ))
+    }
+
+    /// Managed auxiliary weight/projection resources over the exact existing
+    /// Host books and process manager. This does not globally opt ordinary
+    /// decoder/head activation buffers into a new accounting profile.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn auxiliary_cpu_memory_resources(
+        &self,
+        cache_retention: onnx_runtime_ep_cpu::CpuCacheRetention,
+    ) -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources> {
+        let existing=self.auxiliary_buffers.lock().map_err(|_|anyhow::anyhow!("auxiliary Host resource owner lock is poisoned; reload the Engine after the prior owner failure"))?.clone();
+        let domain = if let Some(domain) = existing {
+            domain
+        } else {
+            // Register outside the publication mutex: registration/cleanup may
+            // enter process-manager locks. Concurrent candidates share books;
+            // only one survives, and losing cleanup occurs after unlocking.
+            let candidate=onnx_runtime_ep_cpu::CpuBufferMemory::governed(&self.process_memory_manager,Arc::new(self.memory.clone()))
+                .context("register auxiliary Host weight/projection backing on the Engine's existing Host authority and process manager")?;
+            let domain = {
+                let mut slot=self.auxiliary_buffers.lock().map_err(|_|anyhow::anyhow!("auxiliary Host resource publication lock is poisoned; reload the Engine after the prior owner failure"))?;
+                slot.get_or_insert_with(|| candidate.clone()).clone()
+            };
+            drop(candidate);
+            domain
+        };
+        self.cpu_memory_resources(cache_retention).with_buffer_memory(domain)
+            .context("attach auxiliary Host weight/projection backing to the Engine's canonical CPU resources; keep workspace, derived weights and ordinary payloads on the same authority/process manager")
     }
 
     #[cfg(feature = "native-backend")]
@@ -1314,6 +1348,84 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn auxiliary_cpu_resources_reuse_actual_domain_and_outlive_governor() -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let root = EngineResourceGovernor::new(
+            ResourceLimits {
+                vram_limit: ResourceLimit::Bytes(1024),
+                host_ram_limit: ResourceLimit::Bytes(128),
+                disk_spill_limit: None,
+            },
+            false,
+            governor_no_paged_kv_config(&EngineConfig::default())?,
+            0,
+        )?;
+        let manager = root.process_memory_manager();
+        manager.set_process_limit(Tier::Host, 64)?;
+        assert!(
+            root.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))
+                .buffer_memory()
+                .is_none(),
+            "ordinary activation funding remains outside this auxiliary profile"
+        );
+        let first =
+            root.auxiliary_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))?;
+        let mechanisms = manager.snapshot()?.mechanism_snapshots.len();
+        let second = root
+            .auxiliary_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))?;
+        assert_eq!(
+            manager.snapshot()?.mechanism_snapshots.len(),
+            mechanisms,
+            "repeated resource selection must reuse the one domain"
+        );
+        assert!(
+            first
+                .buffer_memory()
+                .unwrap()
+                .uses_process_manager(&manager)
+        );
+        assert_eq!(
+            first.buffer_memory().unwrap().authority_id(),
+            root.memory.authority_id(Tier::Host)
+        );
+        let left = first
+            .buffer_memory()
+            .unwrap()
+            .owned_bytes(32, MemoryRole::Weights)?;
+        let right = second
+            .buffer_memory()
+            .unwrap()
+            .owned_bytes(32, MemoryRole::Weights)?;
+        assert!(
+            second
+                .buffer_memory()
+                .unwrap()
+                .owned_bytes(1, MemoryRole::Weights)
+                .is_err()
+        );
+        let snapshot = manager.snapshot()?;
+        assert_eq!(snapshot.allocations.len(), 2);
+        assert_eq!(
+            snapshot.allocations[0].holder, snapshot.allocations[1].holder,
+            "one retained holder/domain must fund both owners"
+        );
+        let books = root.memory.clone();
+        drop(root);
+        drop(first);
+        drop(second);
+        assert_eq!(books.used(Tier::Host), 64);
+        assert_eq!(manager.process_used(Tier::Host), 64);
+        drop(left);
+        assert_eq!(books.used(Tier::Host), 32);
+        drop(right);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
 
     #[cfg(feature = "native-backend")]
     #[test]
