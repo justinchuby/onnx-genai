@@ -338,6 +338,60 @@ pub const fn kernel_sized_output_strategy_census() -> &'static [(&'static str, &
 }
 
 impl ShapeInference {
+    /// Specialize immutable axes for planning without adding non-schema
+    /// attributes to the owning IR graph (which structural rewrites inspect).
+    pub(crate) fn for_graph_node(
+        node: &Node,
+        graph: &onnx_runtime_ir::Graph,
+        metadata: Option<&std::collections::HashMap<String, onnx_runtime_ir::TensorData>>,
+        shapes: &[Vec<Option<usize>>],
+        outputs: usize,
+    ) -> Self {
+        if node.is_default_domain()
+            && matches!(node.op_type.as_str(), "Squeeze" | "Unsqueeze")
+            && node.local_opset().is_some_and(|version| version >= 13)
+            && node.attr("axes").is_none()
+            && let Some(Some(value)) = node.inputs.get(1)
+        {
+            let initializer = if graph.is_constant_initializer(*value) {
+                match graph.initializers.get(value) {
+                    Some(onnx_runtime_ir::WeightRef::Inline(tensor)) => Some(tensor),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let tensor = initializer.or_else(|| {
+                metadata.and_then(|metadata| {
+                    graph
+                        .value(*value)
+                        .name
+                        .as_ref()
+                        .and_then(|name| metadata.get(name))
+                })
+            });
+            if let Some(tensor) = tensor
+                && tensor.dtype == DataType::Int64
+                && tensor.dims.len() == 1
+                && tensor.checked_expected_bytes() == Some(tensor.data.len())
+            {
+                let axes = tensor
+                    .data
+                    .chunks_exact(8)
+                    .map(|bytes| {
+                        i64::from_le_bytes(bytes.try_into().expect("validated int64 metadata"))
+                    })
+                    .collect();
+                let mut planned = node.clone();
+                planned
+                    .attributes
+                    .insert("axes".into(), onnx_runtime_ir::Attribute::Ints(axes));
+                return Self::for_node(&planned, shapes, outputs);
+            }
+        }
+        Self::for_node(node, shapes, outputs)
+    }
+
     /// Full shape inference from a compiled IR `Node` plus the shapes
     /// of its inputs (may be empty slices for absent optional inputs).
     /// Each dimension is `Some(n)` for a statically known extent or `None`
@@ -8531,6 +8585,55 @@ fn after() {}
         let st = [12i64, 4, 4, 1];
         let res = infer(&ShapeInference::SqueezeAllUnitDims, &[view(&s, &st)]).unwrap();
         assert_eq!(res, vec![vec![3, 4]]);
+    }
+
+    #[test]
+    fn immutable_axes_specialize_planning_without_mutating_schema_attributes() {
+        use onnx_runtime_ir::{Graph, TensorData, WeightRef, static_shape};
+        let mut graph = Graph::new();
+        let data = graph.create_value(DataType::Float32, static_shape([2]));
+        let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 2]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(data), Some(axes)],
+            vec![output],
+        );
+        node.version = Some(13);
+        let shapes = [vec![Some(2)], vec![Some(1)]];
+        let dynamic = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
+        assert!(matches!(
+            dynamic,
+            ShapeInference::NativeRegistry {
+                shape_operands: &[1],
+                ..
+            }
+        ));
+        graph.set_initializer(
+            axes,
+            WeightRef::Inline(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                0i64.to_le_bytes().to_vec(),
+            )),
+        );
+        let planned = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
+        assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![0]));
+        assert!(
+            node.attributes.is_empty(),
+            "shape facts must not pollute structural matching"
+        );
+        // An initializer exposed as an input can be overridden at runtime.
+        graph.add_input(axes);
+        let overridable = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
+        assert!(matches!(
+            overridable,
+            ShapeInference::NativeRegistry {
+                shape_operands: &[1],
+                ..
+            }
+        ));
     }
 
     #[test]

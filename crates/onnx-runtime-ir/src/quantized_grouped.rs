@@ -5,6 +5,22 @@ use crate::{Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, as_static_shape, i
 pub const OP: &str = "AffineQuantizedGroupedMatMul";
 pub const PACKED_OP: &str = "PackedGroupedMatMul";
 
+/// Activation, byte-encoded bank, integer routes, affine scales and optional
+/// byte-encoded zero points. GGUF banks retain only the first three operands.
+pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
+    (0, &[DataType::Float32]),
+    (1, &[DataType::Uint8]),
+    (2, &[DataType::Int32, DataType::Int64]),
+    (3, &[DataType::Float32]),
+    (4, &[DataType::Uint8]),
+];
+pub const PACKED_INPUT_DTYPES: &[(usize, &[DataType])] = &[
+    (0, &[DataType::Float32]),
+    (1, &[DataType::Uint8]),
+    (2, &[DataType::Int32, DataType::Int64]),
+];
+pub const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
+
 /// Validate a direct GGUF producer. The caller must prove that the decoded
 /// bank does not escape the region before removing the producer.
 pub fn recognize_packed(

@@ -11,5 +11,6 @@ description = "Shared test-only helpers for discovering a real ONNX Runtime and 
 workspace = true
 
 [dependencies]
+onnx-runtime-ir = { workspace = true }
 libloading = { workspace = true }
 onnx-genai-ort-sys = { workspace = true }

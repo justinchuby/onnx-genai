@@ -339,12 +339,26 @@ with correct `ort_version_supported`. 82 unit tests pass.
 - `Compile` → admitted EP-scoped rewrites → per-node `get_kernel` → `OrtNodeComputeInfo`.
 
 Compile rewrites use shared immutable IR payload owners. Each pass runs on an
-owned graph snapshot, followed by capture-aware dead-node cleanup. The adapter
+owned graph snapshot, followed by capture-aware dead-node cleanup. Structurally
+valid proposals compose across passes, including intermediate operators consumed
+by later fusions; only the latest fully executable checkpoint is published. The adapter
 adopts the result only when the original ORT input/output order, declared types,
 shapes remain intact, changed initializer storage can be bound explicitly,
 and the plugin claims every resulting node with a supported shape strategy. Device EPs retain the existing
 ban on host-value-reading shape rules. Unsupported candidates leave the original
 claimed computation in place; placement never falls back to another provider.
+Before per-node partitioning, host-accessible plugins can prove a reducing rewrite
+of the complete graph and claim all source nodes together. The final graph must
+pass the same boundary, dtype, kernel and shape admission checks; source schema
+exclusions remain enforced. This lets `QuantizedGroupedMatMul` and routed MoE
+passes compose even when source routing operators cannot execute independently.
+Device plugins retain their placement gates.
+
+The CPU plugin exposes `pkg.nxrt._private.QuantizedRoutedMoE` for affine, packed
+and mixed expert banks. Slot constraints distinguish float activations/scales,
+byte banks/zero points and integer routes. ORT retains expert bank storage;
+execution uses the kernel's single planned operation workspace.
+
 `plugin.compile_rewrite` trace events record each pass admission and its reason.
 Live transformed numeric initializers are validated and uploaded once into one
 provider-owned, aligned arena per compiled partition. Kernels borrow immutable
@@ -356,7 +370,8 @@ with a trace reason. These decisions run at Compile, without adding inference-ti
 admission/refund calls.
 
 The graph reader copies at most 512 bytes per immutable Float32/Int64 initializer
-with at most 64 dimensions. This is an optimization metadata budget, not an
+with at most 64 dimensions, plus scalar Uint8 bit-manipulation literals (one
+byte each). Byte arrays remain excluded. This is an optimization metadata budget, not an
 execution tensor limit. ORT constant provenance is checked before obtaining the
 initializer value, and host accessibility is checked before reading payload
 bytes. Large expert banks, other dtypes and overridable defaults remain under
@@ -369,7 +384,9 @@ separate work.
 
 Opset-13+ Unsqueeze with runtime axes uses the native shape registry, including
 axis validation. Immutable axes may use the metadata-only rule; overridable
-initializer axes remain runtime operands. Device plugins retain the existing
+initializer axes remain runtime operands. Planning specializes a temporary node
+without injecting non-schema attributes into the IR used by fusion matching.
+Device plugins retain the existing
 host-value-reading shape-rule rejection.
 - Integration: ORT loads `libonnx_runtime_ep_cpu_plugin.so`, registers it,
   finds `cpu_ep` via `GetEpDevices`, runs Add/MatMul/broadcast/int32 models,

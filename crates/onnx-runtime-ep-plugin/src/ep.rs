@@ -541,60 +541,98 @@ fn ep_get_capability_inner(
     // nothing left to override.
     let mut graph_kernel_nodes = std::collections::HashSet::new();
     let exclusions = exported.operator_exclusions;
-    let claims = exported.ep.with(|ep| {
-        query_plugin_capabilities(
-            &view,
-            ep,
-            &exported.registry_entries,
-            exclusions,
-            |node, graph_kernel| {
-                let ir_node = view.node(node);
-                if exceeded_ort_schema_max(ir_node, ir_graph.effective_opset(ir_node).unwrap_or(0))
+    // A closed rewrite can own source operators that are not independently
+    // executable. Restrict this admission to the declared host-accessible ABI;
+    // the existing device-placement and partial-GPU gates stay intact.
+    let rewritten = if exported.host_accessible {
+        match exported.ep.with(|ep| {
+            crate::compile_optimizer::rewritten_whole_graph_claim(
+                ir_graph,
+                reader.initializer_metadata(),
+                reader.constant_initializer_names(),
+                ep,
+                &exported.registry_entries,
+                exclusions,
+            )
+        }) {
+            Ok(claim) => claim,
+            Err(reason) => {
+                return fail_status(&format!(
+                    "GetCapability: whole-graph rewrite planning failed: {reason}"
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let rewritten_nodes: std::collections::HashSet<_> = rewritten
+        .as_ref()
+        .into_iter()
+        .flat_map(|claim| claim.node_ids.iter().copied())
+        .collect();
+    let claims = if let Some(claim) = rewritten {
+        Ok(vec![claim])
+    } else {
+        exported.ep.with(|ep| {
+            query_plugin_capabilities(
+                &view,
+                ep,
+                &exported.registry_entries,
+                exclusions,
+                |node, graph_kernel| {
+                    let ir_node = view.node(node);
+                    if exceeded_ort_schema_max(
+                        ir_node,
+                        ir_graph.effective_opset(ir_node).unwrap_or(0),
+                    )
                     .is_some()
-                {
-                    return false;
-                }
-                if graph_kernel {
-                    if ep.executor_kernel_scope(ir_node)
-                        == onnx_runtime_ep_api::ExecutorKernelScope::Required
                     {
                         return false;
                     }
-                    graph_kernel_nodes.insert(ir_node.id);
-                    return true;
-                }
-                if is_gpu_ep && !node_inputs_all_routable(&view, node) {
-                    return false;
-                }
-                if is_gpu_ep {
-                    let input_shapes: Vec<Vec<Option<usize>>> = view
-                        .node_inputs(node)
-                        .iter()
-                        .map(|input| {
-                            input
-                                .map(|value| {
-                                    view.value(value)
-                                        .shape
-                                        .iter()
-                                        .map(|dimension| dimension.as_static())
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                    let strategy = crate::compute::ShapeInference::for_node(
-                        ir_node,
-                        &input_shapes,
-                        ir_node.outputs.len(),
-                    );
-                    if shape_inference_reads_runtime_values(&strategy, ir_node) {
+                    if graph_kernel {
+                        if ep.executor_kernel_scope(ir_node)
+                            == onnx_runtime_ep_api::ExecutorKernelScope::Required
+                        {
+                            return false;
+                        }
+                        graph_kernel_nodes.insert(ir_node.id);
+                        return true;
+                    }
+                    if is_gpu_ep && !node_inputs_all_routable(&view, node) {
                         return false;
                     }
-                }
-                true
-            },
-        )
-    });
+                    if is_gpu_ep {
+                        let input_shapes: Vec<Vec<Option<usize>>> = view
+                            .node_inputs(node)
+                            .iter()
+                            .map(|input| {
+                                input
+                                    .map(|value| {
+                                        view.value(value)
+                                            .shape
+                                            .iter()
+                                            .map(|dimension| dimension.as_static())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .collect();
+                        let strategy = crate::compute::ShapeInference::for_graph_node(
+                            ir_node,
+                            ir_graph,
+                            Some(reader.initializer_metadata()),
+                            &input_shapes,
+                            ir_node.outputs.len(),
+                        );
+                        if shape_inference_reads_runtime_values(&strategy, ir_node) {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+        })
+    };
 
     let claims = match claims {
         Ok(claims) => claims,
@@ -614,7 +652,7 @@ fn ep_get_capability_inner(
         .into_iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|&nid| {
-                if graph_kernel_nodes.contains(&nid) {
+                if rewritten_nodes.contains(&nid) || graph_kernel_nodes.contains(&nid) {
                     return true;
                 }
                 let node = ir_graph.nodes.get(nid);
@@ -633,7 +671,13 @@ fn ep_get_capability_inner(
                     })
                     .collect();
                 let num_outputs = node.outputs.len();
-                let si = crate::compute::ShapeInference::for_node(node, &input_shapes, num_outputs);
+                let si = crate::compute::ShapeInference::for_graph_node(
+                    node,
+                    ir_graph,
+                    Some(reader.initializer_metadata()),
+                    &input_shapes,
+                    num_outputs,
+                );
                 !matches!(si, crate::compute::ShapeInference::Declined { .. })
             })
         })
@@ -658,6 +702,9 @@ fn ep_get_capability_inner(
         .into_iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|&nid| {
+                if rewritten_nodes.contains(&nid) {
+                    return true;
+                }
                 let Some(node) = ir_graph.nodes.get(nid) else {
                     return false;
                 };
@@ -816,7 +863,7 @@ pub(crate) fn query_plugin_capabilities(
 
 // Use the advertised dtype contract before grouping and again before native
 // factory lookup. A schema cutoff would also exclude unsigned BitShift-28.
-fn plugin_bitshift_is_admissible(
+pub(super) fn plugin_bitshift_is_admissible(
     node: &onnx_runtime_ir::Node,
     graph: &onnx_runtime_ir::Graph,
     entries: &[KernelRegistryEntry],
@@ -1297,7 +1344,13 @@ fn ep_compile_inner(
                             crate::compute::ShapeInference::StaticOutputs(static_shapes)
                         }
                     } else {
-                        crate::compute::ShapeInference::for_node(node, &shapes_opt, num_outputs)
+                        crate::compute::ShapeInference::for_graph_node(
+                            node,
+                            ir_graph,
+                            Some(reader.initializer_metadata()),
+                            &shapes_opt,
+                            num_outputs,
+                        )
                     };
                     if matches!(
                         &shape_inference,
@@ -2388,6 +2441,96 @@ mod tests {
         node.domain = domain.to_string();
         let nid = g.insert_node(node);
         (g, nid)
+    }
+
+    #[test]
+    fn private_quantized_grouped_and_moe_admission_uses_positional_storage_types() {
+        use onnx_runtime_ep_cpu::kernels::{
+            input_dtype_constraints_for_op, output_dtype_constraints_for_op,
+            supported_dtypes_for_op,
+        };
+        use onnx_runtime_ir::{RUNTIME_DOMAIN, quantized_grouped, routed_moe};
+        for (op, dtypes, code, route) in [
+            (
+                routed_moe::OP,
+                vec![
+                    DataType::Float32,
+                    DataType::Float32,
+                    DataType::Uint8,
+                    DataType::Float32,
+                    DataType::Uint8,
+                    DataType::Uint8,
+                    DataType::Float32,
+                    DataType::Uint8,
+                ],
+                2,
+                None,
+            ),
+            (
+                quantized_grouped::OP,
+                vec![
+                    DataType::Float32,
+                    DataType::Uint8,
+                    DataType::Int64,
+                    DataType::Float32,
+                    DataType::Uint8,
+                ],
+                1,
+                Some(2),
+            ),
+            (
+                quantized_grouped::PACKED_OP,
+                vec![DataType::Float32, DataType::Uint8, DataType::Int32],
+                1,
+                Some(2),
+            ),
+        ] {
+            let entry = KernelRegistryEntry {
+                op_type: op,
+                domain: RUNTIME_DOMAIN,
+                since_version: 1,
+                end_version: i32::MAX,
+                supported_dtypes: supported_dtypes_for_op(op, RUNTIME_DOMAIN),
+                input_dtype_constraints: input_dtype_constraints_for_op(op, RUNTIME_DOMAIN),
+                output_dtype_constraints: output_dtype_constraints_for_op(op, RUNTIME_DOMAIN),
+            };
+            let (mut graph, id) =
+                graph_with_node(op, RUNTIME_DOMAIN, &dtypes, &[DataType::Float32]);
+            assert!(
+                super::node_passes_dtype_filter(
+                    graph.node(id),
+                    &graph,
+                    std::slice::from_ref(&entry)
+                ),
+                "{op}: valid byte banks and integer routes must be admitted"
+            );
+            if op == routed_moe::OP {
+                for slot in [3, 4, 6, 7] {
+                    graph.replace_input(id, slot, None);
+                }
+                assert!(
+                    super::node_passes_dtype_filter(
+                        graph.node(id),
+                        &graph,
+                        std::slice::from_ref(&entry)
+                    ),
+                    "packed banks retain absent affine slots"
+                );
+            }
+            for slot in std::iter::once(code).chain(route) {
+                let mut bad = dtypes.clone();
+                bad[slot] = DataType::Float32;
+                let (graph, id) = graph_with_node(op, RUNTIME_DOMAIN, &bad, &[DataType::Float32]);
+                assert!(
+                    !super::node_passes_dtype_filter(
+                        graph.node(id),
+                        &graph,
+                        std::slice::from_ref(&entry)
+                    ),
+                    "{op}: slot {slot} cannot use Float32 storage"
+                );
+            }
+        }
     }
 
     #[test]

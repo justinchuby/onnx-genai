@@ -27,6 +27,8 @@ fn metadata_layout(dtype: ort::ONNXTensorElementDataType, dims: &[i64]) -> Optio
     let dtype = match dtype {
         ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => DataType::Int64,
         ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => DataType::Float32,
+        // Scalar bit-manipulation literals are metadata, not expert payloads.
+        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 if dims.is_empty() => DataType::Uint8,
         _ => return None,
     };
     let dims = dims
@@ -354,33 +356,6 @@ impl OutboundGraphReader {
             // Read node attributes from ORT and populate IR node.
             node.attributes = unsafe { Self::read_node_attributes(api, *ort_node) }
                 .map_err(|reason| format!("node #{i} ('{op_type}') attributes: {reason}"))?;
-
-            // For opset-13+ Unsqueeze/Squeeze: if axes attribute is missing but
-            // input[1] is a constant initializer, inject it as an attribute so
-            // ShapeInference::for_node can use it.
-            if (op_type == "Unsqueeze" || op_type == "Squeeze")
-                && since_version >= 13
-                && !node.attributes.contains_key("axes")
-                && let Some(axes_input_name) = node_input_names[i].get(1)
-                && let Some(axes_data) = initializer_metadata.get(axes_input_name)
-                && axes_data.dtype == DataType::Int64
-                && axes_data.dims.len() == 1
-            {
-                node.attributes.insert(
-                    "axes".to_string(),
-                    Attribute::Ints(
-                        axes_data
-                            .data
-                            .chunks_exact(8)
-                            .map(|bytes| {
-                                i64::from_le_bytes(
-                                    bytes.try_into().expect("validated int64 metadata"),
-                                )
-                            })
-                            .collect(),
-                    ),
-                );
-            }
 
             let nid = ir_graph.insert_node(node);
             // Keep GRAPH attributes and their executable bodies in the same
@@ -1302,7 +1277,9 @@ impl OutboundGraphReader {
         })?;
         if !matches!(
             dtype,
-            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
         ) {
             return Ok(None);
         }
@@ -1437,7 +1414,8 @@ impl OutboundGraphReader {
                         );
                     }
                 }
-                _ => unreachable!("metadata policy admits only int64 and float32"),
+                DataType::Uint8 => bytes.extend_from_slice(raw),
+                _ => unreachable!("metadata policy admits float32/int64 and scalar uint8"),
             }
         }
         Ok(Some(onnx_runtime_ir::TensorData::from_raw(
@@ -1486,6 +1464,7 @@ mod tests {
     fn metadata_import_does_not_touch_large_or_device_payloads() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Fixture {
+            dtype: ort::ONNXTensorElementDataType,
             dims: Vec<i64>,
             device: ort::OrtMemoryInfoDeviceType,
             data: Vec<u8>,
@@ -1507,10 +1486,10 @@ mod tests {
             ptr::null_mut()
         }
         unsafe extern "C" fn dtype(
-            _: *const ort::OrtTensorTypeAndShapeInfo,
+            value: *const ort::OrtTensorTypeAndShapeInfo,
             out: *mut ort::ONNXTensorElementDataType,
         ) -> *mut ort::OrtStatus {
-            unsafe { *out = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT };
+            unsafe { *out = (*value.cast::<Fixture>()).dtype };
             ptr::null_mut()
         }
         unsafe extern "C" fn rank(
@@ -1570,7 +1549,7 @@ mod tests {
             let fixture = unsafe { &*value.cast::<Fixture>() };
             fixture.data_reads.fetch_add(1, Ordering::Relaxed);
             unsafe {
-                *out = if fixture.data.len() >= 5 {
+                *out = if fixture.data.len() >= 2 {
                     fixture.data.as_ptr().add(1).cast()
                 } else {
                     ptr::null()
@@ -1595,6 +1574,7 @@ mod tests {
             (vec![1], ort::OrtMemoryInfoDeviceType_GPU, 1),
         ] {
             let fixture = Fixture {
+                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                 dims,
                 device,
                 data: vec![],
@@ -1615,7 +1595,26 @@ mod tests {
             );
             assert_eq!(fixture.data_reads.load(Ordering::Relaxed), 0);
         }
+        let byte_fixture = Fixture {
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            dims: vec![],
+            device: ort::OrtMemoryInfoDeviceType_CPU,
+            data: vec![0, 15],
+            initializer_reads: AtomicUsize::new(0),
+            data_reads: AtomicUsize::new(0),
+        };
+        let byte = unsafe {
+            OutboundGraphReader::read_numeric_metadata(
+                &api,
+                (&byte_fixture as *const Fixture).cast(),
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(byte.data.as_slice(), &[15]);
+        assert_eq!(byte_fixture.data_reads.load(Ordering::Relaxed), 1);
         let fixture = Fixture {
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             dims: vec![],
             device: ort::OrtMemoryInfoDeviceType_CPU,
             data: [vec![0], 7.5f32.to_ne_bytes().to_vec()].concat(),
@@ -1637,6 +1636,12 @@ mod tests {
         let float = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
         let int = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         assert_eq!(metadata_layout(float, &[]).unwrap().bytes, 4);
+        assert_eq!(
+            metadata_layout(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &[])
+                .unwrap()
+                .bytes,
+            1
+        );
         assert_eq!(metadata_layout(int, &[64]).unwrap().bytes, 512);
         assert_eq!(metadata_layout(float, &[1, 1, 1, 128]).unwrap().bytes, 512);
         assert_eq!(metadata_layout(int, &[0]).unwrap().bytes, 0);
