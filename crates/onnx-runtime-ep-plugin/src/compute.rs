@@ -993,6 +993,7 @@ pub struct CompiledKernelEntry {
     /// Maps node input position → `Some(ort_index)` for present inputs,
     /// `None` for absent optional inputs. Used by the single-kernel fast
     /// path to reconstruct the positional input list with absent sentinels.
+    /// Routed partitions leave this empty and use SubgraphRouting instead.
     pub input_slots: Vec<Option<usize>>,
 }
 
@@ -1053,6 +1054,36 @@ pub struct SubgraphRouting {
     pub input_sources: Vec<Vec<NodeInputSource>>,
     pub output_sinks: Vec<Vec<NodeOutputSink>>,
     pub num_intermediate_buffers: usize,
+}
+
+impl SubgraphRouting {
+    /// Select the ordinary one-kernel executor only when it can publish outputs
+    /// in ORT boundary order. Input order comes from the boundary map, never
+    /// from first occurrence in the kernel's operands. Computed once at Compile.
+    pub(crate) fn single_kernel_input_slots(&self) -> Option<Vec<Option<usize>>> {
+        if self.input_sources.len() != 1
+            || self.output_sinks.len() != 1
+            || self.num_intermediate_buffers != 0
+        {
+            return None;
+        }
+        let mut next_output = 0;
+        for sink in &self.output_sinks[0] {
+            match sink {
+                NodeOutputSink::Ort(index) if *index == next_output => next_output += 1,
+                NodeOutputSink::Absent => {}
+                _ => return None,
+            }
+        }
+        self.input_sources[0]
+            .iter()
+            .map(|source| match source {
+                NodeInputSource::Ort(index) => Some(Some(*index)),
+                NodeInputSource::Absent => Some(None),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Only output descriptors are retained; ORT owns each payload through Compute.
@@ -9061,6 +9092,29 @@ fn after() {}
         let view = buf.view();
         assert_eq!(view.device, DeviceId::cuda(2));
         assert!(!view.device.is_host_accessible());
+    }
+
+    #[test]
+    fn single_kernel_fast_binding_preserves_absent_outputs() {
+        let mut routing = SubgraphRouting {
+            input_sources: vec![vec![NodeInputSource::Ort(2), NodeInputSource::Absent]],
+            output_sinks: vec![vec![
+                NodeOutputSink::Absent,
+                NodeOutputSink::Ort(0),
+                NodeOutputSink::Absent,
+                NodeOutputSink::Ort(1),
+            ]],
+            num_intermediate_buffers: 0,
+        };
+        assert_eq!(
+            routing.single_kernel_input_slots(),
+            Some(vec![Some(2), None])
+        );
+        routing.input_sources[0][0] = NodeInputSource::OrtOutput(0);
+        assert!(
+            routing.single_kernel_input_slots().is_none(),
+            "a retained output needs the routed executor"
+        );
     }
 
     #[test]

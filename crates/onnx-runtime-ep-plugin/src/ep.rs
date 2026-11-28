@@ -512,8 +512,8 @@ fn ep_get_capability_inner(
         .with(|ep| ep.device_type() != onnx_runtime_ir::DeviceType::Cpu);
 
     // Claim-time routability gate (B2), GPU-only: the plugin's *multi-node*
-    // fused-subgraph compile path (`build_subgraph_routing`, invoked only when a
-    // claim has >1 node) can only thread a node input that is a graph input or a
+    // fused-subgraph compile path (`build_subgraph_routing`) can only thread a
+    // node input that is a graph input or a
     // prior node's output. A node that consumes a weight *initializer* (a value
     // with no producer that ORT did not surface as a graph input) is therefore
     // un-routable inside a multi-node subgraph. Declining such nodes *here* — at
@@ -522,12 +522,11 @@ fn ep_get_capability_inner(
     // already committed the partition and can only surface a hard
     // session-creation failure (the CUDA decoder load regression).
     //
-    // This gate is GPU-only. A *single-node* claim never calls
-    // `build_subgraph_routing` and reads its initializer directly, so the CPU
-    // plugin (e.g. `conformance_matmul_initializer_weights`: a lone MatMul with
-    // initializer weights) must keep claiming such nodes — applying the gate to
-    // it would wrongly decline them and break session creation with CPU fallback
-    // disabled.
+    // This gate is GPU-only. ORT exposes initializers in a single-node
+    // compiled partition's input boundary, so the CPU plugin (for example a
+    // lone MatMul with initializer weights) must keep claiming such nodes.
+    // Applying the capability-time whole-graph gate there would wrongly
+    // decline them with CPU fallback disabled.
     // Claim-time *routing preference* gate: removed, permanently.
     //
     // An earlier design asked the EP, per node, whether it *wanted* a node it
@@ -1279,36 +1278,6 @@ fn ep_compile_inner(
                         ));
                     }
 
-                    // Build input_slots: maps node input position → ORT index
-                    // (None for absent inputs).
-                    //
-                    // Indices are assigned per *distinct value*, not per
-                    // position. ORT's fused-node metadata carries a set of
-                    // input names, so a node that names the same value twice
-                    // is bound once and every later slot would otherwise be
-                    // shifted — the last one past the end of the array ORT
-                    // actually passes. That is not a corner case: a quantized
-                    // `QLinearMatMul` routinely shares one zero-point or scale
-                    // initializer between its `a`, `b` and `y` triples, and any
-                    // `Mul(x, x)`-shaped node does the same.
-                    let mut ort_input_idx = 0usize;
-                    let mut value_to_ort_index: std::collections::HashMap<
-                        onnx_runtime_ir::ValueId,
-                        usize,
-                    > = std::collections::HashMap::new();
-                    let input_slots: Vec<Option<usize>> = kernel_inputs
-                        .iter()
-                        .map(|input| {
-                            input.map(|value| {
-                                *value_to_ort_index.entry(value).or_insert_with(|| {
-                                    let idx = ort_input_idx;
-                                    ort_input_idx += 1;
-                                    idx
-                                })
-                            })
-                        })
-                        .collect();
-
                     entries.push(crate::compute::CompiledKernelEntry {
                         kernel,
                         num_inputs,
@@ -1316,7 +1285,8 @@ fn ep_compile_inner(
                         output_dtypes,
                         absent_output_slots,
                         shape_inference,
-                        input_slots,
+                        // Resolved from the authoritative boundary routing below.
+                        input_slots: Vec::new(),
                     });
                     COMPILED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1344,22 +1314,21 @@ fn ep_compile_inner(
             info.set_device_staging(Arc::clone(copier), alloc_name, mem_dev_type, vendor_id);
         }
 
-        // For multi-node fused subgraphs, construct the SubgraphRouting so
-        // intermediates are threaded correctly in topological order.
-        // Reject invalid routing before execution. ORT has already committed
-        // this partition, so compilation errors must not promise fallback.
-        if info.entries.len() > 1 {
-            match build_subgraph_routing(&view, ir_graph) {
-                Some(routing) => info.set_routing(routing),
-                None => {
-                    cleanup_partial_infos(out_infos, i);
-                    return fail_status(&format!(
-                        "Compile: subgraph {i} has an input not reachable from its ORT boundary \
-                         inputs or prior node outputs; preserve captured/initializer inputs in \
-                         the compiled boundary, or use standalone nxrt"
-                    ));
-                }
-            }
+        // Resolve every partition from the same authoritative ORT boundary.
+        // A single kernel can keep its fast path when only its inputs are
+        // permuted/repeated; reordered outputs require the routed path too.
+        let Some(routing) = build_subgraph_routing(&view, ir_graph) else {
+            cleanup_partial_infos(out_infos, i);
+            return fail_status(&format!(
+                "Compile: subgraph {i} has an input not reachable from its ORT boundary \
+                 inputs or prior node outputs; preserve captured/initializer inputs in \
+                 the compiled boundary, or use standalone nxrt"
+            ));
+        };
+        if let Some(slots) = routing.single_kernel_input_slots() {
+            info.entries[0].input_slots = slots;
+        } else {
+            info.set_routing(routing);
         }
 
         let info_ptr = Box::into_raw(Box::new(info));
@@ -1468,7 +1437,7 @@ fn parse_bool_flag(value: Option<&str>) -> bool {
     }
 }
 
-/// Build a `SubgraphRouting` table for a multi-node fused subgraph.
+/// Build boundary routing for a compiled partition of any node count.
 ///
 /// Determines which node inputs come from ORT kernel-context inputs (graph inputs)
 /// vs. intermediate buffers, and which outputs go to ORT outputs vs. buffers.
@@ -3353,6 +3322,58 @@ mod tests {
             !super::node_inputs_all_routable(&view, add),
             "a node consuming a weight initializer must be declined at claim time"
         );
+    }
+
+    #[test]
+    fn single_kernel_binding_preserves_boundary_order_unused_and_repeated_inputs() {
+        use onnx_runtime_ir::{Graph, GraphView, GraphViewCache, Node, NodeId};
+        let mut graph = Graph::new();
+        let unused = graph.create_value(DataType::Float32, vec![]);
+        let a = graph.create_value(DataType::Float32, vec![]);
+        let b = graph.create_value(DataType::Float32, vec![]);
+        for value in [unused, b, a] {
+            graph.add_input(value);
+        }
+        let y = graph.create_value(DataType::Float32, vec![]);
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Test",
+            vec![Some(a), None, Some(b), Some(a)],
+            vec![y],
+        ));
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let routing =
+            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        assert_eq!(
+            routing.single_kernel_input_slots(),
+            Some(vec![Some(2), None, Some(1), Some(2)])
+        );
+    }
+
+    #[test]
+    fn single_kernel_reordered_outputs_require_boundary_routing() {
+        use onnx_runtime_ir::{Graph, GraphView, GraphViewCache, Node, NodeId};
+        let mut graph = Graph::new();
+        let x = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(x);
+        let a = graph.create_value(DataType::Float32, vec![]);
+        let b = graph.create_value(DataType::Float32, vec![]);
+        graph.add_output(b);
+        graph.add_output(a);
+        graph.insert_node(Node::new(NodeId(0), "Test", vec![Some(x)], vec![a, b]));
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let routing =
+            super::build_subgraph_routing(&GraphView::new(&graph, &cache), &graph).unwrap();
+        assert!(routing.single_kernel_input_slots().is_none());
+        assert!(matches!(
+            routing.output_sinks[0][0],
+            crate::compute::NodeOutputSink::Ort(1)
+        ));
+        assert!(matches!(
+            routing.output_sinks[0][1],
+            crate::compute::NodeOutputSink::Ort(0)
+        ));
     }
 
     #[test]
