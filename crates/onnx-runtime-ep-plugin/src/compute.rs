@@ -1026,6 +1026,8 @@ pub enum NodeInputSource {
     Ort(usize),
     /// Take from an intermediate buffer written by an earlier node.
     Buffer(usize),
+    /// Borrow an ORT output already written by an earlier node.
+    OrtOutput(usize),
     /// The input is absent (omitted optional). Must not be read by the kernel.
     Absent,
 }
@@ -1051,6 +1053,75 @@ pub struct SubgraphRouting {
     pub input_sources: Vec<Vec<NodeInputSource>>,
     pub output_sinks: Vec<Vec<NodeOutputSink>>,
     pub num_intermediate_buffers: usize,
+}
+
+/// Only output descriptors are retained; ORT owns each payload through Compute.
+/// Dense slots are resolved once by set_routing, outside the inference hot path.
+struct PublishedOrtOutputs<'a> {
+    slots: &'a std::collections::HashMap<usize, usize>,
+    values: Vec<Option<(crate::kernel_ctx::OwnedOutput, DeviceId)>>,
+}
+impl<'a> PublishedOrtOutputs<'a> {
+    fn new(slots: &'a std::collections::HashMap<usize, usize>) -> Self {
+        Self {
+            slots,
+            values: (0..slots.len()).map(|_| None).collect(),
+        }
+    }
+    fn needs(&self, index: usize) -> bool {
+        self.slots.contains_key(&index)
+    }
+    fn view(&self, index: usize) -> Result<TensorView<'_>, String> {
+        let value = self.slots.get(&index).and_then(|&slot| self.values.get(slot)).and_then(Option::as_ref)
+            .ok_or_else(|| format!("Compute: routed ORT output {index} has not been written; repair the subgraph's topological routing"))?;
+        Ok(value.0.view(value.1))
+    }
+    fn publish(
+        &mut self,
+        api: &ort::OrtApi,
+        host_accessible: bool,
+        sinks: &[NodeOutputSink],
+        outputs: &mut Vec<crate::kernel_ctx::OwnedOutput>,
+    ) -> Result<(), String> {
+        if self.slots.is_empty() {
+            outputs.clear();
+            return Ok(());
+        }
+        let mut indices = sinks.iter().filter_map(|sink| match sink {
+            NodeOutputSink::Ort(index) => Some(*index),
+            _ => None,
+        });
+        for output in outputs.drain(..) {
+            let index = indices
+                .next()
+                .ok_or("Compute: ORT output descriptors exceed routed output slots")?;
+            let Some(&slot) = self.slots.get(&index) else {
+                continue;
+            };
+            if self.values[slot].is_some() {
+                return Err(format!(
+                    "Compute: routed ORT output {index} was published twice; use one producer per subgraph output"
+                ));
+            }
+            let device = if host_accessible {
+                DeviceId::cpu()
+            } else {
+                // SAFETY: allocation supplied this live output's memory info.
+                unsafe {
+                    crate::kernel_ctx::device_from_memory_info(
+                        api,
+                        output.mem_info,
+                        "routed ORT output",
+                    )
+                }?
+            };
+            self.values[slot] = Some((output, device));
+        }
+        if indices.next().is_some() {
+            return Err("Compute: routed ORT output slots exceed written descriptors".into());
+        }
+        Ok(())
+    }
 }
 
 /// Heap-owned intermediate tensor buffer for multi-node subgraph execution.
@@ -1456,7 +1527,8 @@ pub struct ExportedComputeInfo {
     /// Captured while the origin is available; no provider lock in Compute.
     workspace_context: WorkspaceContextReader,
     /// Optional routing table for multi-node fused subgraphs.
-    pub routing: Option<SubgraphRouting>,
+    routing: Option<SubgraphRouting>,
+    routed_output_slots: std::collections::HashMap<usize, usize>,
     /// One [`WorkspacePlanCache`] per entry in `entries`, same index. Built in
     /// [`ExportedComputeInfo::new`] so it is always exactly as long as
     /// `entries`.
@@ -1573,6 +1645,7 @@ impl ExportedComputeInfo {
             execution: Mutex::new(()),
             workspace_context,
             routing: None,
+            routed_output_slots: std::collections::HashMap::new(),
             workspace_plans,
             device_staging: None,
             host_accessible: false,
@@ -1613,6 +1686,13 @@ impl ExportedComputeInfo {
 
     /// Attach a subgraph routing table (for multi-node fused subgraphs).
     pub fn set_routing(&mut self, routing: SubgraphRouting) {
+        self.routed_output_slots.clear();
+        for source in routing.input_sources.iter().flatten() {
+            if let NodeInputSource::OrtOutput(index) = source {
+                let slot = self.routed_output_slots.len();
+                self.routed_output_slots.entry(*index).or_insert(slot);
+            }
+        }
         self.routing = Some(routing);
     }
 
@@ -2826,6 +2906,8 @@ unsafe extern "C" fn compute_execute(
                     .map(|_| None)
                     .collect();
 
+                let mut published_outputs = PublishedOrtOutputs::new(&exported.routed_output_slots);
+
                 // Last node that reads each intermediate buffer. A buffer whose
                 // last reader has run is dead and its storage can be handed
                 // straight back to the next allocation, so a chain of N nodes
@@ -2896,6 +2978,17 @@ unsafe extern "C" fn compute_execute(
                                     unsafe { std::mem::transmute(view) };
                                 kernel_inputs.push(view);
                             }
+                            NodeInputSource::OrtOutput(index) => {
+                                let view = match published_outputs.view(*index) {
+                                    Ok(view) => view,
+                                    Err(error) => return fail_status(&error),
+                                };
+                                // SAFETY: retained descriptors live through this node;
+                                // all input views are dropped before publishing outputs.
+                                kernel_inputs.push(unsafe {
+                                    std::mem::transmute::<TensorView<'_>, TensorView<'static>>(view)
+                                });
+                            }
                             NodeInputSource::Absent => {
                                 // Absent optional input — provide a null-backed
                                 // sentinel TensorView so the kernel can detect it
@@ -2917,7 +3010,9 @@ unsafe extern "C" fn compute_execute(
                                 .iter()
                                 .map(|source| match source {
                                     NodeInputSource::Ort(index) => Some(*index),
-                                    NodeInputSource::Buffer(_) | NodeInputSource::Absent => None,
+                                    NodeInputSource::Buffer(_)
+                                    | NodeInputSource::OrtOutput(_)
+                                    | NodeInputSource::Absent => None,
                                 })
                                 .collect();
                             if let Some(staging) = exported.device_staging.as_ref() {
@@ -2952,7 +3047,9 @@ unsafe extern "C" fn compute_execute(
                             node_ort_operands.extend(sources.iter().filter_map(
                                 |source| match source {
                                     NodeInputSource::Ort(index) => Some(*index),
-                                    NodeInputSource::Buffer(_) | NodeInputSource::Absent => None,
+                                    NodeInputSource::Buffer(_)
+                                    | NodeInputSource::OrtOutput(_)
+                                    | NodeInputSource::Absent => None,
                                 },
                             ));
                             let workspace = match unsafe {
@@ -3152,6 +3249,15 @@ unsafe extern "C" fn compute_execute(
                                 crate::dispatch_probe::Event::NodeExecuted,
                             );
                             EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                            drop(kernel_inputs);
+                            if let Err(error) = published_outputs.publish(
+                                api_ref,
+                                exported.host_accessible,
+                                sinks,
+                                &mut ort_outputs,
+                            ) {
+                                return fail_status(&error);
+                            }
                             for (buffer_index, buffer) in new_bufs.drain(..) {
                                 if buffer_index >= intermediates.len() {
                                     return fail_status(&format!(
@@ -3185,7 +3291,9 @@ unsafe extern "C" fn compute_execute(
                         node_ort_operands.extend(sources.iter().filter_map(
                             |source| match source {
                                 NodeInputSource::Ort(index) => Some(*index),
-                                NodeInputSource::Buffer(_) | NodeInputSource::Absent => None,
+                                NodeInputSource::Buffer(_)
+                                | NodeInputSource::OrtOutput(_)
+                                | NodeInputSource::Absent => None,
                             },
                         ));
                         let workspace = match unsafe {
@@ -3261,7 +3369,8 @@ unsafe extern "C" fn compute_execute(
                                             *ort_idx,
                                             &output.shape,
                                             output.dtype,
-                                            false,
+                                            !exported.host_accessible
+                                                && published_outputs.needs(*ort_idx),
                                         )
                                     } {
                                         Ok(output) => output,
@@ -3313,6 +3422,15 @@ unsafe extern "C" fn compute_execute(
 
                         crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                         EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        drop(kernel_inputs);
+                        if let Err(error) = published_outputs.publish(
+                            api_ref,
+                            exported.host_accessible,
+                            sinks,
+                            &mut ort_outputs,
+                        ) {
+                            return fail_status(&error);
+                        }
                         for (buf_idx, buf) in new_bufs.drain(..) {
                             if buf_idx >= intermediates.len() {
                                 return fail_status(&format!(
@@ -3401,7 +3519,9 @@ unsafe extern "C" fn compute_execute(
                                         *ort_idx,
                                         shape,
                                         out_dtype,
-                                        exported.device_staging.is_some(),
+                                        exported.device_staging.is_some()
+                                            || (!exported.host_accessible
+                                                && published_outputs.needs(*ort_idx)),
                                     )
                                 } {
                                     Ok(out) => ort_outputs.push(out),
@@ -3436,7 +3556,9 @@ unsafe extern "C" fn compute_execute(
                             .iter()
                             .map(|src| match src {
                                 NodeInputSource::Ort(i) => Some(*i),
-                                NodeInputSource::Buffer(_) | NodeInputSource::Absent => None,
+                                NodeInputSource::Buffer(_)
+                                | NodeInputSource::OrtOutput(_)
+                                | NodeInputSource::Absent => None,
                             })
                             .collect();
                         let output_mem_infos: Vec<*const ort::OrtMemoryInfo> =
@@ -3638,7 +3760,9 @@ unsafe extern "C" fn compute_execute(
                     node_ort_operands.clear();
                     node_ort_operands.extend(sources.iter().filter_map(|src| match src {
                         NodeInputSource::Ort(i) => Some(*i),
-                        NodeInputSource::Buffer(_) | NodeInputSource::Absent => None,
+                        NodeInputSource::Buffer(_)
+                        | NodeInputSource::OrtOutput(_)
+                        | NodeInputSource::Absent => None,
                     }));
                     let workspace = match unsafe {
                         prepare_workspace(
@@ -3676,6 +3800,16 @@ unsafe extern "C" fn compute_execute(
                     kernel_probe.end();
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                     EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+
+                    drop(kernel_inputs);
+                    if let Err(error) = published_outputs.publish(
+                        api_ref,
+                        exported.host_accessible,
+                        sinks,
+                        &mut ort_outputs,
+                    ) {
+                        return fail_status(&error);
+                    }
 
                     // Store new intermediate buffers.
                     for (buf_idx, buf) in new_bufs.drain(..) {
@@ -6734,6 +6868,100 @@ fn after() {}
 
     use onnx_runtime_ep_api::tensor::{DevicePtr, TensorView};
     use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, ValueId};
+
+    fn routed_output_descriptor(ptr: *mut c_void) -> crate::kernel_ctx::OwnedOutput {
+        crate::kernel_ctx::OwnedOutput {
+            data_ptr: ptr,
+            dtype: DataType::Float32,
+            shape: crate::dim_vec::DimVec::from_slice(&[2]),
+            strides: crate::dim_vec::DimVec::from_slice(&[1]),
+            mem_info: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn published_ort_outputs_borrow_exact_payload_and_reject_invalid_publication() {
+        let slots = [(3, 0)].into();
+        let mut published = PublishedOrtOutputs::new(&slots);
+        assert!(matches!(published.view(3), Err(error) if error.contains("has not been written")));
+        let mut data = [2f32, 5f32];
+        let ptr = data.as_mut_ptr().cast();
+        let mut outputs = vec![routed_output_descriptor(ptr), routed_output_descriptor(ptr)];
+        // ORT output 1 is not read; the second descriptor belongs to output 3.
+        let sinks = [NodeOutputSink::Ort(1), NodeOutputSink::Ort(3)];
+        let api = unsafe { std::mem::zeroed::<ort::OrtApi>() };
+        published.publish(&api, true, &sinks, &mut outputs).unwrap();
+        let view = published.view(3).unwrap();
+        assert_eq!(view.data.0, ptr.cast_const());
+        assert_eq!(view.shape, [2]);
+        assert_eq!(view.device, DeviceId::cpu());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(view.data_ptr::<f32>(), 2) },
+            data
+        );
+        let error = published
+            .publish(
+                &api,
+                true,
+                &[NodeOutputSink::Ort(3)],
+                &mut vec![routed_output_descriptor(ptr)],
+            )
+            .unwrap_err();
+        assert!(error.contains("published twice"), "{error}");
+    }
+
+    #[test]
+    fn published_device_outputs_preserve_ort_memory_location_without_reading_payload() {
+        unsafe extern "C" fn device_type(
+            _: *const ort::OrtMemoryInfo,
+            out: *mut ort::OrtMemoryInfoDeviceType,
+        ) {
+            unsafe {
+                *out = ort::OrtMemoryInfoDeviceType_GPU;
+            }
+        }
+        unsafe extern "C" fn name(
+            _: *const ort::OrtMemoryInfo,
+            out: *mut *const std::ffi::c_char,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = c"Cuda".as_ptr();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn id(_: *const ort::OrtMemoryInfo, out: *mut i32) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = 3;
+            }
+            std::ptr::null_mut()
+        }
+        let mut api = unsafe { std::mem::zeroed::<ort::OrtApi>() };
+        api.MemoryInfoGetDeviceType = Some(device_type);
+        api.MemoryInfoGetName = Some(name);
+        api.MemoryInfoGetId = Some(id);
+        let slots = [(0, 0)].into();
+        let mut published = PublishedOrtOutputs::new(&slots);
+        let mut output = routed_output_descriptor(std::ptr::without_provenance_mut(1));
+        output.mem_info = std::ptr::dangling();
+        published
+            .publish(&api, false, &[NodeOutputSink::Ort(0)], &mut vec![output])
+            .unwrap();
+        let view = published.view(0).unwrap();
+        assert_eq!(view.device, DeviceId::cuda(3));
+        assert_eq!(view.data.0.addr(), 1);
+        let mut missing = PublishedOrtOutputs::new(&slots);
+        let error = missing
+            .publish(
+                &api,
+                false,
+                &[NodeOutputSink::Ort(0)],
+                &mut vec![routed_output_descriptor(std::ptr::without_provenance_mut(
+                    1,
+                ))],
+            )
+            .unwrap_err();
+        assert!(error.contains("null OrtMemoryInfo"), "{error}");
+    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
