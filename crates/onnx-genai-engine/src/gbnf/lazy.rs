@@ -854,9 +854,8 @@ mod tests {
         .unwrap()
         .pieces;
         let length = utf8_workspace_length(&pieces).unwrap();
-        let total = 2 * std::mem::size_of::<TokenId>() + length;
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
-            host_bytes: u64::try_from(total).unwrap(),
+            host_bytes: 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
@@ -867,6 +866,18 @@ mod tests {
             0,
         )));
         let scope = crate::ProcessorAllocationScope::reference(books.clone(), &manager).unwrap();
+        // The replay module owns Node's private layout. Measure just this
+        // independently compiled literal's real program owner, then retain the
+        // original exact feedback+scratch refusal target on the same authority.
+        let program =
+            GbnfReplay::compile("root ::= \"é\"", 4096, |_| unreachable!(), &scope).unwrap();
+        let program_bytes = usize::try_from(books.used(Tier::Host)).unwrap();
+        drop(program);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        let total = program_bytes + 2 * std::mem::size_of::<TokenId>() + length;
+        manager
+            .set_process_limit(Tier::Host, u64::try_from(total).unwrap())
+            .unwrap();
         let options = GenerateOptions {
             max_new_tokens: 2,
             ..Default::default()

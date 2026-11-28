@@ -32,6 +32,158 @@ impl Utf8Pending {
 
 type NodeId = usize;
 
+/// Validated program storage geometry. Only the actual AST counting pass
+/// constructs this for production; rule references are indices, never expanded.
+#[derive(Clone, Copy)]
+struct ProgramObjectCount(usize);
+impl ProgramObjectCount {
+    fn checked(count: usize) -> Result<Self> {
+        ensure!(
+            count <= MAX_ITEMS,
+            "GBNF replay program needs {count} nodes, exceeding its {MAX_ITEMS}-node limit; simplify the grammar"
+        );
+        Ok(Self(count))
+    }
+}
+
+/// Unique typed object storage, including nontrivial Drop values. This owns
+/// actual global-allocator storage paired with prior external-capacity
+/// admission; it is not a registered MemoryManager allocation or RSS estimate.
+/// No unfunded Box/Vec/raw ownership can escape this private owner.
+struct ScopedProgramObjects<T> {
+    // Declaration order matters: storage deallocates before admission refunds.
+    storage: Box<[std::mem::MaybeUninit<T>]>,
+    initialized: usize,
+    _admission: crate::ProcessorExternalAdmission,
+}
+impl<T> ScopedProgramObjects<T> {
+    fn new(count: ProgramObjectCount, scope: &crate::ProcessorAllocationScope) -> Result<Self> {
+        let layout = std::alloc::Layout::array::<std::mem::MaybeUninit<T>>(count.0).context(
+            "GBNF program object layout exceeds addressable memory; simplify the grammar",
+        )?;
+        let bytes = u64::try_from(layout.size()).context(
+            "GBNF program object bytes exceed the Host authority counter; simplify the grammar",
+        )?;
+        let admission = scope.reserve_external(bytes, crate::ProcessorAllocationRole::Program)
+            .with_context(|| format!("admit GBNF program object storage for {} nodes ({bytes} bytes) before physical allocation; release retained programs or increase Host/process headroom", count.0))?;
+        let pointer = if layout.size() == 0 {
+            // Zero capacity (and zero-sized T) has no fabricated allocation.
+            std::ptr::NonNull::<std::mem::MaybeUninit<T>>::dangling()
+        } else {
+            // SAFETY: exact checked nonzero layout, funded above. Allocation
+            // remains uninitialized until typed push writes each complete T.
+            let pointer = unsafe { std::alloc::alloc(layout) }.cast::<std::mem::MaybeUninit<T>>();
+            std::ptr::NonNull::new(pointer).ok_or_else(|| onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                tier: "host", requested: bytes,
+                reason: format!("global allocator returned null for GBNF program objects aligned to {} bytes; free Host memory or reduce the grammar", layout.align()),
+            })?
+        };
+        // SAFETY: pointer is uniquely owned with precisely this slice's layout;
+        // a zero-sized slice uses an aligned dangling pointer and never allocates.
+        // MaybeUninit permits the uninitialized tail and has no T destructor.
+        let storage = unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                pointer.as_ptr(),
+                count.0,
+            ))
+        };
+        Ok(Self {
+            storage,
+            initialized: 0,
+            _admission: admission,
+        })
+    }
+    fn push(&mut self, value: T) -> Result<usize> {
+        let index = self.initialized;
+        ensure!(
+            index < self.storage.len(),
+            "GBNF compiler exceeded its planned {} object slots at node {index}; report a compiler count-plan mismatch",
+            self.storage.len()
+        );
+        self.storage[index].write(value);
+        // No fallible operation separates the complete write and prefix update.
+        self.initialized += 1;
+        Ok(index)
+    }
+    fn replace(&mut self, index: usize, value: T) -> Result<()> {
+        ensure!(
+            index < self.initialized,
+            "GBNF compiler tried to replace uninitialized program node {index}; report a compiler count-plan mismatch"
+        );
+        // SAFETY: exactly this prefix was initialized by push. Replace publishes
+        // a complete valid T before the old value is dropped, including unwind.
+        let slot = unsafe { self.storage[index].assume_init_mut() };
+        let old = std::mem::replace(slot, value);
+        drop(old);
+        Ok(())
+    }
+    fn finish(self) -> Result<Self> {
+        ensure!(
+            self.initialized == self.storage.len(),
+            "GBNF compiler initialized {} nodes but planned {}; report a compiler count-plan mismatch",
+            self.initialized,
+            self.storage.len()
+        );
+        Ok(self)
+    }
+}
+impl<T> std::ops::Deref for ScopedProgramObjects<T> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: only push increments this prefix, after writing a complete T;
+        // replace preserves initialization. The uninitialized tail is never read.
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().cast::<T>(), self.initialized) }
+    }
+}
+impl<T> Drop for ScopedProgramObjects<T> {
+    fn drop(&mut self) {
+        let initialized = std::mem::take(&mut self.initialized);
+        // SAFETY: exactly this prefix contains initialized T values. Slice drop
+        // glue cleans all remaining elements if one destructor unwinds. The Box
+        // then deallocates MaybeUninit storage (without another T drop), followed
+        // by the actual capacity admission field, in declaration order.
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                self.storage.as_mut_ptr().cast::<T>(),
+                initialized,
+            ));
+        }
+    }
+}
+
+fn planned_program_objects(rules: &[super::Rule]) -> Result<ProgramObjectCount> {
+    fn add(total: &mut usize, additional: usize) -> Result<()> {
+        *total = total.checked_add(additional).filter(|count| *count <= MAX_ITEMS)
+            .with_context(|| format!("GBNF replay program exceeds its {MAX_ITEMS}-node limit while adding {additional} nodes; simplify the grammar"))?;
+        Ok(())
+    }
+    fn expression(value: &Expression, total: &mut usize) -> Result<()> {
+        for sequence in value {
+            for item in sequence {
+                match &item.atom {
+                    Atom::Reference(_) => {}
+                    Atom::Literal(text) => {
+                        add(total, text.chars().count())?;
+                        add(total, 1)?;
+                    }
+                    Atom::Class(_) | Atom::Any | Atom::Token { .. } => add(total, 1)?,
+                    Atom::Group(group) => expression(group, total)?,
+                }
+                add(total, item.repeats.len())?;
+            }
+            add(total, 1)?;
+        }
+        add(total, 1)
+    }
+    let mut count = 0;
+    add(&mut count, rules.len())?;
+    for rule in rules {
+        let value = rule.expression.as_ref().with_context(|| format!("GBNF replay rule {:?} has no parsed expression; repair its declaration before compiling", rule.name))?;
+        expression(value, &mut count)?;
+    }
+    ProgramObjectCount::checked(count)
+}
+
 /// Scalar bounds have no tuple casts or padding-dependent representation.
 /// Inline Unicode constants need no heap; compiled class arrays retain their
 /// exact scope/process funding through the final shared program owner.
@@ -150,7 +302,7 @@ type Stack = Vec<Frame>;
 /// failures leave the cursor unchanged. Clone makes an independent checkpoint.
 #[derive(Clone)]
 pub struct GbnfReplay {
-    nodes: Arc<Vec<Node>>,
+    nodes: Arc<ScopedProgramObjects<Node>>,
     stacks: Vec<Stack>,
     pending_utf8: Utf8Pending,
     bytes: usize,
@@ -158,7 +310,7 @@ pub struct GbnfReplay {
 }
 
 struct Compiler<'scope> {
-    nodes: Vec<Node>,
+    nodes: ScopedProgramObjects<Node>,
     scope: &'scope crate::ProcessorAllocationScope,
 }
 impl Compiler<'_> {
@@ -167,9 +319,7 @@ impl Compiler<'_> {
             self.nodes.len() < MAX_ITEMS,
             "GBNF replay program exceeds {MAX_ITEMS} nodes; simplify the grammar"
         );
-        let id = self.nodes.len();
-        self.nodes.push(node);
-        Ok(id)
+        self.nodes.push(node)
     }
     fn expression(
         &mut self,
@@ -277,10 +427,10 @@ fn enqueue(queue: &mut Vec<Stack>, queued: &mut usize, visited: usize, stack: St
 impl GbnfReplay {
     /// Resolve token spellings through the model's actual vocabulary. The byte
     /// budget covers the authored grammar and, separately, accepted replay data.
-    /// Scope governs compiled Unicode bounds and sequence/choice index arrays.
-    /// Parsed AST, node descriptors and replay stacks remain separate ownership
-    /// work. UTF-8 concatenation is supplied by the consuming caller.
-    /// this does not assert complete program or inference heap accounting.
+    /// Scope governs actual typed Node object storage, compiled Unicode bounds
+    /// and sequence/choice index arrays. Node storage uses prior external-capacity
+    /// admission, not a registered allocator/RSS claim. Parsed AST and replay
+    /// stacks remain separate ownership work; callers supply UTF-8 scratch.
     pub fn compile(
         source: &str,
         max_bytes: usize,
@@ -288,10 +438,12 @@ impl GbnfReplay {
         scope: &crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         let parsed = parse(source, max_bytes)?;
-        let mut compiler = Compiler {
-            nodes: vec![Node::Sequence(NodeIndices::Empty); parsed.rules.len()],
-            scope,
-        };
+        let capacity = planned_program_objects(&parsed.rules)?;
+        let mut nodes = ScopedProgramObjects::new(capacity, scope)?;
+        for _ in &parsed.rules {
+            nodes.push(Node::Sequence(NodeIndices::Empty))?;
+        }
+        let mut compiler = Compiler { nodes, scope };
         for (id, rule) in parsed.rules.iter().enumerate() {
             let body = compiler.expression(
                 rule.expression
@@ -299,14 +451,16 @@ impl GbnfReplay {
                     .context("GBNF replay rule is undefined")?,
                 &mut resolve,
             )?;
-            compiler.nodes[id] = Node::Sequence(NodeIndices::One(body));
+            compiler
+                .nodes
+                .replace(id, Node::Sequence(NodeIndices::One(body)))?;
         }
         let root = *parsed
             .names
             .get("root")
             .context("GBNF replay root is missing")?;
         let mut cursor = Self {
-            nodes: Arc::new(compiler.nodes),
+            nodes: Arc::new(compiler.nodes.finish()?),
             stacks: Vec::new(),
             pending_utf8: Utf8Pending::default(),
             bytes: 0,
@@ -528,6 +682,9 @@ mod tests {
         )
         .unwrap()
     }
+    fn node_bytes(count: usize) -> u64 {
+        u64::try_from(count.checked_mul(std::mem::size_of::<Node>()).unwrap()).unwrap()
+    }
     fn process_scope(
         limit: u64,
     ) -> (
@@ -562,6 +719,189 @@ mod tests {
             })
             .expect("fixture must compile a nonliteral Unicode class")
     }
+    #[test]
+    fn actual_node_object_admission_refuses_before_range_fill_and_retries_on_same_process_scope() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let nodes = node_bytes(4);
+        let (scope, manager, books) = process_scope(nodes + 16);
+        let blocker = scope
+            .allocate::<u8>(17, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope)
+            .err()
+            .expect("Node object storage must be denied before allocating its class bounds");
+        assert!(
+            format!("{failure:#}").contains("admit GBNF program object storage for 4 nodes"),
+            "{failure:#}"
+        );
+        assert_eq!(books.used(Tier::Host), 17);
+        assert_eq!(manager.process_used(Tier::Host), 17);
+        assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
+        drop(blocker);
+        let cursor =
+            GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(cursor.nodes.len(), 4);
+        assert_eq!(books.used(Tier::Host), nodes + 16);
+        assert_eq!(manager.process_used(Tier::Host), nodes + 16);
+        assert_eq!(shared_bounds(&cursor).as_slice(), &[97, 99, 120, 122]);
+        drop(cursor);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
+    fn partial_typed_node_prefix_drops_each_initialized_arc_and_refunds_count_mismatch() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        let (scope, manager, books) = process_scope(node_bytes(3) + 8);
+        let witness = Arc::new(
+            scope
+                .allocate::<u32>(2, crate::ProcessorAllocationRole::Program)
+                .unwrap(),
+        );
+        let mut objects =
+            ScopedProgramObjects::new(ProgramObjectCount::checked(3).unwrap(), &scope).unwrap();
+        objects
+            .push(Node::Scalar(ScalarRanges::Shared(witness.clone())))
+            .unwrap();
+        objects.push(Node::Sequence(NodeIndices::One(0))).unwrap();
+        assert_eq!(
+            objects.len(),
+            2,
+            "the third object slot must remain unread and undropped"
+        );
+        assert_eq!(Arc::strong_count(&witness), 2);
+        assert_eq!(manager.process_used(Tier::Host), node_bytes(3) + 8);
+        let failure = objects
+            .finish()
+            .err()
+            .expect("underfilled count plan must not be published");
+        assert!(format!("{failure:#}").contains("initialized 2 nodes but planned 3"));
+        assert_eq!(
+            Arc::strong_count(&witness),
+            1,
+            "only the initialized Node clone was dropped exactly once"
+        );
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        drop(witness);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
+    fn typed_object_unwind_drops_remaining_initialized_values_before_storage_admission_refund() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{
+            LedgerGovernor, MemoryGovernor as _, ProcessMemoryManager,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Probe {
+            id: usize,
+            counts: Arc<[AtomicUsize; 3]>,
+            funded: Arc<AtomicUsize>,
+            books: Arc<LedgerGovernor>,
+            manager: ProcessMemoryManager,
+            expected: u64,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if self.books.used(Tier::Host) == self.expected
+                    && self.manager.process_used(Tier::Host) == self.expected
+                {
+                    self.funded.fetch_add(1, Ordering::SeqCst);
+                }
+                self.counts[self.id].fetch_add(1, Ordering::SeqCst);
+                if self.id == 1 {
+                    panic!("intentional nontrivial object destructor unwind");
+                }
+            }
+        }
+        let bytes = u64::try_from(5 * std::mem::size_of::<Probe>()).unwrap();
+        let (scope, manager, books) = process_scope(bytes);
+        let counts = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let funded = Arc::new(AtomicUsize::new(0));
+        let mut objects =
+            ScopedProgramObjects::new(ProgramObjectCount::checked(5).unwrap(), &scope).unwrap();
+        for id in 0..3 {
+            objects
+                .push(Probe {
+                    id,
+                    counts: counts.clone(),
+                    funded: funded.clone(),
+                    books: books.clone(),
+                    manager: manager.clone(),
+                    expected: bytes,
+                })
+                .unwrap();
+        }
+        assert_eq!(objects.len(), 3);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(objects)));
+        assert!(result.is_err());
+        assert_eq!(
+            counts.each_ref().map(|count| count.load(Ordering::SeqCst)),
+            [1, 1, 1]
+        );
+        assert_eq!(
+            funded.load(Ordering::SeqCst),
+            3,
+            "all initialized destructors run while the complete physical storage remains funded"
+        );
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+    }
+    #[test]
+    fn ast_node_count_is_exact_without_replaying_resolvers_or_expanding_recursive_rules() {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut resolved = Vec::new();
+        let mut cursor = GbnfReplay::compile(
+            "root ::= <[7]> \"x\" <[8]>",
+            4096,
+            |spelling| {
+                resolved.push(spelling.to_owned());
+                Ok(if spelling == "<[7]>" { 7 } else { 8 })
+            },
+            &scope,
+        )
+        .unwrap();
+        assert_eq!(resolved, ["<[7]>", "<[8]>"]);
+        assert_eq!(cursor.nodes.len(), 7);
+        assert!(cursor.consume(7, &[0xff], &mut []).unwrap());
+        assert!(cursor.consume(0, b"x", &mut []).unwrap());
+        assert!(cursor.consume(8, &[0xff], &mut []).unwrap());
+        assert!(cursor.is_accepting());
+        let recursive = parse("root ::= \"a\" root | \"\"", 4096).unwrap();
+        assert_eq!(
+            planned_program_objects(&recursive.rules).unwrap().0,
+            7,
+            "rule references count as edges instead of recursively expanding their target"
+        );
+        let refused = crate::ProcessorAllocationScope::standalone(0);
+        let source = format!("root ::= \"{}\"", "a".repeat(MAX_ITEMS));
+        let failure = GbnfReplay::compile(&source, source.len(), |_| unreachable!(), &refused)
+            .err()
+            .expect("the actual AST requires more than MAX_ITEMS objects");
+        assert!(
+            format!("{failure:#}").contains("node limit"),
+            "count rejection must precede any Host admission: {failure:#}"
+        );
+        assert_eq!(refused.memory_governor().used(Tier::Host), 0);
+    }
+    #[test]
+    fn empty_typed_program_storage_has_no_fabricated_backing_or_process_charge() {
+        use onnx_runtime_memory_api::Tier;
+        let (scope, manager, _) = process_scope(0);
+        let objects =
+            ScopedProgramObjects::<Node>::new(ProgramObjectCount::checked(0).unwrap(), &scope)
+                .unwrap();
+        assert!(objects.is_empty());
+        let objects = objects.finish().unwrap();
+        assert!(objects.is_empty());
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+        drop(objects);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
     #[test]
     fn short_utf8_workspace_preserves_pending_cursor_and_allows_same_cursor_retry() {
         let mut cursor = grammar("root ::= \"😀\"");
@@ -628,7 +968,8 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor as _;
         let index_bytes = 5 * std::mem::size_of::<NodeId>() as u64;
-        let (scope, manager, books) = process_scope(index_bytes + 1);
+        let nodes = node_bytes(9); // placeholder + 5 scalars + literal/outer sequence + choice
+        let (scope, manager, books) = process_scope(nodes + index_bytes + 1);
         let blocker = scope
             .allocate::<u8>(2, crate::ProcessorAllocationRole::Scratch)
             .unwrap();
@@ -643,6 +984,7 @@ mod tests {
         drop(blocker);
         let cursor =
             GbnfReplay::compile("root ::= \"hello\"", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(cursor.nodes.len(), 9);
         let edges = cursor
             .nodes
             .iter()
@@ -664,11 +1006,11 @@ mod tests {
             .unwrap();
         assert_eq!(retained_edges.as_slice().as_ptr(), pointer);
         assert!(Arc::ptr_eq(&cursor.nodes, &retained.nodes));
-        assert_eq!(books.used(Tier::Host), index_bytes);
-        assert_eq!(manager.process_used(Tier::Host), index_bytes);
+        assert_eq!(books.used(Tier::Host), nodes + index_bytes);
+        assert_eq!(manager.process_used(Tier::Host), nodes + index_bytes);
         drop(scope);
         drop(cursor);
-        assert_eq!(manager.process_used(Tier::Host), index_bytes);
+        assert_eq!(manager.process_used(Tier::Host), nodes + index_bytes);
         assert!(retained.consume(0, b"hello", &mut [0u8; 64]).unwrap());
         assert!(retained.is_accepting());
         drop(retained);
@@ -680,7 +1022,7 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
-        let (scope, manager, books) = process_scope(3 * edge_bytes - 1);
+        let (scope, manager, books) = process_scope(node_bytes(9) + 3 * edge_bytes - 1);
         let failure = GbnfReplay::compile("root ::= \"ab\" \"cd\"", 4096, |_| unreachable!(), &scope).err().expect("outer two-item sequence and first two-scalar literal must leave no room for the second literal");
         assert!(
             format!("{failure:#}").contains("literal scalar sequence index array of 2 nodes"),
@@ -691,7 +1033,8 @@ mod tests {
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
         let mut retry =
             GbnfReplay::compile("root ::= \"ab\"", 4096, |_| unreachable!(), &scope).unwrap();
-        assert_eq!(manager.process_used(Tier::Host), edge_bytes);
+        assert_eq!(manager.process_used(Tier::Host), node_bytes(6) + edge_bytes);
+        assert_eq!(retry.nodes.len(), 6);
         assert!(retry.consume(0, b"ab", &mut [0u8; 64]).unwrap());
         assert!(retry.is_accepting());
         drop(retry);
@@ -701,7 +1044,8 @@ mod tests {
     fn funded_choice_and_sequence_indices_preserve_nullable_unicode_and_token_reference_order() {
         use onnx_runtime_memory_api::Tier;
         let word = std::mem::size_of::<NodeId>() as u64;
-        let (scope, manager, _) = process_scope(7 * word);
+        let nodes = node_bytes(16); // group branches and optional x, counted independently of the planner
+        let (scope, manager, _) = process_scope(nodes + 7 * word);
         let initial = GbnfReplay::compile(
             "root ::= (\"ab\" | \"é\" | <[7]>) \"x\"?",
             4096,
@@ -711,9 +1055,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             manager.process_used(Tier::Host),
-            7 * word,
+            nodes + 7 * word,
             "three choice IDs, two outer sequence IDs and two literal scalar IDs are the complete heap index payloads"
         );
+        assert_eq!(initial.nodes.len(), 16);
         for text in ["ab", "abx", "é", "éx"] {
             let mut cursor = initial.clone();
             assert!(
@@ -730,7 +1075,7 @@ mod tests {
         assert!(referenced.is_accepting());
         assert!(referenced.consume(9, b"x", &mut [0u8; 64]).unwrap());
         assert!(referenced.is_accepting());
-        assert_eq!(manager.process_used(Tier::Host), 7 * word);
+        assert_eq!(manager.process_used(Tier::Host), nodes + 7 * word);
         drop(referenced);
         drop(initial);
         assert_eq!(manager.process_used(Tier::Host), 0);
@@ -780,7 +1125,8 @@ mod tests {
     fn compiled_unicode_bounds_enforce_actual_process_quota_and_share_last_owner_lifetime() {
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::MemoryGovernor as _;
-        let (scope, manager, books) = process_scope(24);
+        let nodes = node_bytes(4); // placeholder, scalar, sequence, choice
+        let (scope, manager, books) = process_scope(nodes + 24);
         let blocker = scope
             .allocate::<u8>(12, crate::ProcessorAllocationRole::Scratch)
             .unwrap();
@@ -798,6 +1144,7 @@ mod tests {
         drop(blocker);
         let cursor =
             GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
+        assert_eq!(cursor.nodes.len(), 4);
         assert_eq!(shared_bounds(&cursor).as_slice(), &[97, 99, 120, 122]);
         let pointer = shared_bounds(&cursor).as_slice().as_ptr();
         let mut retained = cursor.clone();
@@ -805,22 +1152,28 @@ mod tests {
         assert_eq!(shared_bounds(&retained).as_slice().as_ptr(), pointer);
         assert_eq!(
             books.used(Tier::Host),
-            16,
+            nodes + 16,
             "cursor cloning cannot duplicate immutable range payloads"
         );
-        assert_eq!(manager.process_used(Tier::Host), 16);
+        assert_eq!(manager.process_used(Tier::Host), nodes + 16);
         let snapshot = manager.snapshot().unwrap();
-        assert_eq!(snapshot.external_capacities.len(), 1);
         assert_eq!(
-            snapshot.external_capacities[0].role,
-            MemoryRole::Workspace { step_scoped: false }
+            snapshot.external_capacities.len(),
+            2,
+            "actual Node storage and immutable range storage have distinct capacity owners"
+        );
+        assert!(
+            snapshot
+                .external_capacities
+                .iter()
+                .all(|record| record.role == (MemoryRole::Workspace { step_scoped: false }))
         );
         drop(snapshot);
         drop(scope);
         drop(cursor);
         assert_eq!(
             manager.process_used(Tier::Host),
-            16,
+            nodes + 16,
             "the last cursor retains exact authority and process funding after the source scope drops"
         );
         assert!(retained.consume(0, b"z", &mut [0u8; 64]).unwrap());
@@ -835,7 +1188,7 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
-        let (scope, manager, books) = process_scope(edge_bytes + 24);
+        let (scope, manager, books) = process_scope(node_bytes(5) + edge_bytes + 24);
         let failure = GbnfReplay::compile(
             "root ::= [a-cx-z] [d-fq-s]",
             4096,
@@ -857,20 +1210,22 @@ mod tests {
             "failed constructor releases its earlier initialized range owner"
         );
         assert_eq!(manager.process_used(Tier::Host), 0);
+        // Retaining one program while compiling another must still reach the
+        // range admission, not merely fail its newly governed Node allocation.
+        manager
+            .set_process_limit(Tier::Host, 2 * node_bytes(4) + 24)
+            .unwrap();
         let mut retry =
             GbnfReplay::compile("root ::= [a-cx-z]", 4096, |_| unreachable!(), &scope).unwrap();
-        assert_eq!(manager.process_used(Tier::Host), 16);
-        let blocker = scope
-            .allocate::<u8>(
-                usize::try_from(edge_bytes).unwrap(),
-                crate::ProcessorAllocationRole::Scratch,
-            )
-            .unwrap();
+        assert_eq!(manager.process_used(Tier::Host), node_bytes(4) + 16);
+        let failure = GbnfReplay::compile("root ::= [d-fq-s]", 4096, |_| unreachable!(), &scope)
+            .err()
+            .expect("a second actual Node owner fits, but its range payload must still be refused");
         assert!(
-            GbnfReplay::compile("root ::= [d-fq-s]", 4096, |_| unreachable!(), &scope).is_err()
+            format!("{failure:#}").contains("compiled GBNF Unicode class"),
+            "{failure:#}"
         );
-        drop(blocker);
-        assert_eq!(books.used(Tier::Host), 16);
+        assert_eq!(books.used(Tier::Host), node_bytes(4) + 16);
         assert!(retry.consume(0, b"a", &mut [0u8; 64]).unwrap());
         assert!(retry.is_accepting());
         drop(retry);
@@ -951,8 +1306,12 @@ mod tests {
     #[test]
     fn inline_singleton_literal_and_unicode_any_bounds_need_no_heap_range_payload() {
         use onnx_runtime_memory_api::Tier;
-        let scope = crate::ProcessorAllocationScope::standalone(0);
-        for source in ["root ::= [x]", "root ::= \"x\"", "root ::= ."] {
+        let scope = crate::ProcessorAllocationScope::standalone(node_bytes(5));
+        for (source, nodes) in [
+            ("root ::= [x]", 4),
+            ("root ::= \"x\"", 5),
+            ("root ::= .", 4),
+        ] {
             let mut cursor = GbnfReplay::compile(source, 4096, |_| unreachable!(), &scope).unwrap();
             assert!(
                 cursor
@@ -962,9 +1321,10 @@ mod tests {
             );
             assert_eq!(
                 scope.memory_governor().used(Tier::Host),
-                0,
-                "only range payloads are governed by this bounded profile; AST/stack metadata is not claimed here"
+                node_bytes(nodes),
+                "the actual Node objects are funded; inline scalar/edge bounds add no heap payload and AST/stacks remain separate"
             );
+            assert_eq!(cursor.nodes.len(), nodes);
             assert!(cursor.consume(0, b"x", &mut [0u8; 64]).unwrap());
             assert!(cursor.is_accepting());
         }
