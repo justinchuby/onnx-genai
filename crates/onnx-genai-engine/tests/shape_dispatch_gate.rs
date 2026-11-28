@@ -22,6 +22,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+static IDENTIFIER_CONTINUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\p{XID_Continue}$").expect("valid identifier character pattern")
+});
 
 /// Symbols that constitute package-shape dispatch.
 const BANNED: &[&str] = &[
@@ -75,6 +80,19 @@ fn tracked_rust_sources(root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn identifier_occurrences(source: &str, symbol: &str) -> usize {
+    source
+        .match_indices(symbol)
+        .filter(|(start, matched)| {
+            let start = *start;
+            let end = start + matched.len();
+            let identifier = |character: char| IDENTIFIER_CONTINUE.is_match(&character.to_string());
+            (start == 0 || !source[..start].chars().next_back().is_some_and(identifier))
+                && (end == source.len() || !source[end..].chars().next().is_some_and(identifier))
+        })
+        .count()
+}
+
 /// No new file starts dispatching on package shape.
 #[test]
 fn shape_dispatch_does_not_spread() {
@@ -90,7 +108,7 @@ fn shape_dispatch_does_not_spread() {
         scanned += 1;
         let uses: usize = BANNED
             .iter()
-            .map(|symbol| source.matches(symbol).count())
+            .map(|symbol| identifier_occurrences(&source, symbol))
             .sum();
         if uses == 0 {
             continue;
@@ -111,6 +129,34 @@ fn shape_dispatch_does_not_spread() {
         offenders.join("\n")
     );
     assert!(scanned > 100, "the scan is not reaching the repository");
+}
+
+#[test]
+fn shape_dispatch_scan_matches_identifiers_not_prefixes() {
+    assert_eq!(
+        identifier_occurrences("fn canonical_decoder() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
+        identifier_occurrences("fn canonical_decodeβ() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
+        identifier_occurrences("fn canonical_decode·suffix() {}", "canonical_decode"),
+        0
+    );
+    assert_eq!(
+        identifier_occurrences("// canonical_decode→workflow", "canonical_decode"),
+        1
+    );
+    assert_eq!(
+        identifier_occurrences("// canonical_decode\u{037a}workflow", "canonical_decode"),
+        1
+    );
+    assert_eq!(
+        identifier_occurrences("if engine.is_workflow() {}", "is_workflow"),
+        1
+    );
 }
 
 /// The ledger describes files that exist.
