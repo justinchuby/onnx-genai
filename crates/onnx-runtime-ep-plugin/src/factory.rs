@@ -462,18 +462,12 @@ pub unsafe fn register_ordered_workspace_execution(
     ok_status()
 }
 
-/// Exclude operators from both ORT registration and capability discovery.
-///
-/// # Safety
-/// Call once on a live factory returned by this module, after setting its
-/// registry entries and before returning it to ORT or constructing any EPs.
-pub unsafe fn exclude_operators(
-    factory: *mut ort::OrtEpFactory,
+/// Apply operator exclusions to registry entries before they are advertised to ORT.
+pub fn apply_operator_exclusions(
+    entries: &mut Vec<crate::ep::KernelRegistryEntry>,
     exclusions: crate::ep::OperatorExclusions,
 ) {
-    let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
-    exported.operator_exclusions = exclusions;
-    exported.kernel_registry_entries.retain_mut(|entry| {
+    entries.retain_mut(|entry| {
         let Some(since) =
             crate::ep::first_excluded_revision(exclusions, entry.domain, entry.op_type)
         else {
@@ -488,6 +482,20 @@ pub unsafe fn exclude_operators(
         entry.end_version = entry.end_version.min(since - 1);
         true
     });
+}
+
+/// Exclude operators from both ORT registration and capability discovery.
+///
+/// # Safety
+/// Call once on a live factory returned by this module, after setting its
+/// registry entries and before returning it to ORT or constructing any EPs.
+pub unsafe fn exclude_operators(
+    factory: *mut ort::OrtEpFactory,
+    exclusions: crate::ep::OperatorExclusions,
+) {
+    let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
+    exported.operator_exclusions = exclusions;
+    apply_operator_exclusions(&mut exported.kernel_registry_entries, exclusions);
 }
 
 /// Outcome of the explicit shared-EP teardown attempted by

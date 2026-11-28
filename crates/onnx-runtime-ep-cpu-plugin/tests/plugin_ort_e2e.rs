@@ -904,15 +904,166 @@ fn mvn_schema_op() -> Box<ort::OrtCustomOp> {
     op.KernelComputeV2 = Some(mvn_schema_compute);
     op
 }
+// Schema-only bridge for standard opset-29 fixture graphs on the pinned SDK.
+// Each owner retains stable ABI/name/type metadata; callbacks cannot execute.
+#[repr(C)]
+struct ConformanceOp {
+    descriptor: ort::OrtCustomOp,
+    name: Option<CString>,
+    inputs: Vec<ort::ONNXTensorElementDataType>,
+    outputs: Vec<ort::ONNXTensorElementDataType>,
+}
+impl ConformanceOp {
+    fn fixed(descriptor: ort::OrtCustomOp) -> Self {
+        Self {
+            descriptor,
+            name: None,
+            inputs: vec![],
+            outputs: vec![],
+        }
+    }
+}
+static ROUTED_SCHEMA_COMPUTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+unsafe extern "C" fn fixture_schema_name(
+    op: *const ort::OrtCustomOp,
+) -> *const std::os::raw::c_char {
+    unsafe { &*op.cast::<ConformanceOp>() }
+        .name
+        .as_ref()
+        .map_or(ptr::null(), |name| name.as_ptr())
+}
+unsafe extern "C" fn fixture_schema_input_count(op: *const ort::OrtCustomOp) -> usize {
+    unsafe { &*op.cast::<ConformanceOp>() }.inputs.len()
+}
+unsafe extern "C" fn fixture_schema_output_count(op: *const ort::OrtCustomOp) -> usize {
+    unsafe { &*op.cast::<ConformanceOp>() }.outputs.len()
+}
+unsafe extern "C" fn fixture_schema_input_type(
+    op: *const ort::OrtCustomOp,
+    index: usize,
+) -> ort::ONNXTensorElementDataType {
+    unsafe { &*op.cast::<ConformanceOp>() }
+        .inputs
+        .get(index)
+        .copied()
+        .unwrap_or(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)
+}
+unsafe extern "C" fn fixture_schema_output_type(
+    op: *const ort::OrtCustomOp,
+    index: usize,
+) -> ort::ONNXTensorElementDataType {
+    unsafe { &*op.cast::<ConformanceOp>() }
+        .outputs
+        .get(index)
+        .copied()
+        .unwrap_or(ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)
+}
+unsafe extern "C" fn fixture_schema_optional(
+    _: *const ort::OrtCustomOp,
+    _: usize,
+) -> ort::OrtCustomOpInputOutputCharacteristic {
+    ort::INPUT_OUTPUT_OPTIONAL
+}
+unsafe extern "C" fn routed_schema_version(_: *const ort::OrtCustomOp) -> i32 {
+    29
+}
+unsafe extern "C" fn routed_schema_compute(
+    kernel: *mut std::ffi::c_void,
+    _: *mut ort::OrtKernelContext,
+) -> *mut ort::OrtStatus {
+    ROUTED_SCHEMA_COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let api = unsafe { *kernel.cast::<*const ort::OrtApi>() };
+    unsafe {
+        ((*api).CreateStatus.expect("CreateStatus"))(ort::ORT_FAIL, c"opset-29 routed schema descriptor cannot execute; cpu_ep must claim and run this node".as_ptr())
+    }
+}
+fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
+    let mut signatures = std::collections::BTreeMap::<
+        String,
+        (
+            Vec<ort::ONNXTensorElementDataType>,
+            Vec<ort::ONNXTensorElementDataType>,
+        ),
+    >::new();
+    for node in graph.nodes.values() {
+        assert!(
+            node.is_default_domain(),
+            "fixture schema bridge only accepts standard-domain nodes"
+        );
+        let types = |values: &[Option<onnx_runtime_ir::ValueId>]| {
+            values
+                .iter()
+                .map(|value| {
+                    graph.value(value.expect("fixture operand")).dtype.to_onnx()
+                        as ort::ONNXTensorElementDataType
+                })
+                .collect::<Vec<_>>()
+        };
+        let (inputs, outputs) = (types(&node.inputs), types(&node.outputs));
+        if let Some((old_inputs, old_outputs)) = signatures.get_mut(&node.op_type) {
+            // Missing trailing operands do not create new dtype alternatives.
+            if inputs.len() > old_inputs.len() {
+                old_inputs.extend_from_slice(&inputs[old_inputs.len()..]);
+            }
+            let mut inputs = inputs;
+            if old_inputs.len() > inputs.len() {
+                inputs.extend_from_slice(&old_inputs[inputs.len()..]);
+            }
+            assert_eq!(old_outputs.len(), outputs.len());
+            for (old, new) in old_inputs
+                .iter_mut()
+                .chain(old_outputs)
+                .zip(inputs.into_iter().chain(outputs))
+            {
+                if *old != new {
+                    *old = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+                }
+            }
+        } else {
+            signatures.insert(node.op_type.clone(), (inputs, outputs));
+        }
+    }
+    signatures
+        .into_iter()
+        .map(|(name, (inputs, outputs))| {
+            let mut descriptor = *mvn_schema_op();
+            descriptor.GetName = Some(fixture_schema_name);
+            descriptor.GetInputTypeCount = Some(fixture_schema_input_count);
+            descriptor.GetOutputTypeCount = Some(fixture_schema_output_count);
+            descriptor.GetInputType = Some(fixture_schema_input_type);
+            descriptor.GetInputCharacteristic = Some(fixture_schema_optional);
+            descriptor.GetOutputType = Some(fixture_schema_output_type);
+            descriptor.GetStartVersion = Some(routed_schema_version);
+            descriptor.GetEndVersion = Some(routed_schema_version);
+            descriptor.KernelComputeV2 = Some(routed_schema_compute);
+            ConformanceOp {
+                descriptor,
+                name: Some(CString::new(name).unwrap()),
+                inputs,
+                outputs,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
 enum ConformanceSchema {
     DsaIndexSelect(ort::ONNXTensorElementDataType),
     MeanVarianceNormalization29,
+    RoutedMoe(Box<onnx_runtime_ir::Graph>),
 }
 impl ConformanceSchema {
-    fn descriptor(self) -> (&'static std::ffi::CStr, Box<ort::OrtCustomOp>) {
+    fn descriptors(self) -> (&'static std::ffi::CStr, Box<[ConformanceOp]>) {
         match self {
-            Self::DsaIndexSelect(dtype) => (c"pkg.nxrt._private", dsa_schema_op(dtype)),
-            Self::MeanVarianceNormalization29 => (c"", mvn_schema_op()),
+            Self::DsaIndexSelect(dtype) => (
+                c"pkg.nxrt._private",
+                vec![ConformanceOp::fixed(*dsa_schema_op(dtype))].into_boxed_slice(),
+            ),
+            Self::MeanVarianceNormalization29 => (
+                c"",
+                vec![ConformanceOp::fixed(*mvn_schema_op())].into_boxed_slice(),
+            ),
+            Self::RoutedMoe(graph) => (c"", fixture_schemas(&graph)),
         }
     }
 }
@@ -932,7 +1083,7 @@ unsafe fn conformance_setup_with_session_status(
     *mut ort::OrtSessionOptions,
     *mut ort::OrtSession,
     *mut ort::OrtCustomOpDomain,
-    Option<Box<ort::OrtCustomOp>>,
+    Option<Box<[ConformanceOp]>>,
     *mut ort::OrtStatus,
 )> {
     let ort_lib_dir = match find_ort_lib_dir() {
@@ -1046,13 +1197,15 @@ unsafe fn conformance_setup_with_session_status(
     }
 
     let (custom_op_domain, custom_op) = if let Some(schema) = custom_schema {
-        let (domain_name, custom_op) = schema.descriptor();
+        let (domain_name, custom_op) = schema.descriptors();
         let mut domain: *mut ort::OrtCustomOpDomain = ptr::null_mut();
         let status =
             unsafe { ((*api).CreateCustomOpDomain.unwrap())(domain_name.as_ptr(), &mut domain) };
         unsafe { check_status(api, status, "CreateCustomOpDomain(conformance schema)") };
-        let status = unsafe { ((*api).CustomOpDomain_Add.unwrap())(domain, custom_op.as_ref()) };
-        unsafe { check_status(api, status, "CustomOpDomain_Add(conformance schema)") };
+        for op in &custom_op {
+            let status = unsafe { ((*api).CustomOpDomain_Add.unwrap())(domain, &op.descriptor) };
+            unsafe { check_status(api, status, "CustomOpDomain_Add(conformance schema)") };
+        }
         let status = unsafe { ((*api).AddCustomOpDomain.unwrap())(session_options, domain) };
         unsafe { check_status(api, status, "AddCustomOpDomain(conformance schema)") };
         (domain, Some(custom_op))
@@ -2853,6 +3006,10 @@ fn conformance_einsum_optimized_routes_and_large_arity_fallback_are_real() {
     let ep_path = skip_if_missing!(
         find_ep_cdylib(),
         "conformance_einsum_optimized_routes_and_large_arity_fallback_are_real: EP cdylib not found"
+    );
+    let _process = skip_if_missing!(
+        shared_ort_process(),
+        "conformance_einsum_optimized_routes_and_large_arity_fallback_are_real: ORT not found"
     );
     let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen EP cdylib");
     let route_count: libloading::Symbol<'_, unsafe extern "C" fn(usize) -> usize> = unsafe {
@@ -7805,6 +7962,191 @@ graph {
             }
         }
         conformance_teardown(api, env, options, session, name);
+    }
+}
+
+#[test]
+fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
+    use onnx_runtime_ir::{Attribute, DataType, TensorData, WeightRef, dequantize_packed::Format};
+    use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
+    use onnx_runtime_session::{InferenceSession, Tensor};
+    let _lock = lock_ort_ep();
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "routed MoE: plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen plugin");
+    for (name, formats) in [
+        ("moe_packed", [Some(Format::Q4_0), Some(Format::Q8_0)]),
+        ("moe_affine", [None, None]),
+        ("moe_mixed", [None, Some(Format::Q4_0)]),
+    ] {
+        let fixture = fixture_banks(2, 32, 32, formats);
+        let mut graph = fixture.graph;
+        let inputs = graph.inputs.clone();
+        for id in inputs.into_iter().skip(2) {
+            let value = graph.value(id);
+            let dims = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let count = dims.iter().product::<usize>();
+            let data = if value.dtype == DataType::Float32 {
+                vec![0.125f32; count]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            } else if value.name.as_ref().unwrap().starts_with('z') {
+                vec![0x77; count]
+            } else {
+                let bank = usize::from(value.name.as_deref() == Some("w2"));
+                if let Some(format) = formats[bank] {
+                    let (_, bytes) = format.block();
+                    let mut data = vec![0u8; count];
+                    let per_expert = count / 3;
+                    for (offset, block) in data.chunks_exact_mut(bytes).enumerate() {
+                        block[..2].copy_from_slice(&[0, 0x30]); // f16 scale 0.125
+                        let expert = offset * bytes / per_expert;
+                        block[2..].fill(if format == Format::Q4_0 {
+                            (0x99u8).wrapping_add(expert as u8 * 0x11)
+                        } else {
+                            (expert + 1) as u8
+                        });
+                    }
+                    data
+                } else {
+                    (0..count)
+                        .map(|i| (i.wrapping_mul(47) ^ (i / 9)) as u8)
+                        .collect()
+                }
+            };
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(TensorData::from_raw(value.dtype, dims, data).into()),
+            );
+        }
+        graph.set_inputs(graph.inputs[..2].to_vec());
+        // Fixture literals become ordinary ONNX initializers, as in exported models.
+        for id in graph.nodes.keys().collect::<Vec<_>>() {
+            let node = graph.node(id);
+            if node.op_type != "Constant" {
+                continue;
+            }
+            let value = node.outputs[0].unwrap();
+            let tensor = match node.attributes.values().next().unwrap() {
+                Attribute::Ints(values) => TensorData::from_raw(
+                    DataType::Int64,
+                    vec![values.len()],
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+                Attribute::Float(value) => {
+                    TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+                }
+                Attribute::Tensor(tensor) => tensor.clone(),
+                other => panic!("unexpected fixture constant: {other:?}"),
+            };
+            graph.set_initializer(value, WeightRef::Inline(tensor.into()));
+            graph.remove_node(id);
+        }
+        for id in graph.values.keys().collect::<Vec<_>>() {
+            let value = graph.value_mut(id);
+            if value.name.is_none() {
+                value.name = Some(format!("value_{}", id.0));
+            }
+        }
+        let output = graph.outputs[0];
+        graph.value_mut(output).name = Some("Y".into());
+        let original_nodes = graph.num_nodes();
+        let mut oracle =
+            InferenceSession::from_graph(unfused_reference(&graph, fixture.banks)).unwrap();
+        assert!(
+            !oracle
+                .graph()
+                .nodes
+                .values()
+                .any(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
+        );
+        let bytes =
+            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
+        let path = std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        ROUTED_SCHEMA_COMPUTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (_library, api, env, options, session, domain, schemas, status) = skip_if_missing!(
+            unsafe {
+                conformance_setup_with_session_status(
+                    name,
+                    &path,
+                    true,
+                    Some(ConformanceSchema::RoutedMoe(Box::new(graph.clone()))),
+                    &[(c"session.allow_released_opsets_only", c"0")],
+                    Some(ort::ORT_DISABLE_ALL),
+                )
+            },
+            "routed MoE: ORT unavailable"
+        );
+        assert!(schemas.is_some());
+        unsafe {
+            check_status(api, status, "CreateSession(routed MoE)");
+            let assignment = query_ep_assignment(api, session);
+            assert!(
+                assignment.ops_not_on_our_ep().is_empty(),
+                "{name}: {:?}",
+                assignment.assignments
+            );
+            assert_eq!(assignment.ops_on_our_ep().len(), original_nodes);
+            assert_eq!(
+                read_ep_counter(&ep_lib, b"nxrt_ep_compiled_node_count"),
+                1,
+                "{name}: entire routed region must compile into one kernel"
+            );
+            for shift in [0f32, 0.125] {
+                let x = (0..64)
+                    .map(|i| (i as f32 % 13. - 6.) / 8. + shift)
+                    .collect::<Vec<_>>();
+                let router = [2f32, 3., 1., -1., 0.5, 2.];
+                let x_tensor = Tensor::from_f32(&[1, 2, 32], &x).unwrap();
+                let router_tensor = Tensor::from_f32(&[2, 3], &router).unwrap();
+                let expected = oracle
+                    .run(&[("x", &x_tensor), ("router", &router_tensor)])
+                    .unwrap()[0]
+                    .to_vec_f32();
+                let case = MatmulFamilyCase {
+                    name,
+                    op: "GroupedMatMul",
+                    model: String::new(),
+                    inputs: vec![
+                        GeneratedInput {
+                            name: "x",
+                            elem: ELEM_F32,
+                            dims: vec![1, 2, 32],
+                            data: f32_slice_to_bytes(&x),
+                        },
+                        GeneratedInput {
+                            name: "router",
+                            elem: ELEM_F32,
+                            dims: vec![2, 3],
+                            data: f32_slice_to_bytes(&router),
+                        },
+                    ],
+                    output: "Y",
+                    output_elem: ELEM_F32,
+                    ort_can_build: true,
+                    tolerance: 1e-5,
+                    expected_ep_nodes: original_nodes,
+                };
+                reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+                let actual = run_generated_case(api, session, &case, name);
+                assert_eq!(read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"), 1);
+                for (index, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 1e-5 * (1. + expected.abs()),
+                        "{name} output {index}: {actual} != {expected}"
+                    );
+                }
+            }
+            assert_eq!(
+                ROUTED_SCHEMA_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            conformance_teardown_with_custom_domain(api, env, options, session, name, domain);
+        }
+        drop(schemas);
+        std::fs::remove_file(path).unwrap();
     }
 }
 

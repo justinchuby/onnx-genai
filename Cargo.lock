@@ -2539,7 +2539,9 @@ dependencies = [
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
+ "onnx-runtime-loader",
  "onnx-runtime-ort-testkit",
+ "onnx-runtime-session",
  "onnx-runtime-shape-inference",
  "onnx-std",
  "serde_json",
@@ -2753,6 +2755,7 @@ version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
  "onnx-genai-ort-sys",
+ "onnx-runtime-ir",
 ]
 
 [[package]]
@@ -2805,6 +2808,7 @@ dependencies = [
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-optimizer",
+ "onnx-runtime-ort-testkit",
  "onnx-runtime-shape-inference",
  "onnx-runtime-tracer",
  "prost",

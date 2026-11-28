@@ -26,7 +26,7 @@ pub(crate) fn optimize<'a>(
     exclusions: OperatorExclusions,
 ) -> Result<Cow<'a, Graph>, String> {
     let mut graph = seed_metadata(original, metadata);
-    let mut accepted = false;
+    let mut admitted = Cow::Borrowed(original);
     let context = PassContext::new();
     for pass in provider.custom_passes() {
         // IR clones share immutable payload owners, including expert banks.
@@ -43,6 +43,7 @@ pub(crate) fn optimize<'a>(
             )
         })?;
         let admission = admit(original, &candidate, provider, entries, exclusions);
+
         if let Some(trace) =
             onnx_runtime_tracer::global_context().filter(|trace| trace.is_enabled())
         {
@@ -59,16 +60,83 @@ pub(crate) fn optimize<'a>(
                     .with("nodes_after", candidate.num_nodes() as u64),
             );
         }
+        // Stages may introduce an intermediate op that a later EP pass
+        // consumes. Keep composing structurally valid proposals; publish only
+        // the most recent fully executable checkpoint.
         if admission.is_ok() {
-            graph = Cow::Owned(candidate);
-            accepted = true;
+            admitted = Cow::Owned(candidate.clone());
+        }
+        graph = Cow::Owned(candidate);
+    }
+    Ok(admitted)
+}
+
+/// Prove a closed whole-graph rewrite before ORT cuts the source into
+/// per-node claims. Source kernels eliminated by fusion need not execute.
+pub(crate) fn rewritten_whole_graph_claim(
+    original: &Graph,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
+    constants: &HashSet<String>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Option<onnx_runtime_ep_api::SubgraphClaim>, String> {
+    if original.nodes.values().any(|node| {
+        ep::excludes_schema_revision(exclusions, node)
+            || ep::exceeded_ort_schema_max(node, original.effective_opset(node).unwrap_or(0))
+                .is_some()
+            || !ep::plugin_bitshift_is_admissible(node, original, entries)
+    }) {
+        return Ok(None);
+    }
+    let mut source = original.clone();
+    let mut inputs = source.inputs.clone();
+    for (value, info) in source.values.iter() {
+        if info.producer.is_none()
+            && info
+                .name
+                .as_ref()
+                .is_some_and(|name| constants.contains(name))
+            && !inputs.contains(&value)
+        {
+            inputs.push(value);
         }
     }
-    Ok(if accepted {
-        graph
-    } else {
-        Cow::Borrowed(original)
-    })
+    source.set_inputs(inputs);
+    let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
+
+    if proposed.num_nodes() >= original.num_nodes()
+        || admit(&source, &proposed, provider, entries, exclusions).is_err()
+    {
+        return Ok(None);
+    }
+    let cache = GraphViewCache::build(original)
+        .map_err(|error| format!("whole-graph claim cache: {error}"))?;
+    let view = GraphView::new(original, &cache);
+    let mut inputs = Vec::new();
+    let nodes = view.nodes().collect::<Vec<_>>();
+    for &node in &nodes {
+        for value in view.node_dependencies(node) {
+            if view.producer(value).is_none() {
+                let value = view.value_id(value);
+                if !inputs.contains(&value) {
+                    inputs.push(value);
+                }
+            }
+        }
+    }
+    Ok(Some(onnx_runtime_ep_api::SubgraphClaim {
+        ep_id: onnx_runtime_ep_api::EpId(0),
+        node_ids: nodes.into_iter().map(|node| view.node_id(node)).collect(),
+        input_values: inputs,
+        output_values: original
+            .outputs
+            .iter()
+            .copied()
+            .filter(|&value| original.value(value).producer.is_some())
+            .collect(),
+        meta_def: None,
+    }))
 }
 
 /// Give copied immutable metadata an internal initializer identity. Keep ORT's
@@ -111,7 +179,7 @@ fn seed_metadata<'a>(
     graph
 }
 
-fn admit(
+pub(super) fn admit(
     original: &Graph,
     candidate: &Graph,
     provider: &dyn ExecutionProvider,
@@ -183,7 +251,8 @@ fn admit(
                         .unwrap_or_default()
                 })
                 .collect::<Vec<_>>();
-            let strategy = ShapeInference::for_node(node, &shapes, node.outputs.len());
+            let strategy =
+                ShapeInference::for_graph_node(node, candidate, None, &shapes, node.outputs.len());
             !matches!(strategy, ShapeInference::Declined { .. })
                 && (provider.device_type() == onnx_runtime_ir::DeviceType::Cpu
                     || !ep::shape_inference_reads_runtime_values(&strategy, node))
@@ -449,6 +518,84 @@ mod tests {
                 .unwrap();
             assert_eq!(result, values.map(|x| 6. * x + 1.));
         }
+    }
+
+    #[test]
+    fn composed_grouped_and_routed_passes_admit_the_complete_moe_region() {
+        use onnx_runtime_ir::dequantize_packed::Format;
+        for formats in [
+            [None, None],
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+            [None, Some(Format::Q4_0)],
+        ] {
+            let fixture = onnx_runtime_ort_testkit::routed_moe::fixture_banks(2, 32, 32, formats);
+            let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+            let optimized = optimize(&fixture.graph, &HashMap::new(), &provider, &[], &[]).unwrap();
+            assert_eq!(
+                optimized.num_nodes(),
+                1,
+                "{formats:?}: the intermediate TopK must not prevent later whole-region fusion"
+            );
+            assert_eq!(
+                optimized.nodes.values().next().unwrap().op_type,
+                onnx_runtime_ir::routed_moe::OP
+            );
+            let claim = rewritten_whole_graph_claim(
+                &fixture.graph,
+                &HashMap::new(),
+                &HashSet::new(),
+                &provider,
+                &[],
+                &[],
+            )
+            .unwrap()
+            .expect("closed supported rewrite");
+            assert_eq!(claim.node_ids.len(), fixture.graph.num_nodes());
+            assert_eq!(claim.output_values, fixture.graph.outputs);
+        }
+    }
+
+    #[test]
+    fn whole_rewrite_preserves_source_exclusions_and_observable_routes() {
+        let fixture = onnx_runtime_ort_testkit::routed_moe::fixture_banks(
+            2,
+            32,
+            32,
+            [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+        );
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        static EXCLUSIONS: &[ep::OperatorExclusion] = &[ep::OperatorExclusion {
+            domain: "",
+            op_type: "TopK",
+            since_version: 0,
+        }];
+        assert!(
+            rewritten_whole_graph_claim(
+                &fixture.graph,
+                &HashMap::new(),
+                &HashSet::new(),
+                &provider,
+                &[],
+                EXCLUSIONS
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut observable = fixture.graph.clone();
+        observable.add_output(fixture.selected);
+        assert!(
+            rewritten_whole_graph_claim(
+                &observable,
+                &HashMap::new(),
+                &HashSet::new(),
+                &provider,
+                &[],
+                &[]
+            )
+            .unwrap()
+            .is_none(),
+            "an observable routing result must not disappear inside a fused kernel"
+        );
     }
 
     #[test]

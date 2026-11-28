@@ -1,9 +1,23 @@
 //! Private routed MoE over explicitly encoded expert banks. Routing semantics
 //! match the recognized standard ONNX region, independently of bank encoding.
-use crate::{Attribute, Node, dequantize_packed::Metadata};
+use crate::{Attribute, DataType, Node, dequantize_packed::Metadata};
 
 pub const OP: &str = "QuantizedRoutedMoE";
 pub const THRESHOLD: f32 = 1e-8;
+
+/// Fixed positional contract: activation/router, then code/scale/zero for each
+/// expert bank. Packed banks omit scale/zero operands rather than changing slots.
+pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
+    (0, &[DataType::Float32]),
+    (1, &[DataType::Float32]),
+    (2, &[DataType::Uint8]),
+    (3, &[DataType::Float32]),
+    (4, &[DataType::Uint8]),
+    (5, &[DataType::Uint8]),
+    (6, &[DataType::Float32]),
+    (7, &[DataType::Uint8]),
+];
+pub const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
 
 /// Cold, validated encoding metadata; execution dispatches once per bank pair.
 #[derive(Debug)]

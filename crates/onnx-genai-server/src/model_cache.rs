@@ -340,6 +340,7 @@ impl ModelCache {
             );
             let dir = cache.0.directory.open_dir(&name)?;
             if name.starts_with(".nxrt-trash-") && dir.entries()?.next().is_none() {
+                drop(dir);
                 cache.0.directory.remove_dir(&name)?;
                 continue;
             }
@@ -353,6 +354,7 @@ impl ModelCache {
                     "unexpected files in incomplete cache initialization {name:?}; preserve them and repair the cache"
                 );
                 // No artifact transfer starts until the plan directory has its stable name.
+                drop(dir);
                 cache
                     .0
                     .directory
@@ -389,6 +391,7 @@ impl ModelCache {
             };
             let plan = Arc::new(DownloadPlan::decode(&bytes, manifest_limits)?);
             if name.starts_with(".nxrt-trash-") {
+                drop(dir);
                 cache.0.purge(&name, &plan).context(
                     "recover interrupted model deletion; repair cache permissions before retrying",
                 )?;
@@ -631,6 +634,7 @@ impl CacheRoot {
         }
         // Keep the plan until artifact cleanup succeeds, so an interrupted purge is recoverable.
         dir.remove_file(MANIFEST)?;
+        drop(dir);
         self.directory.remove_dir(name)?;
         Ok(())
     }
@@ -704,6 +708,9 @@ impl Stage {
             }
             let dir = self.root.directory.open_dir(&self.directory)?;
             verify_files(&dir, &self.plan, false)?;
+            // Windows refuses to rename a directory while this verification
+            // handle is still open. Publication no longer needs it.
+            drop(dir);
             let _usage = self
                 .root
                 .usage
@@ -1055,6 +1062,7 @@ pub(crate) mod tests {
             .unwrap();
         drop(package);
         drop(cache);
+        std::fs::create_dir(root.path().join(".nxrt-trash-empty")).unwrap();
         let (cache, published, pending) = ModelCache::open(
             root.path(),
             CacheLimits {

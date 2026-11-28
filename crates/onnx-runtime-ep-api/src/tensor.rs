@@ -351,7 +351,7 @@ impl<'a> TensorMut<'a> {
     ///
     /// **Note:** This is a contract-documenting helper exercised by tests — it is
     /// *not* called on the production write path. The actual runtime guard against
-    /// oversized writes is `scratch_alloc_bytes` in `compute.rs`, which sizes
+    /// oversized writes is `absent_output_scratch_bytes` in `compute.rs`, which sizes
     /// scratch buffers based on `output_dtypes[slot]`. This function exists to
     /// make the dtype contract explicit and testable, not to enforce it at runtime.
     pub fn validate_write_dtype(&self, write_dtype: DataType) -> Result<()> {

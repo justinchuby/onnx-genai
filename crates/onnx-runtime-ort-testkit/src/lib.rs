@@ -12,7 +12,7 @@
 //! `dev-dependency` instead of `#[path = ...] mod`-including a duplicate.
 //!
 //! The crate is `publish = false` and is never linked into shipped artifacts.
-//! Its dependencies are limited to loading the pinned ORT C API for tests.
+//! It also provides shared IR fixtures for native/plugin parity tests.
 //!
 //! # Environment variables
 //!
@@ -1397,3 +1397,5 @@ mod tests {
         );
     }
 }
+
+pub mod routed_moe;

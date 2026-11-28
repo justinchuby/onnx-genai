@@ -40,6 +40,7 @@ half = { workspace = true }
 smallvec = { workspace = true }
 
 [dev-dependencies]
+onnx-runtime-ort-testkit = { workspace = true }
 prost = { workspace = true }
 onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
 # Test-only: the CUDA driver-path WAR regression test (cuda feature) launches a

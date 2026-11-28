@@ -997,3 +997,37 @@ fn invalid_input_suffix_returns_status_before_kernel_and_new_state_recovers() {
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn absent_output_scratch_overflow_fails_before_kernel_submission_in_both_compute_paths() {
+    use onnx_runtime_ep_plugin::compute::{NodeOutputSink, SubgraphRouting};
+    use onnx_runtime_ir::DataType;
+    for routed in [false, true] {
+        for shape in [vec![usize::MAX, 2], vec![isize::MAX as usize / 8 + 1]] {
+            let mut fixture = Fixture::new(CpuMemoryResources::default(), true, None);
+            let mut entries = std::mem::take(&mut fixture.info.entries);
+            entries[0].num_outputs = 1;
+            entries[0].output_dtypes = vec![DataType::Float16];
+            entries[0].absent_output_slots.insert(0);
+            entries[0].shape_inference = ShapeInference::StaticOutputs(vec![shape]);
+            *fixture.info =
+                unsafe { &*fixture.facade.cast::<ExportedEp>() }.wrap_compiled_kernels(entries);
+            if routed {
+                fixture.info.set_routing(SubgraphRouting {
+                    input_sources: vec![vec![]],
+                    output_sinks: vec![vec![NodeOutputSink::Absent]],
+                    num_intermediate_buffers: 0,
+                });
+            }
+            let state = fixture.state();
+            assert!(!fixture.compute(state).is_null(), "routed={routed}");
+            let error = LAST_ERROR.with(|error| error.borrow().clone());
+            assert!(
+                error.contains("output slot 0") && error.contains("padded scratch storage"),
+                "routed={routed}: {error}"
+            );
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+            fixture.release(state);
+        }
+    }
+}
