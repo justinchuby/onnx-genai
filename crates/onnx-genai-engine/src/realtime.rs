@@ -796,7 +796,7 @@ mod tests {
                     host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
                     ..Default::default()
                 },
-                ..Default::default()
+                ..crate::fixture_engine_config()
             };
             let mut engine = Engine::from_dir(package.path(), config)?;
             let scope = engine.processor_allocation_scope()?;
@@ -844,6 +844,7 @@ mod tests {
                 usize::try_from(memory.available(Tier::Host))?,
                 crate::ProcessorAllocationRole::Scratch,
             )?;
+            #[cfg(feature = "native-backend")]
             let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
@@ -865,6 +866,7 @@ mod tests {
                     .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
                 "history refusal must retain its typed memory cause: {failure:#}"
             );
+            #[cfg(feature = "native-backend")]
             assert_eq!(
                 session.engine.native_component_run_count().unwrap(),
                 runs_before_refusal,
@@ -894,6 +896,7 @@ mod tests {
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             let pressured = memory.used(Tier::Host);
+            #[cfg(feature = "native-backend")]
             let runs_before_refusal = session.engine.native_component_run_count().unwrap();
             let failure = session
                 .step(
@@ -912,6 +915,7 @@ mod tests {
                     .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
                 "later-stage refusal must retain its typed memory cause: {failure:#}"
             );
+            #[cfg(feature = "native-backend")]
             assert_eq!(
                 session.engine.native_component_run_count().unwrap(),
                 runs_before_refusal,
@@ -933,6 +937,7 @@ mod tests {
                 RealtimeTokenBudget::Unlimited,
                 crate::GenerationControl::new(),
             )?;
+            #[cfg(feature = "native-backend")]
             assert!(
                 session.engine.native_component_run_count().unwrap() > runs_before_refusal,
                 "the valid retry must execute actual Native components after both preflight refusals"
@@ -1046,7 +1051,7 @@ mod tests {
                     host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
                     ..Default::default()
                 },
-                ..Default::default()
+                ..crate::fixture_engine_config()
             };
             let mut engine = Engine::from_dir(package.path(), config)?;
             let scope = engine.processor_allocation_scope()?;

@@ -263,7 +263,6 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
 pub mod token_candidate;
 pub use token_candidate::{TokenCandidate, TokenCandidateSource};
 
-#[cfg(feature = "native-backend")]
 mod realtime_mask;
 
 pub mod constraint_workspace;
