@@ -538,7 +538,21 @@ mod tests {
         );
         assert_eq!(tokenizer.inner().decode(&ids, true).unwrap(), "X");
         let scope = ProcessorAllocationScope::standalone(2048);
-        let pressure = scope.allocate::<u8>(2048, ProcessorAllocationRole::Scratch)?;
+        let (output_bound, decode_bytes) = payload_bounds(&tokenizer, &ids, &scope)?;
+        assert!(output_bound >= 1, "the empty raw spellings still produce X");
+        let remaining = decode_bytes.checked_sub(1).unwrap();
+        assert!(
+            tokenizer.maximum_stored_string_bytes() <= remaining,
+            "lookup must fit so the refusal specifically exercises decoder staging"
+        );
+        let pressure = scope.allocate::<u8>(2048 - remaining, ProcessorAllocationRole::Scratch)?;
+        // Under this exact pressure, actual vocabulary lookup and bound
+        // preparation still succeed. Only the larger decoder-stage/output
+        // admission is one byte short; no earlier lookup refusal can pass.
+        assert_eq!(
+            payload_bounds(&tokenizer, &ids, &scope)?,
+            (output_bound, decode_bytes)
+        );
         let error = match decode(
             &tokenizer,
             &ids,
@@ -550,7 +564,9 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            format!("{error:#}").contains("canonical speculative tokenizer input/output"),
+            format!("{error:#}").contains(&format!(
+                "admit {decode_bytes} bytes for canonical speculative tokenizer input/output"
+            )),
             "{error:#}"
         );
         drop(pressure);
