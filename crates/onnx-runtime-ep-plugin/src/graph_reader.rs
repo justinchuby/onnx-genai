@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::Arc;
 
 use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
@@ -62,7 +63,7 @@ pub struct OutboundGraphReader {
     ort_node_ptrs: Vec<*const ort::OrtNode>,
     /// Bounded host-readable numeric metadata, proven immutable by ORT.
     /// Expert banks and overridable defaults are never copied into this map.
-    initializer_metadata: HashMap<String, onnx_runtime_ir::TensorData>,
+    initializer_metadata: HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
     /// Names of every **constant** initializer in this graph, whatever its
     /// dtype.
     ///
@@ -562,7 +563,7 @@ impl OutboundGraphReader {
     }
 
     /// Owned immutable numeric metadata copied within the callback's lifetime.
-    pub fn initializer_metadata(&self) -> &HashMap<String, onnx_runtime_ir::TensorData> {
+    pub fn initializer_metadata(&self) -> &HashMap<String, Arc<onnx_runtime_ir::TensorData>> {
         &self.initializer_metadata
     }
 
@@ -1243,7 +1244,7 @@ impl OutboundGraphReader {
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         constants: &HashSet<String>,
-    ) -> Result<HashMap<String, onnx_runtime_ir::TensorData>, String> {
+    ) -> Result<HashMap<String, Arc<onnx_runtime_ir::TensorData>>, String> {
         if constants.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1284,7 +1285,7 @@ impl OutboundGraphReader {
             if let Some(tensor) = unsafe { Self::read_numeric_metadata(api, info) }
                 .map_err(|reason| format!("initializer '{name}' metadata: {reason}"))?
             {
-                result.insert(name, tensor);
+                result.insert(name, Arc::new(tensor));
             }
         }
         Ok(result)

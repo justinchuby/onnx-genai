@@ -7,6 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
@@ -19,7 +20,7 @@ use crate::ep::{self, KernelRegistryEntry, OperatorExclusions};
 
 pub(crate) fn optimize<'a>(
     original: &'a Graph,
-    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
@@ -74,7 +75,7 @@ pub(crate) fn optimize<'a>(
 /// original boundary IDs/order and lexical names, including unused inputs.
 fn seed_metadata<'a>(
     original: &'a Graph,
-    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
 ) -> Cow<'a, Graph> {
     let mut graph = Cow::Borrowed(original);
     for (value, info) in original.values.iter() {
@@ -101,7 +102,7 @@ fn seed_metadata<'a>(
         );
         graph.set_initializer(
             initializer,
-            onnx_runtime_ir::WeightRef::Inline(tensor.clone()),
+            onnx_runtime_ir::WeightRef::Inline(Arc::clone(tensor)),
         );
         for (node, slot) in uses {
             graph.replace_input(node, slot as usize, Some(initializer));
@@ -273,7 +274,7 @@ mod tests {
                 .flat_map(f32::to_le_bytes)
                 .collect(),
         );
-        let metadata = HashMap::from([("x".into(), tensor)]);
+        let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
         let seeded = seed_metadata(&graph, &metadata);
         assert_eq!(seeded.inputs, graph.inputs);
         assert_eq!(seeded.outputs, graph.outputs);
@@ -284,7 +285,10 @@ mod tests {
         let WeightRef::Inline(weight) = weight else {
             panic!("owned metadata")
         };
-        assert!(std::sync::Arc::ptr_eq(&weight.data, &metadata["x"].data));
+        assert!(
+            Arc::ptr_eq(weight, &metadata["x"]),
+            "metadata seeding must retain the exact immutable descriptor and physical bytes"
+        );
         assert!(seeded.uses(x).is_empty());
         assert_eq!(
             seeded.captured_inputs_by_node()[&owner],
@@ -302,7 +306,7 @@ mod tests {
             graph.node_mut(id).op_type = "NotRegistered".into();
         }
         let tensor = TensorData::from_raw(DataType::Float32, vec![3], vec![0; 12]);
-        let metadata = HashMap::from([("x".into(), tensor)]);
+        let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
         let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
         assert!(matches!(optimized, Cow::Borrowed(_)));
