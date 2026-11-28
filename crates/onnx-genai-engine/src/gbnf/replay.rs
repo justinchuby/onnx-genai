@@ -1481,7 +1481,7 @@ mod tests {
                 .enumerate()
                 .map(|(id, text)| TokenCandidate {
                     token_id: id as u32,
-                    text: *text,
+                    text,
                     is_eos: id == 4,
                 })
                 .collect::<Vec<_>>();

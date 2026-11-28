@@ -6531,7 +6531,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             .enumerate()
             .map(|(id, text)| TokenCandidate {
                 token_id: id as u32,
-                text: *text,
+                text,
                 is_eos: id == 5,
             })
             .collect::<Vec<_>>();
