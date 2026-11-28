@@ -289,12 +289,12 @@ impl ProcessorAllocationScope {
             ScopeStorage::ExternalHost=> {
                 // Allocate the exact typed layout once: Vec shrink-to-box
                 // must not introduce an implicit second live allocation.
-                let layout = std::alloc::Layout::array::<T>(length).context("processor reference payload exceeds addressable layout; shorten the request")?;
+                let layout = std::alloc::Layout::array::<T>(length).context("processor external Host payload exceeds addressable layout; shorten the request")?;
                 // SAFETY: nonempty sealed zero-valid primitive elements have
                 // nonzero size and valid all-zero representations. The exact
                 // typed allocation is immediately installed in its Box owner.
                 let pointer = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
-                let pointer = std::ptr::NonNull::new(pointer).with_context(|| format!("allocate {role:?} processor reference payload of {length} elements ({bytes} bytes); release memory or reduce request limits"))?;
+                let pointer = std::ptr::NonNull::new(pointer).with_context(|| format!("allocate {role:?} processor external Host payload of {length} elements ({bytes} bytes); release memory or reduce request limits"))?;
                 // SAFETY: pointer belongs to the global allocator with exactly
                 // Layout::array::<T>(length); Box releases that same layout.
                 let values = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer.as_ptr(), length)) };
