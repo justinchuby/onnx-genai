@@ -155,7 +155,7 @@ mod tests {
                 ConstantValue::ByteAligned(bytes) => bytes,
                 ConstantValue::Packed(tensor) => &tensor.data,
             };
-            assert!(std::sync::Arc::ptr_eq(payload, &tensor.data));
+            assert_eq!(payload.as_ptr(), tensor.data.as_ptr());
             drop(node);
             assert_eq!(payload.as_slice(), tensor.data.as_slice());
         }

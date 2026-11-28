@@ -641,7 +641,7 @@ fn widen_projection_scales(
         dtype: IrDataType::Float32,
         dims: source.dims().to_vec(),
         data: bytes,
-        strings: Vec::new(),
+        strings: Vec::new().into(),
     })))
 }
 

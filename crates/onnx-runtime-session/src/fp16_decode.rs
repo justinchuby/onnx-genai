@@ -227,13 +227,13 @@ mod shared_payload_tests {
                 .collect(),
         );
         let mut rewritten = original.clone();
-        assert!(std::sync::Arc::ptr_eq(&original.data, &rewritten.data));
+        assert_eq!(original.data.as_ptr(), rewritten.data.as_ptr());
         convert_tensor_fp32_to_fp16(&mut rewritten);
         assert_eq!(original.dtype, DataType::Float32);
         assert_eq!(original.data.len(), 8);
         assert_eq!(rewritten.dtype, DataType::Float16);
         assert_eq!(rewritten.data.len(), 4);
-        assert!(!std::sync::Arc::ptr_eq(&original.data, &rewritten.data));
+        assert_ne!(original.data.as_ptr(), rewritten.data.as_ptr());
         assert_eq!(
             rewritten.data.as_slice(),
             [
