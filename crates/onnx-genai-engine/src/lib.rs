@@ -46,6 +46,7 @@ pub use processor_memory::{
 };
 pub use processor_workspace::ProcessorWorkspace;
 mod memory_authority;
+mod model_f32_weights;
 #[cfg(feature = "native-backend")]
 pub mod native_decode;
 pub mod native_decode_device;

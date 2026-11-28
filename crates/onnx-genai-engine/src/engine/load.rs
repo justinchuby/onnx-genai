@@ -6,6 +6,7 @@ use crate::memory_authority::{
     DeviceCompatibilityDomain, EngineMemoryGovernor, MemoryAuthorityProvider,
     SharedMemoryAuthorityProvider,
 };
+use crate::model_f32_weights::F32WeightAllocator;
 
 /// Typed refusal for an ORT session-worker configuration the loaded engine
 /// cannot execute safely.
@@ -2885,6 +2886,7 @@ fn load_mtp_model(
                         )
                     })
             },
+            F32WeightAllocator::standalone(),
         )?)
     } else {
         None
@@ -2902,6 +2904,7 @@ fn build_mtp_model_from_resolved(
     head_session: MtpHeadModel,
     draft_projection: Option<crate::speculative::DraftProjection>,
     target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
+    weight_allocator: F32WeightAllocator,
 ) -> anyhow::Result<MtpModel> {
     if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
         anyhow::bail!(
@@ -2931,16 +2934,24 @@ fn build_mtp_model_from_resolved(
     let (embedder, lm_head) = match (&mtp_config.embedding_weights, &mtp_config.lm_head_weights) {
         (MtpWeightSource::File(embedding), MtpWeightSource::File(lm_head)) => (
             MtpEmbedder::Linear(
-                LinearEmbedder::new(
-                    read_f32_weights(embedding)?,
+                LinearEmbedder::from_weights(
+                    weight_allocator.read_matrix(
+                        embedding,
+                        mtp_config.public_config.vocab_size,
+                        mtp_config.public_config.hidden_size,
+                    )?,
                     mtp_config.public_config.vocab_size,
                     mtp_config.public_config.hidden_size,
                 )
                 .map_err(|error| anyhow::anyhow!("Invalid MTP embedding weights: {error}"))?,
             ),
             MtpLmHead::Linear(
-                LinearLmHead::new(
-                    read_f32_weights(lm_head)?,
+                LinearLmHead::from_weights(
+                    weight_allocator.read_matrix(
+                        lm_head,
+                        mtp_config.public_config.hidden_size,
+                        mtp_config.public_config.vocab_size,
+                    )?,
                     mtp_config.public_config.hidden_size,
                     mtp_config.public_config.vocab_size,
                 )
@@ -3043,6 +3054,7 @@ fn load_native_mtp_proposer(
     )?;
     validate_resolved_mtp_config(&resolved)?;
     validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
+    let weight_allocator = F32WeightAllocator::from_cpu_resources(&resources);
     let head = MtpHeadModel::Native(
         crate::pipeline::NativeMtpHead::load(
             &resolved.public_config.head_model,
@@ -3058,6 +3070,7 @@ fn load_native_mtp_proposer(
         head,
         Some(draft_projection),
         || Ok(target_initializers),
+        weight_allocator,
     )?))
 }
 
@@ -3210,7 +3223,11 @@ fn load_eagle3_model(
                 eagle_config.vocab_size
             );
         }
-        let embedding = read_f32_weights(&eagle_config.embedding_weights)?;
+        let embedding = F32WeightAllocator::standalone().read_matrix(
+            &eagle_config.embedding_weights,
+            eagle_config.vocab_size,
+            eagle_config.hidden_size,
+        )?;
         let token_map = eagle_config
             .token_map
             .as_ref()
@@ -3247,7 +3264,7 @@ fn load_eagle3_model(
         Some(Eagle3Model {
             config: eagle_config.clone(),
             session: head_session,
-            embedder: LinearEmbedder::new(
+            embedder: LinearEmbedder::from_weights(
                 embedding,
                 eagle_config.vocab_size,
                 eagle_config.hidden_size,

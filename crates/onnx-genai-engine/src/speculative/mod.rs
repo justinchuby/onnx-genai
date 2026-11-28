@@ -23,6 +23,7 @@ use crate::kv_bridge::{
     rewind_draft_state_to_len, rewind_target_state_to_len, trim_overmaterialized_target_kv,
 };
 use crate::logits::ProcessorChain;
+use crate::model_f32_weights::F32Weights;
 use crate::processors::select_next_token_with_rng;
 use crate::sampling::SamplingRng;
 use crate::session::{DraftModel, DraftSession, EngineSession};
@@ -69,14 +70,25 @@ pub trait LmHead {
 /// Dense target embedding table in row-major `[vocab, hidden]` order.
 #[derive(Debug, Clone)]
 pub struct LinearEmbedder {
-    weight: Vec<f32>,
+    weight: F32Weights,
     vocab: usize,
     hidden: usize,
 }
 
 impl LinearEmbedder {
+    /// Transfer existing standalone values without model-specific admission.
     pub fn new(weight: Vec<f32>, vocab: usize, hidden: usize) -> anyhow::Result<Self> {
-        if weight.len() != vocab * hidden {
+        Self::from_weights(F32Weights::standalone(weight), vocab, hidden)
+    }
+    pub(crate) fn from_weights(
+        weight: F32Weights,
+        vocab: usize,
+        hidden: usize,
+    ) -> anyhow::Result<Self> {
+        let elements = vocab
+            .checked_mul(hidden)
+            .context("embedder matrix geometry overflows; reduce vocab/hidden dimensions")?;
+        if weight.len() != elements {
             anyhow::bail!(
                 "embedder weight length {} != vocab {vocab} * hidden {hidden}",
                 weight.len()
@@ -120,7 +132,7 @@ impl TokenEmbedder for LinearEmbedder {
 /// Dense target LM-head projection in row-major `[hidden, vocab]` order.
 #[derive(Debug, Clone)]
 pub struct LinearLmHead {
-    weight: Vec<f32>,
+    weight: F32Weights,
     hidden: usize,
     vocab: usize,
 }
@@ -830,8 +842,19 @@ fn build_quantized_draft_lm_head(
 }
 
 impl LinearLmHead {
+    /// Transfer existing standalone values without model-specific admission.
     pub fn new(weight: Vec<f32>, hidden: usize, vocab: usize) -> anyhow::Result<Self> {
-        if weight.len() != hidden * vocab {
+        Self::from_weights(F32Weights::standalone(weight), hidden, vocab)
+    }
+    pub(crate) fn from_weights(
+        weight: F32Weights,
+        hidden: usize,
+        vocab: usize,
+    ) -> anyhow::Result<Self> {
+        let elements = hidden
+            .checked_mul(vocab)
+            .context("lm-head matrix geometry overflows; reduce hidden/vocab dimensions")?;
+        if weight.len() != elements {
             anyhow::bail!(
                 "lm-head weight length {} != hidden {hidden} * vocab {vocab}",
                 weight.len()
