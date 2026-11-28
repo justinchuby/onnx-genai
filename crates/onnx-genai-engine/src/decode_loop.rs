@@ -849,18 +849,22 @@ mod tests {
                     &manager,
                     allocator.clone(),
                 )?;
+                let host_baseline = manager.process_used(Tier::Host);
+                let ledger_baseline = books.used(Tier::Host);
                 let mut backing = allocator.array::<f32>(3)?;
                 backing.as_mut_slice().copy_from_slice(&[0.0, 0.4, 1.0]);
                 let mut logits = crate::LogitsBatch::from_array(backing, 1, 3)?
                     .into_iter()
                     .next()
                     .unwrap();
-                manager.set_process_limit(Tier::Host, 12)?;
+                let full_quota = host_baseline + 12;
+                assert_eq!(manager.process_used(Tier::Host), full_quota);
+                manager.set_process_limit(Tier::Host, full_quota)?;
                 // This row has no external aliases: unique mutation succeeds
                 // at full quota. Only Model capture inside the working step
                 // introduces the alias that requires a new 12-byte COW owner.
                 assert_eq!(logits.try_mut()?, [0.0, 0.4, 1.0]);
-                assert_eq!(manager.process_used(Tier::Host), 12);
+                assert_eq!(manager.process_used(Tier::Host), full_quota);
                 let writes = Arc::new(AtomicUsize::new(0));
                 let samples = Arc::new(AtomicUsize::new(0));
                 let mut chain = ProcessorChain::new(scope.clone());
@@ -929,6 +933,12 @@ mod tests {
                 assert!(state.generated_text.is_empty());
                 assert_eq!(state.step, 0);
                 assert!(state.logprobs.as_ref().unwrap().is_empty());
+                assert_eq!(manager.process_used(Tier::Host), host_baseline);
+                assert_eq!(books.used(Tier::Host), ledger_baseline);
+                drop(state);
+                drop(chain);
+                drop(allocator);
+                drop(session);
                 assert_eq!(manager.process_used(Tier::Host), 0);
                 assert_eq!(books.used(Tier::Host), 0);
             }
