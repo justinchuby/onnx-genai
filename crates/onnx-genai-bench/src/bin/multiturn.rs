@@ -332,7 +332,8 @@ fn run_native_session(
         let decode_duration = total_turn.saturating_sub(ttft);
 
         // Add assistant response to conversation for context growth
-        conversation.push(ChatMessage::new("assistant", result.text.clone()));
+        // ChatMessage owns the next prompt input at this template boundary.
+        conversation.push(ChatMessage::new("assistant", result.text.as_str()));
 
         turns.push(TurnResult {
             turn: turn_idx,
@@ -452,7 +453,8 @@ fn run_ort_session(
         let ttft = token_times.first().copied().unwrap_or(total_turn);
         let decode_duration = total_turn.saturating_sub(ttft);
 
-        conversation.push(ChatMessage::new("assistant", result.text.clone()));
+        // ChatMessage owns the next prompt input at this template boundary.
+        conversation.push(ChatMessage::new("assistant", result.text.as_str()));
 
         turns.push(TurnResult {
             turn: turn_idx,

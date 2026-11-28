@@ -2,7 +2,9 @@ use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use onnx_genai_bench::fixture_path;
-use onnx_genai_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest};
+use onnx_genai_engine::{
+    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+};
 use onnx_genai_ort::SessionOptions;
 
 fn request(prompt: impl Into<GeneratePrompt>, max_new_tokens: usize) -> GenerateRequest {
@@ -17,7 +19,10 @@ fn engine(fixture: &str) -> Engine {
     let fixture = fixture_path(fixture);
     Engine::from_dir_with_session_options(
         &fixture,
-        EngineConfig::default(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Ort,
+            ..Default::default()
+        },
         SessionOptions::default().with_intra_op_threads(1),
     )
     .expect("tiny model fixture must load")
