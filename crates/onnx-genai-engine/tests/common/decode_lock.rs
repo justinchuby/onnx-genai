@@ -278,7 +278,7 @@ fn generate(
     decode_precision: DecodePrecision,
     prompt: &str,
     token_count: usize,
-) -> anyhow::Result<Vec<u32>> {
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {

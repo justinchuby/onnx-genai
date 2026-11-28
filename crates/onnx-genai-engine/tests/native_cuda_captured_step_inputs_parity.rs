@@ -65,7 +65,7 @@ fn cuda_device_index() -> Option<u32> {
 fn generate_tokens_capturing(
     index: u32,
     capture_env: Option<&str>,
-) -> anyhow::Result<(Vec<u32>, u64)> {
+) -> anyhow::Result<(onnx_genai_engine::TokenIds, u64)> {
     unsafe {
         std::env::set_var(NATIVE_DECODER_ENV, "decoder");
         std::env::set_var(NATIVE_DECODER_DEVICE_ENV, format!("cuda:{index}"));

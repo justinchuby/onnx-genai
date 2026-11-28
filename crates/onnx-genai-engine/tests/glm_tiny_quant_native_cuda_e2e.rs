@@ -82,7 +82,7 @@ fn generate(
     engine: &mut Engine,
     prompt_ids: Vec<u32>,
     max_new_tokens: usize,
-) -> anyhow::Result<Vec<u32>> {
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt_ids));
     request.options.max_new_tokens = max_new_tokens;
     request.options.temperature = 0.0;

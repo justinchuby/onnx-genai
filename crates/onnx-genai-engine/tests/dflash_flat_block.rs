@@ -1348,7 +1348,10 @@ fn fault_at(boundary: GenerationBoundary) -> GenerationControl {
     })
 }
 
-fn clean_second_turn(root: &Path, request: GenerateRequest) -> anyhow::Result<Vec<u32>> {
+fn clean_second_turn(
+    root: &Path,
+    request: GenerateRequest,
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut engine = Engine::from_dir(root, ort_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, request.clone())?;
