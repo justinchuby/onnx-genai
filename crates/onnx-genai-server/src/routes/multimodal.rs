@@ -276,15 +276,15 @@ fn transcription_response(
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         if !text.is_empty() {
             events.push(Ok(
-                Event::default().data(transcript_delta(&text)?.to_string())
+                Event::default().data(transcript_delta(text)?.to_string())
             ));
         }
-        events.push(Ok(Event::default().data(usage.done(&text)?.to_string())));
+        events.push(Ok(Event::default().data(usage.done(text)?.to_string())));
         events.push(Ok(Event::default().data("[DONE]")));
         return Ok(Sse::new(tokio_stream::iter(events)).into_response());
     }
     match response_format {
-        "json" => Ok(Json(usage.done(&text)?).into_response()),
+        "json" => Ok(Json(usage.done(text)?).into_response()),
         // Axum's final HTTP-body allocation is the transport ownership boundary;
         // keep the engine text borrowed through this explicit serialization.
         "text" => Ok((
