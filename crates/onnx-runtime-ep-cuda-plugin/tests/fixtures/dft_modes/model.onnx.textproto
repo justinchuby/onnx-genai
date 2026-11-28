@@ -44,4 +44,4 @@ graph {
     }
   }
 }
-opset_import { domain: "" version: 20 }
+opset_import { domain: "" version: 24 }
