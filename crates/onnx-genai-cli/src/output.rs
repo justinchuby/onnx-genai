@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(visible_token_text(&token, Some(&config)), "<think>");
 
         let mut stream = ReasoningStream::new(config.markers.clone(), config.opened_by_template);
-        let chunks = stream.push_segments(&visible_token_text(&token, Some(&config)));
+        let chunks = stream.push_segments(visible_token_text(&token, Some(&config)));
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].text, "<think>");
         assert!(chunks[0].is_reasoning);
