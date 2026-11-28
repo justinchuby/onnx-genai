@@ -259,8 +259,23 @@ impl ProcessorAllocationScope {
         length: usize,
         role: ProcessorAllocationRole,
     ) -> anyhow::Result<ProcessorArray<T>> {
+        // SAFETY: the global zeroed allocator returns null or an initialized
+        // allocation matching the requested layout and Box deallocation policy.
+        unsafe { self.allocate_with(length, role, |layout| std::alloc::alloc_zeroed(layout)) }
+    }
+    /// The allocator must return null or uniquely owned, zero-initialized
+    /// global-allocator storage with precisely the requested layout.
+    unsafe fn allocate_with<T: ProcessorElement>(
+        &self,
+        length: usize,
+        role: ProcessorAllocationRole,
+        allocate: impl FnOnce(std::alloc::Layout) -> *mut u8,
+    ) -> anyhow::Result<ProcessorArray<T>> {
         let bytes = length.checked_mul(std::mem::size_of::<T>()).context(
             "processor payload length overflows; reduce vocabulary/history or request limits",
+        )?;
+        let bytes64 = u64::try_from(bytes).context(
+            "processor payload bytes exceed the authority counter; reduce request limits",
         )?;
         if length == 0 {
             return Ok(ProcessorArray {
@@ -276,12 +291,7 @@ impl ProcessorAllocationScope {
             ScopeStorage::Host { already_funded, .. } => !already_funded,
         };
         let grant = if needs_grant {
-            self.reserve_payload_capacity(
-                u64::try_from(bytes).context(
-                    "processor payload bytes exceed the authority counter; reduce request limits",
-                )?,
-                role,
-            )?
+            self.reserve_payload_capacity(bytes64, role)?
         } else {
             None
         };
@@ -293,8 +303,14 @@ impl ProcessorAllocationScope {
                 // SAFETY: nonempty sealed zero-valid primitive elements have
                 // nonzero size and valid all-zero representations. The exact
                 // typed allocation is immediately installed in its Box owner.
-                let pointer = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
-                let pointer = std::ptr::NonNull::new(pointer).with_context(|| format!("allocate {role:?} processor external Host payload of {length} elements ({bytes} bytes); release memory or reduce request limits"))?;
+                let pointer = allocate(layout).cast::<T>();
+                let pointer = std::ptr::NonNull::new(pointer)
+                    .ok_or_else(|| onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                        tier: "host",
+                        requested: bytes64,
+                        reason: format!("global allocator returned null for {role:?} processor payload of {length} elements aligned to {} bytes; release Host memory or reduce request limits", layout.align()),
+                    })
+                    .with_context(|| format!("allocate {role:?} processor external Host payload after capacity admission"))?;
                 // SAFETY: pointer belongs to the global allocator with exactly
                 // Layout::array::<T>(length); Box releases that same layout.
                 let values = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer.as_ptr(), length)) };
@@ -573,6 +589,67 @@ pipeline:
         assert_eq!(flags.as_slice(), &[false, false]);
         flags.as_mut_slice()[1] = true;
         assert_eq!(flags.as_slice(), &[false, true]);
+    }
+
+    #[test]
+    fn external_allocator_null_preserves_typed_cause_and_refunds_only_failed_admission() {
+        let manager =
+            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+                host_bytes: 64,
+                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+            })
+            .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64,
+            0,
+        )));
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
+        let mut existing = scope
+            .allocate::<u32>(2, ProcessorAllocationRole::History)
+            .unwrap();
+        existing.as_mut_slice().copy_from_slice(&[3, 5]);
+        let pointer = existing.as_slice().as_ptr();
+        let baseline = books.used(Tier::Host);
+        // SAFETY: null is a permitted allocator result. The callback observes
+        // the actual admitted peak without allocating or causing real OOM.
+        let failure = unsafe {
+            scope.allocate_with::<u32>(4, ProcessorAllocationRole::Scratch, |layout| {
+                assert_eq!(layout.size(), 16);
+                assert_eq!(layout.align(), std::mem::align_of::<u32>());
+                assert_eq!(books.used(Tier::Host), baseline + 16);
+                assert_eq!(manager.process_used(Tier::Host), baseline + 16);
+                std::ptr::null_mut()
+            })
+        }
+        .unwrap_err();
+        assert!(
+            failure.chain().any(|cause| matches!(
+                cause.downcast_ref::<onnx_runtime_memory_api::MemoryError>(),
+                Some(onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                    tier: "host",
+                    requested: 16,
+                    ..
+                })
+            )),
+            "{failure:#}"
+        );
+        assert!(format!("{failure:#}").contains("global allocator returned null"));
+        assert_eq!(books.used(Tier::Host), baseline);
+        assert_eq!(manager.process_used(Tier::Host), baseline);
+        assert_eq!(existing.as_slice().as_ptr(), pointer);
+        assert_eq!(existing.as_slice(), &[3, 5]);
+        assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
+        let retry = scope
+            .allocate::<u32>(4, ProcessorAllocationRole::Scratch)
+            .unwrap();
+        assert_eq!(retry.as_slice(), &[0; 4]);
+        drop(retry);
+        drop(existing);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().external_capacities.is_empty());
     }
 
     #[test]
