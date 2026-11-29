@@ -11957,3 +11957,93 @@ fn native_control_flow_retained_output_feeds_a_routed_consumer() {
         conformance_teardown(api, env, options, session, name);
     }
 }
+
+#[test]
+fn native_control_flow_loop_retains_scalar_boolean_initializer_metadata() {
+    let _lock = lock_ort_ep();
+    let name = "native_control_flow_bool_initializer";
+    let path = write_generated_model(
+        name,
+        r#"
+ir_version:10
+opset_import:[{version:24}]
+graph {
+ name:"loop_bool_initializer"
+ initializer:[
+  {name:"initial_condition" data_type:9 raw_data:"\001"},
+  {name:"step" data_type:1 dims:[2] float_data:[1,2]}
+ ]
+ input:[
+  {name:"count" type{tensor_type{elem_type:7 shape{}}}},
+  {name:"input" type{tensor_type{elem_type:1 shape{dim:[{dim_value:2}]}}}}
+ ]
+ output:[{name:"result" type{tensor_type{elem_type:1 shape{dim:[{dim_value:2}]}}}}]
+ node:[{op_type:"Loop" input:["count", "initial_condition", "input"] output:["result"] attribute:[
+  {name:"body" type:GRAPH g{
+   name:"body"
+   initializer:[{name:"continue_condition" data_type:9 raw_data:"\001"}]
+   input:[
+    {name:"iteration" type{tensor_type{elem_type:7 shape{}}}},
+    {name:"condition" type{tensor_type{elem_type:9 shape{}}}},
+    {name:"value" type{tensor_type{elem_type:1 shape{dim:[{dim_value:2}]}}}}
+   ]
+   node:[{op_type:"Add" input:["value", "step"] output:["sum"]}]
+   output:[
+    {name:"continue_condition" type{tensor_type{elem_type:9 shape{}}}},
+    {name:"sum" type{tensor_type{elem_type:1 shape{dim:[{dim_value:2}]}}}}
+   ]
+  }}
+ ]}]
+}
+"#,
+    );
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
+    unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+    let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+        unsafe {
+            conformance_setup_with_session_status(
+                name,
+                &path,
+                true,
+                None,
+                &[],
+                Some(ort::ORT_DISABLE_ALL),
+            )
+        },
+        "ORT unavailable"
+    );
+    assert!(domain.is_null() && custom_op.is_none());
+    unsafe {
+        check_status(api, status, "CreateSession(Loop with BOOL initializer)");
+        assert_eq!(
+            read_ep_counter(&ep_lib, b"nxrt_ep_compiled_graph_node_count"),
+            1,
+            "Loop must compile with an owned scalar condition rather than fall back"
+        );
+        for (iterations, initial) in [(0i64, [0., 0.]), (1, [3., 4.]), (3, [1., 2.])] {
+            let mut count = iterations.to_le_bytes();
+            let mut input = f32_slice_to_bytes(&initial);
+            let values = [
+                make_raw_tensor(
+                    api,
+                    &mut count,
+                    &[],
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                ),
+                make_raw_tensor(api, &mut input, &[2], ELEM_F32),
+            ];
+            assert_eq!(
+                run_and_collect_f32(api, session, &["count", "input"], &values, &["result"]),
+                [vec![
+                    initial[0] + iterations as f32,
+                    initial[1] + 2. * iterations as f32
+                ]]
+            );
+            for value in values {
+                ((*api).ReleaseValue.unwrap())(value);
+            }
+        }
+        conformance_teardown(api, env, options, session, name);
+    }
+}

@@ -65,6 +65,20 @@ an admitted output Tensor directly, preserving its allocator and funding owner
 instead of copying its payload into a second Vec. Both the native executor and
 ORT still validate the complete output list before publishing any result.
 
+ORT imports bounded immutable facts before both root and nested EP queries.
+Every fixed-width scalar is eligible, including boolean loop conditions; the
+existing INT64/FLOAT32 non-scalar policy, rank/byte budgets and host-only data
+access remain unchanged. Packed scalar sizes use checked storage bytes, and
+native-endian values preserve their exact bits in little-endian IR (complex
+real/imaginary components retain their order). Reapplying the same source facts
+reuses their owner without cloning the graph.
+
+A readable local initializer with no ORT boundary slot needs backing even if no
+optimizer changed it. The partition's existing constant arena supplies that
+storage once at compile time. Unchanged boundary defaults still use current ORT
+inputs, unresolved declarations never grant storage, and large source banks
+retain their existing ownership/admission requirements.
+
 ## Lexical dependencies
 
 The IR owns capture analysis through `Graph::required_outer_names` and

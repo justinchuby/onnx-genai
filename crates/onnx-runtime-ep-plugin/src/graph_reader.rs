@@ -21,26 +21,43 @@ struct MetadataLayout {
     dims: Vec<usize>,
     bytes: usize,
 }
+fn metadata_element_type(dtype: ort::ONNXTensorElementDataType) -> Option<DataType> {
+    DataType::from_onnx(dtype as _).filter(|dtype| dtype.bit_size() != 0)
+}
+
 fn metadata_layout(dtype: ort::ONNXTensorElementDataType, dims: &[i64]) -> Option<MetadataLayout> {
     if dims.len() > MAX_METADATA_RANK {
         return None;
     }
-    let dtype = match dtype {
-        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => DataType::Int64,
-        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => DataType::Float32,
-        // Scalar bit-manipulation literals are metadata, not expert payloads.
-        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 if dims.is_empty() => DataType::Uint8,
-        _ => return None,
-    };
+    let dtype = metadata_element_type(dtype)?;
+    // Every fixed-width scalar is bounded control/attribute data. Non-scalar
+    // metadata retains the existing shape/numeric vector contract; do not copy
+    // small packed banks or boolean masks merely because their byte count fits.
+    if !dims.is_empty() && !matches!(dtype, DataType::Int64 | DataType::Float32) {
+        return None;
+    }
     let dims = dims
         .iter()
         .map(|&dim| usize::try_from(dim).ok())
         .collect::<Option<Vec<_>>>()?;
-    let count = dims
-        .iter()
-        .try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
-    let bytes = count.checked_mul(dtype.byte_size())?;
+    let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &dims)?;
     (bytes <= MAX_METADATA_BYTES).then_some(MetadataLayout { dtype, dims, bytes })
+}
+
+fn metadata_to_little_endian(dtype: DataType, bytes: &mut [u8], native_big_endian: bool) {
+    if !native_big_endian {
+        return;
+    }
+    // Complex storage has separate real/imaginary components. Packed and
+    // one-byte scalars already have their canonical bit ordering within a byte.
+    let component_bytes = match dtype {
+        DataType::Complex64 => 4,
+        DataType::Complex128 => 8,
+        _ => dtype.byte_size().max(1),
+    };
+    for component in bytes.chunks_exact_mut(component_bytes) {
+        component.reverse();
+    }
 }
 
 fn trace_metadata_failure(kind: &str, reason: &str) {
@@ -524,6 +541,15 @@ impl OutboundGraphReader {
             }
         }
 
+        // Root and nested capability queries receive identical owned constant
+        // facts. Keeping root metadata only in a side map hides readable scalar
+        // conditions from graph compilers and makes ordinary loops unclaimable.
+        if let std::borrow::Cow::Owned(bound) =
+            crate::initializer_metadata::seed_metadata(&ir_graph, &initializer_metadata)
+        {
+            ir_graph = bound;
+        }
+
         Ok(Self {
             graph: ir_graph,
             ort_index_to_node_id,
@@ -549,8 +575,12 @@ impl OutboundGraphReader {
     }
 
     fn into_owned_body(self) -> Graph {
-        crate::initializer_metadata::seed_metadata(&self.graph, &self.initializer_metadata)
-            .into_owned()
+        if let std::borrow::Cow::Owned(bound) =
+            crate::initializer_metadata::seed_metadata(&self.graph, &self.initializer_metadata)
+        {
+            return bound;
+        }
+        self.graph
     }
 
     /// Get the IR graph for capability discovery.
@@ -1198,7 +1228,7 @@ impl OutboundGraphReader {
     /// Read the names of every **constant** initializer, of any dtype, without
     /// touching the tensor data.
     ///
-    /// `read_initializer_metadata` copies only bounded immutable numeric tensors,
+    /// `read_initializer_metadata` copies only bounded immutable scalar/numeric tensors,
     /// for axes and rewrite matching. Constant-weight detection
     /// needs the opposite: every initializer, including a 1 GB `MatMulNBits`
     /// `B`, and none of the bytes.
@@ -1261,7 +1291,7 @@ impl OutboundGraphReader {
         Ok(names)
     }
 
-    /// Own only bounded numeric metadata during the callback. Constant-name
+    /// Own only bounded fixed-width scalar/numeric metadata during the callback. Constant-name
     /// provenance and host memory are checked before any payload pointer is read.
     unsafe fn read_initializer_metadata(
         api: *const ort::OrtApi,
@@ -1492,12 +1522,7 @@ impl OutboundGraphReader {
                 .GetTensorElementType
                 .ok_or("GetTensorElementType is null")?)(info, &mut dtype)
         })?;
-        if !matches!(
-            dtype,
-            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
-                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
-        ) {
+        if metadata_element_type(dtype).is_none() {
             return Ok(None);
         }
         let mut rank = 0;
@@ -1614,26 +1639,8 @@ impl OutboundGraphReader {
                 );
             }
             let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), layout.bytes) };
-            match layout.dtype {
-                DataType::Int64 => {
-                    for chunk in raw.chunks_exact(8) {
-                        bytes.extend(
-                            i64::from_ne_bytes(chunk.try_into().expect("int64 element"))
-                                .to_le_bytes(),
-                        );
-                    }
-                }
-                DataType::Float32 => {
-                    for chunk in raw.chunks_exact(4) {
-                        bytes.extend(
-                            f32::from_ne_bytes(chunk.try_into().expect("float32 element"))
-                                .to_le_bytes(),
-                        );
-                    }
-                }
-                DataType::Uint8 => bytes.extend_from_slice(raw),
-                _ => unreachable!("metadata policy admits float32/int64 and scalar uint8"),
-            }
+            bytes.extend_from_slice(raw);
+            metadata_to_little_endian(layout.dtype, &mut bytes, cfg!(target_endian = "big"));
         }
         Ok(Some(onnx_runtime_ir::TensorData::from_raw(
             layout.dtype,
@@ -1786,12 +1793,46 @@ mod tests {
         api.GetTensorTypeAndShape = Some(shape);
         api.ReleaseTensorTypeAndShapeInfo = Some(release);
         api.GetTensorData = Some(data);
-        for (dims, device, expected_reads) in [
-            (vec![129], ort::OrtMemoryInfoDeviceType_CPU, 0),
-            (vec![1], ort::OrtMemoryInfoDeviceType_GPU, 1),
+        for (dtype, dims, device, expected_reads) in [
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                vec![129],
+                ort::OrtMemoryInfoDeviceType_CPU,
+                0,
+            ),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                vec![1],
+                ort::OrtMemoryInfoDeviceType_GPU,
+                1,
+            ),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                vec![],
+                ort::OrtMemoryInfoDeviceType_GPU,
+                1,
+            ),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                vec![],
+                ort::OrtMemoryInfoDeviceType_GPU,
+                1,
+            ),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                vec![1],
+                ort::OrtMemoryInfoDeviceType_CPU,
+                0,
+            ),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                vec![65536],
+                ort::OrtMemoryInfoDeviceType_CPU,
+                0,
+            ),
         ] {
             let fixture = Fixture {
-                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                dtype,
                 dims,
                 device,
                 data: vec![],
@@ -1811,6 +1852,34 @@ mod tests {
                 expected_reads
             );
             assert_eq!(fixture.data_reads.load(Ordering::Relaxed), 0);
+        }
+        for (dtype, data, expected) in [
+            (ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, vec![0, 1], vec![1]),
+            (
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                [vec![0], (-3i32).to_ne_bytes().to_vec()].concat(),
+                (-3i32).to_le_bytes().to_vec(),
+            ),
+        ] {
+            let fixture = Fixture {
+                dtype,
+                dims: vec![],
+                device: ort::OrtMemoryInfoDeviceType_CPU,
+                data,
+                initializer_reads: AtomicUsize::new(0),
+                data_reads: AtomicUsize::new(0),
+            };
+            let tensor = unsafe {
+                OutboundGraphReader::read_numeric_metadata(
+                    &api,
+                    (&fixture as *const Fixture).cast(),
+                )
+            }
+            .unwrap()
+            .unwrap();
+            assert_eq!(fixture.data_reads.load(Ordering::Relaxed), 1);
+            drop(fixture);
+            assert_eq!(tensor.data.as_slice(), expected);
         }
         let byte_fixture = Fixture {
             dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
@@ -1859,6 +1928,19 @@ mod tests {
                 .bytes,
             1
         );
+        for tag in 0..=64 {
+            let dtype = DataType::from_onnx(tag).filter(|dtype| dtype.bit_size() != 0);
+            let layout = metadata_layout(tag as _, &[]);
+            match dtype {
+                Some(dtype) => {
+                    let layout = layout.unwrap();
+                    assert_eq!(layout.dtype, dtype);
+                    assert!(layout.dims.is_empty());
+                    assert_eq!(layout.bytes, dtype.storage_bytes(1));
+                }
+                None => assert!(layout.is_none(), "unsupported scalar tag {tag}"),
+            }
+        }
         assert_eq!(metadata_layout(int, &[64]).unwrap().bytes, 512);
         assert_eq!(metadata_layout(float, &[1, 1, 1, 128]).unwrap().bytes, 512);
         assert_eq!(metadata_layout(int, &[0]).unwrap().bytes, 0);
@@ -1869,11 +1951,40 @@ mod tests {
             (int, vec![i64::MAX, i64::MAX]),
             (float, vec![1; MAX_METADATA_RANK + 1]),
             (ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, vec![1]),
+            (ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, vec![1]),
+            (ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, vec![1]),
         ] {
             assert!(
                 metadata_layout(dtype, &dims).is_none(),
                 "dtype={dtype}, dims={dims:?}"
             );
+        }
+    }
+
+    #[test]
+    fn metadata_endianness_preserves_scalar_bits_and_complex_component_order() {
+        for (dtype, source, expected) in [
+            (DataType::Int32, vec![1, 2, 3, 4], vec![4, 3, 2, 1]),
+            (DataType::Float16, vec![1, 2], vec![2, 1]),
+            (DataType::Bool, vec![1], vec![1]),
+            (DataType::Uint4, vec![0x8f], vec![0x8f]),
+            (
+                DataType::Complex64,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                vec![4, 3, 2, 1, 8, 7, 6, 5],
+            ),
+            (
+                DataType::Complex128,
+                (0..16).collect(),
+                vec![7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8],
+            ),
+        ] {
+            let mut little = source.clone();
+            metadata_to_little_endian(dtype, &mut little, false);
+            assert_eq!(little, source);
+            let mut big = source;
+            metadata_to_little_endian(dtype, &mut big, true);
+            assert_eq!(big, expected, "{dtype:?}");
         }
     }
 
