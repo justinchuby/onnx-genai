@@ -236,10 +236,19 @@
         "signed_alpha_http",
         "cpu_weight_owner_release",
         "native_auxiliary_scale_owner",
-        "initializer_catalog_lifetime"
+        "initializer_catalog_lifetime",
+        "peft_patterns_rank_alpha",
+        "peft_patterns_order",
+        "peft_patterns_rejection",
+        "peft_patterns_unicode",
+        "peft_patterns_cache",
+        "peft_patterns_signed",
+        "peft_patterns_governor",
+        "peft_patterns_http"
       ],
       "remaining": [
-        "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work."
+        "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work.",
+        "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching, discovery and broader model/storage permutations remain open. Linked definitions require fresh revision-bound execution."
       ]
     },
     {
@@ -2308,6 +2317,94 @@
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "peft_patterns_rank_alpha": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_patterns_resolve_rank_and_alpha_independently_before_shape_validation",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "Independent rank and alpha expressions override disagreeing globals, require matching explicit binding policy, validate rank-two factor shapes and produce independently calculated positive/negative-scale Native outputs.",
+      "source_markers": []
+    },
+    "peft_patterns_order": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_pattern_order_anchors_defaults_and_exact_key_fallback_match_peft",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "First insertion-order match, original module anchors, format-defined wrapper removal, unmatched global defaults and exact metacharacter-key fallback produce independently calculated Native outputs; rank and alpha resolve separately.",
+      "source_markers": []
+    },
+    "peft_patterns_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_patterns_reject_unsupported_or_invalid_inputs_without_poisoning_retry",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "Malformed maps, invalid numeric overrides, unsupported Python/Rust dialect features and oversized compiled regex reject with named-field diagnostics; base and corrected-source retry remain usable.",
+      "source_markers": []
+    },
+    "peft_patterns_unicode": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_empty_patterns_preserve_unicode_bindings_and_nonempty_patterns_reject_clearly",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "Empty pattern maps retain actual Unicode explicit-binding inference; nonempty maps reject unsupported module matching with field/binding/name diagnostics and preserve base output.",
+      "source_markers": []
+    },
+    "peft_patterns_cache": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_pattern_change_cannot_hide_behind_loaded_factor_cache",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "A pattern-only configuration mutation rejects cached activation; base remains usable and exact source restoration recovers the prior valid adapter.",
+      "source_markers": []
+    },
+    "peft_patterns_signed": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_patterns_preserve_signed_source_alpha_and_request_scale_math",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "A negative alpha pattern overrides a positive source global under schema1.21 and produces independently expected positive/negative/zero request-scale Native results.",
+      "source_markers": []
+    },
+    "peft_patterns_governor": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/peft_lora.rs",
+      "target": "test:peft_lora",
+      "test": "native_peft_pattern_compilation_is_admitted_before_factor_decode_and_recovers",
+      "execution_contract": "Synthetic Native CPU explicit-bound floating-point PEFT factors; bounded ASCII Python-compatible pattern subset, no full Python regex, Unicode matching, automatic target discovery or device-fused claim",
+      "assertions": "A bounded host budget refuses a large pattern set before malformed SafeTensors decode; the refusal releases grants and corrected source/configuration retry produces the expected Native output.",
+      "source_markers": []
+    },
+    "peft_patterns_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/lora_container_http.rs",
+      "target": "test:lora_container_http",
+      "test": "native_http_peft_patterns_drive_actual_rank_two_generation_and_raw_embeddings",
+      "execution_contract": "Explicit-bound PEFT rank-two F32 factors through synthetic Native CPU HTTP; bounded ASCII Python-compatible pattern subset, no automatic discovery or device-fused claim",
+      "assertions": "Independent rank/alpha patterns override disagreeing source globals, match explicit binding policy and drive actual generated tokens and independently expected raw embedding coordinates; positive/negative/zero request scales preserve catalogue defaults.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -2371,11 +2468,19 @@
         "gguf_q8_http",
         "gguf_q4_q5_http",
         "gguf_k_http",
-        "signed_alpha_http"
+        "signed_alpha_http",
+        "peft_patterns_rank_alpha",
+        "peft_patterns_order",
+        "peft_patterns_rejection",
+        "peft_patterns_unicode",
+        "peft_patterns_cache",
+        "peft_patterns_signed",
+        "peft_patterns_governor",
+        "peft_patterns_http"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy.",
       "remaining": [
-        "Additional GGUF encodings, automatic target discovery, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
+        "Additional GGUF encodings, automatic target discovery, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {
@@ -2660,11 +2765,19 @@
         "gguf_q8_http",
         "gguf_q4_q5_http",
         "gguf_k_http",
-        "signed_alpha_http"
+        "signed_alpha_http",
+        "peft_patterns_rank_alpha",
+        "peft_patterns_order",
+        "peft_patterns_rejection",
+        "peft_patterns_unicode",
+        "peft_patterns_cache",
+        "peft_patterns_signed",
+        "peft_patterns_governor",
+        "peft_patterns_http"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy.",
       "remaining": [
-        "Additional GGUF encodings, automatic target discovery, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
+        "Additional GGUF encodings, automatic target discovery, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {

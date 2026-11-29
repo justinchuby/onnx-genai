@@ -352,6 +352,277 @@ fn native_peft_rank_two_preserves_independent_row_compositions() {
     );
     assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
 }
+
+// Source configuration patterns resolve values; explicit bindings remain the
+// authority for graph placement, shape and scaling. No target-name discovery.
+fn pattern_binding(root: &Path, rank: usize, alpha: f64, prefix: &str) {
+    let path = root.join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let binding = &mut metadata["adapters"]["artifacts"]["peft"]["bindings"][0];
+    binding["rank"] = serde_yaml::to_value(rank).unwrap();
+    binding["alpha"] = serde_yaml::to_value(alpha).unwrap();
+    binding["weight_key"] = serde_yaml::to_value(prefix).unwrap();
+    metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+        serde_yaml::to_value(rank).unwrap();
+    metadata["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(alpha).unwrap();
+    std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+}
+
+fn rename_pattern_module(root: &Path, prefix: &str) {
+    let bytes = std::fs::read(tensor_path(root)).unwrap();
+    let length = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + length]).unwrap();
+    let renamed: serde_json::Map<String, serde_json::Value> = header
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, view)| (name.replace(MODULE, prefix), view.clone()))
+        .collect();
+    let header = serde_json::to_vec(&renamed).unwrap();
+    let mut result = (header.len() as u64).to_le_bytes().to_vec();
+    result.extend(header);
+    result.extend_from_slice(&bytes[8 + length..]);
+    std::fs::write(tensor_path(root), result).unwrap();
+}
+
+#[test]
+fn native_peft_patterns_resolve_rank_and_alpha_independently_before_shape_validation() {
+    let root = package();
+    pattern_binding(root.path(), 2, 4.0, MODULE);
+    let mut cfg = config(); // Global r=1, alpha=2 deliberately disagree with this target.
+    cfg["rank_pattern"] = json!({"(?:unrelated|projection)":2});
+    cfg["alpha_pattern"] = json!({"^explicit\\.projection":4});
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let a: Vec<u8> = [1_f32, 0.0, 0.0, 1.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b: Vec<u8> = [3_f32, 0.0, 0.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(
+        tensor_path(root.path()),
+        raw_factors("F32", "F32", 2, &a, &b),
+    )
+    .unwrap();
+    let mut native = engine(root.path());
+    // Ax=[2,5], B(Ax)=[6,20], alpha/r=2, base=[4,15].
+    assert_eq!(run(&mut native, Some(1.0)).unwrap(), [16.0, 55.0]);
+    assert_eq!(run(&mut native, Some(-0.5)).unwrap(), [-2.0, -5.0]);
+    assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+}
+
+#[test]
+fn native_peft_pattern_order_anchors_defaults_and_exact_key_fallback_match_peft() {
+    for (patterns, alpha, prefix, target_module) in [
+        // First matching key wins; changing insertion order changes actual math.
+        (
+            r#"{"projection":4,"^explicit\\.projection":6}"#,
+            4.0,
+            MODULE,
+            "projection",
+        ),
+        (
+            r#"{"^explicit\\.projection":6,"projection":4}"#,
+            6.0,
+            MODULE,
+            "projection",
+        ),
+        // Original module, not the saved base_model.model wrapper, is matched.
+        (
+            r#"{"^base_model\\.model\\.explicit\\.projection":6}"#,
+            2.0,
+            MODULE,
+            "projection",
+        ),
+        (r#"{"^projection":6}"#, 2.0, MODULE, "projection"),
+        (r#"{"unrelated":6}"#, 2.0, MODULE, "projection"),
+        // No regex matches the literal '$' module, but get_pattern_key returns
+        // the module and dict.get still finds that exact metacharacter key.
+        (r#"{"$":4}"#, 4.0, "base_model.model.$", "$"),
+        // Ordinary Python-compatible character classes/repetition, suffix matching.
+        (
+            r#"{"projection[0-9]\\d+":4}"#,
+            4.0,
+            "base_model.model.explicit.projection12",
+            "projection12",
+        ),
+    ] {
+        let root = package();
+        pattern_binding(root.path(), 1, alpha, prefix);
+        rename_pattern_module(root.path(), prefix);
+        let mut cfg = config();
+        cfg["alpha_pattern"] = serde_json::from_str(patterns).unwrap();
+        cfg["rank_pattern"] = json!({"never_a_match":3}); // Independent default r=1.
+        cfg["target_modules"] = json!([target_module]);
+        std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut native = engine(root.path());
+        assert_eq!(
+            run(&mut native, Some(1.0)).unwrap(),
+            [4.0 + 36.0 * alpha as f32, 15.0 + 48.0 * alpha as f32],
+            "{patterns}"
+        );
+    }
+}
+
+#[test]
+fn native_peft_patterns_reject_unsupported_or_invalid_inputs_without_poisoning_retry() {
+    for (field, value, reason) in [
+        ("rank_pattern", json!([]), "ordered JSON object"),
+        (
+            "rank_pattern",
+            json!({"projection":0}),
+            "positive supported integer",
+        ),
+        (
+            "rank_pattern",
+            json!({"projection":1.5}),
+            "positive supported integer",
+        ),
+        ("alpha_pattern", json!({"projection":0}), "finite nonzero"),
+        ("alpha_pattern", json!({"projection":"2"}), "finite nonzero"),
+        (
+            "alpha_pattern",
+            json!({"(?=projection)projection":2}),
+            "Python-compatible",
+        ),
+        (
+            "alpha_pattern",
+            json!({"(projection)\\1":2}),
+            "Python-compatible",
+        ),
+        ("alpha_pattern", json!({"[a-z&&p]":2}), "Python-compatible"),
+        (
+            "alpha_pattern",
+            json!({"(?i:projection)":2}),
+            "Python-compatible",
+        ),
+        (
+            "alpha_pattern",
+            json!({"\\p{ASCII}":2}),
+            "Python-compatible",
+        ),
+        (
+            "alpha_pattern",
+            json!({"a{100000000}":2}),
+            "Python-compatible",
+        ),
+    ] {
+        let root = package();
+        let mut cfg = config();
+        cfg[field] = value;
+        std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let mut native = engine(root.path());
+        let text = format!("{:#}", run(&mut native, Some(1.0)).unwrap_err());
+        assert!(text.contains(field) && text.contains(reason), "{text}");
+        assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+        std::fs::write(
+            config_path(root.path()),
+            serde_json::to_vec(&config()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run(&mut native, Some(0.5)).unwrap(), [40.0, 63.0]);
+    }
+}
+
+#[test]
+fn native_peft_empty_patterns_preserve_unicode_bindings_and_nonempty_patterns_reject_clearly() {
+    let root = package();
+    let prefix = "base_model.model.显式.projection";
+    pattern_binding(root.path(), 1, 2.0, prefix);
+    rename_pattern_module(root.path(), prefix);
+    let mut native = engine(root.path());
+    assert_eq!(run(&mut native, Some(0.5)).unwrap(), [40.0, 63.0]);
+    // A fresh Engine avoids the separate immutable-config cache guard.
+    let mut cfg = config();
+    cfg["alpha_pattern"] = json!({"projection":2});
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut native = engine(root.path());
+    let text = format!("{:#}", run(&mut native, Some(1.0)).unwrap_err());
+    assert!(
+        text.contains("alpha_pattern") && text.contains(prefix) && text.contains("ASCII"),
+        "{text}"
+    );
+    assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+}
+
+#[test]
+fn native_peft_pattern_change_cannot_hide_behind_loaded_factor_cache() {
+    let root = package();
+    let mut cfg = config();
+    cfg["alpha_pattern"] = json!({"projection":2});
+    let original = serde_json::to_vec(&cfg).unwrap();
+    std::fs::write(config_path(root.path()), &original).unwrap();
+    let mut native = engine(root.path());
+    assert_eq!(run(&mut native, Some(0.5)).unwrap(), [40.0, 63.0]);
+    cfg["alpha_pattern"] = json!({"projection":4});
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let text = format!("{:#}", run(&mut native, Some(1.0)).unwrap_err());
+    assert!(text.contains("configuration changed"), "{text}");
+    assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+    std::fs::write(config_path(root.path()), original).unwrap();
+    assert_eq!(run(&mut native, Some(0.5)).unwrap(), [40.0, 63.0]);
+}
+
+#[test]
+fn native_peft_patterns_preserve_signed_source_alpha_and_request_scale_math() {
+    let root = signed_peft_package(-2.0);
+    let mut cfg = config(); // Positive global alpha does not hide a signed override.
+    cfg["alpha_pattern"] = json!({"^explicit\\.projection":-2.0});
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut native = engine(root.path());
+    assert_eq!(run(&mut native, Some(0.5)).unwrap(), [-32.0, -33.0]);
+    assert_eq!(run(&mut native, Some(-0.25)).unwrap(), [22.0, 39.0]);
+    assert_eq!(run(&mut native, Some(0.0)).unwrap(), [4.0, 15.0]);
+    assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+}
+
+#[test]
+fn native_peft_pattern_compilation_is_admitted_before_factor_decode_and_recovers() {
+    let root = package();
+    let original = std::fs::read(tensor_path(root.path())).unwrap();
+    // Malformed factors make the refusal order observable, rather than merely
+    // checking a memory counter after successful regex allocations.
+    std::fs::write(tensor_path(root.path()), b"not safetensors").unwrap();
+    let mut cfg = config();
+    let mut patterns = serde_json::Map::new();
+    for index in 0..160 {
+        patterns.insert(format!("unrelated_{index}"), json!(2));
+    }
+    cfg["alpha_pattern"] = serde_json::Value::Object(patterns);
+    std::fs::write(config_path(root.path()), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut native = Engine::from_dir(
+        root.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            limits: onnx_genai_engine::ResourceLimits {
+                host_ram_limit: onnx_genai_engine::ResourceLimit::Bytes(64 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(run(&mut native, None).unwrap(), [4.0, 15.0]);
+    let text = format!("{:#}", run(&mut native, Some(1.0)).unwrap_err());
+    assert!(
+        text.contains("reserve bounded PEFT pattern memory"),
+        "{text}"
+    );
+    assert!(!text.contains("parse HF PEFT safetensors"), "{text}");
+    std::fs::write(tensor_path(root.path()), original).unwrap();
+    std::fs::write(
+        config_path(root.path()),
+        serde_json::to_vec(&config()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(run(&mut native, Some(0.5)).unwrap(), [40.0, 63.0]);
+}
+
 #[test]
 fn native_peft_governor_denies_staging_before_safetensors_decode_and_recovers() {
     let root = package();

@@ -8,6 +8,7 @@ use std::{
     io::Read,
     path::Path,
 };
+mod patterns;
 
 pub(super) fn configuration(
     root: &Path,
@@ -118,6 +119,18 @@ pub(super) fn load(
         .filter(|a| a.is_finite() && *a != 0.0)
         .context("PEFT lora_alpha must be finite and nonzero; declare the exact signed source alpha and use zero request scale to disable an adapter")?;
     let modules=config.get("target_modules").and_then(Value::as_array).context("PEFT target_modules must be an explicit module-name list; regex/all-linear discovery is not supported")?;
+    let rank_patterns =
+        patterns::Patterns::parse(config.get("rank_pattern"), "rank_pattern", authority, |v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+        })?;
+    let alpha_patterns = patterns::Patterns::parse(
+        config.get("alpha_pattern"),
+        "alpha_pattern",
+        authority,
+        |v| v.as_f64().filter(|a| a.is_finite() && *a != 0.0),
+    )?;
     ensure!(
         !modules.is_empty()
             && modules
@@ -127,7 +140,8 @@ pub(super) fn load(
     );
     for (key, value) in config {
         let supported = match key.as_str() {
-            "peft_type" | "r" | "lora_alpha" | "target_modules" => true,
+            "peft_type" | "r" | "lora_alpha" | "target_modules" | "rank_pattern"
+            | "alpha_pattern" => true,
             "bias" => value.as_str() == Some("none"),
             "fan_in_fan_out"
             | "use_dora"
@@ -141,7 +155,7 @@ pub(super) fn load(
             | "target_parameters"
             | "exclude_modules"
             | "layer_replication" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
-            "rank_pattern" | "alpha_pattern" | "loftq_config" | "runtime_config" => {
+            "loftq_config" | "runtime_config" => {
                 value.as_object().is_some_and(serde_json::Map::is_empty)
             }
             "eva_config"
@@ -181,7 +195,7 @@ pub(super) fn load(
         };
         ensure!(
             supported,
-            "PEFT configuration field {key:?}={value} is unsupported by ordinary F32 linear LoRA; DoRA/RSLoRA, quantized/variant adapters, nonstandard bias, discovery and per-target pattern overrides require explicit support"
+            "PEFT configuration field {key:?}={value} is unsupported by ordinary floating-point linear LoRA; DoRA/RSLoRA, quantized/variant adapters, nonstandard bias and discovery require explicit support"
         );
     }
     let views = onnx_runtime_loader::safetensors_views(bytes)
@@ -190,6 +204,16 @@ pub(super) fn load(
     let mut targets = HashMap::new();
     for binding in &artifact.bindings {
         let prefix = &binding.weight_key;
+        // PEFT checkpoint keys prepend this format-defined wrapper to the
+        // original module name passed to get_pattern_key during injection.
+        // No model/architecture prefix is inferred or stripped.
+        let module = prefix.strip_prefix("base_model.model.").unwrap_or(prefix);
+        let rank = rank_patterns
+            .resolve(module, "rank_pattern", rank)
+            .with_context(|| format!("resolve PEFT saved binding {prefix:?}"))?;
+        let alpha = alpha_patterns
+            .resolve(module, "alpha_pattern", alpha)
+            .with_context(|| format!("resolve PEFT saved binding {prefix:?}"))?;
         ensure!(
             modules.iter().any(|m| {
                 let m = m.as_str().unwrap();
