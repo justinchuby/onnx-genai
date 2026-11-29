@@ -364,7 +364,7 @@ impl HubClient {
         }
         let mut info: RepositoryInfo = serde_json::from_slice(&data)
             .context("parse Hub repository metadata; expected sha and sized file siblings")?;
-        self.select_package_files(&model, &mut info).await?;
+        self.select_package_files(&model, &mut info, limits).await?;
         DownloadPlan::from_info(model, info, limits)
     }
     pub(crate) fn file_url(&self, plan: &DownloadPlan, name: &str) -> reqwest::Url {
