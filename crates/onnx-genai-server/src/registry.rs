@@ -42,6 +42,8 @@ pub enum EvictionPolicy {
 /// by Axum's `State` extractor.
 pub(crate) struct ModelHandle {
     pub(crate) id: String,
+    /// Source admitted for this loaded incarnation, independent of its alias.
+    pub(crate) model_path: Arc<std::path::Path>,
     pub(crate) engine: EngineDriver,
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) chat_template: Option<Arc<ChatTemplate>>,
@@ -80,6 +82,7 @@ pub(crate) struct ModelHandle {
 /// optional and same-typed, so positional construction was easy to get wrong.
 pub(crate) struct ModelHandleParts {
     pub(crate) id: String,
+    pub(crate) model_path: Arc<std::path::Path>,
     pub(crate) engine: EngineDriver,
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) chat_template: Option<Arc<ChatTemplate>>,
@@ -98,6 +101,7 @@ impl ModelHandle {
     pub(crate) fn new(parts: ModelHandleParts) -> Self {
         let ModelHandleParts {
             id,
+            model_path,
             mut engine,
             tokenizer,
             chat_template,
@@ -118,6 +122,7 @@ impl ModelHandle {
         engine.bind_model(&id);
         Self {
             id,
+            model_path,
             engine,
             tokenizer,
             chat_template,
@@ -1887,6 +1892,9 @@ mod tests {
     ) -> Arc<ModelHandle> {
         Arc::new(ModelHandle {
             id: id.to_string(),
+            model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-llm")
+                .into(),
             engine: EngineDriver::detached_registry_stub(),
             tokenizer,
             chat_template: None,
@@ -1921,6 +1929,7 @@ mod tests {
 
         let handle = ModelHandle::new(ModelHandleParts {
             id: "adapter-only".to_string(),
+            model_path: dir.path().into(),
             engine: EngineDriver::detached_registry_stub(),
             tokenizer: load_tokenizer(),
             chat_template: None,
