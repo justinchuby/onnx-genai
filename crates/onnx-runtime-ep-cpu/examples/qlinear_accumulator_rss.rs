@@ -70,11 +70,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_workspace_pool(workspace.clone())?;
     let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);
-    let kernel = ep.get_kernel(
-        &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
-        &[vec![m, k], vec![], vec![], vec![k, n]],
-        10,
-    )?;
     let (a_shape, b_shape) = ([m, k], [k, n]);
     let (a_strides, b_strides) = ([k as i64, 1], [n as i64, 1]);
     let metadata = [
@@ -87,15 +82,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         TensorMetadata::new(DataType::Float32, &[], true),
         TensorMetadata::new(DataType::Uint8, &[], true),
     ];
-    let request = kernel
-        .workspace_requirement(
-            &metadata,
-            &[onnx_runtime_ep_api::OutputMetadata::tensor(
-                DataType::Uint8,
-                &[m, n],
-            )],
-        )
-        .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
     let a = vec![130u8; m * k];
     let b = vec![120u8; k * n];
     let (a_scale, b_scale, y_scale) = (
@@ -107,29 +93,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ready = Barrier::new(threads);
     let admitted = AtomicUsize::new(0);
     let refused = AtomicUsize::new(0);
+    let request_bytes = AtomicUsize::new(0);
+    let y_shape = [m, n];
+    let y_strides = [n as i64, 1];
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()?;
     pool.broadcast(|_| {
-        let kernel = ep.get_kernel(&Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]), &[vec![m,k],vec![],vec![],vec![k,n]], 10)
+        let kernel = ep
+            .get_kernel(
+                &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
+                &[vec![m, k], vec![], vec![], vec![k, n]],
+                10,
+            )
             .expect("construct this execution lane's QLinearMatMul kernel");
-        let allocation=ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(request.capacity.minimum()),request.alignment,request.role());
+        let mut output = vec![0u8; m * n];
+        let inputs = [
+            view(&a, DataType::Uint8, &a_shape, &a_strides),
+            view(&a_scale, DataType::Float32, &[], &[]),
+            view(&a_zero, DataType::Uint8, &[], &[]),
+            view(&b, DataType::Uint8, &b_shape, &b_strides),
+            view(&b_scale, DataType::Float32, &[], &[]),
+            view(&b_zero, DataType::Uint8, &[], &[]),
+            view(&y_scale, DataType::Float32, &[], &[]),
+            view(&y_zero, DataType::Uint8, &[], &[]),
+        ];
+        let output_metadata = [onnx_runtime_ep_api::OutputMetadata::tensor(DataType::Uint8, &y_shape)];
+        let cached = kernel.workspace_requirement(&metadata, &output_metadata)
+            .expect("resolve this lane's workspace metadata");
+        let request = kernel.workspace_requirement_for_execution(
+            &inputs,
+            &[TensorMut::new(DevicePtrMut(output.as_mut_ptr().cast()), DataType::Uint8, &y_shape, &y_strides, DeviceId::cpu())],
+            &metadata,
+            &output_metadata,
+            Some(cached),
+        ).and_then(onnx_runtime_ep_api::WorkspaceExecutionPreparation::require_ready)
+            .expect("resolve workspace from this lane's actual input/output bindings");
+        request_bytes.fetch_max(
+            usize::try_from(request.capacity.minimum()).expect("CPU workspace must fit addressable Host backing"),
+            Ordering::Relaxed,
+        );
+        let allocation = ep.allocate_workspace(request.capacity, request.alignment, request.role());
         // Hold all successful lanes simultaneously to expose the concurrency peak.
         ready.wait();
-        let mut allocation=match allocation { Ok(value)=>value,Err(error)=>{refused.fetch_add(1,Ordering::Relaxed);eprintln!("workspace admission: {error}; reduce concurrent threads or raise QLINEAR_HOST_BUDGET_MIB");return;} };
-        admitted.fetch_add(1,Ordering::Relaxed);
-        let workspace_view=WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()),allocation.len());
-        let mut output=vec![0u8;m*n];
+        let mut allocation = match allocation {
+            Ok(value) => value,
+            Err(error) => {
+                refused.fetch_add(1, Ordering::Relaxed);
+                eprintln!("workspace admission: {error}; reduce concurrent threads or raise QLINEAR_HOST_BUDGET_MIB");
+                return;
+            }
+        };
+        admitted.fetch_add(1, Ordering::Relaxed);
+        let workspace_view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         for _ in 0..iters {
-            let inputs=[view(&a,DataType::Uint8,&a_shape,&a_strides),view(&a_scale,DataType::Float32,&[],&[]),view(&a_zero,DataType::Uint8,&[],&[]),
-                view(&b,DataType::Uint8,&b_shape,&b_strides),view(&b_scale,DataType::Float32,&[],&[]),view(&b_zero,DataType::Uint8,&[],&[]),
-                view(&y_scale,DataType::Float32,&[],&[]),view(&y_zero,DataType::Uint8,&[],&[])];
-            kernel.execute_with_workspace(&inputs,&mut[TensorMut::new(DevicePtrMut(output.as_mut_ptr().cast()),DataType::Uint8,&[m,n],&[n as i64,1],DeviceId::cpu())],Some(workspace_view)).expect("execute the admitted QLinearMatMul lane");
+            kernel.execute_with_workspace(
+                &inputs,
+                &mut [TensorMut::new(DevicePtrMut(output.as_mut_ptr().cast()), DataType::Uint8, &y_shape, &y_strides, DeviceId::cpu())],
+                Some(workspace_view),
+            ).expect("execute the admitted QLinearMatMul lane");
         }
         let accumulated = (-14i32).wrapping_mul(k as i32);
         let expected = ((accumulated as f32 * (0.5 * 0.25 / 64.0)).round_ties_even() as i64)
-            .saturating_add(100).clamp(0,255) as u8;
-        assert!(output.iter().all(|&value|value==expected), "admitted QLinearMatMul lane produced incorrect output");
+            .saturating_add(100).clamp(0, 255) as u8;
+        assert!(output.iter().all(|&value| value == expected), "admitted QLinearMatMul lane produced incorrect output");
         ep.deallocate_workspace(allocation).expect("return completed CPU workspace with its charge");
     });
     let charged = books.used(Tier::Host);
@@ -138,7 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "threads={threads} admitted={} refused={} workspace_per_lane={} charged_workspace_bytes={charged} host_limit_bytes={cap}",
         admitted.load(Ordering::Relaxed),
         refused.load(Ordering::Relaxed),
-        request.capacity.minimum()
+        request_bytes.load(Ordering::Relaxed)
     );
     std::thread::sleep(std::time::Duration::from_secs(3));
     workspace.trim_idle(u64::MAX)?;

@@ -129,13 +129,32 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                 .iter()
                 .map(|input| TensorMetadata::new(input.dtype, input.shape, true))
                 .collect::<Vec<_>>();
+            let output_metadata = [onnx_runtime_ep_api::OutputMetadata::tensor(
+                DataType::Uint8,
+                &y_shape,
+            )];
+            let cached = kernel
+                .workspace_requirement(&metadata, &output_metadata)
+                .unwrap();
+            assert!(matches!(
+                cached,
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            ));
+            // Admission depends on the actual output's alias/stride facts.
+            // Keep preparation outside the allocation observer, as before.
             let requirement = kernel
-                .workspace_requirement(
-                    &metadata,
-                    &[onnx_runtime_ep_api::OutputMetadata::tensor(
+                .workspace_requirement_for_execution(
+                    &inputs,
+                    &[TensorMut::new(
+                        DevicePtrMut(y.as_mut_ptr().cast()),
                         DataType::Uint8,
                         &y_shape,
+                        &y_strides,
+                        DeviceId::cpu(),
                     )],
+                    &metadata,
+                    &output_metadata,
+                    Some(cached),
                 )
                 .unwrap()
                 .require_ready()
