@@ -690,7 +690,7 @@ impl Kernel for QLinearMatMulKernel {
         let layout = Self::accumulator_layout(&geometry)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
                 alignment: layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -2847,7 +2847,13 @@ mod tests {
                 .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
         };
         for batches in [1, 2, 64] {
-            assert_eq!(requirement(&[batches, 2, 3], &[3, 4]).unwrap().bytes, 32);
+            assert_eq!(
+                requirement(&[batches, 2, 3], &[3, 4])
+                    .unwrap()
+                    .capacity
+                    .minimum(),
+                32
+            );
         }
         for (a, b) in [
             (vec![0, 2, 3], vec![3, 4]),
@@ -2860,8 +2866,11 @@ mod tests {
         ] {
             assert_eq!(requirement(&a, &b).unwrap(), WorkspaceRequirement::NONE);
         }
-        assert_eq!(requirement(&[2, 0], &[0, 3]).unwrap().bytes, 24);
-        assert_eq!(requirement(&[3], &[3]).unwrap().bytes, 4);
+        assert_eq!(
+            requirement(&[2, 0], &[0, 3]).unwrap().capacity.minimum(),
+            24
+        );
+        assert_eq!(requirement(&[3], &[3]).unwrap().capacity.minimum(), 4);
         for (a, b) in [
             (vec![usize::MAX, 2], vec![2, 3]),
             (vec![isize::MAX as usize, 2, 0], vec![0, 2]),
@@ -2932,9 +2941,13 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 16);
+        assert_eq!(request.capacity.minimum(), 16);
         let mut allocation = provider
-            .allocate_workspace(16, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(16),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = allocation.managed_owner().unwrap().identity();
         let mut output = Owned::zeros(DataType::Uint8, &[2, 2, 2]);
@@ -2957,7 +2970,11 @@ mod tests {
         let calls = (books.claims(), books.releases());
         for _ in 0..4096 {
             let mut allocation = provider
-                .allocate_workspace(16, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(16),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(
@@ -3039,11 +3056,15 @@ mod tests {
                     (&provider, &kernel, &data, &ready, &release, &refused);
                 scope.spawn(move || {
                     let request = WorkspaceRequirement {
-                        bytes: 16,
+                        capacity: onnx_runtime_ep_api::CapacityRange::exact(16),
                         alignment: 4,
                         ..WorkspaceRequirement::NONE
                     };
-                    let allocation = provider.allocate_workspace(16, 4, request.role());
+                    let allocation = provider.allocate_workspace(
+                        onnx_runtime_ep_api::CapacityRange::exact(16),
+                        4,
+                        request.role(),
+                    );
                     if allocation.is_err() {
                         refused.fetch_add(1, Ordering::Relaxed);
                     }

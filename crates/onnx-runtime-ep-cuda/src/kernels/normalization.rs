@@ -2249,7 +2249,7 @@ impl SkipNormRoute {
     fn requirement(&self) -> WorkspaceRequirement {
         match self {
             Self::Bf16Staged(layout) if layout.bytes() != 0 => WorkspaceRequirement {
-                bytes: layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
                 alignment: layout.alignment(),
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },

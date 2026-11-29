@@ -75,7 +75,7 @@ impl MetadataWorkspace {
             WorkspaceRequirement::NONE
         } else {
             WorkspaceRequirement {
-                bytes: self.layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
                 alignment: self.layout.alignment(),
                 lifetime: WorkspaceLifetime::SessionPersistent,
             }
@@ -179,7 +179,7 @@ mod tests {
                 &OutputMetadata::tensor(DataType::Uint8, &[]),
             )
             .unwrap();
-            assert_eq!(plan.requirement().bytes, bytes as u64);
+            assert_eq!(plan.requirement().capacity.minimum(), bytes as u64);
             let bound = plan
                 .bind(Some(WorkspaceView::new(
                     DevicePtrMut(0x10000usize as *mut _),
@@ -246,7 +246,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(plan.requirement().bytes, bytes);
+            assert_eq!(plan.requirement().capacity.minimum(), bytes);
             assert_eq!(plan.requirement().alignment, 8);
             assert_eq!(
                 plan.requirement().lifetime,

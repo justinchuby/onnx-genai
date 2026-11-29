@@ -184,7 +184,7 @@ fn two_nodes_share_one_storage_peak_across_dynamic_channels_empty_batch_and_trim
                         .prepare_with_device_bindings(&inputs, &mut [])
                         .unwrap();
                     assert_eq!(
-                        report.require_complete().unwrap().step().bytes,
+                        report.require_complete().unwrap().step().capacity.minimum(),
                         (values.len() * dtype.byte_size()) as u64
                     );
                     let first = reference(dtype, &values, &parameters, shape);

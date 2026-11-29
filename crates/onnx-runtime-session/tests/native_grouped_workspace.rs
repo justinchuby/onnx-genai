@@ -166,7 +166,7 @@ fn exact_budgets_dynamic_shapes_and_trim_cover_deferred_native_and_ready_convert
                         ));
                     } else {
                         assert_eq!(
-                            report.require_complete().unwrap().step().bytes,
+                            report.require_complete().unwrap().step().capacity.minimum(),
                             bytes(t, dt, false)
                         );
                     }

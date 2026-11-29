@@ -30,7 +30,10 @@ fn public_identity_binding_can_share_input_output_backing_without_workspace() {
         let report = session
             .prepare_with_device_bindings(&[], std::slice::from_mut(&mut binding))
             .unwrap();
-        assert_eq!(report.require_complete().unwrap().step().bytes, 0);
+        assert_eq!(
+            report.require_complete().unwrap().step().capacity.minimum(),
+            0
+        );
         let output = session
             .run_with_device_bindings(&[], std::slice::from_mut(&mut binding))
             .unwrap();

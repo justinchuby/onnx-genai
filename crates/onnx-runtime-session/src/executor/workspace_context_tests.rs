@@ -117,17 +117,24 @@ impl ExecutionProvider for ContextCountingCpu {
     }
     fn allocate_workspace(
         &self,
-        n: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         a: usize,
         r: MemoryRole,
     ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
+        let n = usize::try_from(capacity.minimum()).map_err(|_| {
+            onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         self.workspace_calls
             .checkouts
             .fetch_add(1, Ordering::Relaxed);
         self.workspace_calls
             .last_request_bytes
             .store(n, Ordering::Relaxed);
-        self.cpu.allocate_workspace(n, a, r)
+        self.cpu.allocate_workspace(capacity, a, r)
     }
     fn deallocate_workspace(&self, b: WorkspaceAllocation) -> onnx_runtime_ep_api::Result<()> {
         self.workspace_calls.returns.fetch_add(1, Ordering::Relaxed);
@@ -282,9 +289,12 @@ fn check_context_repreparation(
                 .require_complete()
                 .unwrap();
             if let Some((one, four)) = bounds {
-                assert_eq!(req.step().bytes, if width == 1 { one } else { four });
+                assert_eq!(
+                    req.step().capacity.minimum(),
+                    if width == 1 { one } else { four }
+                );
             }
-            assert!(req.step().bytes > 0);
+            assert!(req.step().capacity.minimum() > 0);
             assert_eq!(
                 executor
                     .workspace_preparation_memo
@@ -305,8 +315,9 @@ fn check_context_repreparation(
                     .require_complete()
                     .unwrap()
                     .step()
-                    .bytes,
-                req.step().bytes
+                    .capacity
+                    .minimum(),
+                req.step().capacity.minimum()
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
@@ -331,7 +342,7 @@ fn check_context_repreparation(
                 .require_complete()
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), stable);
-            req.step().bytes
+            req.step().capacity.minimum()
         });
         if let Some((previous_width, previous_bytes)) = previous {
             assert_ne!(previous_width, width);
@@ -804,4 +815,80 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
                 assert_eq!(calls.snapshot(), (index + 1, index + 1, index + 1));
             }
         });
+}
+
+#[test]
+fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() {
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+        ProcessMemoryLimits, ProcessMemoryManager,
+    };
+    for budget in [16, 48, 96] {
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            budget,
+            0,
+        )));
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: budget,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let memory =
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(77))
+                .unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+        let calls = Arc::new(WorkspaceCallCounts::default());
+        let provider = ContextCountingCpu {
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: Arc::new(AtomicUsize::new(0)),
+            workspace_calls: calls.clone(),
+        };
+        let mut slot = None;
+        let request = onnx_runtime_ep_api::WorkspaceRequirement {
+            capacity: CapacityRange::new(16, 96).unwrap(),
+            alignment: 16,
+            ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
+        };
+        Executor::reserve_prepared_workspace(&provider, &mut slot, request).unwrap();
+        assert_eq!(slot.as_ref().unwrap().bytes as u64, budget);
+        let identity = slot
+            .as_ref()
+            .unwrap()
+            .buffer
+            .managed_owner()
+            .unwrap()
+            .identity();
+        let later = onnx_runtime_ep_api::WorkspaceRequirement {
+            capacity: CapacityRange::new(8, 192).unwrap(),
+            ..request
+        };
+        for _ in 0..1024 {
+            Executor::reserve_prepared_workspace(&provider, &mut slot, later).unwrap();
+            assert_eq!(
+                slot.as_ref()
+                    .unwrap()
+                    .buffer
+                    .managed_owner()
+                    .unwrap()
+                    .identity(),
+                identity
+            );
+        }
+        assert_eq!(calls.checkouts.load(Ordering::Relaxed), 1);
+        assert_eq!(books.used(Tier::Host), budget);
+        assert_eq!(manager.process_used(Tier::Host), budget);
+        provider
+            .deallocate_workspace(slot.take().unwrap().buffer)
+            .unwrap();
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
 }

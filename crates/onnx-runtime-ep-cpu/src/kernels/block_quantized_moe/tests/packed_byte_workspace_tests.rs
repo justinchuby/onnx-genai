@@ -112,7 +112,7 @@ fn execute(
     inputs: &[TensorView],
     req: WorkspaceRequirement,
 ) -> Vec<u32> {
-    let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::zeros_f32(&[ROWS, H]);
     k.execute_with_workspace(inputs, &mut [y.view_mut()], Some(view(&mut backing)))
         .unwrap();
@@ -151,7 +151,7 @@ fn packed_copy_bound_is_one_projection_maximum_not_a_sum_or_route_multiplier() {
                     true,
                 )
                 .unwrap();
-            assert_eq!(req.bytes as usize - base.bytes(), H * 34);
+            assert_eq!(req.capacity.minimum() as usize - base.bytes(), H * 34);
             assert_eq!(
                 *common.get_or_insert(copy_bound),
                 copy_bound,
@@ -255,10 +255,10 @@ fn cached_deferred_rechecks_current_strides_in_both_directions() {
                 .require_ready()
                 .unwrap();
             if index == 0 {
-                base = Some(req.bytes);
+                base = Some(req.capacity.minimum());
             }
             assert_eq!(
-                req.bytes,
+                req.capacity.minimum(),
                 base.unwrap() + if index == 1 { (H * 34) as u64 } else { 0 }
             );
             let actual = execute(&k, inputs, req);
@@ -331,8 +331,10 @@ fn dense_cache_hits_leave_the_noncontiguous_copy_lane_untouched() {
             true,
         )
         .unwrap();
-    let mut backing =
-        vec![0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![
+        0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128;
+        (req.capacity.minimum() as usize).div_ceil(16)
+    ];
     let regions = layout.bind(Some(view(&mut backing))).unwrap();
     assert_eq!(regions[4].bytes(), H * 34);
     refine(&k, &inputs, &metadata);
@@ -399,7 +401,8 @@ fn nonconstant_packed_banks_can_overlap_y_until_final_publication() {
                         DeviceId::cpu(),
                     );
                     let req = refine(&k, &inputs, &metadata);
-                    let mut scratch = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+                    let mut scratch =
+                        vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                     let mut y = TensorMut::new(
                         DevicePtrMut(unsafe { base.add(destination).cast() }),
                         DataType::Float32,
@@ -465,9 +468,13 @@ fn incomplete_composite_refuses_before_any_packed_hash_or_copy() {
             )
             .unwrap()
             .bytes();
-        assert!(without_packed < req.bytes as usize);
-        let mut backing = vec![91u128; (req.bytes as usize).div_ceil(16)];
-        for bytes in [None, Some(without_packed), Some(req.bytes as usize - 1)] {
+        assert!(without_packed < req.capacity.minimum() as usize);
+        let mut backing = vec![91u128; (req.capacity.minimum() as usize).div_ceil(16)];
+        for bytes in [
+            None,
+            Some(without_packed),
+            Some(req.capacity.minimum() as usize - 1),
+        ] {
             refine(&k, &inputs, &metadata);
             let workspace =
                 bytes.map(|len| WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), len));

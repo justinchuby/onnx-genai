@@ -941,7 +941,7 @@ fn mean_workspace_requirement(
         WorkspaceRequirement::NONE
     } else {
         WorkspaceRequirement {
-            bytes: layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
             alignment: layout.alignment(),
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -1590,7 +1590,7 @@ mod workspace_tests {
         ] {
             let inputs = metadata(dtype, &[3, 5], &[2, 1], &[2, 5]);
             let requirement = mean_workspace_requirement(Reduction::Mean, &inputs).unwrap();
-            assert_eq!(requirement.bytes, 15 * size);
+            assert_eq!(requirement.capacity.minimum(), 15 * size);
             assert_eq!(requirement.alignment, std::mem::align_of::<u64>());
             assert_eq!(requirement.lifetime, WorkspaceLifetime::SessionPersistent);
         }
@@ -1602,7 +1602,8 @@ mod workspace_tests {
         assert_eq!(
             mean_workspace_requirement(Reduction::Mean, &depth_zero)
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             64
         );
         for inputs in [

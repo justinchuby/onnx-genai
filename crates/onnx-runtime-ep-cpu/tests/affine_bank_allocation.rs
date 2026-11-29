@@ -244,10 +244,10 @@ fn affine_grouped_projection_has_no_bank_sized_copies_for_any_bank_layout() {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut backing = vec![0u128; (request.bytes as usize).div_ceil(16)];
+        let mut backing = vec![0u128; (request.capacity.minimum() as usize).div_ceil(16)];
         let workspace = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            request.bytes as usize,
+            request.capacity.minimum() as usize,
         );
         kernel
             .execute_with_workspace(&inputs, std::slice::from_mut(&mut y), Some(workspace))
@@ -382,10 +382,11 @@ fn affine_grouped_payloads_are_admitted_once_without_heap_copies() {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut backing = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16)];
+        let mut backing =
+            vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16)];
         let lane = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         );
         for _ in 0..4 {
             let (_, copies) = observed(threshold, || {

@@ -198,7 +198,9 @@ fn workspace_peak_keeps_bytes_when_alignment_grows_in_prepare_and_dispatch() {
     for prepare_first in [true, false] {
         let (mut executor, ep, books, _) = completed_workspace_fixture(true);
         let role = MemoryRole::Workspace { step_scoped: true };
-        let owner = ep.allocate_workspace(256, 4, role).unwrap();
+        let owner = ep
+            .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(256), 4, role)
+            .unwrap();
         executor.workspaces.active_mut().step = Some(PreparedWorkspace {
             bytes: owner.len(),
             alignment: owner.alignment(),

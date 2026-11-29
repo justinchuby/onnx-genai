@@ -165,9 +165,9 @@ quarantined backing retains its charge until physical release is settled.
 Eager Host workspace admission can express a validated `CapacityRange` with
 required minimum and optional preferred bytes. The pool first selects an
 already funded minimum-fit owner, preferring one that also covers preferred.
-It never replaces a fitting owner merely to chase the preference. Fixed-size
-lanes preserve their original high-water replacement policy; elastic requests
-retain an old peak only as a preference when alignment forces replacement.
+It never replaces a fitting owner merely to chase the preference. When alignment
+forces replacement, an old peak remains a preference and never becomes a new
+correctness minimum, including when the next request declares exact capacity.
 
 Cold elastic admission reserves a range atomically in the process books, then
 makes one non-reclaiming range claim against the authority, capped by that
@@ -183,8 +183,20 @@ as exact allocations. One owner retains its real process and authority leases;
 allocation failure refunds them, while incomplete physical release preserves
 charges and quarantine. This eager Host contract deliberately requires equal
 allocation/charge axes and does not reinterpret virtual or shared residency.
-Kernel/provider preferred-demand propagation and synchronous step-scoped plugin
-loans are still pending; current CPU workspace requests remain exact.
+Kernel requirements and provider allocation/replacement carry the same validated
+range. Native and eager execution, CPU forwarding providers, engine authority
+wrappers and persistent plugin lanes preserve it. Serial metadata peaks combine
+minimum and preferred independently. Prefix metadata hooks see only their
+validated minimum region; final execution retains the full admitted owner loan.
+Default and CUDA providers may supply only minimum without changing capture,
+mapped-growth or physical-release rules.
+
+CPU routed-MoE derives an optional tile preference from actual row layout, capped
+at 256 KiB above its original minimum. Cold native admission can now fund a tile;
+minimum-only budgets remain valid and warm minimum-fit lanes never grow just to
+chase that preference. This does not activate CPU plugin step-scoped ORT scratch:
+synchronous provider-owned step loans require a separate completion capability
+and an operation guard, still pending here.
 
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the

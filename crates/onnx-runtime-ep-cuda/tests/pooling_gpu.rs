@@ -125,9 +125,11 @@ fn run_model_with(
         )
         .and_then(WorkspacePreparation::require_ready)
         .unwrap();
-    let mut buffer = (requirement.bytes != 0).then(|| {
+    let mut buffer = (requirement.capacity.minimum() != 0).then(|| {
         ep.allocate_workspace(
-            requirement.bytes as usize,
+            onnx_runtime_ep_api::CapacityRange::exact(
+                (requirement.capacity.minimum() as usize) as u64,
+            ),
             requirement.alignment,
             requirement.role(),
         )

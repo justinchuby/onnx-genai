@@ -443,7 +443,7 @@ fn prepare_in_place_workspace(
             .unwrap()
             .require_ready()
             .unwrap();
-        if candidate.bytes > requirement.bytes {
+        if candidate.capacity.minimum() > requirement.capacity.minimum() {
             requirement = candidate;
         }
     }

@@ -1136,7 +1136,7 @@ fn forced_f16_cublaslt_narrows_once_and_rejects_unregistered_workspace_capture()
         kernel.device_graph_resources().len() <= 1,
         "only the previous generic snapshot may still own immutable metadata"
     );
-    if requirement.bytes != 0 {
+    if requirement.capacity.minimum() != 0 {
         let missing = execute_einsum_with_route(
             kernel.as_ref(),
             &views,
@@ -4925,7 +4925,7 @@ fn semantic_einsum_caller_workspace_gpu() {
     let WorkspaceExecutionPreparation::Bind(prefix) = preparation else {
         panic!("a cold multilinear BLAS program needs a real arithmetic prefix")
     };
-    assert!(prefix.bytes > 0);
+    assert!(prefix.capacity.minimum() > 0);
     assert_eq!(
         prefix.lifetime,
         onnx_runtime_ep_api::WorkspaceLifetime::SessionPersistent
@@ -4970,7 +4970,7 @@ fn semantic_einsum_caller_workspace_gpu() {
             common::prepare_workspace(&ep, requirement, &mut owner)
         })
         .unwrap();
-    assert!(requirement.bytes >= prefix.bytes);
+    assert!(requirement.capacity.minimum() >= prefix.capacity.minimum());
     assert_eq!(
         runtime.allocation_counts(),
         raw_before,
@@ -4983,7 +4983,10 @@ fn semantic_einsum_caller_workspace_gpu() {
     assert_eq!(runtime.allocation_counts(), raw_before);
     let (short_requirement, prepared) = resolve!(&mut owner);
     let full = prepared.unwrap();
-    let short = WorkspaceView::new(full.ptr(), short_requirement.bytes as usize - 1);
+    let short = WorkspaceView::new(
+        full.ptr(),
+        short_requirement.capacity.minimum() as usize - 1,
+    );
     let error = execute!(Some(short)).unwrap_err().to_string();
     assert!(error.contains("workspace needs"), "{error}");
     assert_eq!(runtime.allocation_counts(), raw_before);
@@ -4992,7 +4995,7 @@ fn semantic_einsum_caller_workspace_gpu() {
     let view = prepared.unwrap();
     execute!(Some(view)).unwrap();
     let warmed = einsum_execution_stats();
-    assert!(warmed.workspace_bytes >= prefix.bytes);
+    assert!(warmed.workspace_bytes >= prefix.capacity.minimum());
     assert_eq!(
         kernel.device_graph_resources().len(),
         usize::from(warmed.persistent_metadata_bytes != 0)
@@ -5193,5 +5196,5 @@ fn semantic_einsum_caller_workspace_gpu() {
     ep.deallocate(output).unwrap();
     common::drain_releases(&ep, "semantic Einsum caller workspace teardown");
     assert_eq!(injected.frees(), injected.cumemalloc_calls());
-    assert!(requirement.bytes > 0);
+    assert!(requirement.capacity.minimum() > 0);
 }

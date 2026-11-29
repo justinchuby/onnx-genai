@@ -566,9 +566,11 @@ impl Kernel for UniqueKernel {
         let layout = workspace_layout(elements)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: u64::try_from(layout.bytes).map_err(|_| {
-                    EpError::KernelFailed("cuda_ep Unique: workspace exceeds u64".into())
-                })?,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    u64::try_from(layout.bytes).map_err(|_| {
+                        EpError::KernelFailed("cuda_ep Unique: workspace exceeds u64".into())
+                    })?,
+                ),
                 alignment: std::mem::align_of::<u64>(),
                 lifetime: WorkspaceLifetime::StepScoped,
             },

@@ -307,7 +307,7 @@ impl QMoEKernel {
             inputs.get(14).is_some_and(|v| v.present),
         )?;
         Ok(WorkspaceRequirement {
-            bytes: layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
             alignment: layout.alignment(),
             ..WorkspaceRequirement::NONE
         })
@@ -2557,7 +2557,8 @@ mod tests {
                         .require_ready()
                         .unwrap();
                     assert_eq!(
-                        req.bytes, bytes as u64,
+                        req.capacity.minimum(),
+                        bytes as u64,
                         "serial expert groups reuse both banks, without k or E multiplication"
                     );
                     kernel
@@ -2630,7 +2631,13 @@ mod tests {
                             .require_ready()
                             .unwrap();
                         let mut backing = cpu
-                            .allocate_workspace(req.bytes as usize, req.alignment, req.role())
+                            .allocate_workspace(
+                                onnx_runtime_ep_api::CapacityRange::exact(
+                                    (req.capacity.minimum() as usize) as u64,
+                                ),
+                                req.alignment,
+                                req.role(),
+                            )
                             .unwrap();
                         // SAFETY: this is the exclusively borrowed, Host-accessible
                         // allocation returned by the CPU workspace bridge.
@@ -2712,11 +2719,11 @@ mod tests {
         let mut bad = original;
         bad[0].data = DevicePtr(std::ptr::without_provenance(4096));
         bad[1].data = DevicePtr(std::ptr::without_provenance(8192));
-        let mut backing = vec![91u128; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![91u128; (req.capacity.minimum() as usize).div_ceil(16)];
         let mut y = Owned::f32(&[rows, hidden], &vec![37.; rows * hidden]);
         let short = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize - 1,
+            req.capacity.minimum() as usize - 1,
         );
         assert!(
             kernel
@@ -2729,7 +2736,7 @@ mod tests {
         assert!(backing.iter().all(|&b| b == 91));
         let view = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         );
         assert!(
             kernel
@@ -2794,7 +2801,8 @@ mod tests {
                     assert_eq!(
                         prepare(TensorMetadata::new(DataType::Float32, shape, true), fc2)
                             .unwrap()
-                            .bytes,
+                            .capacity
+                            .minimum(),
                         with_routing_bytes(
                             (rows * (16 + 32 + 16)
                                 + if rows == 0 {
@@ -2843,7 +2851,8 @@ mod tests {
                         TensorMetadata::new(DataType::Uint8, &[1, 0, 16], true)
                     )
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                     with_routing_bytes(32 * 4, 1, 1, 1, false) as u64
                 );
                 assert_eq!(
@@ -2852,7 +2861,8 @@ mod tests {
                         TensorMetadata::new(DataType::Uint8, &[1, 0, 16], true)
                     )
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                     with_routing_bytes(2 * 3 * 32 * 4, 3, 1, 1, false) as u64
                 );
             });
@@ -3299,7 +3309,7 @@ mod tests {
             let mut output = Owned::zeros_f32(&[R, H]);
             let initial = cpu
                 .allocate_workspace(
-                    bytes,
+                    onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
                     std::mem::align_of::<(usize, f32)>(),
                     WorkspaceRequirement::NONE.role(),
                 )
@@ -3323,11 +3333,15 @@ mod tests {
                     2,
                     false,
                 );
-                assert_eq!(req.bytes, active_bytes as u64);
+                assert_eq!(req.capacity.minimum(), active_bytes as u64);
                 for warm in 0..3 {
                     let before = (books.claims(), books.releases());
                     let mut backing = cpu
-                        .allocate_workspace(bytes, req.alignment, req.role())
+                        .allocate_workspace(
+                            onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
+                            req.alignment,
+                            req.role(),
+                        )
                         .unwrap();
                     {
                         assert_eq!(

@@ -90,14 +90,22 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
         .unwrap()
         .require_ready()
         .unwrap();
-    assert_eq!(request.bytes, 32);
+    assert_eq!(request.capacity.minimum(), 32);
     let first = provider
-        .allocate_workspace(32, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(32),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(32, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(32),
+                request.alignment,
+                request.role()
+            )
             .is_err(),
         "active capacity cannot fund a concurrent execution"
     );
@@ -120,7 +128,8 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
         assert_eq!(
             refined(&kernel, &inputs[0], &direct_y.view_mut())
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             0
         );
         kernel.execute(&inputs, &mut [direct_y.view_mut()]).unwrap();
@@ -130,7 +139,13 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
             .require_ready()
             .unwrap();
         let mut allocation = provider
-            .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (request.capacity.minimum() as usize) as u64,
+                ),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(
@@ -143,7 +158,8 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
         assert_eq!(
             refined(&kernel, &widened_x.view(), &direct_y.view_mut())
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             32
         );
         kernel
@@ -246,14 +262,15 @@ fn metadata_defers_address_dependent_routes_and_checks_complete_geometry() {
             if dtype == DataType::Float32 {
                 assert!(matches!(request, WorkspacePreparation::Deferred));
             } else {
-                assert_eq!(request.require_ready().unwrap().bytes, 96);
+                assert_eq!(request.require_ready().unwrap().capacity.minimum(), 96);
             }
             assert_eq!(
                 k.workspace_requirement_for_execution(&[], &[], &meta, &output, None)
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 96
             );
         }
@@ -267,7 +284,8 @@ fn metadata_defers_address_dependent_routes_and_checks_complete_geometry() {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 96
             );
         }
@@ -295,7 +313,8 @@ fn metadata_defers_address_dependent_routes_and_checks_complete_geometry() {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
                 0
             );
             k.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
@@ -331,14 +350,20 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
     let k = kernel();
     let x = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
     let mut y = Owned::zeros_f32(&[2, 3]);
-    assert_eq!(refined(&k, &x.view(), &y.view_mut()).unwrap().bytes, 0);
+    assert_eq!(
+        refined(&k, &x.view(), &y.view_mut())
+            .unwrap()
+            .capacity
+            .minimum(),
+        0
+    );
     k.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
     let expected = y.to_f32();
     let mut alias = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
     let mut input = x.view();
     input.data = onnx_runtime_ep_api::DevicePtr(alias.bytes.as_ptr().cast());
     let output = alias.view_mut();
-    assert_eq!(refined(&k, &input, &output).unwrap().bytes, 24);
+    assert_eq!(refined(&k, &input, &output).unwrap().capacity.minimum(), 24);
     let mut scratch = [0u32; 6];
     k.execute_with_workspace(
         &[input],
@@ -354,7 +379,7 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
     let mut out = y.view_mut();
     out.data = onnx_runtime_ep_api::DevicePtrMut(padded.as_mut_ptr().cast());
     out.strides = &[6, 2];
-    assert_eq!(refined(&k, &x.view(), &out).unwrap().bytes, 24);
+    assert_eq!(refined(&k, &x.view(), &out).unwrap().capacity.minimum(), 24);
     k.execute_with_workspace(
         &[x.view()],
         &mut [out],
@@ -373,7 +398,7 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
     out.data = onnx_runtime_ep_api::DevicePtrMut(unsafe {
         packed.as_mut_ptr().cast::<u8>().add(1).cast()
     });
-    assert_eq!(refined(&k, &x.view(), &out).unwrap().bytes, 24);
+    assert_eq!(refined(&k, &x.view(), &out).unwrap().capacity.minimum(), 24);
     k.execute_with_workspace(
         &[x.view()],
         &mut [out],
@@ -482,7 +507,7 @@ fn materialized_sources_use_one_admitted_snapshot_before_aliased_direct_output()
             &[3, 1],
             onnx_runtime_ir::DeviceId::cpu(),
         );
-        assert_eq!(refined(&k, &x, &y).unwrap().bytes, 24);
+        assert_eq!(refined(&k, &x, &y).unwrap().capacity.minimum(), 24);
         let before = backing;
         assert!(k.execute(&[x], std::slice::from_mut(&mut y)).is_err());
         assert_eq!(

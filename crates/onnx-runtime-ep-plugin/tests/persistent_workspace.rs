@@ -152,7 +152,9 @@ impl Kernel for ScratchKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: self.requested.load(Ordering::SeqCst) as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    self.requested.load(Ordering::SeqCst) as u64,
+                ),
                 alignment: 16,
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },
@@ -170,7 +172,9 @@ impl Kernel for ScratchKernel {
         assert!(outputs.is_empty() && facts.is_empty());
         if self.bound.load(Ordering::SeqCst) {
             let requirement = WorkspaceRequirement {
-                bytes: self.requested.load(Ordering::SeqCst) as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    self.requested.load(Ordering::SeqCst) as u64,
+                ),
                 alignment: 16,
                 lifetime: WorkspaceLifetime::SessionPersistent,
             };
@@ -178,7 +182,9 @@ impl Kernel for ScratchKernel {
                 onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(requirement)
             } else {
                 onnx_runtime_ep_api::WorkspaceExecutionPreparation::Bind(WorkspaceRequirement {
-                    bytes: requirement.bytes.min(16),
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                        requirement.capacity.minimum().min(16),
+                    ),
                     ..requirement
                 })
             });
@@ -189,7 +195,9 @@ impl Kernel for ScratchKernel {
             ),
             onnx_runtime_ep_api::WorkspacePreparation::Deferred => Ok(
                 onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(WorkspaceRequirement {
-                    bytes: self.requested.load(Ordering::SeqCst) as u64,
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                        self.requested.load(Ordering::SeqCst) as u64,
+                    ),
                     alignment: 16,
                     lifetime: WorkspaceLifetime::SessionPersistent,
                 }),
@@ -216,7 +224,7 @@ impl Kernel for ScratchKernel {
             ));
         }
         Ok(WorkspaceRequirement {
-            bytes,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
             alignment: 16,
             lifetime: WorkspaceLifetime::SessionPersistent,
         })

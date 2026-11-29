@@ -261,7 +261,7 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
             &outputs,
         )
         .unwrap();
-        assert_eq!(requirement.bytes, 4, "{name}");
+        assert_eq!(requirement.capacity.minimum(), 4, "{name}");
         let flag = common::prepare_workspace(&ep, requirement, &mut workspace)
             .unwrap()
             .unwrap();

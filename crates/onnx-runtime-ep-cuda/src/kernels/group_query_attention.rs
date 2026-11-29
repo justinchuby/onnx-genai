@@ -1876,7 +1876,7 @@ impl GroupQueryAttentionKernel {
         workspace: &onnx_runtime_ep_api::WorkspaceAllocation,
         requirement: WorkspaceRequirement,
     ) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
-        let bytes = usize::try_from(requirement.bytes).map_err(|_| EpError::KernelFailed(
+        let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| EpError::KernelFailed(
             "cuda_ep GroupQueryAttention: metadata requirement exceeds addressable capacity; reprepare the invocation".into()
         ))?;
         let view = WorkspaceView::new(
@@ -3520,11 +3520,13 @@ impl GroupQueryAttentionKernel {
             return Ok(WorkspaceRequirement::NONE);
         }
         Ok(WorkspaceRequirement {
-            bytes: u64::try_from(layout.total_bytes).map_err(|_| {
-                EpError::KernelFailed(
-                    "cuda_ep GroupQueryAttention: composite workspace does not fit u64".into(),
-                )
-            })?,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                u64::try_from(layout.total_bytes).map_err(|_| {
+                    EpError::KernelFailed(
+                        "cuda_ep GroupQueryAttention: composite workspace does not fit u64".into(),
+                    )
+                })?,
+            ),
             alignment: GQA_SCORES_ALIGN,
             lifetime: WorkspaceLifetime::SessionPersistent,
         })
@@ -3686,17 +3688,24 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            requirement(&[y.clone(), kv.clone(), kv.clone()]).bytes,
+            requirement(&[y.clone(), kv.clone(), kv.clone()])
+                .capacity
+                .minimum(),
             1024 + 12
         );
-        assert_eq!(requirement(&[y.clone(), kv.clone()]).bytes, 1280 + 12);
         assert_eq!(
-            requirement(&[y.clone(), OutputMetadata::Absent, kv]).bytes,
+            requirement(&[y.clone(), kv.clone()]).capacity.minimum(),
+            1280 + 12
+        );
+        assert_eq!(
+            requirement(&[y.clone(), OutputMetadata::Absent, kv])
+                .capacity
+                .minimum(),
             1280 + 12
         );
         // Fully hidden caches need one element row per KV head, with disjoint
         // 256-aligned destinations; external padding is not charged internally.
-        assert_eq!(requirement(&[y]).bytes, 1536 + 12);
+        assert_eq!(requirement(&[y]).capacity.minimum(), 1536 + 12);
     }
 
     #[test]
@@ -4322,7 +4331,7 @@ mod tests {
         let expected = (2 * aligned_tensor
             + gqa_reference_scores_bytes(batch, num_heads, q_seq, cache + q_seq).unwrap())
             as u64;
-        assert_eq!(req.bytes, expected.div_ceil(256) * 256 + 12);
+        assert_eq!(req.capacity.minimum(), expected.div_ceil(256) * 256 + 12);
         assert_eq!(req.alignment, GQA_SCORES_ALIGN);
         assert_eq!(req.lifetime, WorkspaceLifetime::SessionPersistent);
         assert!(matches!(
@@ -4335,7 +4344,7 @@ mod tests {
         no_past[3] = TensorMetadata::new(DataType::Float32, &[], false);
         no_past[4] = TensorMetadata::new(DataType::Float32, &[], false);
         assert_eq!(
-            requirement(&no_past).unwrap().bytes,
+            requirement(&no_past).unwrap().capacity.minimum(),
             (2 * aligned_tensor) as u64 + 12,
         );
 
@@ -4346,7 +4355,10 @@ mod tests {
         different_key_length[1] = meta(DataType::Float32, &short_key_shape);
         different_key_length[2] = meta(DataType::Float32, &short_key_shape);
         assert_eq!(
-            requirement(&different_key_length).unwrap().bytes,
+            requirement(&different_key_length)
+                .unwrap()
+                .capacity
+                .minimum(),
             (2 * aligned_tensor
                 + gqa_reference_scores_bytes(batch, num_heads, q_seq, cache + 3).unwrap())
             .div_ceil(256) as u64
@@ -4368,7 +4380,7 @@ mod tests {
         let f16_req = requirement(&f16_inputs).expect("fp16 requirement");
         let f16_tensor = batch * q_seq * num_heads * dim * 2;
         assert_eq!(
-            f16_req.bytes,
+            f16_req.capacity.minimum(),
             (2 * gqa_align_up(f16_tensor, GQA_SCORES_ALIGN).unwrap()) as u64 + 12,
             "fp16 prefill charges only its Q/output transpose scratch"
         );
@@ -4400,7 +4412,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            forced_half.bytes,
+            forced_half.capacity.minimum(),
             (2 * gqa_align_up(f16_tensor, GQA_SCORES_ALIGN).unwrap() + core.bytes()).div_ceil(256)
                 as u64
                 * 256
@@ -4422,7 +4434,7 @@ mod tests {
         ];
         let decode_req = requirement(&decode_inputs).expect("decode requirement");
         assert_eq!(
-            decode_req.bytes,
+            decode_req.capacity.minimum(),
             4 * 16 * (64 + 2) * 4 + 12,
             "unpacked non-RoPE single-token decode uses direct Q/output and gqa_decode scores"
         );
@@ -4432,7 +4444,7 @@ mod tests {
                 input.dtype = dtype;
             }
             assert_eq!(
-                requirement(&half_decode).unwrap().bytes,
+                requirement(&half_decode).unwrap().capacity.minimum(),
                 4 * 16 * (64 + 2) * 4 + 12
             );
         }
@@ -4693,7 +4705,7 @@ mod tests {
         let transpose_total = 2 * align(q_bytes);
         let staging_total = align(q_bytes) + 2 * align(kv_bytes);
         assert_eq!(
-            req.bytes,
+            req.capacity.minimum(),
             (staging_total + transpose_total) as u64 + 12,
             "fp16 packed prefill charges packed staging plus Q/output transpose scratch"
         );
@@ -4714,7 +4726,7 @@ mod tests {
         ];
         let unpacked_req = requirement(&f16_unpacked).expect("unpacked requirement");
         assert_eq!(
-            unpacked_req.bytes,
+            unpacked_req.capacity.minimum(),
             transpose_total as u64 + 12,
             "unpacked fp16 prefill skips split staging but still needs both transposes"
         );
@@ -4734,7 +4746,7 @@ mod tests {
             + 2 * align(batch * q_seq * (kv_heads * dim) * 4);
         let scores = gqa_reference_scores_bytes(batch, num_heads, q_seq, cache + q_seq).unwrap();
         assert_eq!(
-            f32_req.bytes,
+            f32_req.capacity.minimum(),
             (f32_staging + 2 * align(batch * q_seq * (num_heads * dim) * 4) + scores).div_ceil(256)
                 as u64
                 * 256

@@ -218,12 +218,12 @@ struct Run {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct Measurement {
+struct Measurement<Tokens = Vec<u32>> {
     label: String,
     prompt_chars: usize,
     new_tokens: usize,
     seq_major: bool,
-    token_ids: Vec<u32>,
+    token_ids: Tokens,
     generated_tokens: usize,
     /// Granule-rounded committed physical KV bytes (VMM allocator), summed over
     /// the KV bindings only (the mask island is excluded, see `debug_stats`).
@@ -251,7 +251,7 @@ struct Measurement {
 
 /// Head-major's committed bucket lives in `max_len`; seq-major's in
 /// `kv_committed_len`. Returns the layout-correct committed bucket.
-fn committed_bucket(m: &Measurement) -> usize {
+fn committed_bucket<Tokens>(m: &Measurement<Tokens>) -> usize {
     if m.seq_major {
         m.kv_committed_len
     } else {
@@ -310,7 +310,7 @@ fn measurement(
     prompt_chars: usize,
     new_tokens: usize,
     run: Run,
-) -> anyhow::Result<Measurement> {
+) -> anyhow::Result<Measurement<onnx_genai_engine::TokenIds>> {
     let stats = run
         .stats
         .context("native CUDA measurement did not expose debug stats")?;
@@ -347,7 +347,7 @@ fn granules(bytes: usize) -> f64 {
     bytes as f64 / GRANULE_BYTES as f64
 }
 
-fn report(m: &Measurement) {
+fn report<Tokens>(m: &Measurement<Tokens>) {
     eprintln!(
         "  [{}] prompt_chars={} new_tokens={} generated={} committed={} B (~{:.0} gr, {:.3} GiB) \
          logical_len={} committed_bucket={} committed_len={} max_len={} growth_events={} \

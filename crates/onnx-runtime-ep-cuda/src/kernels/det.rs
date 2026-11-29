@@ -47,7 +47,7 @@ fn workspace_for(g: &det::Geometry) -> Result<WorkspaceRequirement> {
             )
         })?;
     Ok(WorkspaceRequirement {
-        bytes: bytes as u64,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
         alignment: align_of::<f64>(),
         lifetime: WorkspaceLifetime::StepScoped,
     })
@@ -97,7 +97,7 @@ impl Kernel for Det {
                 "CUDA Det: expected contiguous input and output; materialize strided tensors before execution".into(),
             ));
         }
-        let needed = workspace_for(&g)?.bytes as usize;
+        let needed = workspace_for(&g)?.capacity.minimum() as usize;
         let scratch = if needed == 0 {
             0
         } else {

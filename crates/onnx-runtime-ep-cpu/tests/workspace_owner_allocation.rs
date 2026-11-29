@@ -85,7 +85,9 @@ fn warm_cpu_workspace_borrow_return_preserves_owner_without_heap_calls() {
     .unwrap();
     let cpu = CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let role = MemoryRole::Workspace { step_scoped: true };
-    let allocation = cpu.allocate_workspace(64, 16, role).unwrap();
+    let allocation = cpu
+        .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 16, role)
+        .unwrap();
     let wrapper = std::ptr::from_ref(allocation.managed_owner().unwrap());
     let identity = allocation.managed_owner().unwrap().identity();
     cpu.deallocate_workspace(allocation).unwrap();
@@ -94,7 +96,13 @@ fn warm_cpu_workspace_borrow_return_preserves_owner_without_heap_calls() {
     let counts = observed(|| {
         for iteration in 0..4096 {
             let bytes = if iteration % 2 == 0 { 64 } else { 16 };
-            let allocation = cpu.allocate_workspace(bytes, 16, role).unwrap();
+            let allocation = cpu
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
+                    16,
+                    role,
+                )
+                .unwrap();
             same_wrapper &= std::ptr::from_ref(allocation.managed_owner().unwrap()) == wrapper;
             same_identity &= allocation.managed_owner().unwrap().identity() == identity;
             cpu.deallocate_workspace(allocation).unwrap();

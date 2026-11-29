@@ -371,10 +371,17 @@ impl Kernel for RoutedMoe {
                 ));
             }
             let actual = self.actual(inputs, &outputs[0], &g)?;
-            return Ok(WorkspaceExecutionPreparation::Ready(
-                g.plan(self.k, actual.x.scratch_len(), actual.router.scratch_len())?
-                    .requirement(),
-            ));
+            let x_row = actual.x.scratch_len();
+            let router_row = actual.router.scratch_len();
+            let mut requirement = g.plan(self.k, x_row, router_row)?.requirement();
+            if g.tokens > 1
+                && (matches!(self.first, BankFormat::Packed(_))
+                    || matches!(self.down, BankFormat::Packed(_)))
+            {
+                requirement.capacity =
+                    tiles::TilePlan::preferred_capacity(&g, self.k, x_row, router_row)?;
+            }
+            return Ok(WorkspaceExecutionPreparation::Ready(requirement));
         }
         Ok(WorkspaceExecutionPreparation::Ready(
             g.conservative(self.k)?.requirement(),

@@ -131,9 +131,11 @@ fn csa_scratch_layout(geometry: CsaScratchGeometry) -> Result<WorkspaceLayout<4>
 
 fn csa_scratch_requirement(layout: &WorkspaceLayout<4>) -> Result<WorkspaceRequirement> {
     Ok(WorkspaceRequirement {
-        bytes: u64::try_from(layout.bytes()).map_err(|_| {
-            not_implemented("CSA caller workspace exceeds u64; reduce scratch geometry")
-        })?,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(
+            u64::try_from(layout.bytes()).map_err(|_| {
+                not_implemented("CSA caller workspace exceeds u64; reduce scratch geometry")
+            })?,
+        ),
         alignment: 256,
         lifetime: WorkspaceLifetime::SessionPersistent,
     })

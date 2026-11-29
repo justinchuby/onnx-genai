@@ -605,7 +605,8 @@ mod workspace_tests {
                 })
                 .unwrap()
                 .requirement()
-                .bytes,
+                .capacity
+                .minimum(),
             16
         );
     }
@@ -625,7 +626,8 @@ mod workspace_tests {
                 })
                 .unwrap()
                 .requirement()
-                .bytes,
+                .capacity
+                .minimum(),
             160
         );
         let empty = Geometry::new(&[0, 3], &[3, 2]).unwrap();

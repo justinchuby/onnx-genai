@@ -251,7 +251,7 @@ fn execution_refines_each_native_borrow_without_snapshot_charges() {
                 .map(|(_, n)| n)
                 .sum::<usize>();
             assert_eq!(
-                request(&k, &inputs, &y.view_mut()).bytes,
+                request(&k, &inputs, &y.view_mut()).capacity.minimum(),
                 bytes(12 + snapshots, width, 4)
             );
         }
@@ -266,7 +266,7 @@ fn execution_refines_each_native_borrow_without_snapshot_charges() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(r.bytes, bytes(12 + 8 + 36 + 9, 4, 4));
+        assert_eq!(r.capacity.minimum(), bytes(12 + 8 + 36 + 9, 4, 4));
         assert_eq!(request(&k, &inputs, &y.view_mut()), r);
     }
 }
@@ -287,17 +287,18 @@ fn incomplete_lane_and_non_host_views_refuse_before_values_or_initialization() {
             view.data = DevicePtr(16usize as *const _);
         }
         let r = request(&k, &inputs, &y.view_mut());
-        let mut scratch = vec![0xaaaaaaaaaaaaaaaau128; (r.bytes as usize).div_ceil(16) + 1];
+        let mut scratch =
+            vec![0xaaaaaaaaaaaaaaaau128; (r.capacity.minimum() as usize).div_ceil(16) + 1];
         let p = scratch.as_mut_ptr().cast::<u8>();
         for bad in [
             None,
             Some(WorkspaceView::new(
                 DevicePtrMut(p.cast()),
-                r.bytes as usize - 1,
+                r.capacity.minimum() as usize - 1,
             )),
             Some(WorkspaceView::new(
                 DevicePtrMut(unsafe { p.add(1).cast() }),
-                r.bytes as usize,
+                r.capacity.minimum() as usize,
             )),
         ] {
             let error = k
@@ -446,7 +447,10 @@ fn empty_output_still_checks_routes_and_zero_k_preserves_bias_zero_signs() {
             v.data = DevicePtr(8usize as *const _);
             v.device = DeviceId::cuda(0);
         }
-        assert_eq!(request(&k, &inputs, &y.view_mut()).bytes, bytes(0, 4, 1));
+        assert_eq!(
+            request(&k, &inputs, &y.view_mut()).capacity.minimum(),
+            bytes(0, 4, 1)
+        );
         let result = k.execute_prepared(&inputs, &mut [y.view_mut()]);
         if bad {
             assert!(
@@ -521,14 +525,22 @@ fn one_retained_native_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         let inputs = storage.iter().map(Repacked::view).collect::<Vec<_>>();
         let mut y = output(dt);
         let req = request(&k, &inputs, &y.view_mut());
-        assert_eq!(req.bytes, expected as u64);
+        assert_eq!(req.capacity.minimum(), expected as u64);
         let first = provider
-            .allocate_workspace(expected, req.alignment, req.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                req.alignment,
+                req.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(
             provider
-                .allocate_workspace(expected, req.alignment, req.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                    req.alignment,
+                    req.role()
+                )
                 .is_err()
         );
         provider.deallocate_workspace(first).unwrap();
@@ -546,9 +558,13 @@ fn one_retained_native_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         let calls = (books.claims(), books.releases());
         for _ in 0..4096 {
             let req = request(&k, &inputs, &y.view_mut());
-            assert_eq!(req.bytes, expected as u64);
+            assert_eq!(req.capacity.minimum(), expected as u64);
             let mut allocation = provider
-                .allocate_workspace(expected, req.alignment, req.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                    req.alignment,
+                    req.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace =
@@ -709,7 +725,10 @@ fn cached_preparation_never_freezes_same_shape_source_borrow_flags() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(req.bytes, bytes(12 + if mode == 0 { 0 } else { 36 }, 8, 4));
+        assert_eq!(
+            req.capacity.minimum(),
+            bytes(12 + if mode == 0 { 0 } else { 36 }, 8, 4)
+        );
         cached = Some(WorkspacePreparation::Ready(req));
         let mut expected = output(DataType::Float64);
         reference(&inputs, false, &mut expected.view_mut());

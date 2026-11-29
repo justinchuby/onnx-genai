@@ -248,11 +248,12 @@ fn admitted_native_snapshots_keep_float_borrows_and_replace_payload_allocations(
             let expected = ((m * s * n + snapshots) * acc_width)
                 .next_multiple_of(align_of::<usize>())
                 + m * s * size_of::<usize>();
-            assert_eq!(req.bytes, expected as u64);
-            let mut backing = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16)];
+            assert_eq!(req.capacity.minimum(), expected as u64);
+            let mut backing =
+                vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16)];
             let lane = WorkspaceView::new(
                 DevicePtrMut(backing.as_mut_ptr().cast()),
-                req.bytes as usize,
+                req.capacity.minimum() as usize,
             );
             for _ in 0..4 {
                 let (_, payloads) = observed(threshold, || {

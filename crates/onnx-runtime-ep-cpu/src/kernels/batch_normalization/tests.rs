@@ -262,7 +262,10 @@ fn metadata_checks_complete_shapes_types_capacity_and_empty_batch() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(requirement.bytes, if shape[0] == 0 { 0 } else { 96 });
+        assert_eq!(
+            requirement.capacity.minimum(),
+            if shape[0] == 0 { 0 } else { 96 }
+        );
         for bad in [
             OutputMetadata::Absent,
             OutputMetadata::tensor(DataType::Float32, &[24]),
@@ -434,14 +437,22 @@ fn one_retained_snapshot_has_no_warm_issuer_callbacks_and_trims_exactly() {
         .unwrap()
         .require_ready()
         .unwrap();
-    assert_eq!(request.bytes, 96);
+    assert_eq!(request.capacity.minimum(), 96);
     let first = provider
-        .allocate_workspace(96, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(96),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(96, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(96),
+                request.alignment,
+                request.role()
+            )
             .is_err()
     );
     provider.deallocate_workspace(first).unwrap();
@@ -463,9 +474,13 @@ fn one_retained_snapshot_has_no_warm_issuer_callbacks_and_trims_exactly() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 96);
+        assert_eq!(request.capacity.minimum(), 96);
         let mut allocation = provider
-            .allocate_workspace(96, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(96),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());

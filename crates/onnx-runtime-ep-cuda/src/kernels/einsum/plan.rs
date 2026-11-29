@@ -407,7 +407,7 @@ impl SemanticWorkspace {
     }
     fn requirement(&self) -> WorkspaceRequirement {
         WorkspaceRequirement {
-            bytes: self.layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
             alignment: WORKSPACE_ALIGNMENT,
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -567,7 +567,7 @@ impl CudaEinsumRecipe {
 
     pub(super) fn prefix_requirement(&self) -> WorkspaceRequirement {
         WorkspaceRequirement {
-            bytes: self.workspace_layout.bytes as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.workspace_layout.bytes as u64),
             alignment: WORKSPACE_ALIGNMENT,
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -1786,7 +1786,7 @@ mod tests {
                 DEFAULT_MEMORY_CEILING_BYTES,
             )
             .unwrap();
-            assert_eq!(recipe.prefix_requirement().bytes, 0);
+            assert_eq!(recipe.prefix_requirement().capacity.minimum(), 0);
             assert!(recipe.step_specs.is_empty());
             assert!(!recipe.needs_binding());
         }
@@ -1795,7 +1795,7 @@ mod tests {
     #[test]
     fn semantic_composite_keeps_padding_disjoint_and_zero_demand_empty() {
         let layout = SemanticWorkspace::new(12, 513).unwrap();
-        assert_eq!(layout.requirement().bytes, 256 + 513);
+        assert_eq!(layout.requirement().capacity.minimum(), 256 + 513);
         let used = layout
             .bind(Some(WorkspaceView::new(
                 DevicePtrMut(0x1000usize as *mut _),
@@ -1812,7 +1812,11 @@ mod tests {
         assert_eq!((used.arithmetic, used.cublas), (0x1000, 0x1100));
         assert_eq!(used.used.bytes(), 769);
         assert_eq!(
-            SemanticWorkspace::new(12, 0).unwrap().requirement().bytes,
+            SemanticWorkspace::new(12, 0)
+                .unwrap()
+                .requirement()
+                .capacity
+                .minimum(),
             12
         );
         let empty = SemanticWorkspace::new(0, 0).unwrap().bind(None).unwrap();
@@ -1821,7 +1825,11 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(
-            SemanticWorkspace::new(0, 513).unwrap().requirement().bytes,
+            SemanticWorkspace::new(0, 513)
+                .unwrap()
+                .requirement()
+                .capacity
+                .minimum(),
             513
         );
         for offered in [

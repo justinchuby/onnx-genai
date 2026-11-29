@@ -33,7 +33,7 @@ struct ConsumedPlan {
 }
 fn request(bytes: u64, alignment: usize) -> WorkspaceRequirement {
     WorkspaceRequirement {
-        bytes,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
         alignment,
         ..WorkspaceRequirement::NONE
     }

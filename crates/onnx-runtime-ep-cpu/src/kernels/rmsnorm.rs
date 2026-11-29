@@ -1114,15 +1114,20 @@ mod tests {
                 .require_ready()
                 .unwrap()
         };
-        assert_eq!(request(std::slice::from_ref(&y)).bytes, 60);
-        assert_eq!(request(&[y.clone(), OutputMetadata::Absent]).bytes, 60);
+        assert_eq!(request(std::slice::from_ref(&y)).capacity.minimum(), 60);
+        assert_eq!(
+            request(&[y.clone(), OutputMetadata::Absent])
+                .capacity
+                .minimum(),
+            60
+        );
         let with_stats = request(&[
             y.clone(),
             OutputMetadata::Unresolved {
                 dtype: DataType::Float32,
             },
         ]);
-        assert_eq!(with_stats.bytes, 72);
+        assert_eq!(with_stats.capacity.minimum(), 72);
         assert_eq!(with_stats.alignment, 4);
         assert_eq!(
             with_stats.lifetime,
@@ -1456,14 +1461,22 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 40);
+        assert_eq!(request.capacity.minimum(), 40);
         let first = provider
-            .allocate_workspace(40, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(40),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(
             provider
-                .allocate_workspace(40, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(40),
+                    request.alignment,
+                    request.role()
+                )
                 .is_err(),
             "active capacity cannot fund a concurrent execution"
         );
@@ -1487,7 +1500,13 @@ mod tests {
                 .require_ready()
                 .unwrap();
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(

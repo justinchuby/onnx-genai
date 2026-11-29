@@ -1624,12 +1624,21 @@ pub trait ExecutionProvider: Send + Sync {
     /// Managed providers override this to borrow a funded lane or construct one
     /// allocation transaction. The default uses the raw allocator and optional
     /// mapped-growth capability; it does not add an independent quota charge.
+    /// This default chooses the minimum. Providers with atomic range admission
+    /// may return more capacity, without making the preference mandatory.
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: crate::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> Result<WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            crate::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         let target_mapped = self.mapped_bytes_for_allocation(size, alignment)?;
         let buffer = match self.prepare_mapped_growth(target_mapped, role)? {
             Some(grant) => self.allocate_with_mapped_growth(size, alignment, grant)?,
@@ -1654,17 +1663,24 @@ pub trait ExecutionProvider: Send + Sync {
     fn replace_workspace(
         &self,
         old: &mut Option<WorkspaceAllocation>,
-        size: usize,
+        capacity: crate::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> Result<WorkspaceAllocation> {
+        usize::try_from(capacity.minimum()).map_err(|_| {
+            crate::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         if old.is_some() {
             self.sync()?;
         }
         if let Some(previous) = old.take() {
             self.deallocate_workspace(previous)?;
         }
-        self.allocate_workspace(size, alignment, role)
+        self.allocate_workspace(capacity, alignment, role)
     }
 
     /// Allocate device address space while committing only selected byte ranges.

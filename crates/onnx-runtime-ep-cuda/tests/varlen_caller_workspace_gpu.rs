@@ -166,7 +166,7 @@ fn exercise(packed: bool) {
 
     let (small, view) = prepare(&ep, kernel.as_ref(), &inputs, &outputs, &mut owner);
     assert_eq!(
-        small.bytes,
+        small.capacity.minimum(),
         256 + 2 * 2 * 4,
         "size by actual maximum valid KV, not padded/packed total"
     );
@@ -188,7 +188,7 @@ fn exercise(packed: bool) {
     );
     assert_eq!(read(), if packed { vec![3., 7.] } else { vec![3., 3.] });
     let (large, view) = prepare(&ep, kernel.as_ref(), &inputs, &outputs, &mut owner);
-    assert_eq!(large.bytes, 256 + 2 * 4 * 4);
+    assert_eq!(large.capacity.minimum(), 256 + 2 * 4 * 4);
     kernel
         .execute_with_workspace(&inputs, &mut outputs, view)
         .unwrap();
@@ -206,7 +206,10 @@ fn exercise(packed: bool) {
         let good = view.unwrap();
         let bad_view = match bad {
             0 => None,
-            1 => Some(WorkspaceView::new(good.ptr(), request.bytes as usize - 1)),
+            1 => Some(WorkspaceView::new(
+                good.ptr(),
+                request.capacity.minimum() as usize - 1,
+            )),
             2 => Some(WorkspaceView::new(
                 DevicePtrMut(std::ptr::null_mut()),
                 good.bytes(),
@@ -358,7 +361,7 @@ fn exercise(packed: bool) {
         &empty_outputs,
         &mut owner,
     );
-    assert_eq!(request.bytes, 0);
+    assert_eq!(request.capacity.minimum(), 0);
     assert!(view.is_none());
     assert_eq!(owner.as_ref().unwrap().as_ptr(), owner_ptr);
     assert_eq!(

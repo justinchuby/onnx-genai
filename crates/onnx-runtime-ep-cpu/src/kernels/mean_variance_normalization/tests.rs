@@ -93,7 +93,7 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
                 &strides,
                 onnx_runtime_ir::DeviceId::cpu(),
             );
-            assert_eq!(refined(&k, &x, &y).unwrap().bytes, 0);
+            assert_eq!(refined(&k, &x, &y).unwrap().capacity.minimum(), 0);
             k.execute(&[x], std::slice::from_mut(&mut y)).unwrap();
             assert_eq!(bits(&direct), bits(&expected), "direct {axes:?}");
             let mut inplace = values.clone();
@@ -106,7 +106,7 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
                 &strides,
                 onnx_runtime_ir::DeviceId::cpu(),
             );
-            assert_eq!(refined(&k, &source, &y).unwrap().bytes, 0);
+            assert_eq!(refined(&k, &source, &y).unwrap().capacity.minimum(), 0);
             k.execute(&[source], std::slice::from_mut(&mut y)).unwrap();
             assert_eq!(bits(&inplace), bits(&expected), "inplace {axes:?}");
             for reverse in [false, true] {
@@ -126,7 +126,10 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
                     &strides,
                     onnx_runtime_ir::DeviceId::cpu(),
                 );
-                assert_eq!(refined(&k, &source, &y).unwrap().bytes, bytes as u64);
+                assert_eq!(
+                    refined(&k, &source, &y).unwrap().capacity.minimum(),
+                    bytes as u64
+                );
                 assert!(
                     k.execute(&[source], std::slice::from_mut(&mut y))
                         .unwrap_err()
@@ -198,7 +201,7 @@ fn negative_strides_strided_output_and_packed_direct_origins_keep_values() {
         &[24, 8, 2],
         onnx_runtime_ir::DeviceId::cpu(),
     );
-    assert_eq!(refined(&k, &x, &y).unwrap().bytes, 96);
+    assert_eq!(refined(&k, &x, &y).unwrap().capacity.minimum(), 96);
     k.execute_prepared(&[x], std::slice::from_mut(&mut y))
         .unwrap();
     for (i, want) in expected.iter().enumerate() {
@@ -223,7 +226,7 @@ fn negative_strides_strided_output_and_packed_direct_origins_keep_values() {
         &[12, 4, 1],
         onnx_runtime_ir::DeviceId::cpu(),
     );
-    assert_eq!(refined(&k, &x, &y).unwrap().bytes, 0);
+    assert_eq!(refined(&k, &x, &y).unwrap().capacity.minimum(), 0);
     k.execute(&[x], std::slice::from_mut(&mut y)).unwrap();
     for (i, want) in reference(&values, &[0, 2], 0.125).iter().enumerate() {
         assert_eq!(
@@ -247,7 +250,8 @@ fn metadata_is_deferred_and_missing_views_keep_the_complete_storage_bound() {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             (24 * dtype.byte_size()) as u64
         );
         for bad in [
@@ -274,7 +278,8 @@ fn metadata_is_deferred_and_missing_views_keep_the_complete_storage_bound() {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
                 0
             );
             k.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
@@ -433,13 +438,13 @@ fn direct_exact_alias_uses_actual_origins_instead_of_allocation_bases() {
         &[3, 1],
         onnx_runtime_ir::DeviceId::cpu(),
     );
-    assert_eq!(refined(&k, &x, &y).unwrap().bytes, 0);
+    assert_eq!(refined(&k, &x, &y).unwrap().capacity.minimum(), 0);
     k.execute(&[x], std::slice::from_mut(&mut y)).unwrap();
     assert_eq!((data[0], data[7]), (-99., -99.));
     assert!(data[1] < 0. && data[6] > 0.);
     let mut shifted = x;
     shifted.byte_offset = 0;
-    assert_eq!(refined(&k, &shifted, &y).unwrap().bytes, 24);
+    assert_eq!(refined(&k, &shifted, &y).unwrap().capacity.minimum(), 24);
 }
 
 #[test]
@@ -469,14 +474,22 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
     output.data = onnx_runtime_ep_api::DevicePtrMut(padded.as_mut_ptr().cast());
     output.strides = &[8, 2];
     let request = refined(&k, &x.view(), &output).unwrap();
-    assert_eq!(request.bytes, 32);
+    assert_eq!(request.capacity.minimum(), 32);
     let first = provider
-        .allocate_workspace(32, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(32),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(32, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(32),
+                request.alignment,
+                request.role()
+            )
             .is_err()
     );
     provider.deallocate_workspace(first).unwrap();
@@ -494,13 +507,22 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
     let calls = (books.claims(), books.releases());
     for _ in 0..4096 {
         assert_eq!(
-            refined(&k, &x.view(), &direct_y.view_mut()).unwrap().bytes,
+            refined(&k, &x.view(), &direct_y.view_mut())
+                .unwrap()
+                .capacity
+                .minimum(),
             0
         );
         k.execute(&[x.view()], &mut [direct_y.view_mut()]).unwrap();
         let request = refined(&k, &x.view(), &output).unwrap();
         let mut allocation = provider
-            .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (request.capacity.minimum() as usize) as u64,
+                ),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         k.execute_with_workspace(

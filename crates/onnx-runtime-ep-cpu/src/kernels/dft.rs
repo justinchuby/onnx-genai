@@ -1054,7 +1054,8 @@ mod tests {
                 panic!("implicit controls should give a static requirement for opset {opset}");
             };
             assert_eq!(
-                requirement.bytes, 64,
+                requirement.capacity.minimum(),
+                64,
                 "four f64 buffers for one two-point transform, not two batches"
             );
             let mut output = Owned::f64(&[2, 2, 1], &[0.; 4]);
@@ -1138,7 +1139,8 @@ mod tests {
             .require_ready()
             .unwrap();
         assert_eq!(
-            request.bytes, 64,
+            request.capacity.minimum(),
+            64,
             "four transform-length buffers, not batch times that size"
         );
         let before = LOCAL_PLAN_CREATES.with(Cell::get);
@@ -1196,7 +1198,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes as usize, 16 * n);
+            assert_eq!(request.capacity.minimum() as usize, 16 * n);
             let mut output = Owned::f32(&[2, n, 2], &vec![123.; 4 * n]);
             let calls = LOCAL_PLAN_CREATES.with(Cell::get);
             if n == 9 {
@@ -1211,7 +1213,7 @@ mod tests {
                     "no DSP plan before capacity validation"
                 );
             }
-            let current = WorkspaceView::new(workspace.ptr(), request.bytes as usize);
+            let current = WorkspaceView::new(workspace.ptr(), request.capacity.minimum() as usize);
             kernel
                 .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(current))
                 .unwrap();
@@ -1261,7 +1263,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes, bytes);
+            assert_eq!(request.capacity.minimum(), bytes);
             kernel
                 .execute_prepared(&inputs, &mut [output.view_mut()])
                 .unwrap();
@@ -1298,7 +1300,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 80);
+        assert_eq!(request.capacity.minimum(), 80);
         let missing_control = [
             inputs[0],
             TensorView::absent(onnx_runtime_ir::DataType::Int64),
@@ -1409,14 +1411,22 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 64);
+        assert_eq!(request.capacity.minimum(), 64);
         let first = provider
-            .allocate_workspace(64, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(64),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(
             provider
-                .allocate_workspace(64, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    request.alignment,
+                    request.role()
+                )
                 .is_err(),
             "an active lane cannot be reused by a concurrent call"
         );
@@ -1441,7 +1451,13 @@ mod tests {
                 .require_ready()
                 .unwrap();
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(

@@ -116,7 +116,7 @@ fn governed_fourier_graph_reuses_one_peak_and_refuses_unfunded_scratch() {
                 .require_complete()
                 .unwrap();
             assert_eq!(
-                peak.step().bytes,
+                peak.step().capacity.minimum(),
                 128,
                 "one 8-point transform, never the sum of nodes or batches"
             );

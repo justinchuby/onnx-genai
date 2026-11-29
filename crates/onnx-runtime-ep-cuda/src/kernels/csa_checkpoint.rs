@@ -287,7 +287,7 @@ impl<'provider> CsaCheckpointJournal<'provider> {
             None
         } else {
             Some(provider.allocate_workspace(
-                layout.bytes(),
+                onnx_runtime_ep_api::CapacityRange::exact((layout.bytes()) as u64),
                 256,
                 onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
             )?)

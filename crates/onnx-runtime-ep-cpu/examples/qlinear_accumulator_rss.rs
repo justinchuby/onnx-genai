@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     pool.broadcast(|_| {
         let kernel = ep.get_kernel(&Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]), &[vec![m,k],vec![],vec![],vec![k,n]], 10)
             .expect("construct this execution lane's QLinearMatMul kernel");
-        let allocation=ep.allocate_workspace(request.bytes as usize,request.alignment,request.role());
+        let allocation=ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(request.capacity.minimum()),request.alignment,request.role());
         // Hold all successful lanes simultaneously to expose the concurrency peak.
         ready.wait();
         let mut allocation=match allocation { Ok(value)=>value,Err(error)=>{refused.fetch_add(1,Ordering::Relaxed);eprintln!("workspace admission: {error}; reduce concurrent threads or raise QLINEAR_HOST_BUDGET_MIB");return;} };
@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "threads={threads} admitted={} refused={} workspace_per_lane={} charged_workspace_bytes={charged} host_limit_bytes={cap}",
         admitted.load(Ordering::Relaxed),
         refused.load(Ordering::Relaxed),
-        request.bytes
+        request.capacity.minimum()
     );
     std::thread::sleep(std::time::Duration::from_secs(3));
     workspace.trim_idle(u64::MAX)?;

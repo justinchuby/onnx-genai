@@ -154,7 +154,10 @@ fn live_budget_is_exact_and_dynamic_requests_reuse_one_retained_peak() {
                     .prepare_with_device_bindings(&inputs, &mut [])
                     .unwrap();
                 if t == 0 {
-                    assert_eq!(report.require_complete().unwrap().step().bytes, 0);
+                    assert_eq!(
+                        report.require_complete().unwrap().step().capacity.minimum(),
+                        0
+                    );
                 } else {
                     assert!(report.require_complete().is_err());
                 }

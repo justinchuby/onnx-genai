@@ -429,7 +429,7 @@ fn failed_enrollment_retires_step_but_preserves_persistent_for_retry() {
 fn workspace_replacement_sync_refusal_and_unwind_preserve_the_original_funded_owner() {
     let (_executor, ep, books, _manager) = mixed_fixture(true);
     let demand = WorkspaceRequirement {
-        bytes: 64,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
         alignment: 64,
         lifetime: WorkspaceLifetime::SessionPersistent,
     };
@@ -441,7 +441,7 @@ fn workspace_replacement_sync_refusal_and_unwind_preserve_the_original_funded_ow
     let releases = ep.workspace_releases.load(Ordering::Relaxed);
     ep.fail_workspace_sync.store(true, Ordering::Relaxed);
     let larger = WorkspaceRequirement {
-        bytes: 128,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(128),
         ..demand
     };
     let error = Executor::reserve_prepared_workspace(ep.as_ref(), &mut slot, larger)
@@ -501,7 +501,7 @@ fn workspace_replacement_sync_refusal_and_unwind_preserve_the_original_funded_ow
 fn workspace_replacement_consuming_failure_never_restores_or_retries_the_old_owner() {
     let (_executor, ep, books, _manager) = mixed_fixture(true);
     let demand = WorkspaceRequirement {
-        bytes: 64,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
         alignment: 64,
         lifetime: WorkspaceLifetime::SessionPersistent,
     };
@@ -510,7 +510,7 @@ fn workspace_replacement_consuming_failure_never_restores_or_retries_the_old_own
     let allocations = ep.workspace_allocations.load(Ordering::Relaxed);
     ep.fail_workspace_release.store(true, Ordering::Relaxed);
     let larger = WorkspaceRequirement {
-        bytes: 128,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(128),
         ..demand
     };
     let error = Executor::reserve_prepared_workspace(ep.as_ref(), &mut slot, larger)

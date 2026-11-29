@@ -1003,7 +1003,7 @@ impl Kernel for AttentionKernel {
         })?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
                 alignment: BLAS_SOFTMAX_SCRATCH_ALIGN,
                 lifetime: WorkspaceLifetime::StepScoped,
             },
@@ -1219,7 +1219,7 @@ mod tests {
             .expect("workspace requirement");
         let layout =
             blas_softmax_scratch_layout(AttentionDtype::F16, batch, heads, sq, sk).unwrap();
-        assert_eq!(req.bytes, layout.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), layout.bytes() as u64);
         assert_eq!(req.alignment, BLAS_SOFTMAX_SCRATCH_ALIGN);
         assert_eq!(req.lifetime, WorkspaceLifetime::StepScoped);
         assert!(matches!(
@@ -1238,6 +1238,10 @@ mod tests {
             .workspace_requirement(&[q, k, v], &[])
             .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
             .expect("fused workspace requirement");
-        assert_eq!(fused_req.bytes, 0, "fused path needs no governed scratch");
+        assert_eq!(
+            fused_req.capacity.minimum(),
+            0,
+            "fused path needs no governed scratch"
+        );
     }
 }

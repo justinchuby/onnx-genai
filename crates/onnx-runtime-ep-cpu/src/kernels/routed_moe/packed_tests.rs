@@ -124,7 +124,7 @@ fn packed_and_mixed_rows_use_exact_arena_and_refuse_before_all_source_reads() {
             let req = requirement(&k, &inputs, &out.view_mut());
             let floats = 100 + if matches!(mode, 0 | 1 | 5) { 0 } else { 35 };
             assert_eq!(
-                req.bytes,
+                req.capacity.minimum(),
                 ((floats * 4usize).next_multiple_of(align_of::<usize>()) + 3 * size_of::<usize>())
                     as u64
             );
@@ -138,17 +138,18 @@ fn packed_and_mixed_rows_use_exact_arena_and_refuse_before_all_source_reads() {
                 }
             }
             let req = requirement(&k, &inputs, &out.view_mut());
-            let mut memory = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16) + 1];
+            let mut memory =
+                vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16) + 1];
             let ptr = memory.as_mut_ptr().cast::<u8>();
             for lane in [
                 None,
                 Some(WorkspaceView::new(
                     DevicePtrMut(ptr.cast()),
-                    req.bytes as usize - 1,
+                    req.capacity.minimum() as usize - 1,
                 )),
                 Some(WorkspaceView::new(
                     DevicePtrMut(unsafe { ptr.add(1).cast() }),
-                    req.bytes as usize,
+                    req.capacity.minimum() as usize,
                 )),
             ] {
                 assert!(
@@ -356,7 +357,7 @@ fn tiled_rank_waves_match_baseline_bits_across_formats_layouts_and_partial_tiles
                                 std::num::NonZeroUsize::new(capacity).unwrap(),
                             )
                             .unwrap();
-                            let bytes = plan.workspace.requirement().bytes as usize;
+                            let bytes = plan.workspace.requirement().capacity.minimum() as usize;
                             let mut memory = vec![0u128; bytes.div_ceil(16)];
                             let lane =
                                 WorkspaceView::new(DevicePtrMut(memory.as_mut_ptr().cast()), bytes);
@@ -396,7 +397,7 @@ fn tile_capacity_uses_only_existing_loan_and_caps_extra_bytes() {
         .collect::<Vec<_>>();
     let facts = [OutputMetadata::from_view(&out.view_mut())];
     let mut g = Geometry::new(&k, &metadata, &facts).unwrap();
-    let baseline = g.plan(k.k, 0, 0).unwrap().requirement().bytes as usize;
+    let baseline = g.plan(k.k, 0, 0).unwrap().requirement().capacity.minimum() as usize;
     let lane = |bytes| Some(WorkspaceView::new(DevicePtrMut(16usize as *mut _), bytes));
     for bytes in [0, baseline - 1, baseline, baseline + 1] {
         assert!(
@@ -413,7 +414,7 @@ fn tile_capacity_uses_only_existing_loan_and_caps_extra_bytes() {
         .unwrap();
     assert_eq!(capped.capacity, unlimited.capacity);
     assert!(capped.capacity.get() < g.tokens);
-    assert!(capped.workspace.requirement().bytes as usize <= baseline + 256 * 1024);
+    assert!(capped.workspace.requirement().capacity.minimum() as usize <= baseline + 256 * 1024);
     // A legal baseline whose large candidate tiles overflow must retain B1.
     g.intermediate = usize::MAX / 16;
     assert!(g.plan(k.k, 0, 0).is_ok());
@@ -437,7 +438,7 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
     let inputs = views(&f, [true, true]);
     let mut y = Owned::zeros_f32(&[7, 32]);
     let minimum = requirement(&k, &inputs, &y.view_mut());
-    let capacity = minimum.bytes as usize + 1024;
+    let capacity = minimum.capacity.minimum() as usize + 1024;
     let books = Arc::new(RecordingGovernor::new_host(capacity as u64));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
@@ -448,7 +449,11 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
             .unwrap();
     let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let first = provider
-        .allocate_workspace(capacity, minimum.alignment, minimum.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact((capacity) as u64),
+            minimum.alignment,
+            minimum.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     provider.deallocate_workspace(first).unwrap();
@@ -459,11 +464,17 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
     for iteration in 0..128 {
         assert_eq!(requirement(&k, &inputs, &y.view_mut()), minimum);
         let mut backing = provider
-            .allocate_workspace(minimum.bytes as usize, minimum.alignment, minimum.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (minimum.capacity.minimum() as usize) as u64,
+                ),
+                minimum.alignment,
+                minimum.role(),
+            )
             .unwrap();
         assert_eq!(backing.managed_owner().unwrap().identity(), identity);
         let bytes = if iteration % 2 == 0 {
-            minimum.bytes as usize
+            minimum.capacity.minimum() as usize
         } else {
             backing.len()
         };
@@ -514,7 +525,7 @@ fn profile_routed_tile_capacity_ab() {
             );
             let inputs = views(&f, [true, true]);
             let mut out = Owned::zeros_f32(&[tokens, 512]);
-            let min = requirement(&k, &inputs, &out.view_mut()).bytes as usize;
+            let min = requirement(&k, &inputs, &out.view_mut()).capacity.minimum() as usize;
             let mut memory = vec![0u128; (min + 256 * 1024).div_ceil(16)];
             let pointer = DevicePtrMut(memory.as_mut_ptr().cast());
             let loans = [
@@ -551,6 +562,60 @@ fn profile_routed_tile_capacity_ab() {
                 samples[0],
                 samples[1]
             );
+        }
+    }
+}
+
+#[test]
+fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
+    use onnx_runtime_ep_api::ExecutionProvider;
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::{
+        HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+    for packed in [[true, true], [true, false], [false, true]] {
+        let (k, f) = fixture_with(packed, [Format::Q4_0, Format::Q8_0], 7);
+        let inputs = views(&f, packed);
+        let mut expected = Owned::zeros_f32(&[7, 32]);
+        k.execute_prepared(&inputs, &mut [expected.view_mut()])
+            .unwrap();
+        let request = requirement(&k, &inputs, &expected.view_mut());
+        assert!(request.capacity.preferred() > request.capacity.minimum());
+        assert!(request.capacity.preferred() <= request.capacity.minimum() + 256 * 1024);
+        for budget in [request.capacity.minimum(), request.capacity.preferred()] {
+            let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )));
+            let manager = ProcessMemoryManager::new().unwrap();
+            let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let weights = crate::DerivedWeightMemory::governed(
+                books.as_ref(),
+                onnx_runtime_memory_governor::HolderId::new(77),
+            )
+            .unwrap();
+            let resources = crate::CpuMemoryResources::new(weights, Default::default())
+                .unwrap()
+                .with_workspace_pool(pool.clone())
+                .unwrap();
+            let provider =
+                crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+            let mut owner = provider
+                .allocate_workspace(request.capacity, request.alignment, request.role())
+                .unwrap();
+            assert_eq!(owner.len() as u64, budget);
+            let mut actual = Owned::zeros_f32(&[7, 32]);
+            let loan = WorkspaceView::new(DevicePtrMut(owner.as_mut_ptr()), owner.len());
+            k.execute_with_workspace(&inputs, &mut [actual.view_mut()], Some(loan))
+                .unwrap();
+            assert_eq!(bits(actual.to_f32()), bits(expected.to_f32()));
+            assert_eq!(books.used(Tier::Host), budget);
+            provider.deallocate_workspace(owner).unwrap();
+            pool.trim_idle(u64::MAX).unwrap();
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
         }
     }
 }

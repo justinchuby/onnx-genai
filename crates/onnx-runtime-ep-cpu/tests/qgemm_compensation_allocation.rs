@@ -141,18 +141,19 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                 .require_ready()
                 .unwrap();
             assert_eq!(
-                requirement.bytes,
+                requirement.capacity.minimum(),
                 3 * 9 * 4,
                 "one accumulator tile is reused across all batches"
             );
             assert_eq!(requirement.alignment, std::mem::align_of::<i32>());
             let mut backing = vec![
                 std::mem::MaybeUninit::<i32>::uninit();
-                requirement.bytes as usize / std::mem::size_of::<i32>()
+                requirement.capacity.minimum() as usize
+                    / std::mem::size_of::<i32>()
             ];
             let workspace = Some(WorkspaceView::new(
                 DevicePtrMut(backing.as_mut_ptr().cast()),
-                requirement.bytes as usize,
+                requirement.capacity.minimum() as usize,
             ));
             let mut run = || {
                 kernel

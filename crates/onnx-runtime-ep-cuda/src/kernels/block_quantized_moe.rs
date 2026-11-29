@@ -2255,8 +2255,10 @@ impl Kernel for BlockQuantizedMoEKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: u64::try_from(self.geometry.layout.bytes())
-                    .map_err(|_| error("BlockQuantizedMoE workspace does not fit u64"))?,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    u64::try_from(self.geometry.layout.bytes())
+                        .map_err(|_| error("BlockQuantizedMoE workspace does not fit u64"))?,
+                ),
                 alignment: WORKSPACE_ALIGNMENT,
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },

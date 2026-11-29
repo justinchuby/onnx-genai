@@ -200,10 +200,10 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut backing = vec![0u128; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
         let lane = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         );
         // Independent positive controls for every former payload Vec. black_box
         // prevents allocation elimination; counters observe real allocator calls.

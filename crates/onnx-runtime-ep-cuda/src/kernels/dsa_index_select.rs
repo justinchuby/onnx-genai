@@ -404,7 +404,7 @@ fn dsa_workspace_requirement(
         WorkspaceRequirement::NONE
     } else {
         WorkspaceRequirement {
-            bytes: layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
             alignment: layout.alignment(),
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -997,7 +997,10 @@ mod tests {
     fn workspace_requirement_reports_the_real_shared_peak_for_every_storage_dtype() {
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let requirement = dsa_workspace_requirement(4, &metadata(dtype)).unwrap();
-            assert_eq!((requirement.bytes, requirement.alignment), (304, 256));
+            assert_eq!(
+                (requirement.capacity.minimum(), requirement.alignment),
+                (304, 256)
+            );
             assert_eq!(requirement.lifetime, WorkspaceLifetime::SessionPersistent);
         }
     }

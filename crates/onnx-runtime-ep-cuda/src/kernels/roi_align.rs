@@ -59,7 +59,7 @@ impl Kernel for Native {
             WorkspaceRequirement::NONE
         } else {
             WorkspaceRequirement {
-                bytes: STATUS.size() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(STATUS.size() as u64),
                 alignment: STATUS.align(),
                 lifetime: WorkspaceLifetime::SessionPersistent,
             }

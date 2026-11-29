@@ -362,13 +362,13 @@ fn workspace_view_for(
     let requirement = kernel
         .workspace_requirement(&metadata, &[])
         .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
-    if requirement.bytes == 0 {
+    if requirement.capacity.minimum() == 0 {
         return Ok(None);
     }
-    let bytes = usize::try_from(requirement.bytes).map_err(|_| {
+    let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
         onnx_runtime_ep_api::EpError::KernelFailed(format!(
             "test workspace requirement {} does not fit usize",
-            requirement.bytes
+            requirement.capacity.minimum()
         ))
     })?;
     if buffer

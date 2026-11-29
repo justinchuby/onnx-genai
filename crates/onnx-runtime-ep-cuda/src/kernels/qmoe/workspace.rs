@@ -121,7 +121,7 @@ impl QMoEGeometry {
             WorkspaceRequirement::NONE
         } else {
             WorkspaceRequirement {
-                bytes: self.layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
                 alignment: self.layout.alignment(),
                 lifetime: WorkspaceLifetime::SessionPersistent,
             }
@@ -436,7 +436,10 @@ mod tests {
             grouped.requirement().lifetime,
             WorkspaceLifetime::SessionPersistent
         );
-        assert_eq!(grouped.requirement().bytes, grouped.layout.bytes() as u64);
+        assert_eq!(
+            grouped.requirement().capacity.minimum(),
+            grouped.layout.bytes() as u64
+        );
     }
     #[test]
     fn each_parameter_dtype_independently_selects_its_conversion_region() {

@@ -732,7 +732,7 @@ fn cudnn_rewarm_failure_preserves_a(mode: CudnnRewarmFailure) {
             )
             .expect("query signature-B cuDNN workspace");
             assert!(
-                requirement.bytes > 0,
+                requirement.capacity.minimum() > 0,
                 "the allocation-failure arm must select an actual non-zero cuDNN workspace"
             );
             injected.fail_next_allocation();

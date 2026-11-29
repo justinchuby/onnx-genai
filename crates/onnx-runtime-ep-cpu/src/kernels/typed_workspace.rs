@@ -37,7 +37,7 @@ impl<T: Copy + Default, const N: usize> TypedWorkspace<T, N> {
 
     pub(super) fn requirement(&self) -> WorkspaceRequirement {
         WorkspaceRequirement {
-            bytes: self.layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
             alignment: self.layout.alignment(),
             ..WorkspaceRequirement::NONE
         }
@@ -97,7 +97,7 @@ impl<T: Copy + Default, const N: usize> ValueIndexWorkspace<T, N> {
         let values = TypedWorkspace::new(op, values)?;
         let indices = TypedWorkspace::new(op, [indices])?;
         let region = |r: WorkspaceRequirement| {
-            Layout::from_size_align(r.bytes as usize, r.alignment).map_err(|e| {
+            Layout::from_size_align(r.capacity.minimum() as usize, r.alignment).map_err(|e| {
                 EpError::KernelFailed(format!(
                     "{op}: invalid workspace sublayout: {e}; reduce prepared dimensions"
                 ))
@@ -119,7 +119,7 @@ impl<T: Copy + Default, const N: usize> ValueIndexWorkspace<T, N> {
     }
     pub(super) fn requirement(&self) -> WorkspaceRequirement {
         WorkspaceRequirement {
-            bytes: self.layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
             alignment: self.layout.alignment(),
             ..WorkspaceRequirement::NONE
         }
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn initializes_fresh_regions_and_touches_only_the_declared_prefix() {
         let plan = TypedWorkspace::<f32, _>::new("DFT", [("Fourier", 3); 4]).unwrap();
-        assert_eq!(plan.requirement().bytes, 48);
+        assert_eq!(plan.requirement().capacity.minimum(), 48);
         let mut fresh = [MaybeUninit::<f32>::uninit(); 12];
         let workspace = WorkspaceView::new(DevicePtrMut(fresh.as_mut_ptr().cast()), 48);
         // SAFETY: this stack allocation is aligned, exclusive Host memory.
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn zero_work_and_overflow_do_not_require_an_allocation() {
         let plan = TypedWorkspace::<f32, _>::new("STFT", [("inactive Fourier", 0); 4]).unwrap();
-        assert_eq!(plan.requirement().bytes, 0);
+        assert_eq!(plan.requirement().capacity.minimum(), 0);
         // SAFETY: no memory is accessed for empty regions.
         unsafe {
             plan.with_buffers(None, |buffers| {
@@ -223,7 +223,7 @@ mod tests {
             [("Y", 3), ("omitted stats", 0), ("inv", 2)],
         )
         .unwrap();
-        assert_eq!(plan.requirement().bytes, 20);
+        assert_eq!(plan.requirement().capacity.minimum(), 20);
         assert_eq!(plan.requirement().alignment, 4);
         let poison = 0x7fc0_1234;
         let mut backing = [poison; 9];
@@ -348,7 +348,10 @@ mod tests {
         let plan =
             TypedWorkspace::<f64, 2>::new("LpNormalization", [("Y", 3), ("empty", 0)]).unwrap();
         assert_eq!(
-            (plan.requirement().bytes, plan.requirement().alignment),
+            (
+                plan.requirement().capacity.minimum(),
+                plan.requirement().alignment
+            ),
             (24, 8)
         );
         let mut fresh = [MaybeUninit::<f64>::uninit(); 3];
@@ -391,7 +394,10 @@ mod tests {
         }
         let plan = TypedWorkspace::<Element, 1>::new("typed test", [("data", 2)]).unwrap();
         assert_eq!(
-            (plan.requirement().bytes, plan.requirement().alignment),
+            (
+                plan.requirement().capacity.minimum(),
+                plan.requirement().alignment
+            ),
             (32, 16)
         );
         let mut fresh = [MaybeUninit::<Element>::uninit(); 2];
@@ -426,7 +432,10 @@ mod tests {
         .unwrap();
         let req = plan.requirement();
         let mut fresh = [MaybeUninit::<u128>::uninit(); 8];
-        let lane = WorkspaceView::new(DevicePtrMut(fresh.as_mut_ptr().cast()), req.bytes as usize);
+        let lane = WorkspaceView::new(
+            DevicePtrMut(fresh.as_mut_ptr().cast()),
+            req.capacity.minimum() as usize,
+        );
         // SAFETY: exclusive aligned Host backing covers the complete layout.
         unsafe {
             plan.with_buffers(Some(lane), |[values, empty], indices| {
@@ -440,7 +449,7 @@ mod tests {
         let mut poison = [0xaaaaaaaaaaaaaaaau128; 8];
         let lane = WorkspaceView::new(
             DevicePtrMut(poison.as_mut_ptr().cast()),
-            req.bytes as usize - 1,
+            req.capacity.minimum() as usize - 1,
         );
         // SAFETY: lane names live exclusive backing; incomplete capacity must
         // refuse before any typed subregion is initialized or body is called.

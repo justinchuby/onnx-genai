@@ -131,7 +131,7 @@ fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
                     .prepare_with_device_bindings(&inputs, &mut [])
                     .unwrap();
                 assert_eq!(
-                    report.require_complete().unwrap().step().bytes,
+                    report.require_complete().unwrap().step().capacity.minimum(),
                     (shape.iter().product::<usize>() * dtype.byte_size()) as u64
                 );
                 let expected = reference(&reference(&values, shape, 1), shape, 2);

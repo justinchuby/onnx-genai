@@ -276,7 +276,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes, 96);
+            assert_eq!(request.capacity.minimum(), 96);
             assert_eq!(
                 request.lifetime,
                 onnx_runtime_ep_api::WorkspaceLifetime::StepScoped
@@ -291,7 +291,8 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
                 96
             );
             for bad in [
@@ -319,7 +320,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                     0
                 );
                 k.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
@@ -600,14 +602,22 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 32);
+        assert_eq!(request.capacity.minimum(), 32);
         let first = provider
-            .allocate_workspace(32, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(32),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(
             provider
-                .allocate_workspace(32, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(32),
+                    request.alignment,
+                    request.role()
+                )
                 .is_err(),
             "active capacity cannot fund a concurrent execution"
         );
@@ -631,7 +641,13 @@ mod tests {
                 .require_ready()
                 .unwrap();
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(

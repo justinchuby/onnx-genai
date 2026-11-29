@@ -111,7 +111,9 @@ fn every_profile_and_strided_x_routes_match_previous_accumulation_bits() {
                 let inputs = [x.view(), bank.view(), routes.view()];
                 let mut output = Owned::zeros_f32(&[2, 2, 2]);
                 assert_eq!(
-                    requirement(&k, &inputs, &output.view_mut()).bytes,
+                    requirement(&k, &inputs, &output.view_mut())
+                        .capacity
+                        .minimum(),
                     bytes(
                         8 + Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len(),
                         if Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len() == 0 {
@@ -147,17 +149,18 @@ fn short_or_misaligned_lane_refuses_before_value_reads_or_initialization() {
         inputs[2].data = DevicePtr(8usize as *const std::ffi::c_void);
         let mut y = Owned::f32(&[2, 2, 2], &[123.; 8]);
         let req = requirement(&k, &inputs, &y.view_mut());
-        let mut backing = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16) + 1];
+        let mut backing =
+            vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16) + 1];
         let ptr = backing.as_mut_ptr().cast::<u8>();
         for lane in [
             None,
             Some(WorkspaceView::new(
                 DevicePtrMut(ptr.cast()),
-                req.bytes as usize - 1,
+                req.capacity.minimum() as usize - 1,
             )),
             Some(WorkspaceView::new(
                 DevicePtrMut(unsafe { ptr.add(1).cast() }),
-                req.bytes as usize,
+                req.capacity.minimum() as usize,
             )),
         ] {
             assert!(
@@ -246,7 +249,7 @@ fn zero_lanes_remain_read_free_without_admission_even_with_nonempty_bad_routes()
     let mut out = Owned::zeros_f32(&[2, 2, 0]);
     let mut y = out.view_mut();
     y.device = DeviceId::cuda(0);
-    assert_eq!(requirement(&k, &inputs, &y).bytes, 0);
+    assert_eq!(requirement(&k, &inputs, &y).capacity.minimum(), 0);
     k.execute(&inputs, std::slice::from_mut(&mut y)).unwrap();
 }
 #[test]
@@ -352,14 +355,22 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let mut y = Owned::zeros_f32(&[2, 2, 2]);
     let request = requirement(&k, &inputs, &y.view_mut());
-    assert_eq!(request.bytes, bytes(8, 8) as u64);
+    assert_eq!(request.capacity.minimum(), bytes(8, 8) as u64);
     let first = provider
-        .allocate_workspace(expected, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(expected, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                request.alignment,
+                request.role()
+            )
             .is_err()
     );
     provider.deallocate_workspace(first).unwrap();
@@ -385,7 +396,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         };
         let request = requirement(&k, inputs, &y.view_mut());
         assert_eq!(
-            request.bytes,
+            request.capacity.minimum(),
             if iteration % 2 == 0 {
                 bytes(8, 8)
             } else {
@@ -393,7 +404,13 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
             } as u64
         );
         let mut allocation = provider
-            .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (request.capacity.minimum() as usize) as u64,
+                ),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
@@ -445,15 +462,15 @@ fn metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometr
                 .require_ready()
                 .unwrap();
             assert_eq!(
-                req.bytes,
+                req.capacity.minimum(),
                 bytes(8 + row, if row == 0 { 8 } else { 4 }) as u64,
                 "{} mode={mode}",
                 format.name()
             );
-            let mut backing = vec![0u128; (req.bytes as usize).div_ceil(16)];
+            let mut backing = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
             let lane = WorkspaceView::new(
                 DevicePtrMut(backing.as_mut_ptr().cast()),
-                req.bytes as usize,
+                req.capacity.minimum() as usize,
             );
             k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(lane))
                 .unwrap();
@@ -547,7 +564,9 @@ fn single_occurrence_needs_only_the_normalized_route_slot() {
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let mut output = Owned::zeros_f32(&[1, 1, 2]);
     assert_eq!(
-        requirement(&k, &inputs, &output.view_mut()).bytes,
+        requirement(&k, &inputs, &output.view_mut())
+            .capacity
+            .minimum(),
         bytes(2, 1) as u64
     );
     k.execute_prepared(&inputs, &mut [output.view_mut()])

@@ -60,7 +60,10 @@ fn raw_capture_refuses_cold_workspace_admission_without_consuming_the_old_owner(
     let runtime = ep.runtime();
     runtime.set_defer_eager_sync(true);
     let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false };
-    let mut old = Some(ep.allocate_workspace(128, 256, role).unwrap());
+    let mut old = Some(
+        ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(128), 256, role)
+            .unwrap(),
+    );
     let address = old.as_ref().unwrap().as_ptr();
     let manager = ep.process_memory_manager();
     let fingerprint = || {
@@ -89,7 +92,7 @@ fn raw_capture_refuses_cold_workspace_admission_without_consuming_the_old_owner(
         )
         .unwrap();
     let error = ep
-        .allocate_workspace(256, 256, role)
+        .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(256), 256, role)
         .unwrap_err()
         .to_string();
     assert!(
@@ -97,12 +100,25 @@ fn raw_capture_refuses_cold_workspace_admission_without_consuming_the_old_owner(
         "{error}"
     );
     let error = ep
-        .replace_workspace(&mut old, 256, 256, role)
+        .replace_workspace(
+            &mut old,
+            onnx_runtime_ep_api::CapacityRange::exact(256),
+            256,
+            role,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("cannot replace workspace"), "{error}");
     let mut empty = None;
-    assert!(ep.replace_workspace(&mut empty, 256, 256, role).is_err());
+    assert!(
+        ep.replace_workspace(
+            &mut empty,
+            onnx_runtime_ep_api::CapacityRange::exact(256),
+            256,
+            role
+        )
+        .is_err()
+    );
     assert!(empty.is_none());
     assert_eq!(old.as_ref().unwrap().as_ptr(), address);
     assert_eq!(old.as_ref().unwrap().len(), 128);
@@ -118,7 +134,14 @@ fn raw_capture_refuses_cold_workspace_admission_without_consuming_the_old_owner(
         "capture refusal must not admit or retire manager allocations"
     );
     runtime.test_end_unregistered_graph_capture().unwrap();
-    let fresh = ep.replace_workspace(&mut old, 256, 256, role).unwrap();
+    let fresh = ep
+        .replace_workspace(
+            &mut old,
+            onnx_runtime_ep_api::CapacityRange::exact(256),
+            256,
+            role,
+        )
+        .unwrap();
     assert!(old.is_none());
     assert_eq!(fresh.len(), 256);
     ep.deallocate_workspace(fresh).unwrap();

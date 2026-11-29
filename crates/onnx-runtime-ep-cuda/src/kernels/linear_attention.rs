@@ -832,7 +832,7 @@ impl LinearAttentionGeometry {
             return WorkspaceRequirement::NONE;
         }
         WorkspaceRequirement {
-            bytes: self.scratch.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.scratch.bytes() as u64),
             alignment: self.scratch.alignment(),
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -1336,7 +1336,7 @@ mod workspace_tests {
                 } else {
                     0
                 };
-                assert_eq!(plan.requirement().bytes, expected as u64);
+                assert_eq!(plan.requirement().capacity.minimum(), expected as u64);
                 if expected != 0 {
                     assert_eq!(
                         plan.requirement().lifetime,
@@ -1373,7 +1373,7 @@ mod workspace_tests {
         )
         .unwrap();
         assert_eq!(
-            plan.requirement().bytes,
+            plan.requirement().capacity.minimum(),
             (2 * 6 * d_k * 3 * size_of::<f32>()) as u64
         );
         assert_eq!(

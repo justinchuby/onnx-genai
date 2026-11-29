@@ -273,7 +273,9 @@ fn floating_workspace_tracks_actual_layouts_across_cached_metadata_and_dirty_reu
                 .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
                 .collect::<Vec<_>>();
             let cached = k.workspace_requirement(&metadata, &[]).unwrap();
-            let base = refine_inputs(&k, &original, &metadata, Some(cached)).bytes;
+            let base = refine_inputs(&k, &original, &metadata, Some(cached))
+                .capacity
+                .minimum();
             for mode in [0, 1, 2, 3, 4, 5, 0] {
                 let repacked = Repacked::new(&f[source], mode);
                 let mut inputs = original.clone();
@@ -282,7 +284,7 @@ fn floating_workspace_tracks_actual_layouts_across_cached_metadata_and_dirty_reu
                 }
                 let req = refine_inputs(&k, &inputs, &metadata, Some(cached));
                 assert_eq!(
-                    req.bytes,
+                    req.capacity.minimum(),
                     base + if mode == 0 {
                         0
                     } else {
@@ -290,14 +292,14 @@ fn floating_workspace_tracks_actual_layouts_across_cached_metadata_and_dirty_reu
                     },
                     "source={source} mode={mode}"
                 );
-                let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+                let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                 let mut y = Owned::zeros_f32(&[ROWS, H]);
                 k.execute_with_workspace(
                     &inputs,
                     &mut [y.view_mut()],
                     Some(WorkspaceView::new(
                         onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                        req.bytes as usize,
+                        req.capacity.minimum() as usize,
                     )),
                 )
                 .unwrap();
@@ -338,11 +340,11 @@ fn short_floating_workspace_rejects_before_conversion_routing_or_hash_reads() {
         .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
         .collect::<Vec<_>>();
     let req = refine_inputs(&k, &inputs, &metadata, None);
-    let mut backing = vec![91u128; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![91u128; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::f32(&[ROWS, H], &[37.; ROWS * H]);
     let workspace = WorkspaceView::new(
         onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-        req.bytes as usize - 1,
+        req.capacity.minimum() as usize - 1,
     );
     assert!(
         k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))

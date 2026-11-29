@@ -507,7 +507,9 @@ impl Kernel for WorkspaceAddKernel {
         let persistent = PERSISTENT_WORKSPACE.load(Ordering::SeqCst);
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: (numel * std::mem::size_of::<f32>()) as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    (numel * std::mem::size_of::<f32>()) as u64,
+                ),
                 alignment: MOCK_WORKSPACE_ALIGNMENT,
                 lifetime: if persistent {
                     WorkspaceLifetime::SessionPersistent
@@ -834,7 +836,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(req.bytes, 8 * 4);
+        assert_eq!(req.capacity.minimum(), 8 * 4);
         assert_eq!(req.alignment, MOCK_WORKSPACE_ALIGNMENT);
     }
 

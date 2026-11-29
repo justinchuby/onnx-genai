@@ -72,10 +72,11 @@ impl WorkspaceLane {
     /// The caller holds this lane exclusively through the entire kernel use.
     pub(crate) fn borrow(
         &mut self,
-        bytes: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
     ) -> Result<WorkspaceView, String> {
         self.check_active()?;
+        let bytes = usize::try_from(capacity.minimum()).map_err(|_| format!("persistent workspace minimum {} exceeds addressable capacity; reduce workspace dimensions", capacity.minimum()))?;
         if bytes == 0 || !alignment.is_power_of_two() {
             return Err(format!(
                 "invalid persistent workspace request: {bytes} bytes, alignment {alignment}; request nonzero bytes with power-of-two alignment"
@@ -92,17 +93,15 @@ impl WorkspaceLane {
         if !fits {
             // The provider borrows the slot for preflight and consumes its
             // owner only when retirement actually begins.
-            let capacity = self
-                .backing
-                .as_ref()
-                .map_or(bytes, |old| old.len().max(bytes));
+            let capacity =
+                capacity.retaining_peak(self.backing.as_ref().map_or(0, |old| old.len() as u64));
             let alignment = self
                 .backing
                 .as_ref()
                 .map_or(alignment, |old| old.alignment().max(alignment));
             let result = provider.with(|ep| {
                 let backing = ep.replace_workspace(&mut self.backing, capacity, alignment, MemoryRole::Workspace { step_scoped: false })?;
-                if backing.len() < capacity || backing.alignment() < alignment || !backing.alignment().is_power_of_two()
+                if (backing.len() as u64) < capacity.minimum() || backing.alignment() < alignment || !backing.alignment().is_power_of_two()
                     || !(backing.as_ptr() as usize).is_multiple_of(alignment)
                     || backing.device() != ep.device_id()
                 {

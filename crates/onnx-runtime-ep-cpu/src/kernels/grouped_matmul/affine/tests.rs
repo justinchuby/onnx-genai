@@ -102,7 +102,7 @@ fn whole_workspace_preserves_route_order_for_every_source_layout_and_optional_ze
                 );
                 let mut y = Owned::zeros_f32(&[2, 2, 3]);
                 assert_eq!(
-                    requirement(&k, &inputs, &y.view_mut()).bytes,
+                    requirement(&k, &inputs, &y.view_mut()).capacity.minimum(),
                     bytes(12 + rows.scratch_len(), 4) as u64
                 );
                 for i in 0..slots {
@@ -128,17 +128,18 @@ fn short_or_misaligned_workspace_refuses_before_source_reads_and_initialization(
     inputs[2].data = DevicePtr(8usize as *const std::ffi::c_void);
     inputs[3].data = DevicePtr(4usize as *const std::ffi::c_void);
     let req = requirement(&k, &inputs, &out.view_mut());
-    let mut memory = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16) + 1];
+    let mut memory =
+        vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16) + 1];
     let pointer = memory.as_mut_ptr().cast::<u8>();
     for lane in [
         None,
         Some(WorkspaceView::new(
             DevicePtrMut(pointer.cast()),
-            req.bytes as usize - 1,
+            req.capacity.minimum() as usize - 1,
         )),
         Some(WorkspaceView::new(
             DevicePtrMut(unsafe { pointer.add(1).cast() }),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         )),
     ] {
         assert!(
@@ -260,7 +261,7 @@ fn empty_affine_still_validates_routes_and_scales_without_accessing_x_or_y() {
     inputs[0].data = DevicePtr(4usize as *const std::ffi::c_void);
     let mut y = out.view_mut();
     y.device = DeviceId::cuda(0);
-    assert_eq!(requirement(&k, &inputs, &y).bytes, 0);
+    assert_eq!(requirement(&k, &inputs, &y).capacity.minimum(), 0);
     k.execute(&inputs, std::slice::from_mut(&mut y)).unwrap();
     let scales = Owned::f32(&[3, 3, 2], &[0.; 18]);
     inputs[3] = scales.view();
@@ -351,14 +352,22 @@ fn one_retained_affine_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let mut y = Owned::zeros_f32(&[2, 2, 3]);
     let request = requirement(&k, &inputs, &y.view_mut());
-    assert_eq!(request.bytes, bytes(12, 4) as u64);
+    assert_eq!(request.capacity.minimum(), bytes(12, 4) as u64);
     let first = provider
-        .allocate_workspace(expected, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(expected, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                request.alignment,
+                request.role()
+            )
             .is_err()
     );
     provider.deallocate_workspace(first).unwrap();
@@ -390,11 +399,17 @@ fn one_retained_affine_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         };
         let request = requirement(&k, inputs, &y.view_mut());
         assert_eq!(
-            request.bytes,
+            request.capacity.minimum(),
             bytes(if iteration % 2 == 0 { 12 } else { 16 }, 4) as u64
         );
         let mut allocation = provider
-            .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (request.capacity.minimum() as usize) as u64,
+                ),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
@@ -489,11 +504,15 @@ fn cached_geometry_is_refined_for_each_actual_row_layout() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(req.bytes, bytes(12 + row, 4) as u64, "mode={mode}");
-        let mut backing = vec![0u128; (req.bytes as usize).div_ceil(16)];
+        assert_eq!(
+            req.capacity.minimum(),
+            bytes(12 + row, 4) as u64,
+            "mode={mode}"
+        );
+        let mut backing = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
         let lane = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         );
         k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(lane))
             .unwrap();

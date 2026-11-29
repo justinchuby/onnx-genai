@@ -341,7 +341,7 @@ impl Kernel for MoEKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: 0,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(0),
                 alignment: layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -367,7 +367,7 @@ impl Kernel for MoEKernel {
         )?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
-                bytes: layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
                 alignment: layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -2441,7 +2441,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut workspace = vec![0u128; (req.bytes as usize).div_ceil(16)];
+        let mut workspace = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
         for slot in 0..8 {
             for shift in [-1isize, 0, 1] {
                 let mut aliased = vec![-37.; tensors[slot].to_f32().len() + 2];
@@ -2463,7 +2463,7 @@ mod tests {
                         &mut [output],
                         Some(WorkspaceView::new(
                             onnx_runtime_ep_api::DevicePtrMut(workspace.as_mut_ptr().cast()),
-                            req.bytes as usize,
+                            req.capacity.minimum() as usize,
                         )),
                     )
                     .unwrap();
@@ -2514,7 +2514,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 0
             );
             assert_eq!(
@@ -2523,7 +2524,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 0
             );
             let mut y = Owned::zeros_f32(&[rows, hidden]);
@@ -2597,8 +2599,8 @@ mod tests {
             } else {
                 shapes.iter().map(|s| s.iter().product::<usize>() * 4).sum()
             };
-            assert_eq!(req.bytes as usize, base + copies);
-            let mut backing = vec![91u128; (req.bytes as usize).div_ceil(16)];
+            assert_eq!(req.capacity.minimum() as usize, base + copies);
+            let mut backing = vec![91u128; (req.capacity.minimum() as usize).div_ceil(16)];
             let mut y = Owned::f32(&[R, H], &[37.; R * H]);
             for slot in 0..8 {
                 let mut inaccessible = inputs.clone();
@@ -2606,7 +2608,7 @@ mod tests {
                     onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(4096));
                 let short = WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                    req.bytes as usize - 1,
+                    req.capacity.minimum() as usize - 1,
                 );
                 let error = kernel
                     .execute_with_workspace(&inaccessible, &mut [y.view_mut()], Some(short))
@@ -2616,7 +2618,7 @@ mod tests {
                 assert_eq!(y.to_f32(), [37.; R * H]);
                 assert!(backing.iter().all(|v| *v == 91));
             }
-            let books = RecordingGovernor::new_host(req.bytes);
+            let books = RecordingGovernor::new_host(req.capacity.minimum());
             let pool = HostWorkspacePool::governed(
                 &ProcessMemoryManager::new().unwrap(),
                 std::sync::Arc::new(books.clone()),
@@ -2630,20 +2632,26 @@ mod tests {
             let mut identity = None;
             for _ in 0..3 {
                 let mut owner = cpu
-                    .allocate_workspace(req.bytes as usize, req.alignment, req.role())
+                    .allocate_workspace(
+                        onnx_runtime_ep_api::CapacityRange::exact(
+                            (req.capacity.minimum() as usize) as u64,
+                        ),
+                        req.alignment,
+                        req.role(),
+                    )
                     .unwrap();
                 let current = owner.bound_owner().unwrap().identity();
                 assert_eq!(*identity.get_or_insert(current), current);
                 let full = WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(owner.as_mut_ptr()),
-                    req.bytes as usize,
+                    req.capacity.minimum() as usize,
                 );
                 kernel
                     .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(full))
                     .unwrap();
                 cpu.deallocate_workspace(owner).unwrap();
                 assert_eq!(y.to_f32(), [2.; R * H]);
-                assert_eq!(books.used(Tier::Host), req.bytes);
+                assert_eq!(books.used(Tier::Host), req.capacity.minimum());
             }
             assert_eq!((books.claims(), books.releases()), (1, 0));
             pool.trim_idle(u64::MAX).unwrap();
@@ -2732,7 +2740,7 @@ mod tests {
                             )
                     })
                     .unwrap();
-                assert_eq!(req.bytes, bytes as u64);
+                assert_eq!(req.capacity.minimum(), bytes as u64);
                 let plan = RoutingPlan::build(&router_values, ROWS, E, K, true).unwrap();
                 assert!(!one.install(|| use_grouped_driver(&plan, H, H, H, threshold)));
                 assert_eq!(
@@ -2768,7 +2776,13 @@ mod tests {
                 for pool_threads in [&one, &four, &one, &four] {
                     for _ in 0..17 {
                         let mut backing = cpu
-                            .allocate_workspace(req.bytes as usize, req.alignment, req.role())
+                            .allocate_workspace(
+                                onnx_runtime_ep_api::CapacityRange::exact(
+                                    (req.capacity.minimum() as usize) as u64,
+                                ),
+                                req.alignment,
+                                req.role(),
+                            )
                             .unwrap();
                         pool_threads
                             .install(|| {
@@ -2834,7 +2848,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 0
             );
             for shape in [&[1, 4][..], &[2, 3, 4]] {
@@ -3007,8 +3022,11 @@ mod tests {
                         } else {
                             hidden + inter
                         };
-                        assert_eq!(req.bytes, ((bound * widths + rows * hidden) * 4) as u64);
-                        let books = RecordingGovernor::new_host(req.bytes);
+                        assert_eq!(
+                            req.capacity.minimum(),
+                            ((bound * widths + rows * hidden) * 4) as u64
+                        );
+                        let books = RecordingGovernor::new_host(req.capacity.minimum());
                         let manager = ProcessMemoryManager::new().unwrap();
                         let backing_pool =
                             HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
@@ -3020,12 +3038,14 @@ mod tests {
                         let mut output = Owned::zeros_f32(&[rows, hidden]);
                         let mut callbacks = None;
                         for _ in 0..3 {
-                            if req.bytes == 0 {
+                            if req.capacity.minimum() == 0 {
                                 kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
                             } else {
                                 let mut backing = cpu
                                     .allocate_workspace(
-                                        req.bytes as usize,
+                                        onnx_runtime_ep_api::CapacityRange::exact(
+                                            (req.capacity.minimum() as usize) as u64,
+                                        ),
                                         req.alignment,
                                         req.role(),
                                     )
@@ -3067,7 +3087,7 @@ mod tests {
                                 *callbacks.get_or_insert((books.claims(), books.releases())),
                                 (books.claims(), books.releases())
                             );
-                            assert_eq!(books.used(Tier::Host), req.bytes);
+                            assert_eq!(books.used(Tier::Host), req.capacity.minimum());
                         }
                         backing_pool.trim_idle(u64::MAX).unwrap();
                         assert_eq!(books.used(Tier::Host), 0);

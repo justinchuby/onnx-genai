@@ -121,7 +121,7 @@ impl Kernel for IfKernel {
         let layout = std::alloc::Layout::array::<f32>(captured.shape[0]).map_err(|_| EpError::KernelFailed("shared mock If captured input exceeds addressable workspace capacity; reduce the input extent".into()))?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: layout.size() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
                 alignment: layout.align(),
                 ..WorkspaceRequirement::NONE
             },

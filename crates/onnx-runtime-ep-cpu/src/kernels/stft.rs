@@ -483,7 +483,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(ready.bytes, 4 * 3 * 4);
+        assert_eq!(ready.capacity.minimum(), 4 * 3 * 4);
         let mut scalar_only = metadata;
         scalar_only[2].present = false;
         assert_eq!(
@@ -507,9 +507,9 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(ready.bytes, 48);
+        assert_eq!(ready.capacity.minimum(), 48);
         assert!(StftKernel::scratch_layout(usize::MAX / 4, 1).is_err());
-        assert_eq!(StftKernel::requirement(3, 0).unwrap().bytes, 0);
+        assert_eq!(StftKernel::requirement(3, 0).unwrap().capacity.minimum(), 0);
     }
 
     #[test]
@@ -672,7 +672,11 @@ mod tests {
         let mut output = Owned::zeros_f32(&[1, 1, 4, 2]);
         let request = StftKernel::requirement(4, 1).unwrap();
         let first = provider
-            .allocate_workspace(64, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(64),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         provider.deallocate_workspace(first).unwrap();
@@ -690,7 +694,11 @@ mod tests {
         let calls = (books.claims(), books.releases());
         for _ in 0..4096 {
             let mut allocation = provider
-                .allocate_workspace(64, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(

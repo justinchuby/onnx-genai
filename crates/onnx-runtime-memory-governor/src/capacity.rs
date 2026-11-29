@@ -33,6 +33,23 @@ impl CapacityRange {
         }
     }
 
+    /// Capacity bounds covering either of two serial uses of the same lane.
+    pub fn serial_peak(self, other: Self) -> Self {
+        Self {
+            minimum: self.minimum.max(other.minimum),
+            preferred: self.preferred.max(other.preferred),
+        }
+    }
+
+    /// Prefer retaining previously funded capacity without promoting it into
+    /// a new correctness minimum when a replacement is necessary.
+    pub fn retaining_peak(self, bytes: u64) -> Self {
+        Self {
+            minimum: self.minimum,
+            preferred: self.preferred.max(bytes),
+        }
+    }
+
     pub const fn minimum(self) -> u64 {
         self.minimum
     }
@@ -44,6 +61,21 @@ impl CapacityRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_peaks_never_increase_the_correctness_minimum() {
+        assert_eq!(
+            CapacityRange::exact(16).retaining_peak(64),
+            CapacityRange::new(16, 64).unwrap()
+        );
+        assert_eq!(
+            CapacityRange::new(16, 48).unwrap().retaining_peak(64),
+            CapacityRange::new(16, 64).unwrap()
+        );
+        assert_eq!(
+            CapacityRange::new(16, 96).unwrap().retaining_peak(64),
+            CapacityRange::new(16, 96).unwrap()
+        );
+    }
     #[test]
     fn capacity_bounds_are_validated_without_losing_either_value() {
         let error = CapacityRange::new(9, 8).unwrap_err().to_string();
