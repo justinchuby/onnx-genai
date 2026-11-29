@@ -16,24 +16,25 @@ pub(crate) fn ensure_execution_supported(graph: &Graph) -> Result<()> {
             ),
         });
     }
-    let overridable: Vec<_> = graph
-        .inputs
-        .iter()
-        .copied()
-        .filter(|value| graph.is_initializer(*value) && !graph.is_constant_initializer(*value))
-        .map(|value| {
-            graph
-                .value(value)
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{value:?}"))
-        })
-        .collect();
-    if !overridable.is_empty() {
+    Ok(())
+}
+
+fn ensure_provider_supports_initializer_defaults(
+    graph: &Graph,
+    ep: &dyn ExecutionProvider,
+) -> Result<()> {
+    if let Some(input) = graph.overridable_initializer_inputs().next()
+        && !ep.supports_overridable_initializer_inputs()
+    {
+        let name = graph
+            .value(input)
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("value#{}", input.0));
         return Err(SessionError::UnsupportedModel {
             reason: format!(
-                "initializer-backed graph input(s) {} are overridable defaults, which execution does not support yet; remove them from graph inputs or bind them through a runtime that supports overridable initializers",
-                overridable.join(", ")
+                "provider '{}' does not declare overridable initializer input support for '{name}'; select a provider implementing mutable parameter defaults (the native CPU leaf executor supports this), or export immutable initializers",
+                ep.name()
             ),
         });
     }
@@ -304,6 +305,30 @@ pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<(
 }
 
 pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
+    // ONNX control-flow formals receive actual node inputs. In modern IR
+    // they cannot also have initializer defaults; lexical captures are
+    // separate values and remain supported. Custom graph attributes retain
+    // their operator-defined signatures.
+    for ((owner, attribute), body) in &graph.subgraphs {
+        let node = graph.nodes.get(*owner).ok_or_else(|| SessionError::Internal(format!("subgraph '{attribute}' refers to missing node #{}; rebuild the graph's control-flow ownership before creating a session", owner.0)))?;
+        if node.is_default_domain()
+            && matches!(node.op_type.as_str(), "If" | "Loop" | "Scan")
+            && let Some(input) = body.overridable_initializer_inputs().next()
+        {
+            let name = body
+                .value(input)
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("value#{}", input.0));
+            return Err(SessionError::ControlFlow {
+                op: node.op_type.clone(),
+                reason: format!(
+                    "node #{} subgraph '{attribute}' formal input '{name}' is also an initializer default; ONNX IR >= 4 forbids initializer defaults on these control-flow formals; remove this initializer and pass its value as a node input instead",
+                    node.id.0
+                ),
+            });
+        }
+    }
     for (_, node) in graph.nodes.iter() {
         if node.op_type == "If" && matches!(node.domain.as_str(), "" | "ai.onnx") {
             validate_if_branch_outputs(graph, node)?;
@@ -1283,6 +1308,7 @@ impl Executor {
         placement: BuildPlacement,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
+        ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
         let artifact_config = Self::resolve_artifact_config(ep.as_ref(), instance_id)?;
         let mut artifact_transaction =
@@ -1319,6 +1345,9 @@ impl Executor {
         providers: &[crate::hetero::ProviderPlacement],
         cpu: &Arc<dyn ExecutionProvider>,
     ) -> Result<Self> {
+        if graph.overridable_initializer_inputs().next().is_some() {
+            return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
+        }
         let planned_graph = plan.legalized_graph.as_deref().unwrap_or(graph).clone();
         let heterogeneous =
             crate::hetero::HeterogeneousExecutor::build(plan, graph, weights, providers)?;
@@ -1358,6 +1387,9 @@ impl Executor {
             placement_mode,
             fallback_ep.as_ref(),
         )?;
+        // Placement and provider passes may change the graph or selected provider.
+        // Validate the actual executor contract as well as the pre-allocation guard.
+        ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         // Topological order up front: also validates the selected graph is a DAG.
         let order = graph.topological_order()?;
         let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep.as_ref(), &graph)?;
@@ -1427,6 +1459,7 @@ impl Executor {
 
         // 4) name → value id and the set of caller-required inputs.
         let (input_index, required_inputs, name_index) = Self::build_name_indexes(&graph);
+        let overridable_inputs = graph.overridable_initializer_inputs().collect();
 
         let workspace_node_locations =
             super::bindings::collect_workspace_node_locations(ep.as_ref(), &graph, &plan)?;
@@ -1472,6 +1505,7 @@ impl Executor {
             plan,
             input_index,
             required_inputs,
+            overridable_inputs,
             has_symbols,
             cache: KernelCache::default(),
             name_index,
@@ -1896,12 +1930,21 @@ impl Executor {
             let dtype = weight.dtype();
             let dims = weight.dims().to_vec();
             value_dtypes.insert(vid, dtype);
-            value_shapes.insert(vid, Some(dims.iter().map(|&d| Dim::Static(d)).collect()));
+            let overridable = graph.inputs.contains(&vid) && !graph.is_constant_initializer(vid);
+            value_shapes.insert(
+                vid,
+                if overridable {
+                    graph.value(vid).tensor_shape().cloned()
+                } else {
+                    Some(dims.iter().map(|&d| Dim::Static(d)).collect())
+                },
+            );
             if dtype == DataType::String {
                 continue;
             }
             let value = graph.value(vid);
-            let prepared_only = !value.is_graph_output
+            let prepared_only = !overridable
+                && !value.is_graph_output
                 && !value.consumers.is_empty()
                 && value.consumers.uses().into_iter().all(|(node, input_idx)| {
                     ep.prepares_immutable_constant(graph.node(node), input_idx as usize)
@@ -1912,7 +1955,10 @@ impl Executor {
                 }
                 continue;
             }
-            if !ep.device_id().is_host_accessible() && weight_handles.contains_key(&vid) {
+            if !overridable
+                && !ep.device_id().is_host_accessible()
+                && weight_handles.contains_key(&vid)
+            {
                 if initializer_span.is_some() {
                     lazy_initializers += 1;
                 }
@@ -1944,6 +1990,7 @@ impl Executor {
             };
             let buf = if ep.device_id().is_host_accessible()
                 && producer_less
+                && !overridable
                 && !bytes.is_empty()
                 && (bytes.as_ptr() as usize).is_multiple_of(borrow_align)
             {
@@ -2239,10 +2286,12 @@ impl Executor {
         let mut input_index = HashMap::new();
         let mut required_inputs = Vec::new();
         for &vid in &graph.inputs {
-            if graph.initializers.contains_key(&vid) {
-                continue; // pre-filled; not a caller input
+            if graph.is_constant_initializer(vid) {
+                continue;
             }
-            required_inputs.push(vid);
+            if !graph.is_initializer(vid) {
+                required_inputs.push(vid);
+            }
             if let Some(name) = &graph.value(vid).name {
                 input_index.insert(name.clone(), vid);
             }
@@ -2776,7 +2825,10 @@ impl Executor {
     ) -> Result<()> {
         for index in 0..self.all_value_ids.len() {
             let vid = self.all_value_ids[index];
-            if self.graph.initializers.contains_key(&vid) || excluded(vid) {
+            if (self.graph.initializers.contains_key(&vid)
+                && !self.overridable_inputs.contains(&vid))
+                || excluded(vid)
+            {
                 continue;
             }
             // Sequence-typed values own no tensor buffer (their list lives in

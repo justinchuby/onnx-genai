@@ -166,6 +166,9 @@ pub struct LazyWeightCandidate {
 pub fn lazy_weight_candidates(graph: &Graph) -> Vec<LazyWeightCandidate> {
     let mut candidates = Vec::new();
     for &value in graph.initializers.keys() {
+        if !graph.is_constant_initializer(value) {
+            continue;
+        }
         let graph_value = graph.value(value);
         let consumers = graph.consumers(value);
         let Some(&first_consumer) = consumers.first() else {
@@ -1288,6 +1291,47 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn lazy_weight_candidates_exclude_mutable_defaults_but_keep_legacy_constants() {
+        use onnx_runtime_ir::{Node, NodeId, TensorData, WeightRef, static_shape};
+        for version in [3, 10] {
+            let mut graph = Graph::new();
+            graph.ir_version = Some(version);
+            let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 2]));
+            let weight =
+                graph.create_named_value("weight", DataType::Float32, static_shape([2, 2]));
+            let output =
+                graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+            graph.add_input(input);
+            graph.add_input(weight);
+            graph.add_output(output);
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2, 2],
+                    vec![0; 16],
+                ))),
+            );
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(input), Some(weight)],
+                vec![output],
+            ));
+            let candidates = lazy_weight_candidates(&graph);
+            if version < 4 {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].value, weight);
+            } else {
+                assert!(
+                    candidates.is_empty(),
+                    "mutable defaults cannot retain source-only paging handles"
+                );
+            }
+        }
+    }
 
     fn resident() -> ResidentWeight {
         ResidentWeight::new(DataType::Uint8, vec![4], vec![1, 2, 3, 4]).unwrap()

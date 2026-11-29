@@ -509,10 +509,12 @@ pub(crate) struct Executor {
     pub(super) value_dtypes: HashMap<ValueId, DataType>,
     /// Topologically ordered execution plan (structure only; shapes per run).
     pub(super) plan: Vec<NodePlan>,
-    /// name → value id for the graph inputs the caller must supply.
+    /// Name → value id for caller-bindable required and defaulted graph inputs.
     pub(super) input_index: HashMap<String, ValueId>,
     /// Value ids the caller must supply at `run` (graph inputs minus initializers).
     pub(super) required_inputs: Vec<ValueId>,
+    /// Modern optional inputs whose immutable source supplies omitted values.
+    pub(super) overridable_inputs: super::initializer_defaults::OverridableInputs,
     /// Whether any value in the graph carries a symbolic dim. A fully-static
     /// graph is materialized eagerly at build; a symbolic graph defers buffer
     /// allocation and kernel compilation to the first `run` that fixes shapes.

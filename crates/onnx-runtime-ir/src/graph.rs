@@ -480,6 +480,15 @@ impl Graph {
             && (self.ir_version.is_some_and(|version| version < 4) || !self.inputs.contains(&value))
     }
 
+    /// Modern initializer-backed inputs are caller-overridable defaults.
+    /// Legacy (IR < 4) initializer/input overlap remains immutable.
+    pub fn overridable_initializer_inputs(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.inputs
+            .iter()
+            .copied()
+            .filter(|&value| self.is_initializer(value) && !self.is_constant_initializer(value))
+    }
+
     // === Traversal ===
 
     /// Direct predecessors: nodes that produce this node's inputs.

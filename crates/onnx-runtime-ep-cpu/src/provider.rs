@@ -403,6 +403,10 @@ fn current_workspace_context() -> onnx_runtime_ep_api::WorkspaceContextKey {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        self.graph_compiler.is_none()
+    }
+
     fn nested_graph_policy(&self) -> onnx_runtime_ep_api::NestedGraphPolicy {
         self.graph_compiler.as_ref().map_or(
             onnx_runtime_ep_api::NestedGraphPolicy::PartitionIndependently,

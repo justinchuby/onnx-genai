@@ -139,9 +139,20 @@ fn exact_routing_composite_refuses_short_budget_and_reuses_one_owner() {
                                 report,
                                 onnx_runtime_session::WorkspacePreparationReport::Deferred { .. }
                             ));
+                            assert_eq!(report.known().step().capacity.minimum(), 0);
                         }
                         if budget < exact {
-                            assert!(session.run(&inputs).is_err());
+                            assert_eq!(
+                                books.used(Tier::Host),
+                                0,
+                                "metadata deferral is not a live workspace reservation"
+                            );
+                            let error = session.run(&inputs).unwrap_err().to_string();
+                            assert!(
+                                error.contains("workspace")
+                                    && (error.contains("host") || error.contains("Host")),
+                                "{error}"
+                            );
                             assert_eq!(books.used(Tier::Host), 0);
                             assert!(manager.snapshot().unwrap().allocations.is_empty());
                             break;

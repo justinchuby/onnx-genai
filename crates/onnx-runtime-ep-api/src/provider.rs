@@ -1285,6 +1285,13 @@ pub trait ExecutionProvider: Send + Sync {
     /// EP identifier (snake_case, e.g. `"cpu_ep"`, `"cuda_ep"`).
     fn name(&self) -> &str;
 
+    /// A provider/executor integration may consume mutable initializer inputs
+    /// only when compilation preserves their runtime values and input buffers.
+    /// This is distinct from immutable prepared weights.
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        false
+    }
+
     fn device_type(&self) -> DeviceType;
     fn device_id(&self) -> DeviceId;
 
