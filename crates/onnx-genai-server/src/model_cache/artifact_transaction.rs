@@ -23,10 +23,34 @@ pub(crate) struct ArtifactPublications {
 pub(crate) struct ArtifactCommitPending(pub(super) String);
 impl CacheRoot {
     pub(super) fn sync_directory(&self, path: &Path) -> anyhow::Result<()> {
-        std::fs::File::open(path)
-            .with_context(|| format!("open cache directory '{}' for durability", path.display()))?
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(not(windows))]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // CreateFile requires BACKUP_SEMANTICS for directory handles;
+            // FlushFileBuffers (File::sync_all) requires GENERIC_WRITE.
+            // https://learn.microsoft.com/windows/win32/fileio/obtaining-a-handle-to-a-directory
+            // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "open cache directory '{}' for transaction durability; ensure the cache directory permits metadata updates",
+                    path.display()
+                )
+            })?
             .sync_all()
-            .context("persist cache directory transaction")
+            .with_context(|| {
+                format!(
+                    "persist cache directory transaction at '{}'; check storage permissions and directory-flush support before retrying",
+                    path.display()
+                )
+            })
     }
     pub(super) fn sync_artifact_tree(
         &self,
@@ -330,6 +354,26 @@ mod tests {
             models: 8,
         }
     }
+    #[test]
+    fn directory_durability_flushes_and_closes_handles_without_hiding_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let original = root.path().join("directory-flush");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("payload"), b"retained").unwrap();
+        cache.0.sync_directory(&original).unwrap();
+        // A directory flush must release its handle, including on Windows.
+        let renamed = root.path().join("directory-flushed");
+        std::fs::rename(&original, &renamed).unwrap();
+        cache.0.sync_directory(root.path()).unwrap();
+        assert_eq!(std::fs::read(renamed.join("payload")).unwrap(), b"retained");
+        let error = cache.0.sync_directory(&original).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("open cache directory"), "{message}");
+        assert!(message.contains("directory-flush"), "{message}");
+        assert!(message.contains("metadata updates"), "{message}");
+    }
+
     async fn plan(
         hub: &HubClient,
         cache: &ModelCache,
