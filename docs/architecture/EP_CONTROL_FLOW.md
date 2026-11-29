@@ -79,6 +79,23 @@ parked allocation reports an error, then returns the first cleanup failure.
 The scope adds no allocation, memory-governor request or provider callback to an
 already-clean run.
 
+`HostTensorRef<'a>` and `InferenceSession::run_host_inputs` expose that same run
+boundary to contiguous fixed-width host storage without manufacturing an owning
+Tensor or a fake import guard. Shape and backing slices remain borrowed for the
+call. Construction checks addressable storage size and backing capacity; padding
+is excluded from logical data. Existing dtype/shape checks and input alignment,
+read-only, shared-storage and graph-output guards still select direct borrowing
+or the ordinary upload path. Owned Tensor inputs and borrowed views use the same
+run implementation, including managed-string handling on the owned path.
+
+This entry point returns tensor outputs and currently rejects heterogeneous
+plans explicitly. It preserves existing staging allocation policy: direct input
+borrowing removes the payload copy, but does not yet remove the owned input
+buffer reserved before binding. Immutable ancestor banks should still use their
+canonical initializer owner and the child-template sharing path above. A
+run-scoped host view never authorizes retaining foreign Compute pointers as
+session-lifetime initializer storage.
+
 ## Runtime output shapes
 
 Known-rank metadata and unknown rank remain distinct: `Some([])` is a scalar;

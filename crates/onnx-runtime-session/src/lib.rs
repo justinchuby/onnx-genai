@@ -60,9 +60,11 @@ mod epcontext;
 mod executor;
 mod fp16_decode;
 pub mod hetero;
+mod input;
 mod plugin_provider;
 pub mod sequence;
 mod tensor;
+pub use input::HostTensorRef;
 
 fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
     onnx_runtime_tracer::global_context()
@@ -1464,6 +1466,14 @@ impl InferenceSession {
     /// Run inference with named inputs, returning the graph outputs in order.
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         self.exec.run(inputs)
+    }
+
+    /// Run with contiguous host bytes whose owner remains borrowed until return.
+    /// Applies the same alignment, immutable-use, dtype and shape guards as
+    /// `run`; padding is excluded and input aliases are removed on unwind too.
+    /// Heterogeneous plans require owned Tensor inputs via `run`.
+    pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
+        self.exec.run_host_inputs(inputs)
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens

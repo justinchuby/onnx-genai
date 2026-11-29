@@ -1114,9 +1114,9 @@ impl Executor {
 
     /// Bind the graph's symbols to concrete sizes from the actual bound-input
     /// shapes, validating rank and static dims and detecting symbol conflicts.
-    pub(super) fn bind_symbols(
+    pub(super) fn bind_symbols<I: RunInput>(
         &self,
-        inputs: &[(&str, &Tensor)],
+        inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<HashMap<SymbolId, usize>> {
         let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
@@ -1130,13 +1130,15 @@ impl Executor {
             // Ordinary host uploads borrow/copy a contiguous byte prefix. A
             // custom strided Tensor must never be silently reinterpreted as
             // dense storage; explicit fixed-stride bindings carry that layout.
-            if !tensor.layout.is_contiguous(&tensor.shape) {
+            if !tensor.is_contiguous() {
                 return Err(SessionError::Internal(format!(
-                    "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary Tensor uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
-                    tensor.layout.strides, tensor.dtype, tensor.shape
+                    "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary host input uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
+                    tensor.strides(),
+                    tensor.dtype(),
+                    tensor.shape()
                 )));
             }
-            self.bind_input_shape(name, vid, tensor.dtype, &tensor.shape, &mut bindings)?;
+            self.bind_input_shape(name, vid, tensor.dtype(), tensor.shape(), &mut bindings)?;
         }
         for (&vid, value) in &external.inputs {
             let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
@@ -1224,6 +1226,32 @@ impl Executor {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn run_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        if self.heterogeneous.is_some() {
+            return Err(SessionError::UnsupportedModel { reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into() });
+        }
+        let result = self.run_scoped_mode(
+            inputs,
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            RunMode::Eager,
+            None,
+            None,
+        );
+        self.release_workspaces()?;
+        let ScopedRunResult::Executed(outputs) = result? else {
+            unreachable!("eager runs execute")
+        };
+        outputs.into_iter().map(|output| match output {
+            Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
+            Some(SessionOutput::Sequence(_)) => Err(SessionError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for Sequence graph outputs".into() }),
+            None => Err(SessionError::Internal("run_host_inputs unexpectedly suppressed an unbound graph output; inspect the output binding plan".into())),
+        }).collect()
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
@@ -1480,7 +1508,7 @@ impl Executor {
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let artifact_requirement = self.cap().provider_artifact_requirement.clone();
         let external = self.prepare_external_bindings(bindings)?;
-        let result = self.run_scoped_mode(
+        let result = self.run_scoped_mode::<&Tensor>(
             &[],
             &HashMap::new(),
             &external,

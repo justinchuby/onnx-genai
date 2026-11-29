@@ -2091,3 +2091,26 @@ fn guard_enabled_mixed_fails_closed() {
         "error should point at the deferred issue: {msg}"
     );
 }
+
+#[test]
+fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
+    let mut executor =
+        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator).unwrap();
+    assert!(executor.heterogeneous_placement_report().is_some());
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
+    let error = executor
+        .run_host_inputs(&[("x", view)])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("heterogeneous plan") && error.contains("owned Tensor"),
+        "{error}"
+    );
+    assert_eq!(
+        executor.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -2., -0., -4.]
+    );
+}

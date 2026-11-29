@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::input::RunInput;
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, DevicePtrMut, DeviceValidationRegistration, DeviceValidationToken, EpError,
@@ -1124,3 +1125,6 @@ mod resize_recovery_tests;
 
 #[cfg(test)]
 mod graph_kernel_tests;
+
+#[cfg(test)]
+mod host_input_tests;
