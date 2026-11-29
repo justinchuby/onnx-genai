@@ -6,6 +6,7 @@ use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
 use crate::handlers::norm_axis;
 use crate::registry::InferenceRegistry;
+use onnx_runtime_ir::DataType;
 
 /// `LayerNormalization`: output 0 is the input shape; optional `Mean` and
 /// `InvStdDev` outputs are the input shape with the normalised axes set to `1`.
@@ -21,11 +22,30 @@ pub fn layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     for d in reduced.iter_mut().skip(axis) {
         *d = DimExpr::constant(1);
     }
+    let stats_dtype = if ctx.node.op_type == "LayerNormalization"
+        && ctx.node.is_default_domain()
+        && ctx.opset("") >= 17
+    {
+        match ctx.node.attr("stash_type").and_then(|attr| attr.as_int()) {
+            None | Some(1) => DataType::Float32,
+            Some(16) => DataType::BFloat16,
+            Some(raw) => {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.op().into(),
+                    detail: format!(
+                        "stash_type {raw} is invalid; expected FLOAT (1) or BFLOAT16 (16)"
+                    ),
+                });
+            }
+        }
+    } else {
+        x.dtype
+    };
     if ctx.num_outputs() > 1 {
-        ctx.set_output(1, x.dtype, reduced.clone());
+        ctx.set_output(1, stats_dtype, reduced.clone());
     }
     if ctx.num_outputs() > 2 {
-        ctx.set_output(2, x.dtype, reduced);
+        ctx.set_output(2, stats_dtype, reduced);
     }
     Ok(())
 }
@@ -47,10 +67,20 @@ pub fn skip_layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
         *d = DimExpr::constant(1);
     }
     if ctx.num_outputs() > 1 {
-        ctx.set_output(1, x.dtype, reduced.clone());
+        let dtype = if ctx.node.outputs.get(1).is_some_and(Option::is_none) {
+            DataType::Float32
+        } else {
+            x.dtype
+        };
+        ctx.set_output(1, dtype, reduced.clone());
     }
     if ctx.num_outputs() > 2 {
-        ctx.set_output(2, x.dtype, reduced);
+        let dtype = if ctx.node.outputs.get(2).is_some_and(Option::is_none) {
+            DataType::Float32
+        } else {
+            x.dtype
+        };
+        ctx.set_output(2, dtype, reduced);
     }
     if ctx.num_outputs() > 3 {
         ctx.set_output_type(3, x);

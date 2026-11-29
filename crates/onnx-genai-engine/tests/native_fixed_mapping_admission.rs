@@ -48,9 +48,18 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let root = tempfile::tempdir()?;
-    for name in ["tokenizer.json", "inference_metadata.yaml"] {
-        std::fs::copy(fixture.join(name), root.path().join(name))?;
-    }
+    std::fs::copy(
+        fixture.join("tokenizer.json"),
+        root.path().join("tokenizer.json"),
+    )?;
+    let metadata = std::fs::read_to_string(fixture.join("inference_metadata.yaml"))?;
+    let binary_metadata =
+        metadata.replace("artifact: model.onnx.textproto", "artifact: model.onnx");
+    assert_ne!(
+        binary_metadata, metadata,
+        "fixture metadata must bind the decoder artifact"
+    );
+    std::fs::write(root.path().join("inference_metadata.yaml"), binary_metadata)?;
     let bytes = onnx_runtime_loader::read_model_binary(fixture.join("model.onnx.textproto"))?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let tensor = model
