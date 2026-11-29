@@ -1217,20 +1217,27 @@ impl<'a> PublishedOrtOutputs<'a> {
     }
 }
 
-/// Heap-owned intermediate tensor buffer for multi-node subgraph execution.
-///
-/// The backing bytes are either owned on the host (`data`, used by unit tests
-/// and as a fallback) or borrowed from an ORT scratch allocation (`scratch_ptr`,
-/// non-null). For device EPs (CUDA) the scratch allocation lives in device
-/// memory, so kernels can read/write intermediates directly on the GPU without
-/// an illegal host-pointer dereference. ORT owns scratch memory for the
-/// duration of the `Compute` call, which exactly matches an intermediate's
-/// lifetime, so `IntermediateBuf` never frees `scratch_ptr`.
+/// The storage authority of one routed intermediate. Returned output owners
+/// are immutable inputs to later nodes, never scratch or writable pool entries.
+pub(crate) enum IntermediateStorage {
+    Host(Vec<u8>),
+    Returned(onnx_runtime_ep_api::HostOutputBytes),
+    Scratch(*mut u8),
+}
+impl IntermediateStorage {
+    fn returned(bytes: onnx_runtime_ep_api::HostOutputBytes) -> Self {
+        match bytes.try_into_vec() {
+            Ok(bytes) => Self::Host(bytes),
+            Err(owner) => Self::Returned(owner),
+        }
+    }
+}
+
+/// Routed intermediate metadata and its single storage authority. Scratch is
+/// borrowed from ORT for this Compute call; host vectors and returned owners
+/// are released or recycled only after their last consumer finishes.
 pub(crate) struct IntermediateBuf {
-    pub(crate) data: Vec<u8>,
-    /// When non-null, the buffer is backed by ORT scratch memory (possibly on
-    /// device) instead of the host `data` vector. Not owned — never freed here.
-    pub(crate) scratch_ptr: *mut u8,
+    pub(crate) storage: IntermediateStorage,
     /// Inline rather than `Vec` because every buffer-sink output built one of
     /// each per node, and a rank that fits inline needs no allocator at all.
     /// The struct is wider as a result and is moved twice on the routed path
@@ -1243,21 +1250,19 @@ pub(crate) struct IntermediateBuf {
 }
 
 impl IntermediateBuf {
-    /// Raw const pointer to the backing bytes (scratch if set, else host `data`).
     fn ptr(&self) -> *const u8 {
-        if self.scratch_ptr.is_null() {
-            self.data.as_ptr()
-        } else {
-            self.scratch_ptr.cast_const()
+        match &self.storage {
+            IntermediateStorage::Host(bytes) => bytes.as_ptr(),
+            IntermediateStorage::Returned(bytes) => bytes.as_ptr(),
+            IntermediateStorage::Scratch(pointer) => pointer.cast_const(),
         }
     }
 
-    /// Raw mutable pointer to the backing bytes (scratch if set, else host).
-    fn ptr_mut(&mut self) -> *mut u8 {
-        if self.scratch_ptr.is_null() {
-            self.data.as_mut_ptr()
-        } else {
-            self.scratch_ptr
+    fn ptr_mut(&mut self) -> Result<*mut u8, String> {
+        match &mut self.storage {
+            IntermediateStorage::Host(bytes) => Ok(bytes.as_mut_ptr()),
+            IntermediateStorage::Scratch(pointer) => Ok(*pointer),
+            IntermediateStorage::Returned(_) => Err("routed kernel output owns immutable host storage; allocate a distinct writable output instead of overwriting a prior node's payload".into()),
         }
     }
 
@@ -3301,8 +3306,7 @@ unsafe extern "C" fn compute_execute(
                                         new_bufs.push((
                                             *buffer_index,
                                             IntermediateBuf {
-                                                data: Vec::new(),
-                                                scratch_ptr: scratch,
+                                                storage: IntermediateStorage::Scratch(scratch),
                                                 shape: crate::dim_vec::DimVec::from_slice(
                                                     &output.shape,
                                                 ),
@@ -3325,17 +3329,21 @@ unsafe extern "C" fn compute_execute(
                             let mut ort_iter =
                                 ort_outputs.iter_mut().map(|output| output.view_mut());
                             let mut buffer_iter = new_bufs.iter_mut();
-                            let mut output_views: Vec<TensorMut<'_>> = slot_kinds
+                            let output_views: Result<Vec<TensorMut<'_>>, String> = slot_kinds
                                 .iter()
                                 .map(|kind| match kind {
-                                    RoutedSlotKind::Ort => ort_iter.next().unwrap(),
+                                    RoutedSlotKind::Ort => Ok(ort_iter.next().unwrap()),
                                     RoutedSlotKind::Buffer => {
                                         let (_, buffer) = buffer_iter.next().unwrap();
                                         buf_view_mut(buffer)
                                     }
-                                    RoutedSlotKind::Absent(_) => absent_output_view(),
+                                    RoutedSlotKind::Absent(_) => Ok(absent_output_view()),
                                 })
                                 .collect();
+                            let mut output_views = match output_views {
+                                Ok(views) => views,
+                                Err(error) => return fail_status(&format!("Compute: {error}")),
+                            };
                             if let Err(error) = entry.kernel.materialize_kernel_sized_device(
                                 &kernel_inputs,
                                 &mut output_views,
@@ -3366,7 +3374,7 @@ unsafe extern "C" fn compute_execute(
                                     ));
                                 }
                                 if let Some(stale) = intermediates[buffer_index].take() {
-                                    host_pool.recycle_intermediate(stale.data);
+                                    host_pool.recycle_storage(stale.storage);
                                 }
                                 intermediates[buffer_index] = Some(buffer);
                             }
@@ -3374,7 +3382,7 @@ unsafe extern "C" fn compute_execute(
                                 &retire_items[retire_starts[node_idx]..retire_starts[node_idx + 1]]
                             {
                                 if let Some(dead) = intermediates[buffer_index].take() {
-                                    host_pool.recycle_intermediate(dead.data);
+                                    host_pool.recycle_storage(dead.storage);
                                 }
                             }
                             continue;
@@ -3502,8 +3510,7 @@ unsafe extern "C" fn compute_execute(
                                     new_bufs.push((
                                         *buf_idx,
                                         IntermediateBuf {
-                                            data: output.bytes,
-                                            scratch_ptr: std::ptr::null_mut(),
+                                            storage: IntermediateStorage::returned(output.bytes),
                                             shape: crate::dim_vec::DimVec::from_slice(
                                                 &output.shape,
                                             ),
@@ -3540,7 +3547,7 @@ unsafe extern "C" fn compute_execute(
                                 ));
                             }
                             if let Some(stale) = intermediates[buf_idx].take() {
-                                host_pool.recycle_intermediate(stale.data);
+                                host_pool.recycle_storage(stale.storage);
                             }
                             intermediates[buf_idx] = Some(buf);
                         }
@@ -3548,7 +3555,7 @@ unsafe extern "C" fn compute_execute(
                             &retire_items[retire_starts[node_idx]..retire_starts[node_idx + 1]]
                         {
                             if let Some(dead) = intermediates[buf_idx].take() {
-                                host_pool.recycle_intermediate(dead.data);
+                                host_pool.recycle_storage(dead.storage);
                             }
                         }
                         continue;
@@ -3716,7 +3723,7 @@ unsafe extern "C" fn compute_execute(
                                 ));
                             }
                         };
-                        let (data, scratch_ptr, device) = match intermediate_scratch {
+                        let (storage, device) = match intermediate_scratch {
                             Some(mem_info) => {
                                 match unsafe {
                                     alloc_scratch(api_ref, kernel_context, mem_info, byte_len)
@@ -3732,7 +3739,7 @@ unsafe extern "C" fn compute_execute(
                                             Ok(device) => device,
                                             Err(error) => return fail_status(&error),
                                         };
-                                        (Vec::new(), ptr.cast::<u8>(), device)
+                                        (IntermediateStorage::Scratch(ptr.cast::<u8>()), device)
                                     }
                                     Err(e) => {
                                         return fail_status(&format!(
@@ -3742,16 +3749,14 @@ unsafe extern "C" fn compute_execute(
                                 }
                             }
                             None => (
-                                host_pool.take_intermediate(byte_len),
-                                std::ptr::null_mut(),
+                                IntermediateStorage::Host(host_pool.take_intermediate(byte_len)),
                                 DeviceId::cpu(),
                             ),
                         };
                         new_bufs.push((
                             buf_idx,
                             IntermediateBuf {
-                                data,
-                                scratch_ptr,
+                                storage,
                                 // `shape` is borrowed from the reusable buffer,
                                 // which the next node overwrites, so the buf
                                 // owns a copy. Now an inline copy rather than
@@ -3804,7 +3809,7 @@ unsafe extern "C" fn compute_execute(
                                 .iter()
                                 .enumerate()
                                 .map(|(slot_idx, kind)| match kind {
-                                    RoutedSlotKind::Ort => ort_iter.next().unwrap(),
+                                    RoutedSlotKind::Ort => Ok(ort_iter.next().unwrap()),
                                     RoutedSlotKind::Buffer => {
                                         let (_, buf) = buf_iter.next().unwrap();
                                         buf_view_mut(buf)
@@ -3813,14 +3818,14 @@ unsafe extern "C" fn compute_execute(
                                         let (_, scratch_buf, dtype) = &mut absent_scratch[*idx];
                                         let shape = &absent_shapes[slot_idx];
                                         let strides = &absent_strides_storage[*idx];
-                                        TensorMut::new(
+                                        Ok(TensorMut::new(
                                             DevicePtrMut(scratch_buf.as_mut_ptr().cast()),
                                             *dtype,
                                             shape.as_slice(),
                                             strides.as_slice(),
                                             DeviceId::cpu(),
                                         )
-                                        .mark_absent()
+                                        .mark_absent())
                                     }
                                 });
                         if slot_kinds.len() <= INLINE_OPERANDS {
@@ -3831,7 +3836,10 @@ unsafe extern "C" fn compute_execute(
                             // here -- the seeded tail past `slot_kinds.len()` is
                             // left alone and never handed to the kernel.
                             for (dst, view) in inline_views.iter_mut().zip(views) {
-                                *dst = view;
+                                *dst = match view {
+                                    Ok(view) => view,
+                                    Err(error) => return fail_status(&format!("Compute: {error}")),
+                                };
                             }
                             &mut inline_views[..slot_kinds.len()]
                         } else {
@@ -3850,7 +3858,10 @@ unsafe extern "C" fn compute_execute(
                             crate::dispatch_probe::count(
                                 crate::dispatch_probe::Event::DispatchAlloc,
                             );
-                            heap_views = Vec::from_iter(views);
+                            heap_views = match views.collect::<Result<Vec<_>, String>>() {
+                                Ok(views) => views,
+                                Err(error) => return fail_status(&format!("Compute: {error}")),
+                            };
                             &mut heap_views[..]
                         }
                     };
@@ -3930,7 +3941,7 @@ unsafe extern "C" fn compute_execute(
                             ));
                         }
                         if let Some(stale) = intermediates[buf_idx].take() {
-                            host_pool.recycle_intermediate(stale.data);
+                            host_pool.recycle_storage(stale.storage);
                         }
                         intermediates[buf_idx] = Some(buf);
                     }
@@ -3943,13 +3954,13 @@ unsafe extern "C" fn compute_execute(
                         &retire_items[retire_starts[node_idx]..retire_starts[node_idx + 1]]
                     {
                         if let Some(dead) = intermediates[buf_idx].take() {
-                            host_pool.recycle_intermediate(dead.data);
+                            host_pool.recycle_storage(dead.storage);
                         }
                     }
                 }
 
                 for slot in intermediates.drain(..).flatten() {
-                    host_pool.recycle_intermediate(slot.data);
+                    host_pool.recycle_storage(slot.storage);
                 }
             } else if exported.entries.len() == 1 {
                 // ── Fast path: single-kernel subgraph ─────────────────────────
@@ -4949,9 +4960,14 @@ impl HostPool {
 
     /// Hand a dead host intermediate back for reuse.
     ///
-    /// Buffers backed by ORT scratch have an empty `data` vector — they carry a
-    /// borrowed `scratch_ptr` instead — so they are dropped here rather than
-    /// pooled.
+    /// Only owned writable vectors are pooled. Scratch stays with ORT and
+    /// returned immutable owners release through their original allocator.
+    fn recycle_storage(&mut self, storage: IntermediateStorage) {
+        if let IntermediateStorage::Host(bytes) = storage {
+            self.recycle_intermediate(bytes);
+        }
+    }
+
     fn recycle_intermediate(&mut self, buf: Vec<u8>) {
         if buf.capacity() == 0 {
             return;
@@ -5064,18 +5080,20 @@ fn contiguous_strides(shape: &[usize]) -> Result<crate::dim_vec::DimVec<i64>, St
 
 /// Build a mutable TensorView from an IntermediateBuf (unsafe: caller ensures
 /// exclusive access and lifetime correctness).
-fn buf_view_mut(buf: &mut IntermediateBuf) -> onnx_runtime_ep_api::tensor::TensorMut<'_> {
+fn buf_view_mut(
+    buf: &mut IntermediateBuf,
+) -> Result<onnx_runtime_ep_api::tensor::TensorMut<'_>, String> {
     use onnx_runtime_ep_api::tensor::{DevicePtrMut, TensorMut};
     // `ptr_mut` returns a Copy raw pointer, so its mutable borrow ends here and
     // does not conflict with the immutable borrows of shape/strides below.
-    let ptr = buf.ptr_mut();
-    TensorMut::new(
+    let ptr = buf.ptr_mut()?;
+    Ok(TensorMut::new(
         DevicePtrMut(ptr.cast()),
         buf.dtype,
         &buf.shape,
         &buf.strides,
         buf.device,
-    )
+    ))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -6745,7 +6763,7 @@ mod tests {
             output: KernelSizedOutput {
                 shape: vec![1],
                 dtype: DataType::Float32,
-                bytes: 1.0f32.to_le_bytes().to_vec(),
+                bytes: 1.0f32.to_le_bytes().to_vec().into(),
             },
         };
         let input_data = [1.0f32];
@@ -6796,7 +6814,7 @@ mod tests {
         let malformed = vec![Some(KernelSizedOutput {
             shape: vec![2],
             dtype: DataType::Float32,
-            bytes: vec![0; 4],
+            bytes: vec![0; 4].into(),
         })];
         let error =
             validate_kernel_sized_outputs(&malformed, &[true], &[DataType::Float32], "test")
@@ -6806,7 +6824,7 @@ mod tests {
         let overflow = vec![Some(KernelSizedOutput {
             shape: vec![i64::MAX as usize, 3],
             dtype: DataType::Float32,
-            bytes: Vec::new(),
+            bytes: Vec::new().into(),
         })];
         let error = validate_kernel_sized_outputs(&overflow, &[true], &[DataType::Float32], "test")
             .unwrap_err();
@@ -6833,7 +6851,7 @@ mod tests {
             mem_info: std::ptr::null(),
         };
         materialize_kernel_sized(&mut output, &value, 0).unwrap();
-        assert_eq!(destination, value.bytes);
+        assert_eq!(destination.as_slice(), value.bytes.as_ref());
         assert_eq!(
             KERNEL_SIZED_MATERIALIZATION_COPIES.load(Ordering::Relaxed),
             1
@@ -9246,8 +9264,7 @@ fn after() {}
         let strides = onnx_runtime_ir::compute_contiguous_strides(&shape)
             .expect("fixture shape has representable contiguous strides");
         let buf = IntermediateBuf {
-            data,
-            scratch_ptr: std::ptr::null_mut(),
+            storage: IntermediateStorage::Host(data),
             shape: crate::dim_vec::DimVec::from_slice(&shape),
             strides: crate::dim_vec::DimVec::from_slice(&strides),
             dtype: DataType::Float32,
@@ -9260,10 +9277,57 @@ fn after() {}
     }
 
     #[test]
+    fn returned_intermediate_retains_its_owner_without_entering_the_writable_pool() {
+        use std::sync::atomic::AtomicUsize;
+        struct Owner {
+            bytes: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let bytes = 3f32.to_le_bytes().to_vec();
+        let pointer = bytes.as_ptr();
+        let payload = onnx_runtime_ep_api::HostOutputBytes::retain(Owner {
+            bytes,
+            drops: drops.clone(),
+        });
+        let clone = payload.clone();
+        let mut buffer = IntermediateBuf {
+            storage: IntermediateStorage::returned(payload),
+            shape: crate::dim_vec::DimVec::from_slice(&[1]),
+            strides: crate::dim_vec::DimVec::from_slice(&[1]),
+            dtype: DataType::Float32,
+            device: DeviceId::cpu(),
+        };
+        assert_eq!(buffer.view().data_ptr::<u8>(), pointer);
+        assert!(
+            buf_view_mut(&mut buffer)
+                .err()
+                .unwrap()
+                .contains("immutable host storage")
+        );
+        let mut pool = HostPool::default();
+        pool.recycle_storage(buffer.storage);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(clone.as_ref(), 3f32.to_le_bytes());
+        drop(clone);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn device_intermediate_view_preserves_residency() {
         let buf = IntermediateBuf {
-            data: Vec::new(),
-            scratch_ptr: std::ptr::dangling_mut(),
+            storage: IntermediateStorage::Scratch(std::ptr::dangling_mut()),
             shape: crate::dim_vec::DimVec::new(),
             strides: crate::dim_vec::DimVec::new(),
             dtype: DataType::Int64,
@@ -9601,9 +9665,9 @@ fn after() {}
     #[test]
     fn scratch_backed_buffers_are_not_pooled() {
         let pool = &mut super::HostPool::default();
-        // A scratch-backed IntermediateBuf carries an empty `data` vector and a
-        // borrowed pointer it does not own. Pooling that empty vector would
-        // fill a slot with nothing usable.
+        // ORT retains the scratch allocation; no writable host vector exists
+        // to adopt into this pool.
+        pool.recycle_storage(super::IntermediateStorage::Scratch(std::ptr::dangling_mut()));
         pool.recycle_intermediate(Vec::new());
         assert_eq!(pool.len(), 0);
         let taken = pool.take_intermediate(16);
@@ -9971,8 +10035,7 @@ fn after() {}
             .expect("fixture shape has representable contiguous strides");
         let numel: usize = dims.iter().product();
         let buf = IntermediateBuf {
-            data: vec![0u8; numel * 4],
-            scratch_ptr: std::ptr::null_mut(),
+            storage: IntermediateStorage::Host(vec![0u8; numel * 4]),
             shape: crate::dim_vec::DimVec::from_slice(&dims),
             strides,
             dtype: DataType::Float32,
@@ -10578,7 +10641,7 @@ fn after() {}
         let prod = production_source(include_str!("compute.rs"));
         let prod = prod.as_str();
 
-        for method in ["take_intermediate", "recycle_intermediate"] {
+        for method in ["take_intermediate", "recycle_storage"] {
             let calls = prod.matches(&format!(".{method}(")).count();
             let via_pool = prod.matches(&format!("host_pool.{method}(")).count();
 
@@ -10600,6 +10663,26 @@ fn after() {}
                 calls - via_pool
             );
         }
+        // The storage classifier delegates writable vectors to this same pool.
+        // No other production caller may bypass classification or construct a
+        // throwaway pool for this lower-level vector helper.
+        let classifier = prod
+            .split_once("fn recycle_storage(")
+            .unwrap()
+            .1
+            .split_once("\n    fn ")
+            .unwrap()
+            .0;
+        let delegated = classifier.matches("self.recycle_intermediate(").count();
+        assert!(
+            delegated > 0,
+            "storage classification must recycle writable vectors"
+        );
+        assert_eq!(
+            prod.matches(".recycle_intermediate(").count(),
+            delegated,
+            "vector recycling must occur only inside HostPool's storage classifier"
+        );
     }
 
     /// The `Run` path must resolve the thread-local exactly **once**. Taking

@@ -552,3 +552,80 @@ fn native_branch_materializes_a_strided_view_of_scoped_capture() {
     assert_eq!(result[0].as_ref().unwrap().shape, [3, 2]);
     assert_eq!(floats(&result), [1., 4., 2., 5., 3., 6.]);
 }
+
+#[test]
+fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
+    use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryError};
+    use std::ptr::NonNull;
+    #[derive(Debug, Default)]
+    struct Allocations {
+        inner: HostAllocator,
+        live: std::sync::Mutex<HashSet<usize>>,
+    }
+    impl DeviceAllocator for Allocations {
+        fn device(&self) -> DeviceKey {
+            self.inner.device()
+        }
+        fn allocate(
+            &self,
+            bytes: usize,
+            alignment: usize,
+        ) -> std::result::Result<NonNull<u8>, MemoryError> {
+            let pointer = self.inner.allocate(bytes, alignment)?;
+            self.live.lock().unwrap().insert(pointer.as_ptr() as usize);
+            Ok(pointer)
+        }
+        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, alignment: usize) {
+            assert!(
+                self.live
+                    .lock()
+                    .unwrap()
+                    .remove(&(pointer.as_ptr() as usize))
+            );
+            unsafe { self.inner.deallocate(pointer, bytes, alignment) };
+        }
+    }
+    let allocations = Arc::new(Allocations::default());
+    let mut ep = CpuExecutionProvider::new()
+        .with_memory(allocations.clone())
+        .unwrap()
+        .with_graph_compiler(Arc::new(NativeGraphCompiler::default()));
+    ep.initialize(&EpConfig::default()).unwrap();
+    let (graph, node) = if_graph();
+    let kernel = compile(&graph, node, &ep);
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let bank = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let first = kernel
+        .execute_kernel_sized(&[view(&condition, &[]), view(&bank, &[1])], &[true], None)
+        .unwrap();
+    let pointer = first[0].as_ref().unwrap().bytes.as_ptr() as usize;
+    assert!(
+        allocations.live.lock().unwrap().contains(&pointer),
+        "the returned bytes must use the admitted output Tensor allocation, not a new global Vec"
+    );
+    let next_bank = Tensor::from_f32(&[4], &[9.; 4]).unwrap();
+    let next = kernel
+        .execute_kernel_sized(
+            &[view(&condition, &[]), view(&next_bank, &[1])],
+            &[true],
+            None,
+        )
+        .unwrap();
+    assert_eq!(floats(&first), [2., 3., 4., 5.]);
+    assert_eq!(floats(&next), [10.; 4]);
+    let cloned = first[0].as_ref().unwrap().bytes.clone();
+    drop(first);
+    drop(next);
+    drop(kernel);
+    drop(ep);
+    assert!(allocations.live.lock().unwrap().contains(&pointer));
+    assert_eq!(
+        onnx_runtime_ir::read_vec_le::<f32>(&cloned).unwrap(),
+        [2., 3., 4., 5.]
+    );
+    drop(cloned);
+    assert!(
+        !allocations.live.lock().unwrap().contains(&pointer),
+        "last output owner releases its actual allocation"
+    );
+}

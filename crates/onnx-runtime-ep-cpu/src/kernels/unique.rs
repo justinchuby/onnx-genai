@@ -176,22 +176,23 @@ impl UniqueKernel {
                         element_size,
                         plan.axis,
                         &plan.first_indices,
-                    ),
+                    )
+                    .into(),
                 },
                 1 => KernelSizedOutput {
                     shape: vec![unique_len],
                     dtype: DataType::Int64,
-                    bytes: encode_i64(&plan.first_indices)?,
+                    bytes: encode_i64(&plan.first_indices)?.into(),
                 },
                 2 => KernelSizedOutput {
                     shape: vec![plan.inverse_indices.len()],
                     dtype: DataType::Int64,
-                    bytes: encode_i64(&plan.inverse_indices)?,
+                    bytes: encode_i64(&plan.inverse_indices)?.into(),
                 },
                 3 => KernelSizedOutput {
                     shape: vec![unique_len],
                     dtype: DataType::Int64,
-                    bytes: encode_i64(&plan.counts)?,
+                    bytes: encode_i64(&plan.counts)?.into(),
                 },
                 _ => unreachable!("output slot count was checked"),
             };
@@ -565,7 +566,7 @@ mod tests {
             .into_iter()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
-        assert_eq!(output(0).bytes, expected);
+        assert_eq!(output(0).bytes.as_ref(), expected.as_slice());
         assert_eq!(output_i64(output(1)), [0, 1, 3]);
         assert_eq!(output_i64(output(2)), [0, 1, 1, 2]);
         assert_eq!(output_i64(output(3)), [1, 2, 1]);

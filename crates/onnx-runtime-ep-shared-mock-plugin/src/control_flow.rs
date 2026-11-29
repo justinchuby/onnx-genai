@@ -190,7 +190,7 @@ impl Kernel for IfKernel {
         Ok(vec![Some(KernelSizedOutput {
             shape: vec![inputs[1].numel() * if condition { 1 } else { 2 }],
             dtype: DataType::Float32,
-            bytes: result,
+            bytes: result.into(),
         })])
     }
 }

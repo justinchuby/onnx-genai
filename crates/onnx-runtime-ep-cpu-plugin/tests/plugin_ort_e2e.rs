@@ -11662,12 +11662,8 @@ graph {
     }
 }
 
-#[test]
-fn native_control_flow_if_runs_in_real_cpu_plugin() {
-    let _lock = lock_ort_ep();
-    let path = write_generated_model(
-        "native_control_flow_if",
-        r#"
+fn native_control_flow_if_model() -> &'static str {
+    r#"
 ir_version:10
 opset_import:[{version:24}]
 graph {
@@ -11690,8 +11686,13 @@ graph {
   }}
  ]}]
 }
-"#,
-    );
+"#
+}
+
+#[test]
+fn native_control_flow_if_runs_in_real_cpu_plugin() {
+    let _lock = lock_ort_ep();
+    let path = write_generated_model("native_control_flow_if", native_control_flow_if_model());
     let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
     let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
     unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
@@ -11879,5 +11880,80 @@ graph {{
             }
             conformance_teardown(api, env, options, session, &name);
         }
+    }
+}
+
+#[test]
+fn native_control_flow_retained_output_feeds_a_routed_consumer() {
+    let _lock = lock_ort_ep();
+    let model = native_control_flow_if_model()
+        .replace(
+            "input:[\"condition\"] output:[\"result\"]",
+            "input:[\"condition\"] output:[\"branch\"]",
+        )
+        .replace(
+            " ]}]\n}",
+            " ]}, {op_type:\"Neg\" input:[\"branch\"] output:[\"result\"]}]\n}",
+        );
+    assert!(model.contains("input:[\"branch\"]"));
+    let name = "native_control_flow_retained_consumer";
+    let path = write_generated_model(name, &model);
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
+    unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+    let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+        unsafe {
+            conformance_setup_with_session_status(
+                name,
+                &path,
+                true,
+                None,
+                &[],
+                Some(ort::ORT_DISABLE_ALL),
+            )
+        },
+        "ORT unavailable"
+    );
+    assert!(domain.is_null() && custom_op.is_none());
+    unsafe {
+        check_status(
+            api,
+            status,
+            "CreateSession(native If with downstream consumer)",
+        );
+        assert_eq!(
+            read_ep_counter(&ep_lib, b"nxrt_ep_compiled_graph_node_count"),
+            1
+        );
+        assert_eq!(
+            read_ep_counter(&ep_lib, b"nxrt_ep_compiled_node_count"),
+            2,
+            "the If and downstream Neg must both execute in the plugin"
+        );
+        for (condition, bank, expected) in [
+            (1, [-1., 2., -3., 4.], [0., -2., 0., -4.]),
+            (0, [-1., 2., -3., 4.], [-1., 2., -3., 4.]),
+            (1, [5.; 4], [-5.; 4]),
+        ] {
+            let mut condition_bytes = [condition];
+            let mut bank_bytes = f32_slice_to_bytes(&bank);
+            let values = [
+                make_raw_tensor(
+                    api,
+                    &mut condition_bytes,
+                    &[],
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                ),
+                make_raw_tensor(api, &mut bank_bytes, &[4], ELEM_F32),
+            ];
+            assert_eq!(
+                run_and_collect_f32(api, session, &["condition", "bank"], &values, &["result"]),
+                [expected.to_vec()]
+            );
+            for value in values {
+                ((*api).ReleaseValue.unwrap())(value);
+            }
+        }
+        conformance_teardown(api, env, options, session, name);
     }
 }

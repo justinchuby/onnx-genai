@@ -446,7 +446,7 @@ impl HostKernelContext {
             let shape = dims.into_iter().map(|dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
             let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| EpError::KernelFailed(format!("plugin output {index} has unknown dtype {}", value.tensor.dtype)))?;
             let HostOrtValueStorage::Owned(bytes) = value.storage else { return Err(EpError::KernelFailed(format!("plugin dynamic output {index} does not own its payload"))); };
-            Ok(Some(crate::KernelSizedOutput { shape, dtype, bytes }))
+            Ok(Some(crate::KernelSizedOutput { shape, dtype, bytes: bytes.into() }))
         }).collect()
     }
 

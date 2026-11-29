@@ -156,7 +156,7 @@ impl Kernel for IfPatternKernel {
         Ok(vec![Some(KernelSizedOutput {
             shape,
             dtype: DataType::Float32,
-            bytes: result,
+            bytes: result.into(),
         })])
     }
 }

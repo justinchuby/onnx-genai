@@ -60,7 +60,10 @@ unsupported body operators and string/container boundaries are declined.
 A configured compiler retains its supplied source store; the default plugin
 compiler can use owned imported inline metadata, but does not acquire ownership
 of foreign Compute pointers or open a new mapping for unresolved weights.
-Outputs currently use the existing owned kernel-sized-output ABI.
+Outputs use the owned kernel-sized-output ABI. `HostOutputBytes` can retain
+an admitted output Tensor directly, preserving its allocator and funding owner
+instead of copying its payload into a second Vec. Both the native executor and
+ORT still validate the complete output list before publishing any result.
 
 ## Lexical dependencies
 
@@ -193,3 +196,20 @@ include changing captures and output lengths, zero iterations, omitted Loop
 conditions and malformed dynamic payloads. Separate tests traverse the complete
 native C graph/claim/Compile/Compute bridge and a real ORT session. Execution
 counters ensure host fallback cannot satisfy the real-ORT test.
+
+## Host output ownership across bridges
+
+`KernelSizedOutput::bytes` accepts either a moved Vec or a retained host owner.
+Retained owners are placed at their final Arc address before one immutable byte
+slice is recorded; shape validation and publication use that same snapshot.
+Cloning a retained payload shares the real owner. No run-scoped foreign backing
+or fake import guard becomes an output owner.
+
+The routed plugin keeps storage authority explicit: writable host vectors,
+immutable returned payloads, and borrowed ORT scratch are separate variants.
+Subsequent nodes read returned payloads directly. Mutable output construction
+rejects an immutable prior result. At the last reader, vectors return to the
+existing pool, returned owners release through their original allocator, and
+ORT retains responsibility for scratch. Final ORT outputs still require their
+normal copy into caller-owned output storage; this removes the intermediate
+Tensor-to-Vec copy, not all control-flow output transport.

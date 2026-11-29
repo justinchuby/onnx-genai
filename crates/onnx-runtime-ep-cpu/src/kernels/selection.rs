@@ -523,7 +523,7 @@ impl NonMaxSuppressionKernel {
         Ok(KernelSizedOutput {
             shape: vec![selected.len(), 3],
             dtype: DataType::Int64,
-            bytes,
+            bytes: bytes.into(),
         })
     }
 }
