@@ -15145,6 +15145,16 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
 
 #[test]
 fn sequential_nbits_half_activations_share_one_funded_peak() {
+    // First node: 128 activation + 64 output + 64 columns + 2*64 decoder.
+    // The second node's 160-byte bound reuses this 384-byte serial peak.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(check_sequential_nbits_funded_peak);
+}
+
+fn check_sequential_nbits_funded_peak() {
     use onnx_runtime_memory_api::{DeviceKey, Tier};
     use onnx_runtime_memory_governor::{
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
@@ -15153,7 +15163,7 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        128,
+        384,
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
@@ -15221,16 +15231,14 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
     let inputs = [("a", &a), ("b", &b), ("c", &c), ("s", &s), ("t", &t)];
     let mut identity = None;
     for _ in 0..8 {
-        let requirement = executor
+        let report = executor
             .prepare_with_device_bindings(&inputs, &mut [])
-            .unwrap()
-            .require_complete()
             .unwrap();
-        assert_eq!(
-            requirement.step().capacity.minimum(),
-            128,
-            "max(128,64), not the sum of per-node conversions"
-        );
+        assert!(matches!(
+            report,
+            crate::WorkspacePreparationReport::Deferred { .. }
+        ));
+        assert_eq!(report.known().step().capacity.minimum(), 0);
         let output = executor.run(&inputs).unwrap();
         assert_eq!(
             output[0].as_bytes(),
@@ -15242,27 +15250,28 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
             *identity.get_or_insert(allocations[0].identity),
             allocations[0].identity
         );
-        assert_eq!(books.used(Tier::Host), 128);
-        assert_eq!(manager.process_used(Tier::Host), 128);
+        assert_eq!(books.used(Tier::Host), 384);
+        assert_eq!(manager.process_used(Tier::Host), 384);
     }
-    pool.trim_idle(128).unwrap();
+    pool.trim_idle(384).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+    let report = executor
+        .prepare_with_device_bindings(&inputs, &mut [])
+        .unwrap();
+    assert!(matches!(
+        report,
+        crate::WorkspacePreparationReport::Deferred { .. }
+    ));
     assert_eq!(
-        executor
-            .prepare_with_device_bindings(&inputs, &mut [])
-            .unwrap()
-            .require_complete()
-            .unwrap()
-            .step()
-            .capacity
-            .minimum(),
-        128
+        books.used(Tier::Host),
+        0,
+        "metadata is not a live layout loan"
     );
-    assert_eq!(books.used(Tier::Host), 128);
     executor.run(&inputs).unwrap();
     drop(executor);
-    pool.trim_idle(128).unwrap();
+    pool.trim_idle(384).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
 fn minimal_workspace_executor() -> Executor {
@@ -16300,8 +16309,11 @@ fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
 
 #[test]
 fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+        ProcessMemoryManager,
+    };
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 24);
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -16346,11 +16358,21 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
     graph.add_input(a);
     graph.add_output(y);
     graph.insert_node(node);
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, governor.clone()).unwrap();
     let memory =
-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
-    let resources =
-        onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(governor.as_ref(), HolderId::new(13))
+            .unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut executor = Executor::build(
@@ -16376,7 +16398,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         );
         assert_eq!(
             governor.used(Tier::Host),
-            72,
+            72 + manager.process_used(Tier::Host),
             "activation shape variants must share 36 wire bytes and 9 f32 scales"
         );
     }
@@ -16397,13 +16419,19 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
     );
     assert_eq!(
         governor.used(Tier::Host),
-        144,
+        144 + manager.process_used(Tier::Host),
         "separate sessions own separate node state"
     );
     drop(executor);
-    assert_eq!(governor.used(Tier::Host), 72);
+    assert_eq!(
+        governor.used(Tier::Host),
+        72 + manager.process_used(Tier::Host)
+    );
     drop(peer);
+    assert_eq!(governor.used(Tier::Host), manager.process_used(Tier::Host));
+    pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
 #[test]
@@ -16787,8 +16815,11 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[test]
 fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+        ProcessMemoryManager,
+    };
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 24);
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -16838,11 +16869,21 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
     graph.add_input(a);
     graph.add_output(y);
     graph.insert_node(node);
-    let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let memory =
-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
-    let resources =
-        onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
+            .unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut executor = Executor::build(
@@ -16872,7 +16913,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         );
         assert_eq!(
             books.used(Tier::Host),
-            396,
+            396 + manager.process_used(Tier::Host),
             "prefill and decode must share one 33*3 f32 expansion"
         );
     }
@@ -16893,13 +16934,19 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
     );
     assert_eq!(
         books.used(Tier::Host),
-        792,
+        792 + manager.process_used(Tier::Host),
         "sessions must own distinct expansions"
     );
     drop(executor);
-    assert_eq!(books.used(Tier::Host), 396);
+    assert_eq!(
+        books.used(Tier::Host),
+        396 + manager.process_used(Tier::Host)
+    );
     drop(peer);
+    assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));
+    pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
 /// Shape-specialized kernels must be planned from their implementation promise,

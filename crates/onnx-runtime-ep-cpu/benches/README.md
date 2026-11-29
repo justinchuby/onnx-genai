@@ -219,3 +219,21 @@ Fixed golden vectors for every benchmarked kernel/dtype live in
 export CARGO_TARGET_DIR="$PWD/target-cpu-kernel-tests"
 cargo test -p onnx-runtime-ep-cpu --test kernel_numeric_regression
 ```
+
+The NBits source/decoder workspace probes include live refinement and compute
+with preallocated benchmark backing; executor loan timing is excluded. Use the
+same harness in both worktrees for parent/head comparisons. The prefill probe
+uses M=8 by default; set `NXRT_NBITS_PREFILL_ROWS=1` for its decode-path guard.
+Both include CPU/wall samples and independent scalar plus shared-path Relu
+controls. Dense/strided sources and retained/declined weight grants are separate
+rows. Wrap Cargo as well as the timed process in the shared lock:
+
+```bash
+scripts/hostlock.sh run --owner nbits-source-workspace --reason "NBits source workspace probe" -- \
+  cargo bench -p onnx-runtime-ep-cpu --bench nbits_input_workspace_ab
+```
+
+```bash
+scripts/hostlock.sh run --owner nbits-prefill-workspace --reason "NBits prefill workspace probe" -- \
+  cargo bench -p onnx-runtime-ep-cpu --bench nbits_prefill_workspace_ab
+```

@@ -43,10 +43,12 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 mod dense_inputs;
 use dense_inputs::DenseInputWorkspace;
 mod floating_workspace;
+mod prefill_workspace;
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
+use prefill_workspace::PrefillWorkspace;
 
 /// Temporary, opt-in per-phase timers for the f16-activation MatMulNBits decode
 /// path, gated by `ONNX_GENAI_PROFILE_MM=1`. Zero-cost when unset (one cached
@@ -1981,6 +1983,7 @@ impl MatMulNBitsKernel {
             scales_lane,
             points_lane,
             groups_lane,
+            prefill_lane,
         ] = unsafe {
             super::decoded_projection::ProjectionScratch::bind_layout(
                 "MatMulNBits float workspace binding",
@@ -1993,6 +1996,7 @@ impl MatMulNBitsKernel {
             &prepared.weights,
             [packed_lane, scales_lane, points_lane, groups_lane],
         );
+        let mut prefill = PrefillWorkspace::new(prepared.prefill, prefill_lane);
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
         require_flat_or_matrix_shape("scales", inputs[2].shape, self.n, k_blocks)?;
@@ -2108,7 +2112,7 @@ impl MatMulNBitsKernel {
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
             // the factored block dot cannot replace that rounding boundary.
-            self.project_dense_rows(&mut dense_inputs, activations, m, result)?;
+            self.project_dense_rows(&mut dense_inputs, &mut prefill, activations, m, result)?;
             if let Some(bias) = bias {
                 for row in result.chunks_exact_mut(self.n) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -2597,7 +2601,13 @@ impl MatMulNBitsKernel {
                 Some(weight) => with_decode_pool_lazy(|| {
                     gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
                 })?,
-                None => self.project_dense_rows(&mut dense_inputs, activations, m, result)?,
+                None => self.project_dense_rows(
+                    &mut dense_inputs,
+                    &mut prefill,
+                    activations,
+                    m,
+                    result,
+                )?,
             }
         } else {
             // Prefill / batched (m > 1) fallback for cases not owned by the
@@ -2690,9 +2700,13 @@ impl MatMulNBitsKernel {
                         Some(weight) => {
                             gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
                         }
-                        None => {
-                            self.project_dense_rows(&mut dense_inputs, activations, m, result)?
-                        }
+                        None => self.project_dense_rows(
+                            &mut dense_inputs,
+                            &mut prefill,
+                            activations,
+                            m,
+                            result,
+                        )?,
                     }
                 }
             }
@@ -4242,11 +4256,15 @@ impl MatMulNBitsKernel {
     fn project_dense_rows(
         &self,
         sources: &mut DenseInputWorkspace<'_, '_>,
+        prefill: &mut PrefillWorkspace<'_>,
         activations: &[f32],
         m: usize,
         result: &mut [f32],
     ) -> Result<()> {
         let rows = sources.rows()?;
+        if prefill.project(&rows, activations, result)? {
+            return Ok(());
+        }
         // Keep independent staging: allocation/decoder/dispatch failures must
         // not partially publish into a direct Float32 tensor output.
         let mut output = super::decoded_projection::zeroed_f32(
@@ -11449,18 +11467,23 @@ mod tests {
         ] {
             let mut output = Owned::f32(&[2, 2], &[73.; 4]);
             let inputs = [a.view(), b.view(), scales.view()];
-            let mut backing = [0u128; 9];
+            let bytes = FloatingWorkspace::new(&kernel, &inputs, &output.view_mut())
+                .unwrap()
+                .requirement()
+                .capacity
+                .minimum() as usize;
+            let mut backing = vec![0u128; bytes.div_ceil(16) + 1];
             for workspace in [
                 None,
                 Some(WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                    124,
+                    bytes - 4,
                 )),
                 Some(WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(
                         unsafe { backing.as_mut_ptr().cast::<u8>().add(1) }.cast(),
                     ),
-                    128,
+                    bytes,
                 )),
             ] {
                 let e = kernel
@@ -11485,7 +11508,7 @@ mod tests {
             .with_backing(a.view().backing);
             let workspace = WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                128,
+                bytes,
             );
             kernel
                 .execute_with_workspace(

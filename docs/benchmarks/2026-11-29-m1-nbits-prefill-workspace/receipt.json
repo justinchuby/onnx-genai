@@ -1,0 +1,132 @@
+{
+  "parent": "cdaf3de0eab6e39795d2a651fc2c02c6ae08a037",
+  "harness_sha256": "d24efc51048d785189d2f8c58b274f1aa09e705799be4b539ec1f12de10d1a2a",
+  "scope": "one thread, preallocated benchmark owner, live workspace refinement + compute; excludes executor governor loan; includes derived-weight admission/cache behavior",
+  "builds": [
+    {
+      "arm": "parent",
+      "exit_code": 0,
+      "binary_sha256": "8cf6c62b4db63e413551960198120fc2bdd8f69d1bdd13caec9752b8ed5cb9a1"
+    },
+    {
+      "arm": "head",
+      "exit_code": 0,
+      "binary_sha256": "b172696353d3085015aa581b5696842871dde2f5014638f09a2bb12719eb917b"
+    }
+  ],
+  "runs": [
+    {
+      "rows": 1,
+      "index": 0,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 1,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 2,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 3,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 4,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 5,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 6,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 1,
+      "index": 7,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 0,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 1,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 2,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 3,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 4,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 5,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 6,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "rows": 8,
+      "index": 7,
+      "arm": "head",
+      "exit_code": 0
+    }
+  ],
+  "candidate_source_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs": "899a9b2c43b2a7abcc09ddfb8ab8ae58c35bfe840759394ad0afe89a364e2e59",
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs": "faf2cac781357f6fd9856304e50f55a4f84e77e256b0f8977dd142cecee4e67b",
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/prefill_workspace.rs": "604897cf183f854375e90834b33c3bc8ca94e15e535d7de8b9719b2b82221e7f",
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs": "96191ff55b835a02b19730212e98c4d1f7450b5d7f4a74c02eb81ae76620fda0",
+    "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "c28e4031eac701a8cef1dade674aae493fb152a6c26111c73511d3e2b72ccf50",
+    "crates/onnx-runtime-ep-cpu/src/strided.rs": "1791ff46ab6568d51f042bf1ae1264c4505276be4edd8b331e47fd0899f2cf22",
+    "crates/onnx-runtime-ep-cpu/src/kernels/packed_bytes.rs": "e51a6deaefe0c886b4f5424e2382a1cad9bb641246c2a0e75b72cfbec9d8706d",
+    "crates/onnx-runtime-ep-cpu/src/kernels/projection_input.rs": "292c90342efcf04c9fc760071f60cf4245b064d46af3e291c46f824ebd81abe0",
+    "crates/onnx-runtime-ep-cpu/src/kernels/affine_bank.rs": "94eab0c9149978890209ca11b656d48411571ddd3ff54d8be6f385287c9d9ceb",
+    "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul.rs": "a2eb543a9b7c91a596c371433fd04dbb5d89a3a9dcc518ec2b36a3ec276d8e1d",
+    "crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs": "fc771e26a6b986d6b31a15faa8386cb33a213dd6a7cc30ed4664deb5481c9f08",
+    "crates/onnx-runtime-ep-api/src/workspace.rs": "e774d45f2e3a8b764579b16a74db9c4d25aa968d371052a30024c84547eea3d6",
+    "crates/onnx-runtime-ep-api/src/tensor.rs": "c349ed1ac14f826007d50b028ceae8007ed434286971d806bc6270b1b3f6b782"
+  },
+  "valid_comparison": true,
+  "completed": true
+}
