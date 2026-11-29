@@ -2577,7 +2577,8 @@ unsafe fn stage_host_boundary_inputs(
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Plan one node's workspace using exact input/output metadata. Step-scoped
-/// storage uses ORT scratch on this node's operand placement. Persistent storage
+/// storage uses a synchronous host Compute loan when registered, otherwise
+/// ORT scratch on this node's operand placement. Persistent storage
 /// borrows the originating provider's state-owned lane; registered execution
 /// ordering and exclusive Compute access permit sequential nodes to share peak
 /// capacity without allocating, freeing or issuing quota calls on a warm fit.
@@ -2658,6 +2659,13 @@ fn prepare_workspace_requirement(
     if requirement.lifetime == WorkspaceLifetime::SessionPersistent {
         return lane
             .borrow(requirement.capacity, alignment)
+            .map(Some)
+            .map_err(|error| format!("{node_label}: {error}"));
+    }
+
+    if lane.serves_step() {
+        return lane
+            .borrow_step(requirement.capacity, alignment)
             .map(Some)
             .map_err(|error| format!("{node_label}: {error}"));
     }
@@ -2861,7 +2869,7 @@ unsafe extern "C" fn compute_execute(
             Ok(lane) => lane,
             Err(_) => {
                 return fail_status(
-                    "Compute: persistent workspace lane was poisoned by a prior panic; recreate the session before submitting more work",
+                    "Compute: workspace lane was poisoned by a prior panic; recreate the session before submitting more work",
                 );
             }
         };
@@ -2870,6 +2878,11 @@ unsafe extern "C" fn compute_execute(
             workspace_lane.retire(&error);
             return fail_status(&format!("Compute: {error}"));
         }
+
+        // This guard outlives all RunScratch views and host helper work. Only
+        // an explicit synchronous host proof allows returning step backing.
+        let mut workspace_lane = workspace_lane
+            .compute_scope(exported.host_accessible && exported.device_staging.is_none());
 
         if exported.entries.is_empty() {
             return fail_status("Compute: no kernels compiled for this subgraph");
@@ -4447,6 +4460,24 @@ unsafe extern "C" fn compute_execute(
             // Returning it is the guard's business, not this function's.
             ok_status()
         });
+        if let Err(error) = workspace_lane.finish() {
+            if status.is_null() {
+                return fail_status(&error);
+            }
+            // Preserve the original execution failure while reporting return
+            // failure too. Real ORT supplies both status callbacks.
+            if let (Some(message), Some(release)) = (api_ref.GetErrorMessage, api_ref.ReleaseStatus)
+            {
+                crate::dispatch_probe::ort_call();
+                let original =
+                    unsafe { std::ffi::CStr::from_ptr(message(status)) }.to_string_lossy();
+                let combined = fail_status(&format!("{original}; {error}"));
+                crate::dispatch_probe::ort_call();
+                unsafe { release(status) };
+                return combined;
+            }
+            eprintln!("nxrt ep plugin: {error}; original Compute status is preserved");
+        }
         if !status.is_null() {
             workspace_lane.retire("a previous Compute reported an execution, upload or validation error; inspect the original ORT diagnostic");
         }

@@ -431,34 +431,47 @@ pub unsafe fn create_ep_factories_for_shared_ep(
 /// integrations use this to reject external capture without caller-owned pins.
 pub type WorkspaceExecutionGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-/// Register ordered use of persistent workspace for this factory's providers.
-/// No workspace is allocated here. Unregistered factories still support ORT
-/// step scratch, but reject nonzero persistent requests.
+/// Completion guarantee covering every kernel and helper using workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceExecution {
+    /// All host accesses finish before a kernel returns, including errors and
+    /// unwinding. Enables a provider-owned StepScoped loan per Compute.
+    SynchronousHost,
+    /// Work is ordered before the next kernel use. Only persistent backing may
+    /// be retained; returning from Compute does not prove device completion.
+    OrderedDevice,
+}
+
+/// Register workspace execution guarantees before creating EPs.
+/// Unregistered factories use ORT step scratch and reject persistent requests.
 ///
 /// # Safety
-/// `factory` must be a live factory returned by this module, before creating EPs.
-/// For every compiled kernel, all workspace accesses (including helper streams
-/// and error paths) must complete synchronously or be ordered in one execution
-/// domain before subsequent uses on that compute state. Provider replacement and
-/// release must settle all outstanding uses before recycling backing. If a native
-/// stream is advertised, that domain must match it. Host locks, host-accessible
-/// memory and nonnull stream pointers alone do not establish these guarantees.
-/// If external graph capture is possible, `preflight` must reject it before any
-/// submission until a real graph-owned workspace pin contract is implemented.
-/// A rejected preflight retires the compute state; recreate it after correcting
-/// the execution mode. Synchronous providers may omit the callback.
-pub unsafe fn register_ordered_workspace_execution(
+/// `factory` must be a live factory returned here, before creating EPs.
+/// Every kernel and helper, including error/unwind paths, must obey `execution`.
+/// Provider replacement/release must settle outstanding uses before recycling.
+/// Ordered device work must share the advertised stream's execution domain.
+/// Host locks or nonnull stream pointers alone do not prove completion.
+/// External graph capture requires `preflight` to reject submission until a
+/// graph-owned pin contract exists. Rejection retires the compute state.
+pub unsafe fn register_workspace_execution(
     factory: *mut ort::OrtEpFactory,
+    execution: WorkspaceExecution,
     preflight: Option<WorkspaceExecutionGuard>,
 ) -> *mut ort::OrtStatus {
     if factory.is_null() {
         return fail_status(
-            "Register workspace execution: factory is null; register after successful factory creation and before CreateEp",
+            "Register workspace execution: factory is null; register after factory creation and before CreateEp",
         );
     }
     let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
+    if execution == WorkspaceExecution::SynchronousHost && !exported.device_support.host_accessible
+    {
+        return fail_status(
+            "Register synchronous host workspace: factory placement is not host-accessible; register ordered device execution or correct the factory placement",
+        );
+    }
     exported.workspace_execution =
-        Some(unsafe { crate::workspace::OrderedWorkspace::new(preflight) });
+        Some(unsafe { crate::workspace::OrderedWorkspace::new(execution, preflight) });
     ok_status()
 }
 
@@ -2074,9 +2087,32 @@ mod tests {
             // SAFETY: this fixture's CPU allocations are used synchronously.
             crate::workspace::WorkspaceLane::new(
                 Some(self.provider.clone()),
-                Some(unsafe { crate::workspace::OrderedWorkspace::new(None) }),
+                Some(unsafe {
+                    crate::workspace::OrderedWorkspace::new(WorkspaceExecution::OrderedDevice, None)
+                }),
             )
         }
+    }
+
+    #[test]
+    fn ordered_device_proof_does_not_enable_host_step_return() {
+        let fixture = LaneFixture::new();
+        // SAFETY: the mock is ordered inline, but deliberately advertises only
+        // ordering. Host placement alone must not upgrade this proof.
+        let proof = unsafe {
+            crate::workspace::OrderedWorkspace::new(WorkspaceExecution::OrderedDevice, None)
+        };
+        let mut lane =
+            crate::workspace::WorkspaceLane::new(Some(fixture.provider.clone()), Some(proof));
+        let mut compute = lane.compute_scope(true);
+        assert!(!compute.serves_step());
+        assert!(
+            compute
+                .borrow_step(onnx_runtime_ep_api::CapacityRange::exact(16), 16)
+                .unwrap_err()
+                .contains("active synchronous host")
+        );
+        assert_eq!(fixture.allocations.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2190,7 +2226,9 @@ mod tests {
         );
         let mut missing = crate::workspace::WorkspaceLane::new(
             None,
-            Some(unsafe { crate::workspace::OrderedWorkspace::new(None) }),
+            Some(unsafe {
+                crate::workspace::OrderedWorkspace::new(WorkspaceExecution::OrderedDevice, None)
+            }),
         );
         assert!(
             missing

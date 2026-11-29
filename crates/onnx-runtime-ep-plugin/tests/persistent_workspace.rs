@@ -5,6 +5,9 @@ use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::kernel::{
     OutputMetadata, TensorMetadata, WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
+use onnx_runtime_ep_api::provider::{
+    DeviceBuffer, EpConfig, ExecutionProvider, WorkspaceAllocation,
+};
 use onnx_runtime_ep_api::{EpError, Kernel, Result as EpResult, TensorMut, TensorView};
 use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
 use onnx_runtime_ep_plugin::{
@@ -27,6 +30,8 @@ use std::{
 thread_local! { static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
 thread_local! {
     static ABI_INPUT_DIMS: std::cell::RefCell<Option<Vec<i64>>> = const { std::cell::RefCell::new(None) };
+    static STATUS_MESSAGE: std::cell::RefCell<std::ffi::CString> = std::cell::RefCell::new(std::ffi::CString::default());
+    static RELEASED_STATUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ABI_DATA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -39,7 +44,16 @@ unsafe extern "C" fn status(
             .to_string_lossy()
             .into_owned()
     });
+    STATUS_MESSAGE.with(|message| {
+        *message.borrow_mut() = unsafe { std::ffi::CStr::from_ptr(msg) }.to_owned()
+    });
     ptr::dangling_mut()
+}
+unsafe extern "C" fn error_message(_: *const ort::OrtStatus) -> *const std::ffi::c_char {
+    STATUS_MESSAGE.with(|message| message.borrow().as_ptr())
+}
+unsafe extern "C" fn release_status(_: *mut ort::OrtStatus) {
+    RELEASED_STATUSES.with(|count| count.set(count.get() + 1));
 }
 unsafe extern "C" fn input_count(
     _: *const ort::OrtKernelContext,
@@ -116,6 +130,8 @@ unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
     static API: OnceLock<ort::OrtApi> = OnceLock::new();
     API.get_or_init(|| ort::OrtApi {
         CreateStatus: Some(status),
+        GetErrorMessage: Some(error_message),
+        ReleaseStatus: Some(release_status),
         KernelContext_GetInputCount: Some(input_count),
         KernelContext_GetInput: Some(input),
         GetTensorElementTypeAndShapeDataReference: Some(shape),
@@ -124,7 +140,99 @@ unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
     })
 }
 
+// Inject a return failure *after* physically returning to the real CPU pool.
+// The bridge must still retire, report both failures and never retry the owner.
+struct ReturnProbe {
+    cpu: CpuExecutionProvider,
+    mode: Arc<AtomicUsize>,
+    returns: Arc<AtomicUsize>,
+}
+impl ExecutionProvider for ReturnProbe {
+    fn name(&self) -> &str {
+        self.cpu.name()
+    }
+    fn device_type(&self) -> onnx_runtime_ir::DeviceType {
+        self.cpu.device_type()
+    }
+    fn device_id(&self) -> onnx_runtime_ir::DeviceId {
+        self.cpu.device_id()
+    }
+    fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
+        self.cpu.initialize(config)
+    }
+    fn shutdown(&mut self) -> EpResult<()> {
+        self.cpu.shutdown()
+    }
+    fn supports_op(
+        &self,
+        op: &onnx_runtime_ir::Node,
+        opset: u64,
+        shapes: &[onnx_runtime_ir::Shape],
+        dtypes: &[onnx_runtime_ir::DataType],
+        layouts: &[onnx_runtime_ir::TensorLayout],
+    ) -> onnx_runtime_ep_api::KernelMatch {
+        self.cpu.supports_op(op, opset, shapes, dtypes, layouts)
+    }
+    fn get_kernel(
+        &self,
+        op: &onnx_runtime_ir::Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        self.cpu.get_kernel(op, shapes, opset)
+    }
+    fn allocate(&self, bytes: usize, align: usize) -> EpResult<DeviceBuffer> {
+        self.cpu.allocate(bytes, align)
+    }
+    fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
+        self.cpu.deallocate(buffer)
+    }
+    fn allocate_workspace(
+        &self,
+        capacity: onnx_runtime_ep_api::CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> EpResult<WorkspaceAllocation> {
+        self.cpu.allocate_workspace(capacity, alignment, role)
+    }
+    fn replace_workspace(
+        &self,
+        old: &mut Option<WorkspaceAllocation>,
+        capacity: onnx_runtime_ep_api::CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> EpResult<WorkspaceAllocation> {
+        self.cpu.replace_workspace(old, capacity, alignment, role)
+    }
+    fn deallocate_workspace(&self, owner: WorkspaceAllocation) -> EpResult<()> {
+        self.returns.fetch_add(1, Ordering::SeqCst);
+        self.cpu.deallocate_workspace(owner)?;
+        match self.mode.load(Ordering::SeqCst) {
+            1 => Err(EpError::KernelFailed("injected return error".into())),
+            2 => panic!("injected return panic"),
+            _ => Ok(()),
+        }
+    }
+    fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, bytes: usize) -> EpResult<()> {
+        self.cpu.copy(src, dst, bytes)
+    }
+    fn copy_async(
+        &self,
+        src: &DeviceBuffer,
+        dst: &mut DeviceBuffer,
+        bytes: usize,
+    ) -> EpResult<onnx_runtime_ep_api::Fence> {
+        self.cpu.copy_async(src, dst, bytes)
+    }
+    fn sync(&self) -> EpResult<()> {
+        self.cpu.sync()
+    }
+}
+
 struct ScratchKernel {
+    lifetime: WorkspaceLifetime,
+    preferred: u64,
+    capacities: Arc<Mutex<Vec<usize>>>,
     bound_warmed: AtomicBool,
     deferred: Arc<AtomicBool>,
     bound: Arc<AtomicBool>,
@@ -152,11 +260,14 @@ impl Kernel for ScratchKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                capacity: onnx_runtime_ep_api::CapacityRange::new(
                     self.requested.load(Ordering::SeqCst) as u64,
-                ),
+                    self.preferred
+                        .max(self.requested.load(Ordering::SeqCst) as u64),
+                )
+                .unwrap(),
                 alignment: 16,
-                lifetime: WorkspaceLifetime::SessionPersistent,
+                lifetime: self.lifetime,
             },
         ))
     }
@@ -172,11 +283,14 @@ impl Kernel for ScratchKernel {
         assert!(outputs.is_empty() && facts.is_empty());
         if self.bound.load(Ordering::SeqCst) {
             let requirement = WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                capacity: onnx_runtime_ep_api::CapacityRange::new(
                     self.requested.load(Ordering::SeqCst) as u64,
-                ),
+                    self.preferred
+                        .max(self.requested.load(Ordering::SeqCst) as u64),
+                )
+                .unwrap(),
                 alignment: 16,
-                lifetime: WorkspaceLifetime::SessionPersistent,
+                lifetime: self.lifetime,
             };
             return Ok(if self.bound_warmed.load(Ordering::SeqCst) {
                 onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(requirement)
@@ -199,7 +313,7 @@ impl Kernel for ScratchKernel {
                         self.requested.load(Ordering::SeqCst) as u64,
                     ),
                     alignment: 16,
-                    lifetime: WorkspaceLifetime::SessionPersistent,
+                    lifetime: self.lifetime,
                 }),
             ),
         }
@@ -226,7 +340,7 @@ impl Kernel for ScratchKernel {
         Ok(WorkspaceRequirement {
             capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
             alignment: 16,
-            lifetime: WorkspaceLifetime::SessionPersistent,
+            lifetime: self.lifetime,
         })
     }
     fn execute(&self, _: &[TensorView<'_>], _: &mut [TensorMut<'_>]) -> EpResult<()> {
@@ -268,6 +382,7 @@ impl Kernel for ScratchKernel {
         }
         assert_eq!(scratch.iter().sum::<u64>(), 8 * generation + 28);
         self.seen.lock().unwrap().push(workspace.ptr().0 as usize);
+        self.capacities.lock().unwrap().push(workspace.bytes());
         assert_eq!(self.active.fetch_sub(1, Ordering::SeqCst), 1);
         if self.fail.load(Ordering::SeqCst) {
             return Err(EpError::KernelFailed(
@@ -279,6 +394,9 @@ impl Kernel for ScratchKernel {
     }
 }
 struct Fixture {
+    return_mode: Arc<AtomicUsize>,
+    returns: Arc<AtomicUsize>,
+    capacities: Arc<Mutex<Vec<usize>>>,
     deferred: Arc<AtomicBool>,
     bound: Arc<AtomicBool>,
     bound_fail: Arc<AtomicBool>,
@@ -301,6 +419,25 @@ impl Fixture {
         registered: bool,
         preflight: Option<factory::WorkspaceExecutionGuard>,
     ) -> Self {
+        Self::with_workspace(
+            resources,
+            registered,
+            preflight,
+            WorkspaceLifetime::SessionPersistent,
+            0,
+        )
+    }
+    fn with_workspace(
+        resources: CpuMemoryResources,
+        registered: bool,
+        preflight: Option<factory::WorkspaceExecutionGuard>,
+        lifetime: WorkspaceLifetime,
+        preferred: u64,
+    ) -> Self {
+        let return_mode = Arc::new(AtomicUsize::new(0));
+        let returns = Arc::new(AtomicUsize::new(0));
+        let mode = return_mode.clone();
+        let observed_returns = returns.clone();
         let base = ort::OrtApiBase {
             GetApi: Some(api),
             GetVersionString: None,
@@ -310,7 +447,11 @@ impl Fixture {
         assert!(
             unsafe {
                 factory::create_ep_factories(&base, &mut factory, 1, &mut count, move || {
-                    Box::new(CpuExecutionProvider::with_resources(resources.clone()))
+                    Box::new(ReturnProbe {
+                        cpu: CpuExecutionProvider::with_resources(resources.clone()),
+                        mode: mode.clone(),
+                        returns: observed_returns.clone(),
+                    })
                 })
             }
             .is_null()
@@ -319,8 +460,14 @@ impl Fixture {
         if registered {
             // SAFETY: CPU kernel fixture finishes every scratch access inline.
             assert!(
-                unsafe { factory::register_ordered_workspace_execution(factory, preflight) }
-                    .is_null()
+                unsafe {
+                    factory::register_workspace_execution(
+                        factory,
+                        factory::WorkspaceExecution::SynchronousHost,
+                        preflight,
+                    )
+                }
+                .is_null()
             );
         }
         let mut facade = ptr::null_mut();
@@ -351,8 +498,12 @@ impl Fixture {
         let calls = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
         let panic_next = Arc::new(AtomicBool::new(false));
+        let capacities = Arc::new(Mutex::new(Vec::new()));
         let entry = CompiledKernelEntry {
             kernel: Box::new(ScratchKernel {
+                lifetime,
+                preferred,
+                capacities: capacities.clone(),
                 bound_warmed: AtomicBool::new(false),
                 bound: bound.clone(),
                 bound_fail: bound_fail.clone(),
@@ -378,6 +529,9 @@ impl Fixture {
         let info =
             Box::new(unsafe { &*facade.cast::<ExportedEp>() }.wrap_compiled_kernels(vec![entry]));
         Self {
+            return_mode,
+            returns,
+            capacities,
             bound,
             bound_fail,
             bound_calls,
@@ -725,82 +879,110 @@ fn persistent_workspace_capture_preflight_rejects_before_submission_and_retires_
 
 #[test]
 fn persistent_workspace_serial_nodes_share_peak_capacity_and_one_preflight_per_compute() {
-    let books = Arc::new(RecordingGovernor::new_host(512));
-    let manager = ProcessMemoryManager::new().unwrap();
-    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
-    let resources = CpuMemoryResources::new(
-        DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
-        Default::default(),
-    )
-    .unwrap()
-    .with_workspace_pool(pool.clone())
-    .unwrap();
-    let checks = Arc::new(AtomicUsize::new(0));
-    let observed = checks.clone();
-    let preflight: factory::WorkspaceExecutionGuard = Arc::new(move || {
-        observed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    });
-    let mut fixture = Fixture::new(resources, true, Some(preflight));
-    let mut entries = std::mem::take(&mut fixture.info.entries);
-    entries.push(CompiledKernelEntry {
-        kernel: Box::new(ScratchKernel {
-            bound_warmed: AtomicBool::new(false),
-            bound: fixture.bound.clone(),
-            bound_fail: fixture.bound_fail.clone(),
-            bound_calls: fixture.bound_calls.clone(),
-            deferred: fixture.deferred.clone(),
-            requested: Arc::new(AtomicUsize::new(128)),
-            metadata_calls: Arc::new(AtomicUsize::new(0)),
-            refinements: Arc::new(AtomicUsize::new(0)),
-            bytes: 128,
-            seen: fixture.seen.clone(),
-            fail: fixture.fail.clone(),
-            calls: fixture.calls.clone(),
-            active: fixture.active.clone(),
-            panic_next: fixture.panic_next.clone(),
-        }),
-        num_inputs: 0,
-        num_outputs: 0,
-        output_dtypes: vec![],
-        absent_output_slots: Default::default(),
-        shape_inference: ShapeInference::StaticOutputs(vec![]),
-        input_slots: vec![],
-    });
-    fixture.info =
-        Box::new(unsafe { &*fixture.facade.cast::<ExportedEp>() }.wrap_compiled_kernels(entries));
-    fixture
-        .info
-        .set_routing(onnx_runtime_ep_plugin::compute::SubgraphRouting {
-            input_sources: vec![vec![], vec![]],
-            output_sinks: vec![vec![], vec![]],
-            num_intermediate_buffers: 0,
+    for (lifetime, second_lifetime) in [
+        (
+            WorkspaceLifetime::SessionPersistent,
+            WorkspaceLifetime::SessionPersistent,
+        ),
+        (WorkspaceLifetime::StepScoped, WorkspaceLifetime::StepScoped),
+        (
+            WorkspaceLifetime::SessionPersistent,
+            WorkspaceLifetime::StepScoped,
+        ),
+        (
+            WorkspaceLifetime::StepScoped,
+            WorkspaceLifetime::SessionPersistent,
+        ),
+    ] {
+        let books = Arc::new(RecordingGovernor::new_host(512));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let preflight: factory::WorkspaceExecutionGuard = Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         });
-    let state = fixture.state();
-    assert!(fixture.compute(state).is_null());
-    let before = (books.claims(), books.releases());
-    for _ in 0..32 {
+        let mut fixture = Fixture::with_workspace(resources, true, Some(preflight), lifetime, 0);
+        let mut entries = std::mem::take(&mut fixture.info.entries);
+        entries.push(CompiledKernelEntry {
+            kernel: Box::new(ScratchKernel {
+                lifetime: second_lifetime,
+                preferred: 0,
+                capacities: fixture.capacities.clone(),
+                bound_warmed: AtomicBool::new(false),
+                bound: fixture.bound.clone(),
+                bound_fail: fixture.bound_fail.clone(),
+                bound_calls: fixture.bound_calls.clone(),
+                deferred: fixture.deferred.clone(),
+                requested: Arc::new(AtomicUsize::new(128)),
+                metadata_calls: Arc::new(AtomicUsize::new(0)),
+                refinements: Arc::new(AtomicUsize::new(0)),
+                bytes: 128,
+                seen: fixture.seen.clone(),
+                fail: fixture.fail.clone(),
+                calls: fixture.calls.clone(),
+                active: fixture.active.clone(),
+                panic_next: fixture.panic_next.clone(),
+            }),
+            num_inputs: 0,
+            num_outputs: 0,
+            output_dtypes: vec![],
+            absent_output_slots: Default::default(),
+            shape_inference: ShapeInference::StaticOutputs(vec![]),
+            input_slots: vec![],
+        });
+        fixture.info = Box::new(
+            unsafe { &*fixture.facade.cast::<ExportedEp>() }.wrap_compiled_kernels(entries),
+        );
+        fixture
+            .info
+            .set_routing(onnx_runtime_ep_plugin::compute::SubgraphRouting {
+                input_sources: vec![vec![], vec![]],
+                output_sinks: vec![vec![], vec![]],
+                num_intermediate_buffers: 0,
+            });
+        let state = fixture.state();
         assert!(fixture.compute(state).is_null());
+        let before = (books.claims(), books.releases());
+        for _ in 0..32 {
+            assert!(fixture.compute(state).is_null());
+        }
+        assert_eq!((books.claims(), books.releases()), before);
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            33,
+            "preflight is per Compute, not per kernel"
+        );
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 66);
+        let seen = fixture.seen.lock().unwrap();
+        assert_eq!(seen.len(), 66);
+        if lifetime == second_lifetime {
+            assert!(
+                seen[2..].iter().all(|address| *address == seen[2]),
+                "same-lifetime serial nodes share one peak owner"
+            );
+        } else {
+            assert_ne!(
+                seen[2], seen[3],
+                "step and persistent owners remain distinct"
+            );
+            assert!(seen[2..].chunks_exact(2).all(|pair| pair == &seen[2..4]));
+        }
+        drop(seen);
+        fixture.release(state);
+        drop(fixture);
+        drop(pool);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
     }
-    assert_eq!((books.claims(), books.releases()), before);
-    assert_eq!(
-        checks.load(Ordering::SeqCst),
-        33,
-        "preflight is per Compute, not per kernel"
-    );
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 66);
-    let seen = fixture.seen.lock().unwrap();
-    assert_eq!(seen.len(), 66);
-    assert!(
-        seen[2..].iter().all(|address| *address == seen[2]),
-        "both serial kernels must borrow one retained peak owner"
-    );
-    drop(seen);
-    fixture.release(state);
-    drop(fixture);
-    drop(pool);
-    assert_eq!(manager.process_used(Tier::Host), 0);
-    assert_eq!(books.used(Tier::Host), 0);
 }
 
 #[test]
@@ -1038,4 +1220,170 @@ fn absent_output_scratch_overflow_fails_before_kernel_submission_in_both_compute
             fixture.release(state);
         }
     }
+}
+
+#[test]
+fn synchronous_step_compute_returns_to_pool_on_success_error_and_unwind() {
+    for failure in ["success", "error", "panic"] {
+        let books = Arc::new(RecordingGovernor::new_host(256));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        // RecordingGovernor deliberately has no range capability: minimum-only
+        // implementations must work even with a larger kernel preference.
+        let mut fixture =
+            Fixture::with_workspace(resources, true, None, WorkspaceLifetime::StepScoped, 192);
+        let state = fixture.state();
+        assert!(fixture.compute(state).is_null());
+        let warm = (books.claims(), books.releases());
+        for _ in 0..64 {
+            assert!(fixture.compute(state).is_null());
+        }
+        assert_eq!(
+            (books.claims(), books.releases()),
+            warm,
+            "warm Compute makes zero issuer calls"
+        );
+        assert!(
+            fixture
+                .capacities
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&bytes| bytes == 64)
+        );
+        if failure == "error" {
+            fixture.fail.store(true, Ordering::SeqCst);
+        }
+        if failure == "panic" {
+            fixture.panic_next.store(true, Ordering::SeqCst);
+        }
+        let status = fixture.compute(state);
+        assert_eq!(status.is_null(), failure == "success");
+        // Trim *before* ReleaseState: proves the guard returned the owner even
+        // on errors/unwind, instead of merely hiding it in a retained state.
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 0, "{failure}");
+        assert_eq!(books.used(Tier::Host), 0, "{failure}");
+        fixture.release(state);
+    }
+}
+
+#[test]
+fn synchronous_step_compute_receives_funded_preference_and_returns_exact_charge() {
+    for budget in [64, 128, 192] {
+        let books = Arc::new(onnx_runtime_memory_governor::LedgerGovernor::new(
+            onnx_runtime_memory_governor::LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            ),
+        ));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let mut fixture =
+            Fixture::with_workspace(resources, true, None, WorkspaceLifetime::StepScoped, 192);
+        let state = fixture.state();
+        assert!(fixture.compute(state).is_null());
+        assert_eq!(*fixture.capacities.lock().unwrap(), [budget as usize]);
+        assert_eq!(books.used(Tier::Host), budget);
+        assert_eq!(manager.process_used(Tier::Host), budget);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        fixture.release(state);
+    }
+}
+
+#[test]
+fn step_return_error_or_panic_preserves_execution_status_and_never_retries() {
+    for execution_fails in [false, true] {
+        for mode in [1, 2] {
+            let mut fixture = Fixture::with_workspace(
+                CpuMemoryResources::default(),
+                true,
+                None,
+                WorkspaceLifetime::StepScoped,
+                0,
+            );
+            fixture.return_mode.store(mode, Ordering::SeqCst);
+            fixture.fail.store(execution_fails, Ordering::SeqCst);
+            RELEASED_STATUSES.with(|count| count.set(0));
+            let state = fixture.state();
+            assert!(!fixture.compute(state).is_null());
+            LAST_ERROR.with(|message| {
+                let message = message.borrow();
+                assert_eq!(
+                    message.contains("planned post-submission failure"),
+                    execution_fails,
+                    "{message}"
+                );
+                assert!(
+                    message.contains(if mode == 1 {
+                        "injected return error"
+                    } else {
+                        "return panicked"
+                    }),
+                    "{message}"
+                );
+            });
+            RELEASED_STATUSES.with(|count| {
+                assert_eq!(
+                    count.get(),
+                    usize::from(execution_fails),
+                    "original execution status released once when present"
+                )
+            });
+            assert_eq!(fixture.returns.load(Ordering::SeqCst), 1);
+            assert!(!fixture.compute(state).is_null(), "lane is retired");
+            fixture.release(state);
+            assert_eq!(
+                fixture.returns.load(Ordering::SeqCst),
+                1,
+                "consumed owner must never be retried"
+            );
+        }
+    }
+}
+
+#[test]
+fn step_bound_planner_failure_returns_its_prefix_before_state_release() {
+    let books = Arc::new(RecordingGovernor::new_host(256));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = CpuMemoryResources::new(
+        DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let mut fixture =
+        Fixture::with_workspace(resources, true, None, WorkspaceLifetime::StepScoped, 0);
+    fixture.bound.store(true, Ordering::SeqCst);
+    fixture.bound_fail.store(true, Ordering::SeqCst);
+    let state = fixture.state();
+    assert!(!fixture.compute(state).is_null());
+    assert_eq!(fixture.bound_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.returns.load(Ordering::SeqCst), 1);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    fixture.release(state);
+    assert_eq!(fixture.returns.load(Ordering::SeqCst), 1);
 }

@@ -727,10 +727,13 @@ pub unsafe extern "C" fn CreateEpFactories(
             && !out_num_raw.is_null()
             && unsafe { *out_num_raw } > 0
         {
-            // SAFETY: this mock's host kernels finish all workspace accesses inline.
+            // SAFETY: this mock's kernels finish inline, which also proves ordering.
+            // Deliberately advertise only ordering: this adapter exercises the
+            // ORT scratch/placement path without a synchronous step-loan proof.
             unsafe {
-                onnx_runtime_ep_plugin::factory::register_ordered_workspace_execution(
+                onnx_runtime_ep_plugin::factory::register_workspace_execution(
                     *out_factories_raw,
+                    onnx_runtime_ep_plugin::factory::WorkspaceExecution::OrderedDevice,
                     None,
                 )
             }

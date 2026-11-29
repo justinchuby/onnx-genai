@@ -3533,7 +3533,13 @@ extend preferred, including alignment-driven replacement. Metadata peak merging
 retains min/preferred independently. Bind metadata stays clipped to the prefix,
 while execution receives the actual full owner capacity.
 
-The remaining plugin integration is an explicit synchronous Host completion
-proof plus a step-scoped operation guard. CPU step requests still use ORT's
-minimum-only scratch, so do not claim default plugin cold-start tile benefits
-until that owner-return path is implemented and verified.
+CPU plugin StepScoped integration now uses an explicit
+`WorkspaceExecution::SynchronousHost` capability plus a Compute-scoped return
+guard. Serial nodes borrow one separate step owner with its original step role;
+success, early errors and unwind return it to the originating CPU pool. Warm
+minimum-fit checkout/return makes no issuer calls. Cold step admission forwards
+preferred capacity and executes on the actual funded span. Persistent owners
+retain their distinct lifetime. Ordered device providers and unregistered or
+non-host compute placement continue to use ORT minimum-only step scratch; they
+have no completion proof allowing synchronous return. No new whole-model or GPU
+performance measurement is implied by this integration.

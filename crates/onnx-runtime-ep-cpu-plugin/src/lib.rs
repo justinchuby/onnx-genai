@@ -245,8 +245,9 @@ pub unsafe extern "C" fn CreateEpFactories(
                     *out_factories_raw,
                     onnx_runtime_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
                 );
-                onnx_runtime_ep_plugin::factory::register_ordered_workspace_execution(
+                onnx_runtime_ep_plugin::factory::register_workspace_execution(
                     *out_factories_raw,
+                    onnx_runtime_ep_plugin::factory::WorkspaceExecution::SynchronousHost,
                     None,
                 )
             }
