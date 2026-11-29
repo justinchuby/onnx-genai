@@ -1,0 +1,13 @@
+{
+  "runtime_base": "b15e4a907321186b9f73342b71c339b786268f68",
+  "production_workspace_source_identical_to_base": true,
+  "production_prefix_sha256": "2ea4f87c43a67e913f85a965e9949dd203aa86a5adade4456c4955021aed487e",
+  "final_source_sha256": {
+    "crates/onnx-runtime-ep-api/src/workspace.rs": "062d0583c87b5656463cdf42ac9c4e786ae98467e7e35a1ffbc063b882d63945",
+    "crates/onnx-runtime-session/benches/workspace_loan.rs": "5774aa2514d25fb8cc1d1939334c9fa4a2dd4316db7057b65399dd90140757b2"
+  },
+  "formal_rows_retained": 1560,
+  "formal_actual_processes": 16,
+  "all_14_controls_qualified": true,
+  "attributable_intervals": 0
+}

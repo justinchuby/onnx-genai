@@ -3865,3 +3865,13 @@ and idle pressure reclamation between runs. The pinning diagnostic retains activ
 backing and skips the ordinary release boundary; its measured CPU benefit does
 not justify adopting that policy by default. The remaining fixed planning cost
 should be investigated separately from the already-cheap warm pool primitive.
+
+
+### Workspace layout shortcut decision (2026-11-29)
+
+[The same-base M1 layout study](../benchmarks/2026-11-29-m1-workspace-layout-identities/README.md)
+found no attributable change across 14 constructor/provider/Session intervals.
+The two empty-layout shortcuts were withdrawn: retain standard checked
+`Layout::extend`, with differential coverage for empty-region padding,
+alignment retention and first overflow. Keep coarse workspace ownership and
+quota policy unchanged; extra production branches need a real measured benefit.

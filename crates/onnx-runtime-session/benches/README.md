@@ -62,3 +62,31 @@ all process contrasts have the same sign and its median magnitude exceeds the
 largest process median absolute A/A or B/B repeat difference. Keep the raw arm
 ranges alongside paired results. Source/identity/counter and host-activity checks
 remain mandatory, with no selection of favourable processes.
+
+`--layout-only` is a separate constructor mechanism probe: sparse, all-nonempty,
+and mixed-alignment eight-region banks. It checks size/alignment against the
+standard `Layout::extend` fold, warms each case, then times two repetitions per
+sample with scalar controls before/after. It includes black-boxed input/output
+copies and is not provider or Session latency. `--smoke --layout-only` checks
+all three cases without supplying performance evidence. In this mode the TSV
+`k` column is the case index (0/1/2) and `n` is the region count (8), rather than
+matrix dimensions.
+
+For a two-build layout candidate study, freeze identical harness sources and
+runtime base; vary only the constructor candidate. Hold the shared host lock
+across both builds, smoke and the entire cohort. Run eight cohort positions in the
+predeclared order baseline/candidate/candidate/baseline/candidate/baseline/
+baseline/candidate, with rotations 0/0/1/1/0/0/1/1 so rotation is balanced
+within each build and matched within each adjacent pair. Each position launches
+one fresh default-protocol process and one fresh layout-only process (16 actual
+processes total, four per build for each protocol).
+Retain every sample and before/after host CPU snapshot. Require scalar control
+medians within 10% before/after and across processes; each repeated arm's process
+median ratio must be within 5%. Compare per-process medians for each named
+interval, pairing adjacent baseline/candidate processes. Attribute a change only
+if all four paired contrasts agree in sign and the median effect exceeds both
+builds' own full process-median spreads. Report failing controls as unqualified
+and smaller effects as unresolved. A local constructor win alone does not justify
+adopting a production change; inspect the real provider/Session results and the
+all-nonempty counterexample as well. No quota, retention, worker width or cache
+configuration changes belong in this comparison.

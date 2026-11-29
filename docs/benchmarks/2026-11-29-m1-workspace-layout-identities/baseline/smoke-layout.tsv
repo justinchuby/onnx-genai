@@ -1,0 +1,13 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+sample	layout_scalar_control	0	8	0	4	41.750	1000.000
+sample	layout_sparse	0	8	0	4	41.750	250.000
+sample	layout_sparse	0	8	0	4	31.250	250.000
+sample	layout_scalar_control	0	8	0	4	41.750	0.000
+sample	layout_scalar_control	1	8	0	4	41.750	0.000
+sample	layout_all_nonempty	1	8	0	4	31.250	0.000
+sample	layout_all_nonempty	1	8	0	4	21.000	0.000
+sample	layout_scalar_control	1	8	0	4	31.250	250.000
+sample	layout_scalar_control	2	8	0	4	41.750	750.000
+sample	layout_mixed_alignment	2	8	0	4	20.750	0.000
+sample	layout_mixed_alignment	2	8	0	4	31.250	250.000
+sample	layout_scalar_control	2	8	0	4	41.750	0.000

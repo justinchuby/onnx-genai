@@ -1,0 +1,14 @@
+default dense_cached_preborrow_compute 16 4 baseline 1067.16 candidate 1082.59 paired_delta 13.74 spread 55.27 controls True attributable False
+default dense_cached_loan_compute 16 4 baseline 1100.39 candidate 1123.88 paired_delta 22.69 spread 70.08 controls True attributable False
+default dense_cached_loan_only 16 4 baseline 37.07 candidate 37.26 paired_delta 0.21 spread 1.17 controls True attributable False
+default dense_cached_preborrow_compute 256 64 baseline 2227.87 candidate 2230.99 paired_delta -2.56 spread 69.21 controls True attributable False
+default dense_cached_loan_compute 256 64 baseline 2272.64 candidate 2299.64 paired_delta 19.52 spread 83.21 controls True attributable False
+default dense_cached_loan_only 256 64 baseline 37.18 candidate 37.3 paired_delta 0.11 spread 0.74 controls True attributable False
+default strided_declined_preborrow_compute 256 64 baseline 76729.0 candidate 76647.28 paired_delta -81.71 spread 750.0 controls True attributable False
+default strided_declined_loan_compute 256 64 baseline 76907.53 candidate 76694.93 paired_delta -223.36 spread 697.23 controls True attributable False
+default strided_declined_loan_only 256 64 baseline 37.23 candidate 37.22 paired_delta -0.06 spread 0.23 controls True attributable False
+default session_run_and_output_drop 16 4 baseline 4042.0 candidate 4003.15 paired_delta -37.5 spread 172.03 controls True attributable False
+default session_run_and_output_drop 256 64 baseline 5637.38 candidate 5654.0 paired_delta 16.62 spread 111.75 controls True attributable False
+layout layout_sparse 0 8 baseline 11.65 candidate 11.63 paired_delta -0.03 spread 0.39 controls True attributable False
+layout layout_all_nonempty 1 8 baseline 11.54 candidate 11.72 paired_delta 0.03 spread 0.42 controls True attributable False
+layout layout_mixed_alignment 2 8 baseline 11.58 candidate 11.58 paired_delta 0.07 spread 0.39 controls True attributable False
