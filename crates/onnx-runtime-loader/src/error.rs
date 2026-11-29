@@ -3,6 +3,8 @@ use std::path::PathBuf;
 /// Errors produced while loading an ONNX model.
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
+    #[error("cannot encode ONNX {scope}: {detail}")]
+    InvalidEncoding { scope: String, detail: String },
     #[error(
         "What: node {node} ({op_type}) carries opset version {node_version}, but the graph \
          imports version {graph_version} for domain {domain:?}, and this model cannot be \

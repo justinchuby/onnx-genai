@@ -21,6 +21,12 @@
 //! * opset imports, `ir_version`, producer fields, model `doc_string`,
 //!   `metadata_props`.
 //!
+//! Anonymous live SSA values receive deterministic export-only names. Explicit
+//! names stay unchanged, None slots remain optional holes, and generated names
+//! avoid explicit names across nested scopes/functions. Indexed subgraph bodies
+//! are exported even without an inline attribute descriptor. No IR or weight
+//! payload is cloned to assign names.
+//!
 //! ### STRING attributes are byte-preserving (§55.3/§55.4)
 //!
 //! ONNX `STRING` attributes are arbitrary byte strings — a compiled-vendor blob,
@@ -34,12 +40,17 @@
 //! ## Fields deliberately not encoded
 //!
 //! The IR `Graph` does not model these, so they cannot be reproduced and are
-//! emitted empty / default:
+//! emitted with export defaults:
 //!
 //! * `TrainingInfoProto` and quantization annotations (not represented in the
 //!   IR). Model-local functions are retained and re-emitted;
 //! * nested `GraphProto.name` values — the IR does not retain graph names for
-//!   control-flow bodies, so nested graphs are emitted with an empty name.
+//!   control-flow bodies, so unnamed graphs receive the valid name `nxrt_graph`.
+
+mod attributes;
+mod names;
+use attributes::{ExportAttribute, ExportAttributes};
+use names::{ExportNames, GraphNames};
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -216,7 +227,14 @@ pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderEr
 pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     reject_unrepresentable_node_versions(model.graph)?;
     let meta = &model.metadata;
-    let graph = encode_graph_proto(model.graph, model.weights, true, &meta.graph_name)?;
+    let mut names = ExportNames::new(model.graph)?;
+    let graph = encode_graph_proto(
+        model.graph,
+        model.weights,
+        &meta.graph_name,
+        &mut names,
+        None,
+    )?;
 
     // Opset imports sorted by domain for deterministic output.
     let mut opset_import: Vec<OperatorSetIdProto> = model
@@ -253,7 +271,7 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     function_entries.sort_by_key(|(key, _)| *key);
     let functions = function_entries
         .into_iter()
-        .map(|(_, function)| encode_function_proto(function, model.weights))
+        .map(|(_, function)| encode_function_proto(function, model.weights, &mut names))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ModelProto {
@@ -271,32 +289,45 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     })
 }
 
-fn encode_function_proto(
-    function: &onnx_runtime_ir::ModelFunction,
+fn encode_function_proto<'a>(
+    function: &'a onnx_runtime_ir::ModelFunction,
     weights: Option<&WeightStore>,
+    names: &mut ExportNames<'a>,
 ) -> Result<FunctionProto, LoaderError> {
     reject_unrepresentable_node_versions(&function.body)?;
     let mut declaration = function.declaration.clone();
-    let encoded = encode_graph_proto(&function.body, weights, false, "")?;
+    let encoded = encode_graph_proto(
+        &function.body,
+        weights,
+        "",
+        names,
+        Some(&function.declaration),
+    )?;
     declaration.node = encoded.node;
     Ok(declaration)
 }
 
-/// Encode a [`Graph`] into a `GraphProto`. `is_top_level` reserved for future
-/// subgraph-specific behaviour; currently the same fields are emitted for both.
-fn encode_graph_proto(
-    graph: &Graph,
+/// Encode one lexical graph scope, keeping its live edges distinct from holes.
+fn encode_graph_proto<'a>(
+    graph: &'a Graph,
     weights: Option<&WeightStore>,
-    _is_top_level: bool,
     name: &str,
+    allocator: &mut ExportNames<'a>,
+    formal: Option<&'a FunctionProto>,
 ) -> Result<GraphProto, LoaderError> {
+    let scope = formal.map_or_else(
+        || format!("graph {name:?}"),
+        |f| format!("function {}::{}", f.domain, f.name),
+    );
+    let names = GraphNames::new(graph, allocator, &scope, formal)?;
+    let attributes = ExportAttributes::new(graph)?;
     // 1. Initializers, ordered by value id for determinism.
     let mut init_ids: Vec<ValueId> = graph.initializers.keys().copied().collect();
     init_ids.sort_by_key(|v| v.0);
     let mut initializer = Vec::with_capacity(init_ids.len());
     for vid in &init_ids {
         let weight = &graph.initializers[vid];
-        let iname = value_name(graph, *vid).unwrap_or_default().to_string();
+        let iname = names.get(*vid).to_string();
         initializer.push(encode_weight(iname, weight, weights)?);
     }
 
@@ -304,41 +335,40 @@ fn encode_graph_proto(
     let input: Vec<ValueInfoProto> = graph
         .inputs
         .iter()
-        .map(|&vid| encode_value_info(graph, vid))
+        .map(|&vid| encode_value_info(graph, vid, &names))
         .collect();
     let output: Vec<ValueInfoProto> = graph
         .outputs
         .iter()
-        .map(|&vid| encode_value_info(graph, vid))
+        .map(|&vid| encode_value_info(graph, vid, &names))
         .collect();
 
-    // 3. Interior value_info: every named value that is not a graph input,
-    //    output, or initializer. Anonymous values (skipped optional outputs,
-    //    unnamed SSA edges) carry no name and are omitted.
+    // 3. Include live anonymous edges under their assigned export names.
+    // Unreferenced anonymous arena values are omitted; None slots stay holes.
     let mut excluded: HashSet<ValueId> = HashSet::new();
     excluded.extend(graph.inputs.iter().copied());
     excluded.extend(graph.outputs.iter().copied());
     excluded.extend(init_ids.iter().copied());
     excluded.extend(graph.sparse_initializers.keys().copied());
     let mut value_info = Vec::new();
-    for (vid, value) in graph.values.iter() {
+    for (vid, _) in graph.values.iter() {
         if excluded.contains(&vid) {
             continue;
         }
-        if value.name.as_deref().is_some_and(|n| !n.is_empty()) {
-            value_info.push(encode_value_info(graph, vid));
+        if names.contains(vid) {
+            value_info.push(encode_value_info(graph, vid, &names));
         }
     }
 
     // 4. Nodes, in ascending node-id (== load) order.
     let mut node = Vec::with_capacity(graph.num_nodes());
     for (_, n) in graph.nodes.iter() {
-        node.push(encode_node(graph, n, weights)?);
+        node.push(encode_node(n, weights, &names, allocator, &attributes)?);
     }
 
     Ok(GraphProto {
         node,
-        name: name.to_string(),
+        name: if name.is_empty() { "nxrt_graph" } else { name }.to_string(),
         initializer,
         sparse_initializer: {
             let mut initializers: Vec<_> = graph.sparse_initializers.iter().collect();
@@ -348,7 +378,7 @@ fn encode_graph_proto(
                 .map(|(id, sparse)| {
                     let mut sparse = sparse.clone();
                     if let Some(values) = &mut sparse.values {
-                        values.name = value_name(graph, *id).unwrap_or_default().to_string();
+                        values.name = names.get(*id).to_string();
                     }
                     sparse
                 })
@@ -362,16 +392,18 @@ fn encode_graph_proto(
 }
 
 /// Encode a single node into a `NodeProto`.
-fn encode_node(
-    graph: &Graph,
-    node: &Node,
+fn encode_node<'a>(
+    node: &'a Node,
     weights: Option<&WeightStore>,
+    names: &GraphNames<'a>,
+    allocator: &mut ExportNames<'a>,
+    attributes: &ExportAttributes<'a>,
 ) -> Result<NodeProto, LoaderError> {
     let input: Vec<String> = node
         .inputs
         .iter()
         .map(|slot| match slot {
-            Some(vid) => value_name(graph, *vid).unwrap_or_default().to_string(),
+            Some(vid) => names.get(*vid).to_string(),
             None => String::new(),
         })
         .collect();
@@ -379,24 +411,14 @@ fn encode_node(
         .outputs
         .iter()
         .map(|slot| match slot {
-            Some(vid) => value_name(graph, *vid).unwrap_or_default().to_string(),
+            Some(vid) => names.get(*vid).to_string(),
             None => String::new(),
         })
         .collect();
 
-    // Sort attributes by name so the encoding is deterministic (the IR stores
-    // them in a HashMap).
-    let mut keys: Vec<&String> = node.attributes.keys().collect();
-    keys.sort();
-    let mut attribute = Vec::with_capacity(keys.len());
-    for key in keys {
-        attribute.push(encode_attribute(
-            graph,
-            node,
-            key,
-            &node.attributes[key],
-            weights,
-        )?);
+    let mut attribute = Vec::new();
+    for (key, value) in attributes.for_node(node)? {
+        attribute.push(encode_attribute(key, value, weights, allocator)?);
     }
 
     Ok(NodeProto {
@@ -414,16 +436,31 @@ fn encode_node(
 
 /// Encode one IR [`Attribute`] into an `AttributeProto`, setting the `type`
 /// discriminator to match the populated field (required for IR ≥ 0.0.2).
-fn encode_attribute(
-    graph: &Graph,
-    node: &Node,
+fn encode_attribute<'a>(
     name: &str,
-    attr: &Attribute,
+    attr: ExportAttribute<'a>,
     weights: Option<&WeightStore>,
+    allocator: &mut ExportNames<'a>,
 ) -> Result<AttributeProto, LoaderError> {
     let mut ap = AttributeProto {
         name: name.to_string(),
         ..Default::default()
+    };
+    let attr = match attr {
+        ExportAttribute::Graph(body) => {
+            ap.g = Some(encode_graph_proto(body, weights, "", allocator, None)?);
+            ap.r#type = AttributeType::Graph as i32;
+            return Ok(ap);
+        }
+        ExportAttribute::Graphs(bodies) => {
+            ap.graphs = bodies
+                .into_iter()
+                .map(|body| encode_graph_proto(body, weights, "", allocator, None))
+                .collect::<Result<_, _>>()?;
+            ap.r#type = AttributeType::Graphs as i32;
+            return Ok(ap);
+        }
+        ExportAttribute::Value(value) => value,
     };
     match attr {
         Attribute::Ref { name, kind } => {
@@ -462,38 +499,15 @@ fn encode_attribute(
             ap.tensors = tensors.iter().map(encode_tensor).collect();
             ap.r#type = AttributeType::Tensors as i32;
         }
-        Attribute::Graph(inline) => {
-            let subgraph = graph
-                .subgraphs
-                .get(&(node.id, name.into()))
-                .unwrap_or(inline);
-            ap.g = Some(encode_graph_proto(subgraph, weights, false, "")?);
-            ap.r#type = AttributeType::Graph as i32;
-        }
-        Attribute::Graphs(inline) => {
-            ap.graphs = inline
-                .iter()
-                .enumerate()
-                .map(|(index, fallback)| {
-                    let key = (
-                        node.id,
-                        onnx_runtime_ir::GraphAttribute::element(name, index),
-                    );
-                    let subgraph = graph.subgraphs.get(&key).unwrap_or(fallback);
-                    encode_graph_proto(subgraph, weights, false, "")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            ap.r#type = AttributeType::Graphs as i32;
+        Attribute::Graph(_) | Attribute::Graphs(_) => {
+            unreachable!("graph attributes are classified before encoding")
         }
         Attribute::TypeProto(tp) => {
-            ap.tp = Some(encode_type_proto(graph, tp));
+            ap.tp = Some(encode_type_proto(tp));
             ap.r#type = AttributeType::TypeProto as i32;
         }
         Attribute::TypeProtos(types) => {
-            ap.type_protos = types
-                .iter()
-                .map(|value| encode_type_proto(graph, value))
-                .collect();
+            ap.type_protos = types.iter().map(encode_type_proto).collect();
             ap.r#type = AttributeType::TypeProtos as i32;
         }
         Attribute::SparseTensor(tensor) => {
@@ -577,10 +591,10 @@ fn encode_weight(
 }
 
 /// Encode a value's `(dtype, shape)` into a `ValueInfoProto`.
-fn encode_value_info(graph: &Graph, vid: ValueId) -> ValueInfoProto {
+fn encode_value_info(graph: &Graph, vid: ValueId, names: &GraphNames) -> ValueInfoProto {
     let value = graph.value(vid);
     ValueInfoProto {
-        name: value.name.clone().unwrap_or_default(),
+        name: names.get(vid).to_string(),
         r#type: value.declared_type.clone().or_else(|| {
             graph.value_type_is_known(vid).then(|| {
                 let mut tp = encode_tensor_type(graph, value.dtype, &value.shape);
@@ -633,13 +647,8 @@ fn encode_shape(graph: &Graph, shape: &Shape) -> TensorShapeProto {
 }
 
 /// Encode an IR [`TypeProto`] (the inverse of `graph_builder::convert_type_proto`).
-fn encode_type_proto(_graph: &Graph, tp: &TypeProto) -> onnx::TypeProto {
+fn encode_type_proto(tp: &TypeProto) -> onnx::TypeProto {
     tp.clone()
-}
-
-/// The name of a graph value, if it has one.
-fn value_name(graph: &Graph, vid: ValueId) -> Option<&str> {
-    graph.try_value(vid).and_then(|v| v.name.as_deref())
 }
 
 #[cfg(test)]

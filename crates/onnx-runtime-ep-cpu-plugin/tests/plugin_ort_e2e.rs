@@ -11692,58 +11692,84 @@ graph {
 #[test]
 fn native_control_flow_if_runs_in_real_cpu_plugin() {
     let _lock = lock_ort_ep();
-    let path = write_generated_model("native_control_flow_if", native_control_flow_if_model());
-    let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
-    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
-    unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
-    let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
-        unsafe {
-            conformance_setup_with_session_status(
-                "native_control_flow_if",
-                &path,
-                true,
-                None,
-                &[],
-                Some(ort::ORT_DISABLE_ALL),
-            )
-        },
-        "ORT unavailable"
-    );
-    assert!(domain.is_null() && custom_op.is_none());
-    unsafe {
-        check_status(api, status, "CreateSession(native If)");
-        let graph_count: libloading::Symbol<unsafe extern "C" fn() -> usize> =
-            ep_lib.get(b"nxrt_ep_compiled_graph_node_count").unwrap();
-        assert_eq!(
-            graph_count(),
-            1,
-            "If itself must compile, not just its body leaves"
-        );
-        for (condition, bank, expected) in [
-            (1, [-1., 2., -3., 4.], [0., 2., 0., 4.]),
-            (0, [-1., 2., -3., 4.], [1., -2., 3., -4.]),
-            (1, [5.; 4], [5.; 4]),
-        ] {
-            let mut condition_bytes = [condition];
-            let mut bank_bytes = f32_slice_to_bytes(&bank);
-            let values = [
-                make_raw_tensor(
-                    api,
-                    &mut condition_bytes,
-                    &[],
-                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
-                ),
-                make_raw_tensor(api, &mut bank_bytes, &[4], ELEM_F32),
-            ];
-            assert_eq!(
-                run_and_collect_f32(api, session, &["condition", "bank"], &values, &["result"]),
-                [expected.to_vec()]
-            );
-            for value in values {
-                ((*api).ReleaseValue.unwrap())(value);
+    for anonymous in [false, true] {
+        let name = if anonymous {
+            "native_control_flow_if_anonymous"
+        } else {
+            "native_control_flow_if"
+        };
+        let mut path = write_generated_model(name, native_control_flow_if_model());
+        if anonymous {
+            let mut graph = onnx_runtime_loader::load_model_ir(&path).unwrap();
+            for body in graph.subgraphs.values_mut() {
+                for value in body
+                    .values
+                    .values_mut()
+                    .filter(|value| value.producer.is_some())
+                {
+                    value.name = None;
+                }
             }
+            for node in graph.nodes.values_mut() {
+                node.attributes.clear();
+            }
+            let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
+                .unwrap();
+            path.set_extension("onnx");
+            std::fs::write(&path, bytes).unwrap();
         }
-        conformance_teardown(api, env, options, session, "native_control_flow_if");
+        let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
+        let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+            unsafe {
+                conformance_setup_with_session_status(
+                    name,
+                    &path,
+                    true,
+                    None,
+                    &[],
+                    Some(ort::ORT_DISABLE_ALL),
+                )
+            },
+            "ORT unavailable"
+        );
+        assert!(domain.is_null() && custom_op.is_none());
+        unsafe {
+            check_status(api, status, "CreateSession(native If)");
+            let graph_count: libloading::Symbol<unsafe extern "C" fn() -> usize> =
+                ep_lib.get(b"nxrt_ep_compiled_graph_node_count").unwrap();
+            assert_eq!(
+                graph_count(),
+                1,
+                "If itself must compile, not just its body leaves"
+            );
+            for (condition, bank, expected) in [
+                (1, [-1., 2., -3., 4.], [0., 2., 0., 4.]),
+                (0, [-1., 2., -3., 4.], [1., -2., 3., -4.]),
+                (1, [5.; 4], [5.; 4]),
+            ] {
+                let mut condition_bytes = [condition];
+                let mut bank_bytes = f32_slice_to_bytes(&bank);
+                let values = [
+                    make_raw_tensor(
+                        api,
+                        &mut condition_bytes,
+                        &[],
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                    ),
+                    make_raw_tensor(api, &mut bank_bytes, &[4], ELEM_F32),
+                ];
+                assert_eq!(
+                    run_and_collect_f32(api, session, &["condition", "bank"], &values, &["result"]),
+                    [expected.to_vec()]
+                );
+                for value in values {
+                    ((*api).ReleaseValue.unwrap())(value);
+                }
+            }
+            conformance_teardown(api, env, options, session, name);
+        }
     }
 }
 
