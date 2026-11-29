@@ -24,6 +24,9 @@
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
+#[path = "wide_projection.rs"]
+pub(crate) mod wide;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -281,10 +284,11 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
 }
 
 /// Predicted retained f32 materialization bytes for registered MatMul-prepack
-/// consumers. Count each constant non-f32 operand once per graph node: the
+/// consumers. Count each constant half operand once per graph node: the
 /// executor shares one preparation owner across that node's shape variants.
 /// Both operand slots and both fused forms use the same ownership contract.
 /// Contiguous f32 constants borrow original storage and claim zero bytes.
+/// F64 projections read original storage without entering this F32 cache.
 ///
 /// Same-half kernels can avoid widening entirely, so this remains conservative
 /// for those routes. This predicts dense materialization only, not native packed
@@ -312,6 +316,27 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
         _ => false,
     };
     if !uses_dense_prepack {
+        return 0;
+    }
+    // F64 execution reads the original storage without any f32 preparation.
+    // Include output/bias facts: mixed floating extensions select the widest
+    // projection domain just like execution, not only the constant B dtype.
+    if node
+        .inputs
+        .iter()
+        .flatten()
+        .chain(node.outputs.iter().flatten())
+        .any(|id| {
+            graph
+                .values
+                .get(*id)
+                .is_some_and(|value| value.dtype == DataType::Float64)
+                || graph
+                    .initializers
+                    .get(id)
+                    .is_some_and(|weight| weight.dtype() == DataType::Float64)
+        })
+    {
         return 0;
     }
     let mut total = 0_u64;
@@ -2856,6 +2881,44 @@ pub(super) fn untransposed_f16_decode(
 }
 
 impl Kernel for MatMulKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+            )
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            super::matmul::wide::workspace(inputs, outputs, true)?,
+        ))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace);
+        }
+        self.execute(inputs, outputs)
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.prepack.set_constant_inputs(constant_inputs);
     }
@@ -2966,6 +3029,10 @@ impl MatMulKernel {
         backend: CpuBackend,
     ) -> Result<()> {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, None);
+        }
+
         let geom = matmul_geometry(&inputs[0], &inputs[1])?;
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (numel(&geom.batch_shape) as u64)
@@ -4496,6 +4563,39 @@ mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
 
+    #[test]
+    fn f64_projection_family_preserves_extreme_finite_operands_before_final_rounding() {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        use onnx_runtime_ir::NodeId;
+        let a = Owned::f64(&[1, 2], &[1e-200, 2e-200]);
+        let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
+        let bias = Owned::f64(&[1], &[0.5]);
+        for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
+            let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            if matches!(op, "FusedMatMulBias" | "FusedGemm") {
+                node.domain = "com.microsoft".into();
+            }
+            let mut kernel = provider
+                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
+                .unwrap();
+            kernel.set_constant_inputs(&[false, true, true]);
+            let mut output = Owned::zeros(DataType::Float64, &[1, 1]);
+            let inputs = if op == "MatMul" {
+                vec![a.view(), b.view()]
+            } else {
+                vec![a.view(), b.view(), bias.view()]
+            };
+            kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+            let expected = if op == "MatMul" { 7.0 } else { 7.5 };
+            assert!(
+                (output.to_f64()[0] - expected).abs() < 1e-12,
+                "{op}: {:?} != {expected}",
+                output.to_f64()
+            );
+        }
+    }
+
     fn two_ulp_projection_fixture() -> (Vec<f32>, Vec<f32>) {
         // Minimized from a rejected public BlockQuantizedMatMul run: changing
         // the K reduction to 16 lanes tied two logits and flipped the argmax.
@@ -4996,7 +5096,7 @@ mod tests {
                     node.attributes.insert("transB".into(), Attribute::Int(1));
                 }
                 let shape = if gemm { vec![2, 3] } else { vec![3, 2] };
-                let b = Owned::f64(&shape, &[0.5; 6]);
+                let b = Owned::bf16(&shape, &[0.5; 6]);
                 let bias = Owned::f32(&[2], &[0.125; 2]);
                 let make = |rows| {
                     let mut kernel = provider
@@ -5094,7 +5194,7 @@ mod tests {
                 .get_kernel(&node, &[vec![1, 3], vec![3, 2]], 17)
                 .unwrap();
             kernel.set_constant_inputs(&[true, true]);
-            let a = Owned::f64(&[1, 3], &[0.25; 3]);
+            let a = Owned::bf16(&[1, 3], &[0.25; 3]);
             let b = Owned::f32(&[3, 2], &[0.5; 6]);
             let bias = Owned::f32(&[2], &[0.125; 2]);
             let mut out = Owned::zeros_f32(&[1, 2]);
@@ -5669,7 +5769,7 @@ mod tests {
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[2, 3], &[0.25; 6]);
-            let b = Owned::f64(&[3, 2], &[0.5; 6]);
+            let b = Owned::bf16(&[3, 2], &[0.5; 6]);
             let mut output = Owned::zeros_f32(&[2, 2]);
             let mut execute = || {
                 kernel
@@ -5965,12 +6065,28 @@ mod tests {
                 } else {
                     ([4, 3], [3, 2], [1, 3], [3, 2])
                 };
-                let a = Owned::f64(&a_shape, &vec![0.25; a_shape.iter().product()]);
-                let b = Owned::f64(&b_shape, &vec![0.5; b_shape.iter().product()]);
-                let a2 = Owned::f64(&next_a, &vec![0.25; next_a.iter().product()]);
-                let b2 = Owned::f64(&next_b, &vec![0.5; next_b.iter().product()]);
-                let bias = Owned::f64(&[b_shape[1]], &vec![0.; b_shape[1]]);
-                let bias2 = Owned::f64(&[next_b[1]], &vec![0.; next_b[1]]);
+                let a = if constant_slot == 0 {
+                    Owned::bf16(&a_shape, &vec![0.25; a_shape.iter().product()])
+                } else {
+                    Owned::f32(&a_shape, &vec![0.25; a_shape.iter().product()])
+                };
+                let b = if constant_slot == 1 {
+                    Owned::bf16(&b_shape, &vec![0.5; b_shape.iter().product()])
+                } else {
+                    Owned::f32(&b_shape, &vec![0.5; b_shape.iter().product()])
+                };
+                let a2 = if constant_slot == 0 {
+                    Owned::bf16(&next_a, &vec![0.25; next_a.iter().product()])
+                } else {
+                    Owned::f32(&next_a, &vec![0.25; next_a.iter().product()])
+                };
+                let b2 = if constant_slot == 1 {
+                    Owned::bf16(&next_b, &vec![0.5; next_b.iter().product()])
+                } else {
+                    Owned::f32(&next_b, &vec![0.5; next_b.iter().product()])
+                };
+                let bias = Owned::f32(&[b_shape[1]], &vec![0.; b_shape[1]]);
+                let bias2 = Owned::f32(&[next_b[1]], &vec![0.; next_b[1]]);
                 let mut first = provider
                     .get_kernel(
                         &node,
@@ -5994,14 +6110,14 @@ mod tests {
                            bias: TensorView<'_>,
                            m: usize,
                            n: usize| {
-                    let mut output = Owned::zeros(DataType::Float64, &[m, n]);
+                    let mut output = Owned::zeros(DataType::Float32, &[m, n]);
                     let inputs = if op == "MatMul" {
                         vec![a, b]
                     } else {
                         vec![a, b, bias]
                     };
                     kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
-                    assert_eq!(output.to_f64(), vec![0.375; m * n]);
+                    assert_eq!(output.to_f32(), vec![0.375; m * n]);
                 };
                 run(
                     first.as_ref(),
@@ -6060,6 +6176,7 @@ mod tests {
     }
 
     #[test]
+
     fn prepared_operands_keep_funded_readers_and_pack_identity_through_concurrent_compute() {
         use crate::kernels::testutil::RecordingGovernor;
         use onnx_runtime_memory_api::{MemoryRole, Tier};
@@ -6469,7 +6586,7 @@ mod tests {
 
     #[test]
     fn dense_prediction_covers_every_resource_bearing_matmul_factory() {
-        let original = dense_matmul_graph(3, 2, DataType::Float64, true);
+        let original = dense_matmul_graph(3, 2, DataType::BFloat16, true);
         let expected = 3 * 2 * 4;
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let mut graph = original.clone();
@@ -6925,9 +7042,9 @@ mod tests {
         use onnx_runtime_ir::NodeId;
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let a = Owned::f64(&[2, 3], &[0.25; 6]);
-        let b = Owned::f64(&[3, 2], &[0.5; 6]);
-        let bias = Owned::f64(&[2], &[0.; 2]);
+        let a = Owned::f32(&[2, 3], &[0.25; 6]);
+        let b = Owned::bf16(&[3, 2], &[0.5; 6]);
+        let bias = Owned::f32(&[2], &[0.; 2]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for retained in [true, false] {
                 let books = LedgerGovernor::new(LeaseLedger::new(0, 24, 0));
@@ -6947,14 +7064,14 @@ mod tests {
                     .unwrap();
                 kernel.set_constant_inputs(&[false, true, true]);
                 let run = || {
-                    let mut out = Owned::zeros(DataType::Float64, &[2, 2]);
+                    let mut out = Owned::zeros(DataType::Float32, &[2, 2]);
                     let inputs = if op == "MatMul" {
                         vec![a.view(), b.view()]
                     } else {
                         vec![a.view(), b.view(), bias.view()]
                     };
                     kernel.execute(&inputs, &mut [out.view_mut()])?;
-                    assert_eq!(out.to_f64(), vec![0.375; 4]);
+                    assert_eq!(out.to_f32(), vec![0.375; 4]);
                     Ok::<_, EpError>(())
                 };
                 run().unwrap();
@@ -7093,63 +7210,97 @@ mod tests {
     fn predicted_dense_bytes_equal_actual_after_matmul_execution() {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let (k, n) = (7, 5);
-        let graph = dense_matmul_graph(k, n, DataType::Float64, true);
-        let predicted = matmul_dense_cache_predicted_bytes(&graph);
-        assert_eq!(predicted, (k * n * 4) as u64);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
-        let resources = CpuMemoryResources::new(
-            crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
-        let b = Owned::f64(&[k, n], &vec![0.5; k * n]);
-        let mut shared = None;
-        let mut variants = Vec::new();
-        for m in [4, 1, 7] {
-            let a = Owned::f64(&[m, k], &vec![0.25; m * k]);
-            let mut out = Owned::zeros(DataType::Float64, &[m, n]);
-            let mut kernel = MatMulKernel {
-                prepack: MatMulPrepack::new(resources.clone()),
-                flops: None,
+        // Half-to-F32 still owns one shared granted conversion. F64 instead
+        // reads its original storage and must own no narrowed cache at all.
+        for dtype in [DataType::BFloat16, DataType::Float64] {
+            let (k, n) = (7, 5);
+            let graph = dense_matmul_graph(k, n, dtype, true);
+            let predicted = matmul_dense_cache_predicted_bytes(&graph);
+            assert_eq!(
+                predicted,
+                if dtype == DataType::Float64 {
+                    0
+                } else {
+                    (k * n * 4) as u64
+                }
+            );
+            let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
+            let resources = CpuMemoryResources::new(
+                crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+            let b = if dtype == DataType::Float64 {
+                Owned::f64(&[k, n], &vec![0.5; k * n])
+            } else {
+                Owned::bf16(&[k, n], &vec![0.5; k * n])
             };
-            kernel.set_constant_inputs(&[false, true]);
-            if let Some(state) = &shared {
-                assert!(
-                    kernel
-                        .adopt_shareable_constant_state(Arc::clone(state))
-                        .unwrap()
+            let mut shared = None;
+            let mut variants = Vec::new();
+            for m in [4, 1, 7] {
+                let a = if dtype == DataType::Float64 {
+                    Owned::f64(&[m, k], &vec![0.25; m * k])
+                } else {
+                    Owned::f32(&[m, k], &vec![0.25; m * k])
+                };
+                let mut out = Owned::zeros(
+                    if dtype == DataType::Float64 {
+                        DataType::Float64
+                    } else {
+                        DataType::Float32
+                    },
+                    &[m, n],
                 );
+                let mut kernel = MatMulKernel {
+                    prepack: MatMulPrepack::new(resources.clone()),
+                    flops: None,
+                };
+                kernel.set_constant_inputs(&[false, true]);
+                if let Some(state) = &shared {
+                    assert!(
+                        kernel
+                            .adopt_shareable_constant_state(Arc::clone(state))
+                            .unwrap()
+                    );
+                }
+                kernel
+                    .execute_with_backend(
+                        &[a.view(), b.view()],
+                        &mut [out.view_mut()],
+                        CpuBackend::Generic,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    if dtype == DataType::Float64 {
+                        out.to_f64()
+                    } else {
+                        out.to_f32().into_iter().map(f64::from).collect()
+                    },
+                    vec![k as f64 * 0.125; m * n]
+                );
+                assert_eq!(books.used(Tier::Host), predicted);
+                assert_eq!(kernel.prepack.dense_live_bytes(), predicted);
+                if shared.is_none() {
+                    shared = kernel.shareable_constant_state();
+                }
+                variants.push(kernel);
             }
-            kernel
-                .execute_with_backend(
-                    &[a.view(), b.view()],
-                    &mut [out.view_mut()],
-                    CpuBackend::Generic,
-                )
-                .unwrap();
-            assert_eq!(out.to_f64(), vec![k as f64 * 0.125; m * n]);
-            assert_eq!(books.used(Tier::Host), predicted);
-            assert_eq!(kernel.prepack.dense_live_bytes(), predicted);
-            if shared.is_none() {
-                shared = kernel.shareable_constant_state();
-            }
-            variants.push(kernel);
+            assert_eq!(variants.len(), 3);
+            assert!(
+                variants.iter().all(|kernel| Arc::ptr_eq(
+                    &kernel.prepack.weights,
+                    &variants[0].prepack.weights
+                ))
+            );
+            drop(variants);
+            assert_eq!(
+                books.used(Tier::Host),
+                predicted,
+                "the exported node owner keeps its preparation alive"
+            );
+            drop(shared);
+            assert_eq!(books.used(Tier::Host), 0);
         }
-        assert_eq!(variants.len(), 3);
-        assert!(
-            variants
-                .iter()
-                .all(|kernel| Arc::ptr_eq(&kernel.prepack.weights, &variants[0].prepack.weights))
-        );
-        drop(variants);
-        assert_eq!(
-            books.used(Tier::Host),
-            predicted,
-            "the exported node owner keeps its preparation alive"
-        );
-        drop(shared);
-        assert_eq!(books.used(Tier::Host), 0);
     }
 
     /// #1056 decline contract: when the cache is declined, a constant operand

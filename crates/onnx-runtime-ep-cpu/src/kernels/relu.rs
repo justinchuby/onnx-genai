@@ -1,4 +1,4 @@
-//! `Relu`: elementwise `max(0, x)` for f32 (`docs/architecture/ORT2.md` §4.4).
+//! `Relu`: elementwise `max(0, x)` for floating tensors (`docs/architecture/ORT2.md` §4.4).
 //!
 //! Dispatch priority:
 //! 1. MLAS (when `feature = "mlas"` — x86-64 Linux only)
@@ -76,8 +76,50 @@ impl KernelFactory for ReluFactory {
 }
 
 impl Kernel for ReluKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+            )
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            super::matmul::wide::workspace(inputs, outputs, true)?,
+        ))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        check_arity("Relu", inputs, outputs, 1, 1, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::relu(inputs, outputs, workspace);
+        }
+        self.execute(inputs, outputs)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Relu", inputs, outputs, 1, 1, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::relu(inputs, outputs, None);
+        }
+
         #[cfg(feature = "mlas")]
         if relu_contiguous_f32_mlas(&inputs[0], &mut outputs[0])? {
             return Ok(());
