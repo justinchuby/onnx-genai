@@ -483,7 +483,7 @@ impl DecodedProjectionPlan {
         Ok((per_shard, shards, tile_elements))
     }
 
-    fn workspace_elements(self, rows: usize, k: usize, n: usize) -> Result<[usize; 2]> {
+    pub(super) fn workspace_elements(self, rows: usize, k: usize, n: usize) -> Result<[usize; 2]> {
         let (_, shards, tile_elements) = self.geometry(rows, k, n)?;
         let invalid = || {
             EpError::KernelFailed(format!(

@@ -3666,8 +3666,9 @@ activation Cow and the separately owned bias/non-direct-output vectors.
 
 This establishes the external float boundary, not all MatMulNBits scratch.
 The dense-source section below extends the same operation layout to weight
-snapshots. The remaining project_dense_rows output/decoder/column staging must
-cover cache-admission decline without changing the existing deferred/NUMA/SPMD
+snapshots. Batched output/decoder/column storage is covered by the prefill
+section below. The remaining single-row project_dense_rows staging must cover
+cache-admission decline without changing the existing deferred/NUMA/SPMD
 scheduler's concurrency budget. Retained derived-weight grants and optional
 MLAS prepared buffers keep their existing admission contracts.
 
@@ -3697,9 +3698,9 @@ reader are removed. Host regressions cover all four independent snapshot
 budgets, exact/shifted output aliases, negative and unaligned group storage,
 last-invalid-group rejection before unreadable weights, short whole-loan
 refusal, and governed cache hits reusing one owner without snapshot writes or
-warm issuer callbacks. The inner fallback output/decoder/column allocations
-remain separate work: work-stealing decoder scratch must be per execution
-worker, not per configurable logical tile.
+warm issuer callbacks. Batched inner fallback allocations are addressed below;
+single-row output/decoder allocations remain separate work. Work-stealing decoder
+scratch must be per execution worker, not per configurable logical tile.
 
 Typed Host validation now returns `HostStorageGeometry` (logical count and
 conservative storage-width byte span). Projection and packed-byte descriptors
@@ -3728,3 +3729,69 @@ records both improvements and residual costs. It includes live refinement and
 compute, excludes executor loan timing, and does not establish model latency.
 Small cached matrices retain ~74–120 ns descriptor overhead; larger strided
 cache-declined cases improve ~22–23%. No per-source loan or metadata cache is added.
+
+### Batched NBits fallback uses the existing operation loan
+
+For M>1, the existing Rayon `DecodedProjectionPlan` now supplies one K-row decoder
+slot per actual shard with FEATURE_TILE=1. It preserves the prior column split,
+serial per-column GEMM and numerical reduction. The complete operation layout
+also includes the column-major matrix. After every shard joins successfully,
+that matrix is transposed directly into the result, removing the redundant second
+M*N failure-isolation allocation. N=1 instead uses an independent M-value staging
+prefix in the same decoder region because its unit axis does not require a
+transpose. Source aliases and narrow/strided output publication retain the external-boundary staging contract.
+
+All regions bind before source reads; none of the new regions is initialized by
+a retained-weight cache hit. Capacity is conservative on both cold and warm runs:
+the additional fallback capacity is one M*N destination plus bounded
+Rayon-shards*K decoder values. Existing source/conversion/output regions remain
+separate when required by aliases or dtype. This additional mandatory capacity
+competes with derived-weight retention on the same ledger;
+prior unaccounted scratch must not remain available as fictional cache headroom.
+The prefill plan is built from the live caller Rayon pool, not the ambient pool
+at kernel construction time. M=1 keeps the existing NUMA/SPMD/Flat scheduler and
+still needs a worker-scoped decoder borrowing interface. No per-tile loan, new
+pool, metadata cache or scratch lock is introduced by the batched migration.
+
+The [M1 Max prefill workspace probe](../benchmarks/2026-11-29-m1-nbits-prefill-workspace/README.md)
+records 1,600 CPU/wall samples for M=1 and M=8. Larger M=8 1024x256 cases are
+about flat; small cached cases retain descriptor overhead, including ~172–213 ns
+at K=256,N=64. It excludes executor loan timing and makes no general speedup or
+zero-overhead claim. Separate governed tests cover real workspace/cache budget
+competition and unchanged cache-hit scratch with zero warm issuer callbacks.
+
+### Upstream refresh: worker-owned storage and a separate VMM layer
+
+Rechecked PolyStrata at
+[`42e489d`](https://github.com/simplexai-labs/PolyStrata/tree/42e489d145aaf4430b54f2c58679be27d45faf17)
+on 2026-11-29. The repository now keeps its engine under `engine/`; the older
+fixed-revision links above remain historical evidence.
+
+- The [VMM implementation](https://github.com/simplexai-labs/PolyStrata/blob/42e489d145aaf4430b54f2c58679be27d45faf17/engine/src/core/vmm.cpp)
+  resolves CUDA driver entry points, checks device VMM support and queries the
+  device allocation granularity. Its
+  [range interface](https://github.com/simplexai-labs/PolyStrata/blob/42e489d145aaf4430b54f2c58679be27d45faf17/engine/include/strata/core/vmm.hpp)
+  describes stable virtual addresses for elastic KV storage and physical chunks
+  handed back by the expert cache. This confirms a VMM capability in the source;
+  no upstream GPU execution was performed here. VMM presence does not require
+  making every operation understand mapping mechanics.
+- The [expert pool](https://github.com/simplexai-labs/PolyStrata/blob/42e489d145aaf4430b54f2c58679be27d45faf17/engine/src/kernels/cpu/pool.cpp)
+  creates one scratch object per worker and passes that object into its task-drain
+  loop. The [pool declaration](https://github.com/simplexai-labs/PolyStrata/blob/42e489d145aaf4430b54f2c58679be27d45faf17/engine/include/strata/kernels/cpu/pool.hpp)
+  also gives a participating host its own scratch, avoiding collision with an
+  arbitrary worker index. Reuse follows execution ownership, not the number of
+  queued logical tiles. nxrt must retain runtime dimensions and admitted borrowed
+  storage rather than copy engine-specific fixed expert geometry or add a pool.
+- The [phase arena planner](https://github.com/simplexai-labs/PolyStrata/blob/42e489d145aaf4430b54f2c58679be27d45faf17/engine/src/poly/q35_scratch_arena.hpp)
+  aligns each complete phase's offsets and takes the maximum phase footprint.
+  This agrees with the existing nxrt rule: reuse a complete serial phase, while
+  independently live buffers have disjoint regions.
+
+The next single-row NBits migration should therefore lend one decoder row to
+an executing worker for its complete drain loop, with a separate caller slot
+when that caller participates. Preserve existing tile/grain decisions and
+successful-only output publication. Native SPMD already exposes a worker index;
+the optional MLAS reference needs its worker-aware callback seam at `run_job`,
+not another task queue. Flat host preference must still be decided only once,
+and NUMA retains node-local partitioning. These are implementation requirements,
+not claims that single-row scratch has already been migrated.

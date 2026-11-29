@@ -70,7 +70,9 @@ pub fn build(root: &Path, fixtures: &Path) -> anyhow::Result<u32> {
 /// sources together, deriving the hidden width from the authored initializer.
 pub fn extend_context(root: &Path, capacity: usize) -> anyhow::Result<()> {
     let path = root.join("model.onnx.textproto");
-    let mut source = std::fs::read_to_string(&path)?;
+    // Authored textproto may use CRLF after a Windows checkout. The test's
+    // structural edits use LF anchors and always publish canonical LF output.
+    let mut source = std::fs::read_to_string(&path)?.replace("\r\n", "\n");
     let name = "    name: \"transformer.wpe.weight\"";
     let at = source
         .find(name)
@@ -175,4 +177,29 @@ pub fn build_cycle(root: &Path, fixtures: &Path) -> anyhow::Result<[u32; 3]> {
     let source = source.lines().map(|line| if line.contains(marker) { format!("  initializer {{name:\"ngram_transition\" dims:{width} dims:{width} data_type:1 {values}}}") } else { line.to_owned() }).collect::<Vec<_>>().join("\n");
     std::fs::write(path, source)?;
     Ok(ids)
+}
+
+
+#[cfg(test)]
+mod line_ending_tests {
+    #[test]
+    fn context_extension_matches_for_lf_and_windows_crlf_fixtures() -> anyhow::Result<()> {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let lf = tempfile::tempdir()?;
+        let crlf = tempfile::tempdir()?;
+        super::copy_tree(&fixtures.join("tiny-llm"), lf.path())?;
+        super::copy_tree(&fixtures.join("tiny-llm"), crlf.path())?;
+        let model = "model.onnx.textproto";
+        let source = std::fs::read_to_string(lf.path().join(model))?.replace("\r\n", "\n");
+        std::fs::write(lf.path().join(model), &source)?;
+        std::fs::write(crlf.path().join(model), source.replace('\n', "\r\n"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(lf.path().join("manifest.json"))?)?;
+        let capacity = usize::try_from(manifest["max_position_embeddings"].as_u64().unwrap())? + 1;
+        super::extend_context(lf.path(), capacity)?;
+        super::extend_context(crlf.path(), capacity)?;
+        for name in [model, "inference_metadata.yaml", "manifest.json"] {
+            assert_eq!(std::fs::read(lf.path().join(name))?, std::fs::read(crlf.path().join(name))?, "{name}");
+        }
+        Ok(())
+    }
 }

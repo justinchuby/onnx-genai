@@ -58,7 +58,7 @@ harness unchanged in both worktrees, adding its harness=false Cargo bench entry
 to the parent. [run_probe.py](run_probe.py) records the exact environment, build
 commands, capacities, correctness guards and process order used here. Set its
 owned worktree, target, ORT SDK and report paths for the new host, then run it
-under the shared lock with `NXRT_VALIDATION_LOCK_FD` inherited by child processes.
+under the shared lock with the runner's lock-descriptor transport inherited by child processes.
 Do not remove/recreate a shared lock file. Use `cargo build --release -p
 onnx-runtime-ep-cpu --bench nbits_input_workspace_ab --message-format=json` per arm.
 
