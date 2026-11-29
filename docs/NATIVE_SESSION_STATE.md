@@ -63,26 +63,37 @@ finish the write and any required sync, then publish it atomically. An I/O error
 can leave a partial writer output, while the live conversation is unchanged.
 The reader must supply one finite file; trailing data is rejected.
 
-The v1 encoding is `NXRTST01`, a 32-byte model identity, little-endian u64 manifest
+The v2 encoding is `NXRTST02`, a 32-byte model identity, little-endian u64 manifest
 and payload lengths, a strict JSON layout manifest, contiguous tensor/live-row
 payloads, and a SHA-256 checksum over everything preceding the checksum. This is
 an nxrt format; llama.cpp binary prompt-cache files are not interchangeable.
 The checksum detects corruption; model identity checks compatibility, not an
 artifact producer's identity.
 
-The server exposes `GET /slots` for an admitted single-sequence Native decoder.
-Its slot ID is 0; queue capacity and logical conversation count do not create
-additional slots. `is_processing` follows the owner thread, and `n_past` is the
-last completed task's retained physical cursor. `fail_on_no_slot=1` returns 503
-while that executor is busy. Unsupported executors return 501 and advertise
-`endpoint_slots=false` in model properties.
+The manifest also preserves the content identity of request-static decoder
+inputs, such as audio features. Restoring under an active request with different
+conditioning fails before tensor payload admission or live-state mutation.
+Restoring outside a request retains that identity; the next request must bind
+its inputs, and changed conditioning resets KV before prefix reuse. The file
+does not contain the original media or request input payloads. Rebind those
+inputs to continue the same conditioned conversation.
+
+The server exposes `GET /slots` for profiles with an admitted Native
+single-sequence cache participant. Each row identifies a physical owner; an
+independent Native CPU owner pool can expose several slots. Queue capacity and
+logical conversation count do not create additional slots. `is_processing`
+follows that owner thread, and `n_past` is its last completed task's retained
+physical cursor. `fail_on_no_slot=1` returns 503 while the selected executor is
+busy. Unsupported profiles return 501 and advertise `endpoint_slots=false` in
+model properties.
 
 Start with `--slot-save-path DIRECTORY` to enable
-`POST /slots/0?action=save|restore|erase`. Save/restore take a JSON `filename`;
-erase takes no filename. Actions queue on the model's owner thread, so a save
-waits for an active generation to finish. Restores populate the private cache
-used by stateless requests; named conversation histories remain independent.
-The file codec remains nxrt-specific, not llama.cpp binary-compatible.
+`POST /slots/{id_slot}?action=save|restore|erase`. Save/restore take a JSON
+`filename`; erase takes no filename. Actions queue on the selected model owner,
+so a save waits for that owner's active generation to finish. Restores populate
+the private cache used by stateless requests; named conversation histories
+remain independent. The file codec remains nxrt-specific, not llama.cpp
+binary-compatible.
 
 Filenames must be plain names within the opened capability directory. Atomic
 staging preserves an existing file on failure; files are private on Unix.

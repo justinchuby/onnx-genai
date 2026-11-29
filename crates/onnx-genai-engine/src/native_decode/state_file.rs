@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-const MAGIC: &[u8; 8] = b"NXRTST01";
+const MAGIC: &[u8; 8] = b"NXRTST02";
 const HEADER: u64 = 56;
 const DIGEST: u64 = 32;
 
@@ -34,7 +34,7 @@ impl NativeStateFileLimits {
         );
         anyhow::ensure!(
             cfg!(target_endian = "little"),
-            "Native state file v1 requires a little-endian host; use a supported host or implement explicit tensor byte conversion"
+            "Native state file v2 requires a little-endian host; use a supported host or implement explicit tensor byte conversion"
         );
         Ok(())
     }
@@ -42,6 +42,7 @@ impl NativeStateFileLimits {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest<'a> {
+    conditioning_identity: Option<NativeConditioningIdentity>,
     tokens: std::borrow::Cow<'a, [TokenId]>,
     len: usize,
     past: Vec<TensorSpec>,
@@ -105,10 +106,6 @@ impl NativePastSnapshot {
     ) -> anyhow::Result<u64> {
         limits.validate()?;
         anyhow::ensure!(
-            self.conditioning_identity.is_none(),
-            "Native state files do not yet encode request-static conditioning; save an unconditioned session or retain the in-memory request-owned snapshot"
-        );
-        anyhow::ensure!(
             tokens.len() <= limits.max_tokens && self.len <= tokens.len(),
             "Native state has {} logical and {} materialized tokens, exceeding file token limit {}; increase the limit or save a shorter state",
             tokens.len(),
@@ -145,6 +142,7 @@ impl NativePastSnapshot {
         let mut names = self.past.keys().collect::<Vec<_>>();
         names.sort();
         let manifest = Manifest {
+            conditioning_identity: self.conditioning_identity,
             tokens: std::borrow::Cow::Borrowed(tokens),
             len: self.len,
             past: names
@@ -257,7 +255,7 @@ impl NativeDecodeSession {
             .context("read Native state file header; restore a complete NXRT state file")?;
         anyhow::ensure!(
             &header[..8] == MAGIC,
-            "unsupported Native state file magic/version; use a v1 NXRT state file (llama.cpp binary caches are not interchangeable)"
+            "unsupported Native state file magic/version; use a v2 NXRT state file (llama.cpp binary caches are not interchangeable)"
         );
         anyhow::ensure!(
             header[8..40] == identity,
@@ -287,6 +285,8 @@ impl NativeDecodeSession {
             "parse Native state manifest; restore an intact file with the supported schema",
         )?;
         self.validate_file_manifest(&manifest, limits)?;
+        self.ensure_full_snapshot_context(manifest.conditioning_identity)
+            .context("Native state file conditioning differs from the active request; restore outside that request scope or bind its original inputs")?;
         let calculated = manifest.payload_bytes()?;
         anyhow::ensure!(
             payload_len == calculated,
@@ -397,7 +397,7 @@ impl NativeDecodeSession {
                 bytes: payload_len,
                 last_hidden,
                 cpu_kv,
-                conditioning_identity: None,
+                conditioning_identity: manifest.conditioning_identity,
             },
             leases: vec![lease, metadata_lease],
             encoded_bytes: total,

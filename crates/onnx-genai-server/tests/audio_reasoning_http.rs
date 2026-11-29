@@ -11,6 +11,119 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn native_audio_slot_file_survives_server_reload_and_changed_waveform() {
+    fn router(root: &std::path::Path, storage: &std::path::Path) -> axum::Router {
+        app(AppState::load_with_config(
+            root,
+            Some("audio-native".into()),
+            ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+                slot_save_path: Some(storage.into()),
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap())
+    }
+    async fn call(router: axum::Router, method: &str, path: &str, body: Value) -> Value {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        value
+    }
+    fn audio_request(signal: bool) -> Value {
+        let samples = (0..512)
+            .map(|i| {
+                if signal {
+                    0.5 * (i as f32 * 0.23).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let wav = onnx_genai_preprocess::audio::encode_wav_f32(&samples, 16000, 1).unwrap();
+        json!({"model":"audio-native","id_slot":0,"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(wav)}}]}],"max_tokens":1,"temperature":0.0})
+    }
+    fn assert_token(value: &Value, expected: &str) {
+        let message = &value["choices"][0]["message"];
+        let text = format!(
+            "{}{}",
+            message["reasoning_content"].as_str().unwrap_or(""),
+            message["content"].as_str().unwrap_or("")
+        );
+        assert_eq!(text.trim(), expected, "{value}");
+        assert_eq!(value["usage"]["completion_tokens"], 1);
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+    let storage = tempfile::tempdir().unwrap();
+    let first = router(&root, storage.path());
+    assert_token(
+        &call(
+            first.clone(),
+            "POST",
+            "/v1/chat/completions",
+            audio_request(false),
+        )
+        .await,
+        "world",
+    );
+    let saved = call(
+        first.clone(),
+        "POST",
+        "/slots/0?action=save",
+        json!({"filename":"conditioned.bin"}),
+    )
+    .await;
+    assert!(saved["n_saved"].as_u64().unwrap() > 0, "{saved}");
+    let file = std::fs::read(storage.path().join("conditioned.bin")).unwrap();
+    assert_eq!(&file[..8], b"NXRTST02");
+    let manifest_len =
+        usize::try_from(u64::from_le_bytes(file[40..48].try_into().unwrap())).unwrap();
+    let manifest: Value = serde_json::from_slice(&file[56..56 + manifest_len]).unwrap();
+    assert!(manifest["conditioning_identity"].is_array(), "{manifest}");
+    drop(first);
+
+    let restarted = router(&root, storage.path());
+    for signal in [false, true] {
+        let restored = call(
+            restarted.clone(),
+            "POST",
+            "/slots/0?action=restore",
+            json!({"filename":"conditioned.bin"}),
+        )
+        .await;
+        assert_eq!(restored["n_read"], saved["n_written"]);
+        let slots = call(restarted.clone(), "GET", "/slots", Value::Null).await;
+        assert_eq!(slots[0]["n_past"], saved["n_saved"]);
+        let response = call(
+            restarted.clone(),
+            "POST",
+            "/v1/chat/completions",
+            audio_request(signal),
+        )
+        .await;
+        assert_token(&response, if signal { "hello" } else { "world" });
+    }
+}
+
+#[tokio::test]
 async fn native_audio_chat_waveform_changes_logits_and_cached_retry() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
