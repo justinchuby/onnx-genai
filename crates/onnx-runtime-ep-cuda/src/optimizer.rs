@@ -3872,6 +3872,7 @@ fn scalar_int(graph: &Graph, ctx: &PassContext, value: ValueId) -> Option<i64> {
     let tensor: &TensorData = if let Some(weight) = graph.initializers.get(&value) {
         match weight {
             WeightRef::Inline(tensor) => tensor,
+            WeightRef::Unresolved { .. } => return None,
             WeightRef::External { .. } => {
                 tensor_owned = TensorData::from_raw(
                     weight.dtype(),
@@ -7539,7 +7540,7 @@ mod tests {
     fn inline_bytes(graph: &Graph, value: ValueId) -> &[u8] {
         match graph.initializers.get(&value).unwrap() {
             WeightRef::Inline(t) => &t.data,
-            WeightRef::External { .. } => panic!("expected inline"),
+            WeightRef::External { .. } | WeightRef::Unresolved { .. } => panic!("expected inline"),
         }
     }
 
