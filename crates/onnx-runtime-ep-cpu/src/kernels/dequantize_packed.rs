@@ -1,9 +1,14 @@
 //! Portable standalone DequantizePacked-29. GGML-derived decoding is covered
 //! by the MIT notice in onnx-runtime-quantization.
 
-use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use onnx_runtime_ep_api::{
+    CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
+    TensorMut, TensorView, WorkspaceExecutionPreparation, WorkspaceLayout, WorkspacePreparation,
+    WorkspaceRequirement, WorkspaceView,
+};
 use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
 use onnx_runtime_ir::{DataType, DeviceType, Node};
+use std::{alloc::Layout, mem::MaybeUninit};
 
 use super::block_quantized_matmul::BlockFormat;
 
@@ -23,64 +28,190 @@ impl KernelFactory for Factory {
     }
 }
 
+impl PackedKernel {
+    fn layout(&self, packed: &TensorView, output: &TensorMut) -> Result<WorkspaceLayout<1>> {
+        self.0
+            .validate_input(packed.dtype, packed.shape)
+            .map_err(invalid)?;
+        self.0
+            .validate_output(output.dtype, output.shape)
+            .map_err(invalid)?;
+        let stage = packed_output_overlaps(
+            "DequantizePacked",
+            packed,
+            output,
+            self.0.packed_bytes(),
+            self.0.output_bytes(),
+        )?;
+        let bytes = if stage { self.0.output_bytes() } else { 0 };
+        let region = Layout::array::<u8>(bytes).map_err(|_| {
+            invalid(format!(
+                "decoded output needs {bytes} bytes beyond host capacity; reduce decoded dimensions"
+            ))
+        })?;
+        WorkspaceLayout::new([region]).map_err(|error| {
+            invalid(format!(
+                "cannot plan output workspace: {error}; reduce decoded dimensions"
+            ))
+        })
+    }
+}
+
 impl Kernel for PackedKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let ([packed], [output]) = (inputs, outputs) else {
+            return Err(invalid(
+                "expected one packed input and one output; bind both tensor slots".into(),
+            ));
+        };
+        self.0
+            .validate_input(packed.dtype, packed.shape)
+            .map_err(invalid)?;
+        if let OutputMetadata::Tensor { dtype, shape } = output {
+            self.0.validate_output(*dtype, shape).map_err(invalid)?;
+        }
+        // Packed/Y overlap depends on actual origins, never cached metadata.
+        Ok(WorkspacePreparation::Deferred)
+    }
+
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+        _: Option<WorkspacePreparation>,
+    ) -> Result<WorkspaceExecutionPreparation> {
+        let ([packed], [output]) = (inputs, outputs) else {
+            return Err(invalid(
+                "expected one packed input and one output; bind both tensor slots".into(),
+            ));
+        };
+        let layout = self.layout(packed, output)?;
+        Ok(WorkspaceExecutionPreparation::Ready(WorkspaceRequirement {
+            capacity: CapacityRange::exact(layout.bytes() as u64),
+            alignment: layout.alignment(),
+            ..WorkspaceRequirement::NONE
+        }))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.execute_with_workspace(inputs, outputs, None)
+    }
+
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
         super::check_arity("DequantizePacked", inputs, outputs, 1, 1, 1)?;
         let x = &inputs[0];
         let y = &mut outputs[0];
         let metadata = &self.0;
-        metadata.validate_input(x.dtype, x.shape).map_err(invalid)?;
-        metadata
-            .validate_output(y.dtype, y.shape)
-            .map_err(invalid)?;
+        let layout = self.layout(x, y)?;
         if x.device.device_type != DeviceType::Cpu || y.device.device_type != DeviceType::Cpu {
-            return Err(invalid(
-                "CPU kernel requires host input and output buffers".into(),
-            ));
-        }
-        if metadata.elements() == 0 {
-            return Ok(());
+            return Err(invalid("CPU kernel requires host input and output buffers; explicitly transfer tensors to CPU".into()));
         }
         x.validate()?;
         y.validate()?;
         if !x.is_contiguous() || !y.is_contiguous() {
             return Err(invalid(
-                "input and output must use contiguous storage".into(),
+                "input and output must use contiguous storage; materialize contiguous tensor views"
+                    .into(),
             ));
         }
-        // SAFETY: CPU tensor views guarantee live nonoverlapping storage;
-        // validated shapes, dtypes, and layout give these exact byte lengths.
-        let src =
-            unsafe { std::slice::from_raw_parts(x.data_ptr::<u8>(), metadata.packed_bytes()) };
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(y.data_ptr_mut::<u8>(), metadata.output_bytes())
-        };
-        let (width, bytes) = metadata.format().block();
-        let element_bytes = metadata.dtype().byte_size();
-        let mut block = [0.0; 256];
-        let decode = decoder(metadata.format());
-        for (src, dst) in src
-            .chunks_exact(bytes)
-            .zip(dst.chunks_exact_mut(width * element_bytes))
+        // Complete binding precedes every source read and scratch write.
+        let [staging] = layout.bind(workspace).map_err(|error| {
+            invalid(format!(
+                "{error}; admit the complete decode workspace before execution"
+            ))
+        })?;
+        if metadata.elements() == 0 {
+            return Ok(());
+        }
+        let staged = staging.bytes() != 0;
         {
-            let values = &mut block[..width];
-            decode(src, values);
-            for (&value, output) in values.iter().zip(dst.chunks_exact_mut(element_bytes)) {
-                match metadata.dtype() {
-                    DataType::Float32 => output.copy_from_slice(&value.to_ne_bytes()),
-                    DataType::Float64 => output.copy_from_slice(&f64::from(value).to_ne_bytes()),
-                    DataType::Float16 => {
-                        output.copy_from_slice(&half::f16::from_f32(value).to_ne_bytes())
-                    }
-                    DataType::BFloat16 => {
-                        output.copy_from_slice(&half::bf16::from_f32(value).to_ne_bytes())
-                    }
-                    _ => unreachable!("checked output dtype"),
-                }
+            // SAFETY: checked contiguous byte ranges are addressable and live;
+            // disjointness is proven by layout planning, or supplied by scratch.
+            let src =
+                unsafe { std::slice::from_raw_parts(x.data_ptr::<u8>(), metadata.packed_bytes()) };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    if staged {
+                        staging.ptr().0.cast::<MaybeUninit<u8>>()
+                    } else {
+                        y.data_ptr_mut::<MaybeUninit<u8>>()
+                    },
+                    metadata.output_bytes(),
+                )
+            };
+            let (width, bytes) = metadata.format().block();
+            let element_bytes = metadata.dtype().byte_size();
+            let mut block = [0.0; 256];
+            let decode = decoder(metadata.format());
+            for (src, dst) in src
+                .chunks_exact(bytes)
+                .zip(dst.chunks_exact_mut(width * element_bytes))
+            {
+                let values = &mut block[..width];
+                decode(src, values);
+                write_values(metadata.dtype(), values, dst);
+            }
+        }
+        if staged {
+            // SAFETY: decoding initialized every staging byte. Source slices
+            // have ended, and executor scratch is disjoint from output storage.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    staging.ptr().0.cast::<u8>(),
+                    y.data_ptr_mut::<u8>(),
+                    metadata.output_bytes(),
+                );
             }
         }
         Ok(())
     }
+}
+
+/// Check exact contiguous byte ranges without constructing payload references.
+/// Allocation bounds and lifetime remain the owning executor's responsibility.
+pub(super) fn packed_output_overlaps(
+    op: &str,
+    packed: &TensorView,
+    output: &TensorMut,
+    packed_bytes: usize,
+    output_bytes: usize,
+) -> Result<bool> {
+    let span = |name: &str,
+                base: usize,
+                offset: usize,
+                bytes: usize|
+     -> Result<std::ops::Range<usize>> {
+        let start = base.checked_add(offset).ok_or_else(|| EpError::KernelFailed(format!("{op}: {name} buffer origin overflows host address space; bind a valid contiguous buffer")))?;
+        let end = start.checked_add(bytes).filter(|_| bytes <= isize::MAX as usize).ok_or_else(|| EpError::KernelFailed(format!("{op}: {name} buffer extent overflows host address space; bind a smaller contiguous buffer")))?;
+        Ok(start..end)
+    };
+    let source = span(
+        "packed input",
+        packed.data.0 as usize,
+        packed.byte_offset,
+        packed_bytes,
+    )?;
+    let target = span(
+        "decoded output",
+        output.data.0 as usize,
+        output.byte_offset,
+        output_bytes,
+    )?;
+    Ok(!source.is_empty()
+        && !target.is_empty()
+        && source.start < target.end
+        && target.start < source.end)
 }
 
 pub(super) fn legacy_block_format(format: Format) -> Option<BlockFormat> {
@@ -199,3 +330,24 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
         };
     }
 }
+
+pub(super) fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeUninit<u8>]) {
+    let bytes = dtype.byte_size();
+    for (&value, lane) in values.iter().zip(output.chunks_exact_mut(bytes)) {
+        let mut write = |bytes: &[u8]| {
+            for (out, &byte) in lane.iter_mut().zip(bytes) {
+                out.write(byte);
+            }
+        };
+        match dtype {
+            DataType::Float32 => write(&value.to_ne_bytes()),
+            DataType::Float64 => write(&f64::from(value).to_ne_bytes()),
+            DataType::Float16 => write(&half::f16::from_f32(value).to_ne_bytes()),
+            DataType::BFloat16 => write(&half::bf16::from_f32(value).to_ne_bytes()),
+            _ => unreachable!("Metadata validated output dtype"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
