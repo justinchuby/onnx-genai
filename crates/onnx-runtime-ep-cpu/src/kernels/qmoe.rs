@@ -745,7 +745,7 @@ impl Kernel for QMoEKernel {
             // by registering and admitting a previously unseen bank midway.
             let mut compute = |expert: usize,
                                expert_tasks: ExpertTasks<'_>,
-                               weights: &ExpertExecution,
+                               weights: ExpertExecutionView<'_>,
                                contributions: &mut [f32]|
              -> Result<()> {
                 write_grouped_contributions(
@@ -795,11 +795,23 @@ impl Kernel for QMoEKernel {
                         )
                     },
                     |expert, expert_tasks, weights| {
-                        compute(expert, expert_tasks, weights, contributions)
+                        compute(expert, expert_tasks, weights.view(), contributions)
                     },
                 )?;
             } else {
+                let mut window = cache_operation.serial_streaming_window(
+                    tasks.counts().len(),
+                    &fc1,
+                    &fc2,
+                    fc3.as_ref(),
+                );
                 for (expert, expert_tasks) in tasks.groups() {
+                    if let Some(window) = &mut window {
+                        window.with_expert(expert, |weights| {
+                            compute(expert, expert_tasks, weights, contributions)
+                        })?;
+                        continue;
+                    }
                     let weights = lease_route_first_expert(
                         &cache_operation,
                         expert,
@@ -808,7 +820,7 @@ impl Kernel for QMoEKernel {
                         fc3.as_ref(),
                         &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
                     )?;
-                    compute(expert, expert_tasks, &weights, contributions)?;
+                    compute(expert, expert_tasks, weights.view(), contributions)?;
                 }
             }
         } else {
@@ -827,7 +839,7 @@ impl Kernel for QMoEKernel {
                     x,
                     expert_tasks.iter(),
                     expert,
-                    &weights,
+                    weights.view(),
                     &fc1,
                     &fc2,
                     fc3.as_ref(),
@@ -984,7 +996,73 @@ enum ExpertExecution {
     RowStreamed(onnx_runtime_memory_api::MemoryError),
 }
 
-/// A streaming-only two-slot allowance is never attached to retained state.
+/// A compute-only borrow cannot clone a payload owner or its grant. In
+/// particular, a serial window never lends an Arc that could outlive compute.
+#[derive(Clone, Copy)]
+enum ExpertExecutionView<'a> {
+    Dense {
+        fc1: &'a [f32],
+        fc2: &'a [f32],
+        fc3: Option<&'a [f32]>,
+    },
+    RowStreamed(&'a onnx_runtime_memory_api::MemoryError),
+}
+
+impl ExpertExecution {
+    fn view(&self) -> ExpertExecutionView<'_> {
+        match self {
+            Self::Dense(weights) => ExpertExecutionView::Dense {
+                fc1: &weights.fc1,
+                fc2: &weights.fc2,
+                fc3: weights.fc3.as_deref(),
+            },
+            Self::RowStreamed(reason) => ExpertExecutionView::RowStreamed(reason),
+        }
+    }
+}
+
+/// One complete expert allowance, kept only across serial zero-retention
+/// groups. The first successful load establishes it; declines keep the original
+/// per-expert retry order. Holding it between groups intentionally prevents
+/// another request from taking this allowance until this operation finishes.
+struct SerialStreamingWindow<'operation, 'cache> {
+    operation: &'operation HostCacheOperation<'cache>,
+    fc1: QuantizedExperts<'operation>,
+    fc2: QuantizedExperts<'operation>,
+    fc3: Option<QuantizedExperts<'operation>>,
+    grant: Option<Arc<DerivedWeightGrant>>,
+}
+
+impl SerialStreamingWindow<'_, '_> {
+    fn with_expert<T>(
+        &mut self,
+        expert: usize,
+        compute: impl for<'weights> FnOnce(ExpertExecutionView<'weights>) -> Result<T>,
+    ) -> Result<T> {
+        let memory = match &self.grant {
+            Some(grant) => ExpertMemoryScope::StreamingWindow(Arc::clone(grant)),
+            None => ExpertMemoryScope::OnDemand(&self.operation.cache.memory),
+        };
+        let weights = lease_route_first_expert(
+            self.operation,
+            expert,
+            &self.fc1,
+            &self.fc2,
+            self.fc3.as_ref(),
+            &memory,
+        )?;
+        if self.grant.is_none()
+            && let ExpertExecution::Dense(weights) = &weights
+        {
+            self.grant = weights._grant.clone();
+        }
+        // Only borrowed slices enter compute. The owned payload is destroyed
+        // here, including on error/unwind, before another expert can be loaded.
+        compute(weights.view())
+    }
+}
+
+/// A streaming-only allowance is never attached to retained state.
 /// Cacheable prefetch instead splits one exact payload grant for each initially
 /// missing selected expert; active hits are pinned through the operation.
 enum ExpertMemoryScope<'a> {
@@ -1020,7 +1098,7 @@ impl ExpertMemoryScope<'_> {
             Self::StreamingWindow(grant) => {
                 if retained {
                     return Err(error(
-                        "a retained QMoE expert cannot borrow a streaming-only two-slot grant; prepare individual selected-expert grants before admitting retained payloads",
+                        "a retained QMoE expert cannot borrow a streaming-only grant; prepare individual selected-expert grants before admitting retained payloads",
                     ));
                 }
                 Ok(ExpertGrantAdmission::Granted(Some(Arc::clone(grant))))
@@ -1534,7 +1612,26 @@ struct HostCacheOperation<'a> {
     budget_bytes: usize,
 }
 
-impl HostCacheOperation<'_> {
+impl<'cache> HostCacheOperation<'cache> {
+    fn serial_streaming_window<'operation>(
+        &'operation self,
+        groups: usize,
+        fc1: &QuantizedExperts<'operation>,
+        fc2: &QuantizedExperts<'operation>,
+        fc3: Option<&QuantizedExperts<'operation>>,
+    ) -> Option<SerialStreamingWindow<'operation, 'cache>> {
+        (groups > 1
+            && matches!(self.banks, HostBankSnapshot::Streaming)
+            && self.cache.memory.is_governed())
+        .then_some(SerialStreamingWindow {
+            operation: self,
+            fc1: *fc1,
+            fc2: *fc2,
+            fc3: fc3.copied(),
+            grant: None,
+        })
+    }
+
     fn prefetch_eligibility(&self) -> HostPrefetchEligibility {
         let HostBankSnapshot::Registered(banks) = &self.banks else {
             return HostPrefetchEligibility::Streaming;
@@ -1948,7 +2045,7 @@ fn write_grouped_contributions(
     input: &[f32],
     tasks: impl ExactSizeIterator<Item = RoutedTask> + Clone,
     expert: usize,
-    weights: &ExpertExecution,
+    weights: ExpertExecutionView<'_>,
     fc1: &QuantizedExperts<'_>,
     fc2: &QuantizedExperts<'_>,
     fc3: Option<&QuantizedExperts<'_>>,
@@ -1964,15 +2061,19 @@ fn write_grouped_contributions(
     let fc2_bias_range = checked_range(expert, hidden, "fc2 bias expert row")?;
     let fc3_bias_range = checked_range(expert, inter, "fc3 bias expert row")?;
     let expert_out = match weights {
-        ExpertExecution::Dense(weights) => expert_workspace.experts.run_dense_expert(
+        ExpertExecutionView::Dense {
+            fc1: first,
+            fc2: second,
+            fc3: third,
+        } => expert_workspace.experts.run_dense_expert(
             input,
             tasks.clone().map(|task| task.row),
             DenseExpertWeights {
-                fc1: &weights.fc1,
+                fc1: first,
                 fc1_bias: fc1_bias.map(|bias| &bias[fc1_bias_range]),
-                fc2: &weights.fc2,
+                fc2: second,
                 fc2_bias: fc2_bias.map(|bias| &bias[fc2_bias_range]),
-                fc3: weights.fc3.as_deref(),
+                fc3: third,
                 fc3_bias: fc3_bias.map(|bias| &bias[fc3_bias_range]),
             },
             fc1_size,
@@ -1980,7 +2081,7 @@ fn write_grouped_contributions(
             inter,
             attributes,
         )?,
-        ExpertExecution::RowStreamed(reason) => {
+        ExpertExecutionView::RowStreamed(reason) => {
             onnx_runtime_ep_api::record_kernel_variant!(
                 "qmoe.streamed_rows",
                 "Host transient expert grant declined: {reason}"
@@ -2022,6 +2123,7 @@ fn write_grouped_contributions(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct QuantizedExperts<'a> {
     packed: &'a [u8],
     scales: &'a [f32],
@@ -5366,6 +5468,7 @@ mod tests {
 
     #[test]
     fn transient_expert_grants_cover_complete_sets_and_stream_all_gates() {
+        let _guard = hold_metrics_test_lock();
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
         const H: usize = 48;
@@ -5464,7 +5567,7 @@ mod tests {
                     let biases: [Vec<f32>; 3] = std::array::from_fn(|i| {
                         (0..E * dims[i].0).map(|j| (j % 3) as f32 * 0.125).collect()
                     });
-                    let run = |execution: &ExpertExecution| {
+                    let run = |execution: ExpertExecutionView<'_>| {
                         let mut out = vec![0.; tasks.len() * H];
                         let plan = fixed_plan(2);
                         let [bank_a, bank_b] =
@@ -5523,7 +5626,7 @@ mod tests {
                         )
                         .unwrap();
                         assert!(storage[count..].iter().all(|x| *x == 91.0));
-                        if let ExpertExecution::Dense(weights) = execution {
+                        if let ExpertExecutionView::Dense { fc1, fc2, fc3 } = execution {
                             let gathered = tasks
                                 .iter()
                                 .flat_map(|&(row, _, _)| {
@@ -5533,11 +5636,11 @@ mod tests {
                             let old = super::super::moe::run_expert_grouped(
                                 &gathered,
                                 tasks.len(),
-                                &weights.fc1,
+                                fc1,
                                 Some(&biases[0][fc1_size..2 * fc1_size]),
-                                &weights.fc2,
+                                fc2,
                                 Some(&biases[1][H..2 * H]),
-                                weights.fc3.as_deref(),
+                                fc3,
                                 separate.then_some(&biases[2][I..2 * I]),
                                 fc1_size,
                                 H,
@@ -5561,7 +5664,7 @@ mod tests {
                         DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
                     let dense = load_transient_expert(1, fc1, fc2, fc3, &memory, false).unwrap();
                     assert_eq!(governor.used(Tier::Host), bytes as u64);
-                    let expected = run(&dense);
+                    let expected = run(dense.view());
                     assert!(
                         matches!(
                             load_transient_expert(1, fc1, fc2, fc3, &memory, false).unwrap(),
@@ -5576,9 +5679,120 @@ mod tests {
                         let streamed =
                             load_transient_expert(1, fc1, fc2, fc3, &source, false).unwrap();
                         assert!(matches!(streamed, ExpertExecution::RowStreamed(_)));
-                        let actual = run(&streamed);
+                        let actual = run(streamed.view());
                         assert_close(&actual, &expected);
                         assert_eq!(denied.used(Tier::Host), 0);
+                    }
+                    // A serial window lends only compute slices and holds
+                    // exactly one complete payload allowance between groups.
+                    {
+                        use crate::kernels::testutil::RecordingGovernor;
+                        let books = RecordingGovernor::new_host(bytes as u64);
+                        let cache =
+                            WeightOffloadHostCache::new(0, books.weight_memory(HolderId::new(13)))
+                                .unwrap();
+                        let operation = cache.begin_operation(cache_key(0), E, bytes).unwrap();
+                        assert!(
+                            operation
+                                .serial_streaming_window(1, fc1, fc2, fc3)
+                                .is_none()
+                        );
+                        let mut window =
+                            operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
+                        // A failed full-payload construction cannot establish
+                        // a window or strand its initially granted allowance.
+                        assert!(window.with_expert(E, |_| Ok(())).is_err());
+                        assert!(window.grant.is_none());
+                        assert_eq!(books.used(Tier::Host), 0);
+                        let blocker = match cache.memory().try_grant(bytes).unwrap() {
+                            WeightAdmission::Granted(grant) => grant,
+                            WeightAdmission::Declined(reason) => panic!("{reason}"),
+                        };
+                        for _ in 0..2 {
+                            let original_before = books.claims();
+                            assert!(matches!(
+                                ExpertMemoryScope::OnDemand(cache.memory())
+                                    .load(1, fc1, fc2, fc3)
+                                    .unwrap(),
+                                ExpertExecution::RowStreamed(_)
+                            ));
+                            let original_attempts = books.claims() - original_before;
+                            let window_before = books.claims();
+                            window
+                                .with_expert(1, |view| {
+                                    assert!(matches!(view, ExpertExecutionView::RowStreamed(_)));
+                                    assert_close(&run(view), &expected);
+                                    Ok(())
+                                })
+                                .unwrap();
+                            assert!(window.grant.is_none());
+                            assert_eq!(
+                                books.claims() - window_before,
+                                original_attempts,
+                                "a refused window must preserve the original issuer retry count"
+                            );
+                        }
+                        drop(blocker);
+                        let before = (books.claims(), books.releases());
+                        for expert in [1, 0, 1] {
+                            window
+                                .with_expert(expert, |view| {
+                                    assert!(matches!(view, ExpertExecutionView::Dense { .. }));
+                                    if expert == 1 {
+                                        let actual = run(view);
+                                        assert!(
+                                            actual
+                                                .iter()
+                                                .zip(&expected)
+                                                .all(|(a, b)| a.to_bits() == b.to_bits())
+                                        );
+                                    }
+                                    Ok(())
+                                })
+                                .unwrap();
+                            assert_eq!(books.used(Tier::Host), bytes as u64);
+                        }
+                        assert_eq!((books.claims(), books.releases()), (before.0 + 1, before.1));
+                        // This intentionally excludes competing requests even
+                        // between groups; the allowance belongs to this op.
+                        assert!(matches!(
+                            cache.memory().try_grant(bytes).unwrap(),
+                            WeightAdmission::Declined(_)
+                        ));
+                        let error = window
+                            .with_expert(1, |_| -> Result<()> {
+                                Err(error("injected serial compute failure"))
+                            })
+                            .unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("injected serial compute failure")
+                        );
+                        drop(window);
+                        assert_eq!(books.used(Tier::Host), 0);
+                        assert_eq!(books.releases(), before.1 + 1);
+                        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut window =
+                                operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
+                            let _ = window.with_expert(1, |_| -> Result<()> {
+                                panic!("injected serial compute unwind")
+                            });
+                        }));
+                        assert!(unwind.is_err());
+                        assert_eq!(books.used(Tier::Host), 0);
+                        let retained = WeightOffloadHostCache::new(
+                            bytes as u64,
+                            books.weight_memory(HolderId::new(14)),
+                        )
+                        .unwrap();
+                        let retaining_operation =
+                            retained.begin_operation(cache_key(0), E, bytes).unwrap();
+                        assert!(
+                            retaining_operation
+                                .serial_streaming_window(E, fc1, fc2, fc3)
+                                .is_none()
+                        );
                     }
                     let ExpertExecution::Dense(payload) = &dense else {
                         panic!("exact quota must admit a dense set")
@@ -5720,6 +5934,20 @@ mod tests {
                         cache_bytes + transient_peak,
                         "unexpected working-set grant peak for prefetch={prefetch}"
                     );
+                    if !prefetch && cache_bytes == 0 && transient_bytes >= BYTES {
+                        assert_eq!(
+                            books
+                                .grants
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .copied()
+                                .filter(|&bytes| bytes != 0)
+                                .collect::<Vec<_>>(),
+                            vec![BYTES; 3],
+                            "each serial invocation must fund one payload window, independent of selected expert count"
+                        );
+                    }
                     if prefetch && cache_bytes != 0 {
                         assert_eq!(
                             books

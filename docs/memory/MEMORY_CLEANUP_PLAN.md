@@ -3894,9 +3894,29 @@ permuted 64/129-supplied cases. The sparse-default case and existing NBits
 intervals remain unresolved; no complete-model speedup or allocation-free run is
 claimed. The first same-executable attempt is explicitly invalid and excluded.
 
-The next source-confirmed admission seam is QMoE's streaming-only serial expert
-path: retained experts already have meaningful independent grants, while zero
-retention can potentially reuse a successful transient payload allowance over
-one operation. This remains unimplemented. A streaming-only proof must exclude
-retained hits; initial rejected experts must keep their existing retry behavior,
-and holding an allowance across expert boundaries is an explicit policy change.
+### QMoE serial transient admission window (2026-11-29)
+
+Governed, multi-expert zero-retention serial operations reuse the first complete
+successful transient payload allowance through the remaining expert groups.
+The window is constructible only from a streaming bank snapshot, fixes its
+projection sources, and lends only borrowed compute slices through a synchronous
+callback. Each payload dies before the next is built. Initial declines still
+retry through the original OnDemand path; unsuccessful construction establishes
+no window. Retained cache hits, positive retention, prefetch and the path without
+a cache operation keep their existing admission boundaries. Single-expert and
+ungoverned operations do not construct a window.
+
+This intentionally holds the allowance between groups until operation completion:
+a competing request cannot spend it during that interval. It reduces issuer
+traffic after first success, not decoded-payload allocations; each expert still
+constructs and destroys its own vectors. There is no model throughput, CUDA or
+zero-overhead claim. Correctness and issuer-count validation must cover full
+projection sets, denial/retry, computation errors/unwind, and the existing
+one-payload serial/two-payload prefetch residency bounds.
+
+The CPU unit suite passes 2,419 tests with 26 existing ignored tests. In the
+real mmap fixture, three serial invocations each issue one nonzero 2,048-byte
+payload grant. Memory-source construction separately issues a zero-byte
+authority anchor; the counter does not establish a globally request-free run.
+After an explicit cache-lifetime annotation cleanup, all 74 selected QMoE tests
+pass (one existing ignored), along with strict all-target CPU clippy and formatting.
