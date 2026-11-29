@@ -1,0 +1,226 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+case	dense_cached	16	4	workspace=80	charged=80	retained=256	owner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(2, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(2, 3)), provider_context: ProviderContextIdentity(opaque(2, 2)), authority: AuthorityIdentity(opaque(2, 1)) }, generation: AllocationGeneration(6) }
+sample	dense_cached_scalar_control	16	4	0	1260000	15.971	15.975
+sample	dense_cached_preborrow_compute	16	4	0	20000	1028.592	1028.550
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	0	20000	1106.300	1103.950
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	0	20000	1110.606	1109.150
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	0	20000	1063.325	1063.350
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	16	4	0	540000	37.928	37.931
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	16	4	0	1240000	16.296	16.250
+sample	dense_cached_scalar_control	16	4	1	1240000	16.241	16.241
+sample	dense_cached_loan_compute	16	4	1	20000	1131.673	1131.700
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	1	20000	1075.287	1073.550
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	1	20000	1032.394	1031.900
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	1	20000	1079.967	1079.950
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	16	4	1	540000	37.512	37.461
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	16	4	1	1240000	16.337	16.320
+sample	dense_cached_scalar_control	16	4	2	1240000	16.235	16.235
+sample	dense_cached_preborrow_compute	16	4	2	20000	1070.740	1069.600
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	2	20000	1081.802	1081.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	2	20000	1079.573	1079.600
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	2	20000	1042.763	1041.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	16	4	2	540000	37.845	37.837
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	16	4	2	1240000	16.240	16.241
+sample	dense_cached_scalar_control	16	4	3	1240000	16.301	16.285
+sample	dense_cached_loan_compute	16	4	3	20000	1084.254	1082.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	3	20000	1038.229	1038.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	3	20000	1076.925	1076.950
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	3	20000	1112.979	1113.050
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	16	4	3	540000	37.870	37.872
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	16	4	3	1240000	16.301	16.289
+sample	dense_cached_scalar_control	16	4	4	1240000	16.244	16.245
+sample	dense_cached_preborrow_compute	16	4	4	20000	1067.237	1067.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	4	20000	1114.865	1114.850
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	16	4	4	20000	1133.092	1133.100
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	16	4	4	20000	1068.346	1068.400
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	16	4	4	540000	37.854	37.856
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	16	4	4	1260000	16.092	16.093
+case	dense_cached	256	64	workspace=1280	charged=1280	retained=65536	owner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(4, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(4, 3)), provider_context: ProviderContextIdentity(opaque(4, 2)), authority: AuthorityIdentity(opaque(4, 1)) }, generation: AllocationGeneration(6) }
+sample	dense_cached_scalar_control	256	64	0	1240000	16.286	16.287
+sample	dense_cached_preborrow_compute	256	64	0	9760	2260.250	2259.631
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	0	8784	2343.181	2340.164
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	0	8784	2314.767	2313.411
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	0	9760	2192.051	2192.111
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	256	64	0	540000	38.349	38.215
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	256	64	0	1220000	16.448	16.423
+sample	dense_cached_scalar_control	256	64	1	1220000	16.529	16.507
+sample	dense_cached_loan_compute	256	64	1	8784	2289.878	2288.707
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	1	9760	2218.554	2218.648
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	1	9760	2213.004	2211.168
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	1	8784	2299.270	2297.814
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	256	64	1	540000	37.993	37.996
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	256	64	1	1240000	16.387	16.353
+sample	dense_cached_scalar_control	256	64	2	1280000	15.842	15.843
+sample	dense_cached_preborrow_compute	256	64	2	9760	2189.378	2186.988
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	2	9760	2265.202	2264.139
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	2	9760	2257.569	2257.582
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	2	9760	2208.624	2208.607
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	256	64	2	540000	37.822	37.757
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	256	64	2	1240000	16.250	16.250
+sample	dense_cached_scalar_control	256	64	3	1240000	16.362	16.345
+sample	dense_cached_loan_compute	256	64	3	9760	2246.422	2243.443
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	3	9760	2242.751	2235.451
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	3	9760	2221.265	2221.311
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	3	8784	2285.472	2285.519
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	256	64	3	540000	37.572	37.541
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	256	64	3	1260000	15.887	15.887
+sample	dense_cached_scalar_control	256	64	4	1280000	15.840	15.841
+sample	dense_cached_preborrow_compute	256	64	4	9760	2249.804	2246.107
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	4	8784	2312.329	2312.386
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_compute	256	64	4	8784	2350.149	2349.841
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_preborrow_compute	256	64	4	9760	2273.941	2271.414
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_loan_only	256	64	4	540000	38.166	38.137
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	dense_cached_scalar_control	256	64	4	1240000	16.239	16.225
+case	strided_declined	256	64	workspace=14592	charged=14592	retained=0	owner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(6, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(6, 3)), provider_context: ProviderContextIdentity(opaque(6, 2)), authority: AuthorityIdentity(opaque(6, 1)) }, generation: AllocationGeneration(6) }
+sample	strided_declined_scalar_control	256	64	0	1200000	16.733	16.736
+sample	strided_declined_preborrow_compute	256	64	0	976	79068.904	78859.631
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	0	976	79516.435	79466.189
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	0	976	80043.844	79904.713
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	0	976	78046.918	78048.156
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_only	256	64	0	540000	38.317	38.269
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	strided_declined_scalar_control	256	64	0	1240000	16.129	16.110
+sample	strided_declined_scalar_control	256	64	1	1220000	16.662	16.611
+sample	strided_declined_loan_compute	256	64	1	976	79151.725	79014.344
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	1	976	77774.376	77748.975
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	1	976	77459.443	77401.639
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	1	976	77398.736	77336.066
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_only	256	64	1	540000	38.120	38.106
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	strided_declined_scalar_control	256	64	1	1200000	16.765	16.737
+sample	strided_declined_scalar_control	256	64	2	1200000	16.844	16.844
+sample	strided_declined_preborrow_compute	256	64	2	976	77579.918	77524.590
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	2	976	78895.876	78661.885
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	2	976	77759.093	77694.672
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	2	976	79251.964	78982.582
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_only	256	64	2	540000	37.801	37.794
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	strided_declined_scalar_control	256	64	2	1240000	16.292	16.292
+sample	strided_declined_scalar_control	256	64	3	1220000	16.624	16.616
+sample	strided_declined_loan_compute	256	64	3	976	78267.546	78216.189
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	3	976	79852.800	79566.598
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	3	976	78538.123	78433.402
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	3	976	77428.109	77388.320
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_only	256	64	3	540000	37.295	37.294
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	strided_declined_scalar_control	256	64	3	1260000	15.885	15.884
+sample	strided_declined_scalar_control	256	64	4	1280000	15.754	15.755
+sample	strided_declined_preborrow_compute	256	64	4	976	78086.364	78011.270
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	4	976	77115.352	77064.549
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_compute	256	64	4	976	77485.997	77486.680
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_preborrow_compute	256	64	4	976	77326.929	77327.869
+issuer	workspace=0	weights=976	other=0	releases=0
+sample	strided_declined_loan_only	256	64	4	540000	37.364	37.365
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	strided_declined_scalar_control	256	64	4	1260000	15.922	15.922
+case	session_run_and_output_drop	16	4	charged=80	retained=256	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(8, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(8, 3)), provider_context: ProviderContextIdentity(opaque(8, 2)), authority: AuthorityIdentity(opaque(8, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	16	4	0	1260000	16.119	16.099
+sample	session_run_and_output_drop	16	4	0	6000	3985.701	3985.833
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	0	1260000	16.123	16.124
+sample	session_scalar_control	16	4	1	1240000	16.189	16.173
+sample	session_run_and_output_drop	16	4	1	6000	4003.486	4001.833
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	1	1220000	16.649	16.637
+sample	session_scalar_control	16	4	2	1240000	16.288	16.264
+sample	session_run_and_output_drop	16	4	2	6000	3942.986	3943.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	2	1240000	16.308	16.285
+sample	session_scalar_control	16	4	3	1220000	16.457	16.457
+sample	session_run_and_output_drop	16	4	3	5000	4080.242	4072.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	3	1200000	16.861	16.862
+sample	session_scalar_control	16	4	4	1220000	16.395	16.396
+sample	session_run_and_output_drop	16	4	4	6000	3947.507	3944.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	4	1240000	16.350	16.325
+case	session_run_and_output_drop	256	64	charged=1280	retained=65536	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(10, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(10, 3)), provider_context: ProviderContextIdentity(opaque(10, 2)), authority: AuthorityIdentity(opaque(10, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	256	64	0	1220000	16.610	16.580
+sample	session_run_and_output_drop	256	64	0	4000	5952.386	5930.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	0	1240000	16.289	16.290
+sample	session_scalar_control	256	64	1	1240000	16.283	16.284
+sample	session_run_and_output_drop	256	64	1	4000	5687.917	5688.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	1	1260000	16.074	16.075
+sample	session_scalar_control	256	64	2	1220000	16.401	16.394
+sample	session_run_and_output_drop	256	64	2	4000	5769.625	5766.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	2	1240000	16.352	16.344
+sample	session_scalar_control	256	64	3	1260000	15.955	15.956
+sample	session_run_and_output_drop	256	64	3	4000	5558.323	5558.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	3	1240000	16.189	16.190
+sample	session_scalar_control	256	64	4	1280000	15.823	15.823
+sample	session_run_and_output_drop	256	64	4	4000	5564.073	5564.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	4	1240000	16.163	16.163

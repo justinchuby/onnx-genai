@@ -1,0 +1,33 @@
+[
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "bench",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--",
+      "--smoke"
+    ],
+    "exit_code": 0,
+    "output": "kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns\nonnx-genai: CPU decode budget 1 bounded the global Rayon pool (prefill/MLAS parallelism capped at 1 workers)\ncase\tdense_cached\t16\t4\tworkspace=80\tcharged=80\tretained=256\towner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(2, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(2, 3)), provider_context: ProviderContextIdentity(opaque(2, 2)), authority: AuthorityIdentity(opaque(2, 1)) }, generation: AllocationGeneration(6) }\nsample\tdense_cached_scalar_control\t16\t4\t0\t4\t62.500\t1000.000\nsample\tdense_cached_preborrow_compute\t16\t4\t0\t4\t3541.750\t3750.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_compute\t16\t4\t0\t4\t3260.250\t3500.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_compute\t16\t4\t0\t4\t3114.750\t3250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_preborrow_compute\t16\t4\t0\t4\t3010.250\t3000.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_only\t16\t4\t0\t4\t125.000\t250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_scalar_control\t16\t4\t0\t4\t62.500\t500.000\ncase\tdense_cached\t256\t64\tworkspace=1280\tcharged=1280\tretained=65536\towner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(4, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(4, 3)), provider_context: ProviderContextIdentity(opaque(4, 2)), authority: AuthorityIdentity(opaque(4, 1)) }, generation: AllocationGeneration(6) }\nsample\tdense_cached_scalar_control\t256\t64\t0\t4\t52.000\t500.000\nsample\tdense_cached_preborrow_compute\t256\t64\t0\t4\t5041.750\t5250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_compute\t256\t64\t0\t4\t5156.250\t5250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_compute\t256\t64\t0\t4\t5302.000\t5750.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_preborrow_compute\t256\t64\t0\t4\t4916.750\t5250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_loan_only\t256\t64\t0\t4\t104.250\t0.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tdense_cached_scalar_control\t256\t64\t0\t4\t52.000\t0.000\ncase\tstrided_declined\t256\t64\tworkspace=14592\tcharged=14592\tretained=0\towner=AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(6, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(6, 3)), provider_context: ProviderContextIdentity(opaque(6, 2)), authority: AuthorityIdentity(opaque(6, 1)) }, generation: AllocationGeneration(6) }\nsample\tstrided_declined_scalar_control\t256\t64\t0\t4\t52.000\t500.000\nsample\tstrided_declined_preborrow_compute\t256\t64\t0\t4\t159125.000\t159250.000\nissuer\tworkspace=0\tweights=4\tother=0\treleases=0\nsample\tstrided_declined_loan_compute\t256\t64\t0\t4\t159187.500\t159250.000\nissuer\tworkspace=0\tweights=4\tother=0\treleases=0\nsample\tstrided_declined_loan_compute\t256\t64\t0\t4\t159010.250\t159250.000\nissuer\tworkspace=0\tweights=4\tother=0\treleases=0\nsample\tstrided_declined_preborrow_compute\t256\t64\t0\t4\t158875.000\t159250.000\nissuer\tworkspace=0\tweights=4\tother=0\treleases=0\nsample\tstrided_declined_loan_only\t256\t64\t0\t4\t93.750\t250.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tstrided_declined_scalar_control\t256\t64\t0\t4\t52.000\t250.000\ncase\tsession_run_and_output_drop\t16\t4\tcharged=80\tretained=256\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(8, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(8, 3)), provider_context: ProviderContextIdentity(opaque(8, 2)), authority: AuthorityIdentity(opaque(8, 1)) }, generation: AllocationGeneration(6) }]\nsample\tsession_scalar_control\t16\t4\t0\t4\t41.750\t500.000\nsample\tsession_run_and_output_drop\t16\t4\t0\t4\t9489.750\t9500.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tsession_scalar_control\t16\t4\t0\t4\t52.000\t500.000\ncase\tsession_run_and_output_drop\t256\t64\tcharged=1280\tretained=65536\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(10, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(10, 3)), provider_context: ProviderContextIdentity(opaque(10, 2)), authority: AuthorityIdentity(opaque(10, 1)) }, generation: AllocationGeneration(6) }]\nsample\tsession_scalar_control\t256\t64\t0\t4\t31.250\t500.000\nsample\tsession_run_and_output_drop\t256\t64\t0\t4\t11395.750\t11500.000\nissuer\tworkspace=0\tweights=0\tother=0\treleases=0\nsample\tsession_scalar_control\t256\t64\t0\t4\t41.500\t250.000\n"
+  }
+]

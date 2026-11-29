@@ -3847,3 +3847,21 @@ The simpler borrowing API does not remove all fixed cost: final small dense M=1
 retained cases still show about 80–147 ns overhead. Scratch accounting and zero
 warm issuer callbacks are established separately from executor loan latency,
 which that probe excludes. No zero-overhead inference claim follows.
+
+
+### Warm checkout cost is measured separately from quota admission
+
+The [M1 Max workspace-loan study](../benchmarks/2026-11-29-m1-workspace-loans/README.md)
+records 1,560 formal CPU/wall samples. Single-owner warm provider checkout/return
+is about 37–38 ns with unchanged workspace issuer counters. Included-compute
+differences do not exceed their own process spread. A same-Session lane-policy
+comparison finds about 108 ns whole-policy cost for the smallest synthetic case;
+the larger case remains below its repeat-noise threshold. This is no full-model
+or zero-overhead claim. Declined weights still make one admission attempt per
+compute call, separately from workspace funding.
+
+Keep one checkout for an execution peak, worker/task borrowing within that loan,
+and idle pressure reclamation between runs. The pinning diagnostic retains active
+backing and skips the ordinary release boundary; its measured CPU benefit does
+not justify adopting that policy by default. The remaining fixed planning cost
+should be investigated separately from the already-cheap warm pool primitive.

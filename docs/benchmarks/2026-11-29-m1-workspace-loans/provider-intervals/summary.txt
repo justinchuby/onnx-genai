@@ -1,0 +1,19 @@
+dense_cached 16 4 controls True
+  preborrow_compute 1055.72 [1041.35, 1097.33] wall 1055.71
+  loan_compute 1108.4 [1086.88, 1157.4] wall 1109.34
+  loan_only 37.53 [36.91, 38.85] wall 37.53
+ delta 52.68 spread 70.53 attributable False
+dense_cached 256 64 controls True
+  preborrow_compute 2221.52 [2199.03, 2256.81] wall 2224.85
+  loan_compute 2295.39 [2251.84, 2326.16] wall 2296.95
+  loan_only 37.7 [37.25, 38.66] wall 37.78
+ delta 73.88 spread 74.32 attributable False
+strided_declined 256 64 controls True
+  preborrow_compute 77972.59 [77240.27, 78876.02] wall 78089.0
+  loan_compute 77839.65 [77517.93, 78667.52] wall 77906.59
+  loan_only 37.75 [37.4, 37.95] wall 37.76
+ delta -132.94 spread 1635.76 attributable False
+session 16 4 controls True
+  session_run_and_output_drop 4013.13 [3907.67, 4061.2] wall 4015.74
+session 256 64 controls True
+  session_run_and_output_drop 5618.25 [5429.75, 5714.25] wall 5620.51

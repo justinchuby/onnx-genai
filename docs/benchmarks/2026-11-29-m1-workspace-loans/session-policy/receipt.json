@@ -1,0 +1,90 @@
+{
+  "protocol": "session_lane_policy",
+  "base": "8b774f43c22a1129026cff8f49ac2ce1ac527bcb",
+  "scope": "same owned-input CPU Session alternates pinned and returned lane retention policies; both time run+output drop; no pressure, no device graph",
+  "source_sha256": {
+    "crates/onnx-runtime-session/benches/workspace_loan.rs": "b14bd45644d28443b71495addf61b5e0620a1ca0247f7a146c3e3ec80b86f922",
+    "crates/onnx-runtime-session/benches/README.md": "e943c9de53a8a219fbc0e4f94c6087082994f9907f2279caabd3eb9d3192aa2d",
+    "crates/onnx-runtime-session/Cargo.toml": "4fb60724a6610d7103cd2e14b71b8d9d58a6e43fb71f48950f8c8d6ef295dc7a",
+    "crates/onnx-runtime-ep-cpu/benches/common/mod.rs": "80773d66be68def117ab4eb074afad5e90d958f8f95c00677d3d4702240b07a0",
+    "Cargo.lock": "54e2ebc12dce6f4c87d4b59029f6491da096713cfa52818f3b53f6244937b488"
+  },
+  "runs": [
+    {
+      "index": 0,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "rotation": 1,
+      "exit_code": 0
+    }
+  ],
+  "invalidated_checksums": [
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit"
+  ],
+  "build": {
+    "command": [
+      "cargo",
+      "build",
+      "--release",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--message-format=json"
+    ],
+    "exit_code": 0
+  },
+  "binary_sha256": "9215afb78cb38c58a2a38bafe99e891858a1492a98286800f758eabe201e2bb0",
+  "smoke_exit_code": 0,
+  "completed": true
+}

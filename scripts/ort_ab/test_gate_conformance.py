@@ -1137,10 +1137,9 @@ _BENCH_NAME = re.compile(r"""^\s*name\s*=\s*['"]([^'"]+)['"]""")
 _SHELL_FENCE = re.compile(r"```(?:bash|sh)\s*\n(.*?)```", re.DOTALL)
 
 
-@functools.lru_cache(maxsize=1)
-def ep_rust_benches() -> frozenset[str]:
-    """`[[bench]]` target names in the EP crate's manifest."""
-    manifest = EP_BENCHES.parent / "Cargo.toml"
+@functools.lru_cache(maxsize=None)
+def rust_benches(manifest: Path) -> frozenset[str]:
+    """`[[bench]]` target names in the selected crate manifest."""
     names, in_bench = set(), False
     for line in manifest.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
@@ -1158,6 +1157,7 @@ def ep_rust_benches() -> frozenset[str]:
 
 def locked_rust_bench_commands(
     document: str | None = None,
+    package_name: str = "onnx-runtime-ep-cpu",
 ) -> dict[str, list[str]]:
     """Exact Rust bench selectors whose executable invocation holds the lock."""
     if document is None:
@@ -1181,7 +1181,7 @@ def locked_rust_bench_commands(
             selector = child[child.index("--bench") + 1]
         except (ValueError, IndexError):
             continue
-        if package != "onnx-runtime-ep-cpu" or not selector:
+        if package != package_name or not selector:
             continue
         found.setdefault(selector, []).append(block.strip())
     return found
@@ -2404,11 +2404,25 @@ class EpShellHarnesses(unittest.TestCase):
         self.assertIn("delete the record", fail[0])
 
 
+class SessionRustBenches(unittest.TestCase):
+    def test_session_benches_have_exact_locked_invocations(self):
+        root = EP_BENCHES.parent.parent / "onnx-runtime-session"
+        found = rust_benches(root / "Cargo.toml")
+        self.assertEqual(found, frozenset({"workspace_loan"}))
+        commands = locked_rust_bench_commands(
+            (root / "benches" / "README.md").read_text(encoding="utf-8"),
+            package_name="onnx-runtime-session",
+        )
+        self.assertEqual(set(commands), set(found))
+        for name in found:
+            self.assertEqual(len(commands[name]), 1)
+
+
 class EpRustBenches(unittest.TestCase):
     """Exact Rust target census plus invocation-level host-lock governance."""
 
     def test_the_rust_bench_set_is_exactly_governed_or_deferred(self):
-        found = ep_rust_benches()
+        found = rust_benches(EP_BENCHES.parent / "Cargo.toml")
         self.assertEqual(
             found,
             EP_RUST_DEFERRED | EP_RUST_GOVERNED,
@@ -2422,7 +2436,7 @@ class EpRustBenches(unittest.TestCase):
         # `name` keys outside `[[bench]]`. So: a live non-empty assertion,
         # the two targets named in the incident reports, and a negative --
         # the crate's `[package] name` must not leak in.
-        found = ep_rust_benches()
+        found = rust_benches(EP_BENCHES.parent / "Cargo.toml")
         self.assertGreaterEqual(len(found), 14)
         self.assertIn("decode_gap_park_ab", found)
         self.assertIn("native_vs_mlas", found)
@@ -2469,7 +2483,7 @@ scripts/hostlock.sh provenance
         # name kept here after its target was deleted still passes the set
         # comparison only if the manifest kept it too, but a `#[bench]` whose
         # file is gone is a manifest that will not build. Cheap to state.
-        for name in sorted(ep_rust_benches()):
+        for name in sorted(rust_benches(EP_BENCHES.parent / "Cargo.toml")):
             self.assertTrue(
                 (EP_BENCHES / f"{name}.rs").exists(), f"{name}.rs is missing"
             )
