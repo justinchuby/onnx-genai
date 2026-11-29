@@ -89,7 +89,7 @@ the configured key count; it does not contain credentials or their digests.
 | GET, POST | `/lora-adapters` | Model-bound declared catalog and atomic default scale replacement; request `lora` overrides execute actual adapter weights |
 | GET | `/slots` | Actual serial Native slot status; model/autoload selection and fail-on-busy polling |
 | POST | `/slots/{id_slot}?action=save\|restore\|erase` | Owner-thread state actions under opt-in bounded `--slot-save-path`; nxrt state file encoding |
-| GET | `/metrics` | Existing nxrt Prometheus metrics when compiled with `metrics`; names are not llama metric aliases |
+| GET | `/metrics` | Existing nxrt metrics plus separately observed llama.cpp families with explicit coverage; runtime/build disabled yields501; see [metrics definitions](LLAMA_CPP_METRICS.md) |
 
 Serial Native completion publishes the owner slot snapshot and releases admission
 capacity before its terminal event/reply. A following `/slots` read observes the

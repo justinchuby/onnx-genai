@@ -36,8 +36,8 @@ use crate::logits::{ProcessorChain, TokenId};
 use crate::native_decode::NativeDecodeSession;
 use crate::sampling::sample_greedy;
 use crate::speculative::{
-    MtpEmbedder, MtpLmHead, MtpProposer, NgramProposer, SpeculativeProposer,
-    SpeculativeProposerContext, SpeculativeStats, argmax,
+    MtpEmbedder, MtpLmHead, MtpProposer, NgramProposer, ProposalPrefix, SpeculativeProposal,
+    SpeculativeProposer, SpeculativeProposerContext, SpeculativeStats, argmax,
 };
 use anyhow::Context;
 use onnx_genai_ort::Tokenizer;
@@ -151,16 +151,28 @@ struct OpaqueNativeProposal {
     tokens: Vec<TokenId>,
     _admission: crate::ProcessorExternalAdmission,
 }
-enum NativeProposal {
+struct NativeProposal {
+    storage: NativeProposalStorage,
+    prefix: ProposalPrefix,
+}
+enum NativeProposalStorage {
     Owned(crate::TokenIds),
     Opaque(OpaqueNativeProposal),
+}
+impl NativeProposal {
+    fn owned(tokens: crate::TokenIds, prefix: ProposalPrefix) -> Self {
+        Self {
+            storage: NativeProposalStorage::Owned(tokens),
+            prefix,
+        }
+    }
 }
 impl std::ops::Deref for NativeProposal {
     type Target = [TokenId];
     fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(tokens) => tokens,
-            Self::Opaque(proposal) => &proposal.tokens,
+        match &self.storage {
+            NativeProposalStorage::Owned(tokens) => tokens,
+            NativeProposalStorage::Opaque(proposal) => &proposal.tokens,
         }
     }
 }
@@ -174,9 +186,10 @@ fn admit_opaque_native_proposal(
     chain.allocation_scope().reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::Scratch).context("admit Native opaque proposal backing before allocation/physical commit; reduce draft width or release Host headroom")
 }
 fn own_opaque_native_proposal(
-    tokens: Vec<TokenId>,
+    proposal: SpeculativeProposal,
     mut admission: crate::ProcessorExternalAdmission,
 ) -> anyhow::Result<NativeProposal> {
+    let SpeculativeProposal { tokens, prefix, .. } = proposal;
     let bytes = tokens
         .capacity()
         .checked_mul(std::mem::size_of::<TokenId>())
@@ -188,10 +201,13 @@ fn own_opaque_native_proposal(
         admission.bytes()
     );
     admission.shrink_to(u64::try_from(bytes)?);
-    Ok(NativeProposal::Opaque(OpaqueNativeProposal {
-        tokens,
-        _admission: admission,
-    }))
+    Ok(NativeProposal {
+        prefix,
+        storage: NativeProposalStorage::Opaque(OpaqueNativeProposal {
+            tokens,
+            _admission: admission,
+        }),
+    })
 }
 
 enum NativeProposer {
@@ -424,6 +440,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         if prompt_tokens.is_empty() {
             anyhow::bail!("native speculative generation requires at least one prompt token");
         }
+        if let Some(ticket) = &options.execution_ticket {
+            ticket.start()?;
+        }
         self.session.reset()?;
 
         self.generate_prepared(
@@ -596,6 +615,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         &mut self,
         block: &mut NativeSpeculativeBlock<'_, '_>,
     ) -> anyhow::Result<Option<GenerateResult>> {
+        let _rate = crate::execution_metrics::rate_step();
+        let _rate_binding = _rate.enter();
         let NativeSpeculativeBlock {
             prompt_tokens,
             options,
@@ -653,6 +674,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .clock
             .begin_forward(prompt_len, state.prefix_cache_hit_len);
         let t0 = phase_profile.then(std::time::Instant::now);
+        let _base_phase = crate::execution_metrics::phase(if first_forward {
+            crate::execution_metrics::ExecutionClass::Prompt
+        } else {
+            crate::execution_metrics::ExecutionClass::Speculative
+        });
         let base_logits = self
             .session
             .decode(pending, past)?
@@ -668,6 +694,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         state.clock.finish_forward();
         state.clock.pause_work();
+        drop(_base_phase);
+        let _speculative_phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Speculative);
         if let Some(control) = control {
             control.check(crate::GenerationBoundary::AfterDecoderForward)?;
             if first_forward {
@@ -710,8 +739,6 @@ impl<'a> NativeSpeculativeDriver<'a> {
             crate::ProcessorAllocationRole::Scratch,
         )?;
         let tp = phase_profile.then(std::time::Instant::now);
-        let counts_guaranteed_seed =
-            matches!(self.execution.proposer, NativeProposer::NgramSimple(_));
         let draft = match &mut self.execution.proposer {
             NativeProposer::PromptLookup(proposer) => {
                 let admission = admit_opaque_native_proposal(chain, width)?;
@@ -727,7 +754,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     target_hidden_layers: None,
                     guaranteed_token: None,
                 };
-                own_opaque_native_proposal(proposer.propose(&proposer_context)?.tokens, admission)?
+                own_opaque_native_proposal(proposer.propose(&proposer_context)?, admission)?
             }
             NativeProposer::NgramSimple(proposer) => {
                 let guaranteed = sample_greedy(&base_logits);
@@ -750,16 +777,19 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     guaranteed_token: Some(guaranteed),
                 };
                 let proposal = proposer.proposal_tokens(&context);
-                NativeProposal::Owned(if proposal.is_empty() {
-                    crate::TokenIds::empty()
+                if proposal.is_empty() {
+                    NativeProposal::owned(crate::TokenIds::empty(), ProposalPrefix::Speculative)
                 } else {
-                    crate::TokenIds::copy_from_slices(
-                        chain.allocation_scope().clone(),
-                        &[guaranteed],
-                        proposal,
-                        crate::ProcessorAllocationRole::Scratch,
-                    )?
-                })
+                    NativeProposal::owned(
+                        crate::TokenIds::copy_from_slices(
+                            chain.allocation_scope().clone(),
+                            &[guaranteed],
+                            proposal,
+                            crate::ProcessorAllocationRole::Scratch,
+                        )?,
+                        ProposalPrefix::GuaranteedSeed,
+                    )
+                }
             }
             NativeProposer::Mtp {
                 proposer,
@@ -792,13 +822,16 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     target_hidden_layers: None,
                     guaranteed_token: Some(guaranteed),
                 };
-                own_opaque_native_proposal(proposer.propose(&proposer_context)?.tokens, admission)?
+                own_opaque_native_proposal(proposer.propose(&proposer_context)?, admission)?
             }
         };
         anyhow::ensure!(
             draft.len() <= width,
             "Native proposal exceeds its admitted verification width; retain the declared bounded-width proposer contract"
         );
+        let proposed = draft.prefix.speculative_len(draft.len())?;
+        stats.proposed_tokens += proposed;
+        crate::execution_metrics::speculative_proposed(proposed);
         if let Some(tp) = tp {
             self.execution.t_propose += tp.elapsed().as_secs_f64() * 1e3;
         }
@@ -838,8 +871,6 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
 
         stats.verification_steps += 1;
-        let guaranteed_prefix = usize::from(counts_guaranteed_seed);
-        stats.proposed_tokens += draft.len().saturating_sub(guaranteed_prefix);
 
         // A hybrid decoder's Gated-DeltaNet recurrent (SSM) + conv1d state is
         // a destructive rolling cache with no per-step history to prefix-slice,
@@ -858,7 +889,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Eager M=K verify pass: one target row per draft position (predicts
         // the token AFTER each draft token). current_len advances to base + K.
         let tv = phase_profile.then(std::time::Instant::now);
+        let _verification = crate::execution_metrics::verification(
+            crate::execution_metrics::ExecutedTokens(draft.len()),
+        );
         let rows = self.session.decode_verify(&draft, base)?;
+        drop(_verification);
         anyhow::ensure!(
             rows.len() == draft.len(),
             "native speculative verification returned {} logits row(s) for {} draft tokens; export per-position target logits or set num_speculative_tokens=1 for a last-token-only decoder",
@@ -915,8 +950,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // yields at position base + K).
         let bonus = target_tokens[accepted];
 
-        let speculative_accepted = accepted.saturating_sub(guaranteed_prefix);
+        let speculative_accepted = draft.prefix.speculative_accepted(accepted);
         stats.accepted_tokens += speculative_accepted;
+        crate::execution_metrics::speculative_accepted(speculative_accepted);
         if speculative_accepted >= 2 {
             stats.multi_token_accepts += 1;
         }

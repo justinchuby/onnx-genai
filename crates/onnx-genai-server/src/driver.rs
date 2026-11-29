@@ -56,6 +56,7 @@ pub(crate) struct EngineDriver {
     /// The worker threads that own the engine. Exactly one today; every command
     /// names the worker it must reach rather than assuming there is only one.
     pub(crate) workers: WorkerPool,
+    execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     pub(crate) adapters: Option<Arc<crate::lora::LoraState>>,
     pub(crate) native_slot: Option<Arc<crate::slots::NativeSlot>>,
     /// Which model this engine was loaded as, bound once by
@@ -612,16 +613,27 @@ struct PendingGeneration {
 pub(crate) struct WorkerPermit {
     _admission: OwnedSemaphorePermit,
     _turn: WorkerTurnGuard,
+    execution_request: onnx_genai_engine::execution_metrics::ExecutionRequest,
 }
 
 impl WorkerPermit {
-    fn new(admission: OwnedSemaphorePermit, turn: WorkerTurnGuard) -> Self {
+    fn new(
+        admission: OwnedSemaphorePermit,
+        turn: WorkerTurnGuard,
+        metrics: &Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
+    ) -> Self {
         Self {
             _admission: admission,
             _turn: turn,
+            execution_request: metrics.queued(),
         }
     }
 
+    fn start(&mut self) {
+        if let Err(error) = self.execution_request.start() {
+            tracing::error!(%error, "execution metrics coverage unavailable");
+        }
+    }
     #[cfg(test)]
     pub(crate) fn untracked(admission: OwnedSemaphorePermit) -> Self {
         let (commands, _rx) = mpsc::channel(1);
@@ -630,6 +642,7 @@ impl WorkerPermit {
             admission,
             pool.reserve_turn(WorkerId::PRIMARY)
                 .expect("detached test worker is reachable"),
+            &Arc::new(Default::default()),
         )
     }
 }
@@ -657,6 +670,7 @@ struct EngineWorkerState<DropProbe> {
     worker_count: usize,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
     _drop_probe: DropProbe,
+    _execution_observation: onnx_genai_engine::execution_metrics::WorkerObservation,
 }
 
 struct EngineWorkerReady {
@@ -675,15 +689,28 @@ struct EngineWorkerReady {
     realtime: Option<Arc<onnx_genai_metadata::realtime::RealtimeContract>>,
 }
 
-fn prepare_engine_worker<DropProbe>(
-    mut engine: Engine,
-    rx: mpsc::Receiver<DriverCommand>,
+/// Owned scheduling and observation authority installed on an engine worker.
+struct EngineWorkerConfig {
     max_batch: usize,
     max_queue_depth: usize,
     generation_capacity: Arc<Semaphore>,
-    drop_probe: DropProbe,
     worker_count: usize,
+    observation: onnx_genai_engine::execution_metrics::ExecutionObservation,
+}
+
+fn prepare_engine_worker<DropProbe>(
+    mut engine: Engine,
+    rx: mpsc::Receiver<DriverCommand>,
+    drop_probe: DropProbe,
+    config: EngineWorkerConfig,
 ) -> anyhow::Result<(EngineWorkerState<DropProbe>, EngineWorkerReady)> {
+    let EngineWorkerConfig {
+        max_batch,
+        max_queue_depth,
+        generation_capacity,
+        worker_count,
+        observation,
+    } = config;
     let embedding_service = engine.embedding_adapter_service()?;
     let adapters = engine
         .adapter_service()
@@ -766,6 +793,7 @@ fn prepare_engine_worker<DropProbe>(
             worker_count,
             _not_send: std::marker::PhantomData,
             _drop_probe: drop_probe,
+            _execution_observation: observation.enter_worker(),
         },
         ready,
     ))
@@ -789,6 +817,55 @@ fn worker_start_error(error: WorkerStartError<anyhow::Error>) -> anyhow::Error {
 }
 
 impl EngineDriver {
+    /// Construct the complete detached registry fixture inside the driver owner.
+    /// It has a closed command channel and zero admission capacity, so it cannot
+    /// claim execution support; its fresh observation authority is never shared
+    /// with another fixture. Keep the authority field private to this module.
+    #[cfg(test)]
+    pub(crate) fn detached_registry_stub() -> Self {
+        let (tx, _rx) = mpsc::channel(1);
+        EngineDriver {
+            execution_metrics: Arc::new(Default::default()),
+            adapters: None,
+            native_slot: None,
+            reranking: None,
+            decision: None,
+            transcription: None,
+            realtime: None,
+            runtime_sampling: false,
+            workflow_facts: crate::driver::WorkflowFacts {
+                components: 0,
+                graph_components: 0,
+                declares_generation_loop: false,
+            },
+            // A pool of one detached worker: a command channel with no engine
+            // thread behind it, so shutting it down joins nothing.
+            workers: crate::worker::WorkerPool::single(crate::worker::WorkerHandle::detached(
+                crate::worker::WorkerId::PRIMARY,
+                tx,
+            )),
+            model: crate::lease::ModelKey::new(""),
+            generation_capacity: Arc::new(Semaphore::new(0)),
+            generation_capacity_size: 0,
+            // A test double drives no engine, so there is no pool to
+            // mirror. Left in the default `Unknown` state rather than
+            // asserted not-applicable: nothing here has determined a
+            // decode path, and "pending" is the only claim that holds.
+            kv_telemetry: Default::default(),
+            worker_kv_telemetry: Arc::new(vec![Default::default()]),
+            resource_snapshot: Default::default(),
+            memory_strategy_plan: Arc::new(onnx_genai_engine::MemoryStrategyPlan::unknown(
+                0,
+                None,
+                "registry test stub",
+            )),
+            memory_accounting: None,
+            // A stub drives no engine, so it advertises the honest "no
+            // batching" report used by every non-batching backend.
+            batching: Arc::new(crate::driver::BatchingReport::single_sequence_stub()),
+        }
+    }
+
     /// Start one worker and construct its engine inside that OS thread.
     ///
     /// The construction closure may return a small, `Send`-safe payload derived
@@ -798,6 +875,7 @@ impl EngineDriver {
         build_engine: Build,
         max_batch: usize,
         max_queue_depth: usize,
+        execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
@@ -813,6 +891,7 @@ impl EngineDriver {
             max_queue_depth,
             (),
             Arc::new(|_| Ok(())),
+            execution_metrics,
         )
     }
 
@@ -824,6 +903,7 @@ impl EngineDriver {
         worker_count: usize,
         max_batch: usize,
         max_queue_depth: usize,
+        execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
@@ -841,6 +921,7 @@ impl EngineDriver {
             max_queue_depth,
             (),
             Arc::new(|_| Ok(())),
+            execution_metrics,
         )
     }
 
@@ -851,6 +932,7 @@ impl EngineDriver {
         max_queue_depth: usize,
         drop_probe: DropProbe,
         before_additional_worker: Arc<dyn Fn(WorkerId) -> anyhow::Result<()> + Send + Sync>,
+        execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
@@ -864,6 +946,7 @@ impl EngineDriver {
         let generation_capacity = Arc::new(Semaphore::new(max_queue_depth));
         let driver_capacity = generation_capacity.clone();
         let worker_id = WorkerId::PRIMARY;
+        let primary_metrics = Arc::clone(&execution_metrics);
         let (worker, (ready_payload, factory, worker_ready)) = WorkerHandle::spawn(
             worker_id,
             format!("onnx-genai-batch-driver-{worker_id}"),
@@ -874,11 +957,17 @@ impl EngineDriver {
                 let (state, worker_ready) = prepare_engine_worker(
                     engine,
                     rx,
-                    max_batch,
-                    max_queue_depth,
-                    driver_capacity,
                     drop_probe,
-                    worker_count,
+                    EngineWorkerConfig {
+                        max_batch,
+                        max_queue_depth,
+                        generation_capacity: driver_capacity,
+                        worker_count,
+                        observation:
+                            onnx_genai_engine::execution_metrics::ExecutionObservation::Enabled(
+                                primary_metrics,
+                            ),
+                    },
                 )?;
                 Ok((state, (ready_payload, factory, worker_ready)))
             },
@@ -900,6 +989,7 @@ impl EngineDriver {
                 let factory = Arc::clone(&factory);
                 let driver_capacity = Arc::clone(&generation_capacity);
                 let before_additional_worker = Arc::clone(&before_additional_worker);
+                let worker_metrics = Arc::clone(&execution_metrics);
                 let started = WorkerHandle::spawn(
                     worker_id,
                     format!("onnx-genai-batch-driver-{worker_id}"),
@@ -912,11 +1002,11 @@ impl EngineDriver {
                         prepare_engine_worker(
                             engine,
                             rx,
-                            max_batch,
-                            max_queue_depth,
-                            driver_capacity,
                             (),
-                            worker_count,
+                            EngineWorkerConfig {
+                                max_batch, max_queue_depth, generation_capacity: driver_capacity, worker_count,
+                                observation: onnx_genai_engine::execution_metrics::ExecutionObservation::Enabled(worker_metrics),
+                            },
                         )
                     },
                     run_engine_driver,
@@ -982,6 +1072,7 @@ impl EngineDriver {
                 // knows the id this engine was loaded as.
                 model: ModelKey::new(""),
                 workers,
+                execution_metrics,
                 adapters: first_ready.adapters,
                 native_slot: first_ready.native_slot,
                 generation_capacity,
@@ -1009,6 +1100,7 @@ impl EngineDriver {
         max_batch: usize,
         max_queue_depth: usize,
         drop_probe: DropProbe,
+        execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
@@ -1025,6 +1117,7 @@ impl EngineDriver {
             max_queue_depth,
             drop_probe,
             Arc::new(|_| Ok(())),
+            execution_metrics,
         )
     }
 
@@ -1069,7 +1162,10 @@ impl EngineDriver {
             .workers
             .sender_for(worker)
             .map_err(generate_submit_worker_error)?;
-        Ok((commands, WorkerPermit::new(admission, turn)))
+        Ok((
+            commands,
+            WorkerPermit::new(admission, turn, &self.execution_metrics),
+        ))
     }
 
     pub(crate) fn worker_statuses(&self) -> Vec<WorkerRuntimeStatus> {
@@ -1345,7 +1441,7 @@ impl EngineDriver {
             .clone()
             .try_acquire_owned()
             .map_err(|_| GenerateSubmitError::Overloaded)?;
-        let permit = WorkerPermit::new(admission_permit, turn);
+        let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
         let commands = self
             .workers
             .sender_for(worker)
@@ -1403,7 +1499,7 @@ impl EngineDriver {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("generation capacity exceeded"))?;
-        let permit = WorkerPermit::new(admission_permit, turn);
+        let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
         let (events, mut receiver) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
@@ -1654,7 +1750,7 @@ impl EngineDriver {
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("engine admission semaphore closed"))?;
-        let permit = WorkerPermit::new(admission, turn);
+        let permit = WorkerPermit::new(admission, turn, &self.execution_metrics);
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.workers
             .sender_for(worker)
@@ -2312,13 +2408,14 @@ fn submit_to_continuous_manager(
 ) {
     let PendingGeneration {
         delivery_mode: _delivery_mode,
-        request,
+        mut request,
         tool_call_policy,
         lease,
         admission,
         events,
         permit,
     } = pending;
+    request.options.execution_ticket = Some(permit.execution_request.ticket());
     // The continuous manager retains its declared per-row publication and
     // cancellation semantics. Carrying the wire mode to this boundary does not
     // make it a Native per-quantum streaming executor.
@@ -2488,9 +2585,44 @@ fn complete_driver_reply<T, P>(
 }
 fn handle_driver_command(
     engine: &mut Engine,
-    command: DriverCommand,
+    mut command: DriverCommand,
     completion: &mut Option<crate::slots::SlotExecution>,
 ) {
+    match &mut command {
+        DriverCommand::Generate { permit, .. }
+        | DriverCommand::GenerateFim { permit, .. }
+        | DriverCommand::Prefill { permit, .. }
+        | DriverCommand::Transcribe { permit, .. }
+        | DriverCommand::Decide { permit, .. }
+        | DriverCommand::ScorePair { permit, .. }
+        | DriverCommand::Embed { permit, .. }
+        | DriverCommand::GenerateImage { permit, .. }
+        | DriverCommand::SynthesizeSpeech { permit, .. } => permit.start(),
+        _ => {}
+    }
+    match &mut command {
+        DriverCommand::Generate {
+            request, permit, ..
+        } => request.options.execution_ticket = Some(permit.execution_request.ticket()),
+        DriverCommand::GenerateFim {
+            options, permit, ..
+        } => options.execution_ticket = Some(permit.execution_request.ticket()),
+        _ => {}
+    }
+    let _phase = onnx_genai_engine::execution_metrics::phase_for_worker_command(match &command {
+        DriverCommand::Prefill { .. }
+        | DriverCommand::Embed { .. }
+        | DriverCommand::Decide { .. }
+        | DriverCommand::ScorePair { .. } => {
+            onnx_genai_engine::execution_metrics::ExecutionClass::Prompt
+        }
+        DriverCommand::Transcribe { .. }
+        | DriverCommand::GenerateImage { .. }
+        | DriverCommand::SynthesizeSpeech { .. } => {
+            onnx_genai_engine::execution_metrics::ExecutionClass::Multimodal
+        }
+        _ => onnx_genai_engine::execution_metrics::ExecutionClass::Unclassified,
+    });
     match command {
         DriverCommand::Realtime(command) => command.run(engine),
         DriverCommand::Slot {
@@ -3269,6 +3401,7 @@ mod admission_tests {
             2,
             1,
             8,
+            Arc::new(Default::default()),
         )
         .expect("start two ORT workers");
 
@@ -3352,6 +3485,7 @@ mod admission_tests {
             2,
             1,
             8,
+            Arc::new(Default::default()),
         )
         .expect("start two ORT workers");
 
@@ -3418,6 +3552,7 @@ mod admission_tests {
             2,
             1,
             8,
+            Arc::new(Default::default()),
         )
         .expect("start two ORT workers");
         let lost = driver.create_session().await.expect("worker 0 session");
@@ -3498,6 +3633,7 @@ mod admission_tests {
             },
             1,
             8,
+            Arc::new(Default::default()),
         )
         .expect("load tiny fixture");
 
@@ -3588,6 +3724,7 @@ mod admission_tests {
                 );
                 Ok(())
             }),
+            Arc::new(Default::default()),
         ) {
             Ok(_) => panic!("the injected second-worker failure must abort pool startup"),
             Err(error) => error,
@@ -3834,6 +3971,7 @@ mod admission_tests {
                 declares_generation_loop: false,
             },
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
+            execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
@@ -4243,6 +4381,7 @@ mod admission_tests {
             1,
             2,
             EngineDropThread(dropped_tx),
+            Arc::new(Default::default()),
         )
         .expect("load tiny fixture on worker");
         let construction_thread = constructed_rx
@@ -4310,6 +4449,7 @@ mod admission_tests {
             },
             1,
             1,
+            Arc::new(Default::default()),
         ) {
             Ok(_) => panic!("a panicked initializer must not produce a driver"),
             Err(error) => format!("{error:#}"),
@@ -4342,6 +4482,7 @@ mod admission_tests {
                 declares_generation_loop: false,
             },
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
+            execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
@@ -4401,6 +4542,7 @@ mod admission_tests {
                 declares_generation_loop: false,
             },
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
+            execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
             // One permit, so the second acquisition below finds the gate shut.
             generation_capacity: Arc::new(Semaphore::new(1)),

@@ -253,7 +253,6 @@ pub fn app(state: AppState) -> Router {
                 post(routes::admin_set_vram_limit),
             );
     }
-    #[cfg(feature = "metrics")]
     let router = router.route("/metrics", get(routes::prometheus_metrics));
     let replays = state.replays.clone();
     let api_keys = state.config.api_keys.clone();

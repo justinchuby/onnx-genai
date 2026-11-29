@@ -1175,8 +1175,6 @@ impl ModelRegistry {
 mod tests {
     use std::{path::PathBuf, sync::Arc};
 
-    use tokio::sync::{Semaphore, mpsc};
-
     use super::*;
     use crate::driver::EngineDriver;
 
@@ -1363,7 +1361,7 @@ mod tests {
     ) -> Arc<ModelHandle> {
         Arc::new(ModelHandle {
             id: id.to_string(),
-            engine: stub_engine_driver(),
+            engine: EngineDriver::detached_registry_stub(),
             tokenizer,
             chat_template: None,
             tool_protocol: None,
@@ -1379,49 +1377,6 @@ mod tests {
             warmed: AtomicBool::new(false),
             warmup_lock: std::sync::Mutex::new(()),
         })
-    }
-
-    fn stub_engine_driver() -> EngineDriver {
-        let (tx, _rx) = mpsc::channel(1);
-        EngineDriver {
-            adapters: None,
-            native_slot: None,
-            reranking: None,
-            decision: None,
-            transcription: None,
-            realtime: None,
-            runtime_sampling: false,
-            workflow_facts: crate::driver::WorkflowFacts {
-                components: 0,
-                graph_components: 0,
-                declares_generation_loop: false,
-            },
-            // A pool of one detached worker: a command channel with no engine
-            // thread behind it, so shutting it down joins nothing.
-            workers: crate::worker::WorkerPool::single(crate::worker::WorkerHandle::detached(
-                crate::worker::WorkerId::PRIMARY,
-                tx,
-            )),
-            model: crate::lease::ModelKey::new(""),
-            generation_capacity: Arc::new(Semaphore::new(0)),
-            generation_capacity_size: 0,
-            // A test double drives no engine, so there is no pool to
-            // mirror. Left in the default `Unknown` state rather than
-            // asserted not-applicable: nothing here has determined a
-            // decode path, and "pending" is the only claim that holds.
-            kv_telemetry: Default::default(),
-            worker_kv_telemetry: Arc::new(vec![Default::default()]),
-            resource_snapshot: Default::default(),
-            memory_strategy_plan: Arc::new(onnx_genai_engine::MemoryStrategyPlan::unknown(
-                0,
-                None,
-                "registry test stub",
-            )),
-            memory_accounting: None,
-            // A stub drives no engine, so it advertises the honest "no
-            // batching" report used by every non-batching backend.
-            batching: Arc::new(crate::driver::BatchingReport::single_sequence_stub()),
-        }
     }
 
     #[test]
@@ -1440,7 +1395,7 @@ mod tests {
 
         let handle = ModelHandle::new(ModelHandleParts {
             id: "adapter-only".to_string(),
-            engine: stub_engine_driver(),
+            engine: EngineDriver::detached_registry_stub(),
             tokenizer: load_tokenizer(),
             chat_template: None,
             response_template: None,

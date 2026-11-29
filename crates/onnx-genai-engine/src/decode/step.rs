@@ -15,13 +15,14 @@ pub(crate) fn run_decode_session_logits(
     past_len: usize,
 ) -> anyhow::Result<LogitsBatch> {
     align_runner_cursor(decode_state, token_ids, past_len)?;
-    decode_state
+    let result = decode_state
         .runner
         .as_mut()
         .context("decode session runner not initialized")?
         .as_backend()
         .decode(token_ids, past_len)
-        .map_err(map_decode_context_error)
+        .map_err(map_decode_context_error)?;
+    Ok(result)
 }
 
 /// Greedy fast-path sibling of [`run_decode_session_logits`]: advance the
@@ -35,13 +36,14 @@ pub(crate) fn run_decode_session_argmax(
     past_len: usize,
 ) -> anyhow::Result<Option<u32>> {
     align_runner_cursor(decode_state, token_ids, past_len)?;
-    decode_state
+    let result = decode_state
         .runner
         .as_mut()
         .context("decode session runner not initialized")?
         .as_backend()
         .decode_argmax(token_ids, past_len)
-        .map_err(map_decode_context_error)
+        .map_err(map_decode_context_error)?;
+    Ok(result)
 }
 
 pub(crate) fn run_decode_session_sampled(
@@ -51,13 +53,14 @@ pub(crate) fn run_decode_session_sampled(
     params: &DeviceSampleParams,
 ) -> anyhow::Result<Option<u32>> {
     align_runner_cursor(decode_state, token_ids, past_len)?;
-    decode_state
+    let result = decode_state
         .runner
         .as_mut()
         .context("decode session runner not initialized")?
         .as_backend()
         .decode_sampled(token_ids, past_len, params)
-        .map_err(map_decode_context_error)
+        .map_err(map_decode_context_error)?;
+    Ok(result)
 }
 
 /// Align the runner's KV cursor to `past_len`, rewinding if it is ahead and
@@ -219,6 +222,11 @@ pub(crate) fn run_decode_step_with_extra(
         .iter()
         .map(|(name, value)| (name.as_str(), value))
         .collect::<Vec<_>>();
+    let execution = crate::execution_metrics::ForwardObservation::new(
+        crate::execution_metrics::ExecutedTokens(seq_len),
+        crate::execution_metrics::SequenceLength(past_len + seq_len),
+        crate::execution_metrics::ForwardRows(1),
+    );
     let outputs = session.run(&input_refs).map_err(|e| {
         let message = e.to_string();
         if is_gather_out_of_bounds(&message) {
@@ -230,6 +238,7 @@ pub(crate) fn run_decode_step_with_extra(
         }
     })?;
 
+    execution.completed();
     if decode_state.use_kv {
         let mut next_past = HashMap::new();
         for (name, value) in session.output_names().iter().zip(outputs.iter()) {

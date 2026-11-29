@@ -965,9 +965,29 @@ pub struct SpeculativeStats {
     pub multi_token_accepts: usize,
 }
 
+/// Provenance of the verification prefix, independent of proposer/model names.
+/// A target-selected seed participates in physical verification but is not a
+/// proposed/accepted draft token or a speculative position series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProposalPrefix {
+    #[default]
+    Speculative,
+    GuaranteedSeed,
+}
+impl ProposalPrefix {
+    pub fn speculative_len(self, physical: usize) -> anyhow::Result<usize> {
+        physical.checked_sub(usize::from(self == Self::GuaranteedSeed))
+            .context("seeded proposal has no guaranteed token; preserve its physical seed in the verification payload")
+    }
+    pub fn speculative_accepted(self, accepted: usize) -> usize {
+        accepted.saturating_sub(usize::from(self == Self::GuaranteedSeed))
+    }
+}
+
 /// Candidate tokens proposed for a target-model verification pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeculativeProposal {
+    pub prefix: ProposalPrefix,
     pub tokens: Vec<TokenId>,
     pub positions: Option<Vec<usize>>,
     pub tree: Option<Vec<Vec<usize>>>,
@@ -976,9 +996,16 @@ pub struct SpeculativeProposal {
 impl SpeculativeProposal {
     pub fn linear(tokens: Vec<TokenId>) -> Self {
         Self {
+            prefix: ProposalPrefix::Speculative,
             tokens,
             positions: None,
             tree: None,
+        }
+    }
+    pub fn seeded(tokens: Vec<TokenId>) -> Self {
+        Self {
+            prefix: ProposalPrefix::GuaranteedSeed,
+            ..Self::linear(tokens)
         }
     }
 }
@@ -1244,10 +1271,19 @@ where
                     .context("MTP absolute position overflow")?,
             )
             .context("MTP position exceeds i64")?;
+            let execution = crate::execution_metrics::ForwardObservation::new(
+                crate::execution_metrics::ExecutedTokens(1),
+                crate::execution_metrics::SequenceLength(
+                    usize::try_from(position)?.saturating_add(1),
+                ),
+                crate::execution_metrics::ForwardRows(1),
+            );
             let output = self
                 .session
                 .step_with_state(&embedding, &running_state, position)
+                .inspect_err(|_| crate::execution_metrics::uncovered_operation())
                 .context("MTP proposal step failed")?;
+            execution.completed();
             self.lm_head.logits(&output.hidden, &mut logits)?;
             let token = argmax(&logits).context("lm-head produced empty logits")? as TokenId;
             tokens.push(token);
@@ -1255,6 +1291,7 @@ where
             previous_token = token;
         }
         Ok(SpeculativeProposal {
+            prefix: ProposalPrefix::GuaranteedSeed,
             tokens,
             positions: None,
             tree: None,
@@ -1425,10 +1462,21 @@ where
             self.embedder.embed(previous_token, &mut embedding)?;
             let position = i64::try_from(context.context_tokens.len() + step)
                 .context("EAGLE-3 position exceeds i64")?;
+            let execution = crate::execution_metrics::ForwardObservation::new(
+                crate::execution_metrics::ExecutedTokens(1),
+                crate::execution_metrics::SequenceLength(
+                    usize::try_from(position)?.saturating_add(1),
+                ),
+                crate::execution_metrics::ForwardRows(1),
+            );
             let output = self
                 .session
                 .step(&embedding, &fused_hidden, &running_hidden, position)
-                .map_err(|error| anyhow::anyhow!("EAGLE-3 proposal step failed: {error}"))?;
+                .map_err(|error| {
+                    crate::execution_metrics::uncovered_operation();
+                    anyhow::anyhow!("EAGLE-3 proposal step failed: {error}")
+                })?;
+            execution.completed();
             let draft_id =
                 argmax(&output.logits).context("EAGLE-3 head produced empty draft logits")?;
             let token = if let Some(token_map) = &self.token_map {
@@ -1442,7 +1490,7 @@ where
             previous_token = token;
             running_hidden = output.hidden;
         }
-        Ok(SpeculativeProposal::linear(tokens))
+        Ok(SpeculativeProposal::seeded(tokens))
     }
 
     fn accept(&mut self, _context: &SpeculativeAcceptContext<'_>) -> anyhow::Result<()> {
@@ -1587,6 +1635,7 @@ pub(crate) struct SpeculativeBlock<'state, 'callback> {
     rng: &'state mut SamplingRng,
     callback: Option<&'state mut GenerateTokenCallback<'callback>>,
     speculative_mode: SpeculativeMode,
+    clock: crate::decode_loop::GenerationClock,
     draft_width: usize,
     mtp_proposer: Option<MtpProposer<'static, MtpEmbedder, MtpLmHead>>,
     step: usize,
@@ -1857,6 +1906,7 @@ impl Engine {
                 rng,
                 callback,
                 speculative_mode,
+                clock: Default::default(),
                 draft_width,
                 mtp_proposer,
                 step: 0,
@@ -1877,6 +1927,7 @@ impl Engine {
             cursor.advance(&runtime, &mut node)?
         } {}
         let finished = host.finished.take();
+        let timings = host.block.clock.snapshot();
         let committed = host.block.generated_tokens.clone();
         let logprobs = host.block.generated_logprobs.clone();
         drop(host);
@@ -1886,7 +1937,7 @@ impl Engine {
         // tokens than it accepted, or republished a rolled-back suffix, would
         // otherwise be invisible.
         crate::pipeline::generation::verify_emitted_tokens(&runtime, &cursor, &committed)?;
-        match finished {
+        let mut result = match finished {
             Some(result) => Ok(result),
             None => {
                 // The bound ran out rather than the policy stopping. Report it
@@ -1900,7 +1951,9 @@ impl Engine {
                     options,
                 )
             }
-        }
+        }?;
+        result.timings = timings;
+        Ok(result)
     }
 
     /// Run one proposal block: propose, verify, accept the agreeing prefix and
@@ -1913,8 +1966,10 @@ impl Engine {
         &mut self,
         block: &mut SpeculativeBlock<'_, '_>,
     ) -> anyhow::Result<Option<GenerateResult>> {
+        let _rate = crate::execution_metrics::rate_step();
+        let _rate_binding = _rate.enter();
         let SpeculativeBlock {
-            control: _,
+            control,
             session_id,
             state,
             options,
@@ -1928,6 +1983,7 @@ impl Engine {
             rng,
             callback,
             speculative_mode,
+            clock,
             draft_width,
             mtp_proposer,
             step,
@@ -1963,9 +2019,28 @@ impl Engine {
         let base_len = state.tokens.len();
         let base_generated_len = generated_tokens.len();
 
+        clock.begin_forward(
+            base_len.saturating_sub(generated_tokens.len()),
+            prefix_cache_hit_len,
+        );
+        let base_phase = crate::execution_metrics::phase(if generated_tokens.is_empty() {
+            crate::execution_metrics::ExecutionClass::Prompt
+        } else {
+            crate::execution_metrics::ExecutionClass::Speculative
+        });
         let prediction = self.load_target_prediction(session_id, state, &speculative_mode)?;
+        clock.finish_forward();
+        clock.pause_work();
+        if let Some(control) = *control {
+            control.check(crate::GenerationBoundary::AfterDecoderForward)?;
+            control.check(crate::GenerationBoundary::BeforeProposer)?;
+        }
+        clock.resume_work();
+        drop(base_phase);
+        let _speculative_phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Speculative);
 
-        let draft_tokens = self.propose_candidates(
+        let proposal = self.propose_candidates(
             &speculative_mode,
             state,
             mtp_proposer,
@@ -1982,6 +2057,17 @@ impl Engine {
             },
         )?;
 
+        let prefix = proposal.prefix;
+        let proposed = prefix.speculative_len(proposal.tokens.len())?;
+        let draft_tokens = proposal.tokens;
+        self.last_speculative_stats.proposed_tokens += proposed;
+        crate::execution_metrics::speculative_proposed(proposed);
+        clock.pause_work();
+        if let Some(control) = *control {
+            control.check(crate::GenerationBoundary::AfterProposer)?;
+        }
+        clock.resume_work();
+
         // Snapshot the pre-draft recurrent/conv state of a hybrid native
         // target BEFORE the verify window destructively advances it, so the
         // accept path can commit it to exactly the accepted prefix. Inert for
@@ -1994,6 +2080,11 @@ impl Engine {
 
         let verified_logits =
             self.run_target_verification(session_id, state, &draft_tokens, base_len)?;
+        clock.pause_work();
+        if let Some(control) = *control {
+            control.check(crate::GenerationBoundary::AfterVerifier)?;
+        }
+        clock.resume_work();
 
         let mut target_logits = Vec::with_capacity(draft_tokens.len() + 1);
         target_logits.push(prediction.base_logits);
@@ -2010,6 +2101,13 @@ impl Engine {
             rng,
             *step,
         )?;
+        let accepted = prefix.speculative_accepted(accepted_prefix.accepted);
+        self.last_speculative_stats.accepted_tokens += accepted;
+        crate::execution_metrics::speculative_accepted(accepted);
+        if accepted >= 2 {
+            self.last_speculative_stats.multi_token_accepts += 1;
+        }
+
         let accepted = accepted_prefix.accepted;
 
         // Commit the hybrid native target's recurrent/conv state to the
@@ -2057,7 +2155,9 @@ impl Engine {
             })?;
         }
 
+        clock.record_speculative(self.last_speculative_stats);
         if let Some(result) = self.commit_speculative_tokens(
+            clock,
             session_id,
             state,
             generated_tokens,
@@ -2249,7 +2349,7 @@ impl Engine {
         mtp_proposer: &mut Option<MtpProposer<'_, MtpEmbedder, MtpLmHead>>,
         rng: &mut SamplingRng,
         inputs: CandidateProposalInputs<'_>,
-    ) -> anyhow::Result<Vec<TokenId>> {
+    ) -> anyhow::Result<SpeculativeProposal> {
         let proposer_context = SpeculativeProposerContext {
             width: inputs.width,
             context_tokens: &state.tokens,
@@ -2263,7 +2363,7 @@ impl Engine {
             guaranteed_token: inputs.prediction.guaranteed_token,
         };
         let draft_tokens = match speculative_mode {
-            SpeculativeMode::None => Vec::new(),
+            SpeculativeMode::None => SpeculativeProposal::linear(Vec::new()),
             SpeculativeMode::DraftModel => {
                 let draft_model = self
                     .draft
@@ -2275,12 +2375,10 @@ impl Engine {
                     .context("speculative session missing draft state")?;
                 let mut proposer = DraftModelProposer::with_rng(draft_model, draft_state, rng);
                 proposer.align_to_target_prefix(&state.tokens, inputs.base_len)?;
-                proposer.propose(&proposer_context)?.tokens
+                proposer.propose(&proposer_context)?
             }
             SpeculativeMode::PromptLookup { ngram, max_tokens } => {
-                NgramProposer::new(*ngram, *max_tokens)?
-                    .propose(&proposer_context)?
-                    .tokens
+                NgramProposer::new(*ngram, *max_tokens)?.propose(&proposer_context)?
             }
             SpeculativeMode::NgramSimple(config) => {
                 let guaranteed = TokenId::try_from(argmax(&inputs.prediction.base_logits).context("ngram-simple target returned empty logits; export a nonempty target vocabulary")?).context("ngram-simple target ID exceeds u32")?;
@@ -2293,21 +2391,20 @@ impl Engine {
                 };
                 let proposal = NgramSimpleProposer::new(*config).propose(&context)?.tokens;
                 if proposal.is_empty() {
-                    Vec::new()
+                    SpeculativeProposal::linear(Vec::new())
                 } else {
-                    std::iter::once(guaranteed)
-                        .chain(proposal)
-                        .take(inputs.width)
-                        .collect()
+                    SpeculativeProposal::seeded(
+                        std::iter::once(guaranteed)
+                            .chain(proposal)
+                            .take(inputs.width)
+                            .collect(),
+                    )
                 }
             }
-            SpeculativeMode::Mtp(_) => {
-                mtp_proposer
-                    .as_mut()
-                    .context("MTP proposer state was not initialized")?
-                    .propose(&proposer_context)?
-                    .tokens
-            }
+            SpeculativeMode::Mtp(_) => mtp_proposer
+                .as_mut()
+                .context("MTP proposer state was not initialized")?
+                .propose(&proposer_context)?,
             SpeculativeMode::Eagle3(_) => {
                 let eagle3 = self
                     .eagle3
@@ -2324,7 +2421,7 @@ impl Engine {
                 if let Some(token_map) = &eagle3.token_map {
                     proposer = proposer.with_token_map(token_map.clone())?;
                 }
-                proposer.propose(&proposer_context)?.tokens
+                proposer.propose(&proposer_context)?
             }
         };
         Ok(draft_tokens)
@@ -2339,9 +2436,13 @@ impl Engine {
         draft_tokens: &[TokenId],
         base_len: usize,
     ) -> anyhow::Result<LogitsBatch> {
-        self.last_speculative_stats.verification_steps += 1;
-        self.last_speculative_stats.proposed_tokens += draft_tokens.len();
+        let _phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Speculative);
+        self.last_speculative_stats.verification_steps += usize::from(!draft_tokens.is_empty());
 
+        let _verification = crate::execution_metrics::verification(
+            crate::execution_metrics::ExecutedTokens(draft_tokens.len()),
+        );
         state.tokens.extend_from_slice(draft_tokens);
         let verified_logits = if draft_tokens.is_empty() {
             LogitsBatch::empty()
@@ -2502,10 +2603,6 @@ impl Engine {
                 break;
             }
         }
-        self.last_speculative_stats.accepted_tokens += accepted;
-        if accepted >= 2 {
-            self.last_speculative_stats.multi_token_accepts += 1;
-        }
         Ok(AcceptedPrefix {
             accepted,
             replacement,
@@ -2617,6 +2714,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn commit_speculative_tokens(
         &mut self,
+        clock: &mut crate::decode_loop::GenerationClock,
         session_id: SessionId,
         state: &mut EngineSession,
         generated_tokens: &mut Vec<TokenId>,
@@ -2647,9 +2745,10 @@ impl Engine {
             }
             self.scheduler.advance(session_id);
             let prompt_tokens = state.tokens[..base_len.min(state.tokens.len())].to_vec();
+            clock.resume_work();
             let mut commit_state = DecodeLoopState {
                 allocation_scope: chain.allocation_scope().clone(),
-                clock: Default::default(),
+                clock: std::mem::take(clock),
                 generated_tokens: std::mem::take(generated_tokens),
                 generated_text: std::mem::take(generated_text),
                 text_decoder: std::mem::take(text_decoder),
@@ -2674,6 +2773,7 @@ impl Engine {
                 callback.as_deref_mut(),
                 None,
             )?;
+            *clock = commit_state.clock;
             *generated_tokens = commit_state.generated_tokens;
             *generated_text = commit_state.generated_text;
             *text_decoder = commit_state.text_decoder;
@@ -2756,6 +2856,71 @@ fn components_permit_automatic_speculation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_reference_verification_survives_post_provider_kv_and_logits_failures()
+    -> anyhow::Result<()> {
+        use crate::execution_metrics::{ExecutionClass, ExecutionMetrics, ExecutionObservation};
+        for corrupt_kv in [true, false] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+            let mut engine = Engine::from_dir(
+                &root,
+                crate::EngineConfig {
+                    decode_backend: crate::EngineDecodeBackend::Ort,
+                    ..Default::default()
+                },
+            )?;
+            let id = engine.create_session()?;
+            let mut state = engine
+                .sessions
+                .remove(&id)
+                .context("real reference session state")?;
+            if corrupt_kv {
+                // Actual runner executes successfully, then its real KV append
+                // refuses the missing sequence. No model output is mocked.
+                engine.kv_cache.remove(id)?;
+            } else {
+                // The raw path executes and mirrors valid real outputs first;
+                // only the requested logits output name is invalid afterward.
+                state.decode_state = crate::decode::DecodeState::new_with_io(
+                    engine.session.as_deref().context("ORT session")?,
+                    engine.metadata.decoder_io(),
+                )?;
+                state.decode_state.io.logits_output = Some("missing_verify_logits_output".into());
+            }
+            let metrics = Arc::new(ExecutionMetrics::default());
+            let _worker = ExecutionObservation::Enabled(metrics.clone()).enter_worker();
+            let owner = metrics.queued();
+            owner.start()?;
+            let _phase = crate::execution_metrics::phase(ExecutionClass::Speculative);
+            let rate = crate::execution_metrics::rate_step();
+            let binding = rate.enter();
+            let result = engine.run_target_verification(id, &mut state, &[4, 5], 0);
+            let error = result.err().context(
+                "post-provider failure must not publish a successful verification result",
+            )?;
+            if corrupt_kv {
+                assert!(error.to_string().contains("KV sequence"), "{error:#}");
+            } else {
+                assert!(
+                    format!("{error:#}").contains("missing_verify_logits_output"),
+                    "{error:#}"
+                );
+            }
+            drop(binding);
+            drop(rate);
+            let observed = metrics.snapshot();
+            assert_eq!(
+                observed.verification_steps, 1,
+                "completed real verify remains visible after {error:#}"
+            );
+            assert_eq!(observed.predicted_tokens, 0);
+            assert!(observed.predicted_ns > 0);
+            assert_eq!(observed.ordinary_forwards, 0);
+            assert_eq!(observed.incomplete_observations, 0);
+        }
+        Ok(())
+    }
+
     use onnx_genai_ort::{Environment, SessionOptions};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
@@ -3615,6 +3780,21 @@ mod tests {
     }
 
     #[test]
+    fn proposal_provenance_counts_speculation_without_discarding_physical_seed()
+    -> anyhow::Result<()> {
+        let ordinary = SpeculativeProposal::linear(vec![4, 5]);
+        let seeded = SpeculativeProposal::seeded(vec![3, 4, 5]);
+        assert_eq!(ordinary.prefix.speculative_len(ordinary.tokens.len())?, 2);
+        assert_eq!(seeded.prefix.speculative_len(seeded.tokens.len())?, 2);
+        assert_eq!(ordinary.prefix.speculative_accepted(1), 1);
+        assert_eq!(seeded.prefix.speculative_accepted(1), 0);
+        assert_eq!(seeded.prefix.speculative_accepted(2), 1);
+        assert_eq!(seeded.tokens.len(), 3);
+        assert!(ProposalPrefix::GuaranteedSeed.speculative_len(0).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mtp_proposer_uses_real_head_and_returns_guaranteed_plus_k_drafts() -> anyhow::Result<()> {
         const HIDDEN: usize = 16;
         const VOCAB: usize = 32;
@@ -3661,6 +3841,11 @@ mod tests {
         assert_eq!(proposal.tokens.len(), 5);
         assert_eq!(proposal.tokens.first(), Some(&guaranteed));
         assert_eq!(proposal.tokens, vec![guaranteed, 27, 11, 2, 27]);
+        assert_eq!(proposal.prefix, ProposalPrefix::GuaranteedSeed);
+        assert_eq!(proposal.prefix.speculative_len(proposal.tokens.len())?, 4);
+        assert_eq!(proposal.prefix.speculative_accepted(1), 0);
+        assert_eq!(proposal.prefix.speculative_accepted(3), 2);
+
         Ok(())
     }
 

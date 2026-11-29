@@ -96,6 +96,11 @@ impl GenerationClock {
         cached_prompt_tokens: usize,
     ) {
         self.step_started = Some(now);
+        if self.sample.is_none() {
+            crate::execution_metrics::cached(crate::execution_metrics::ExecutedTokens(
+                cached_prompt_tokens,
+            ));
+        }
         self.sample.get_or_insert(crate::config::GenerationTimings {
             speculative: None,
             prompt_tokens: prompt_tokens.saturating_sub(cached_prompt_tokens),
@@ -123,6 +128,7 @@ impl GenerationClock {
         self.token_selected_at(std::time::Instant::now(), generated_tokens);
     }
     fn token_selected_at(&mut self, now: std::time::Instant, generated_tokens: usize) {
+        crate::execution_metrics::predicted(generated_tokens == 1);
         self.pause_work_at(now);
         if let Some(sample) = self.sample.as_mut() {
             sample.generated_tokens = generated_tokens;
@@ -130,15 +136,12 @@ impl GenerationClock {
     }
     /// Multi-token verification shares work across accepted tokens. Pause at
     /// observer boundaries, then resume only when active execution continues.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn resume_work(&mut self) {
         self.resume_work_at(std::time::Instant::now());
     }
-    #[cfg(any(feature = "native-backend", test))]
     fn resume_work_at(&mut self, now: std::time::Instant) {
         self.step_started.get_or_insert(now);
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn pause_work(&mut self) {
         self.pause_work_at(std::time::Instant::now());
     }
@@ -147,7 +150,6 @@ impl GenerationClock {
             sample.generation_elapsed += now.duration_since(start);
         }
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn record_speculative(&mut self, stats: crate::SpeculativeStats) {
         if let Some(sample) = self.sample.as_mut() {
             sample.speculative = Some(stats);
@@ -262,6 +264,7 @@ pub(crate) trait DecodeLoopBackend {
 /// stopping, and commit — a second copy of that policy is exactly what this
 /// split exists to avoid.
 pub(crate) struct ForwardOutcome {
+    rate: Option<crate::execution_metrics::RateStepObservation>,
     /// Token the device picked, when a fast path applied.
     pub(crate) device_token: Option<TokenId>,
     /// Host logits, when no fast path applied. Moved into the caller.
@@ -280,13 +283,25 @@ pub(crate) fn forward_step<B: DecodeLoopBackend + ?Sized>(
     options: &GenerateOptions,
     chain: &ProcessorChain,
 ) -> anyhow::Result<ForwardOutcome> {
+    if let Some(ticket) = &options.execution_ticket {
+        ticket.start()?;
+    }
     state.clock.begin_forward(
         backend
             .context_len()
             .saturating_sub(state.generated_tokens.len()),
         state.prefix_cache_hit_len,
     );
-    let outcome = forward_step_inner(backend, state, options, chain)?;
+    let _phase = crate::execution_metrics::phase(if state.clock.has_finished_prompt() {
+        crate::execution_metrics::ExecutionClass::Generation
+    } else {
+        crate::execution_metrics::ExecutionClass::Prompt
+    });
+    let rate = crate::execution_metrics::rate_step();
+    let binding = rate.enter();
+    let mut outcome = forward_step_inner(backend, state, options, chain)?;
+    drop(binding);
+    outcome.rate = Some(rate);
     state.clock.finish_forward();
     Ok(outcome)
 }
@@ -307,6 +322,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
     if matches!(plan, crate::processors::DeviceSamplingPlan::Greedy) {
         let _span = onnx_genai_ort::prof_span!("loop.next_logits");
         return Ok(ForwardOutcome {
+            rate: None,
             device_token: Some(backend.next_token_greedy()?),
             logits: None,
             rng_value: None,
@@ -337,6 +353,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
             Ok(Some(token)) => {
                 state.rng = preview_rng;
                 return Ok(ForwardOutcome {
+                    rate: None,
                     device_token: Some(token),
                     logits: None,
                     rng_value: Some(params.rng_value),
@@ -352,6 +369,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         backend.next_logits()?
     };
     Ok(ForwardOutcome {
+        rate: None,
         device_token: None,
         logits: Some(logits),
         rng_value: sampled_params.as_ref().map(|params| params.rng_value),
@@ -374,6 +392,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
     forward: ForwardOutcome,
     callback: Option<&mut GenerateTokenCallback<'_>>,
 ) -> anyhow::Result<(TokenId, Option<FinishReason>)> {
+    let _rate_binding = forward.rate.as_ref().map(|rate| rate.enter());
     anyhow::ensure!(
         state.custom_sampler.is_none()
             || options.top_logprobs.is_none()
@@ -928,6 +947,7 @@ mod tests {
                 let mut preview_rng = state.rng.clone();
                 let preview_value = preview_rng.value_for(&options);
                 let forward = ForwardOutcome {
+                    rate: None,
                     device_token: None,
                     logits: Some(logits),
                     rng_value: preview.then_some(preview_value),

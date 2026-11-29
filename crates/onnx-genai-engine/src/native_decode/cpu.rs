@@ -655,10 +655,16 @@ impl NativeDecodeSession {
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
             .collect::<Vec<_>>();
+        let execution = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::SequenceLength(token_ids.len()),
+            crate::execution_metrics::ForwardRows(1),
+        );
         let outputs = self
             .session
             .run(&bindings)
             .with_context(|| format!("native embedding forward pass for output '{name}'"))?;
+        execution.completed();
         let hidden = outputs
             .get(index)
             .with_context(|| format!("native embedding forward omitted output '{name}'"))?;
@@ -700,6 +706,11 @@ impl NativeDecodeSession {
         }
         drop(prepare_span);
 
+        let execution = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::SequenceLength(total_len),
+            crate::execution_metrics::ForwardRows(1),
+        );
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
             if token_ids.len() == 1 && !self.has_plugin_fused {
@@ -718,6 +729,7 @@ impl NativeDecodeSession {
                 bail!("native decoder forward pass failed{diagnosis}: {error}");
             }
         };
+        execution.completed();
 
         let fetch_span = onnx_genai_ort::prof_span!("native.logits_fetch");
         if outputs.len() != self.session.outputs().len() {
@@ -909,6 +921,11 @@ impl NativeDecodeSession {
             .cpu_kv
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("decode_cpu_inplace requires CPU KV state"))?;
+        let execution = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::SequenceLength(total_len),
+            crate::execution_metrics::ForwardRows(1),
+        );
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
             if route_inline {
@@ -940,6 +957,7 @@ impl NativeDecodeSession {
                 bail!("native in-place decoder forward pass failed{diagnosis}: {error}");
             }
         };
+        execution.completed();
         // The freshly-appended rows become visible to the next step's consumers.
         state.set_logical_len(total_len)?;
 

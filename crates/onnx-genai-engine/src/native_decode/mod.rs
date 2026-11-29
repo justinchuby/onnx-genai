@@ -1294,6 +1294,8 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn prefill_prefix(&mut self, tokens: &[TokenId]) -> anyhow::Result<()> {
+        let _phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         if tokens.is_empty() {
             return Ok(());
         }

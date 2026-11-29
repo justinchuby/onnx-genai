@@ -1448,6 +1448,8 @@ impl From<SamplerSequence> for Vec<SamplerStage> {
 /// User-controllable decoding options for Phase 1 generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
+    /// Runtime observation identity, never serialized as model/request metadata.
+    pub execution_ticket: Option<crate::execution_metrics::ExecutionTicket>,
     /// Normal stop on a newly generated newline after this wall-clock prediction
     /// budget, measured from the first selected token. None/zero disables it.
     pub max_prediction_time: Option<std::time::Duration>,
@@ -1555,6 +1557,7 @@ pub struct GenerateOptions {
 impl Default for GenerateOptions {
     fn default() -> Self {
         Self {
+            execution_ticket: None,
             max_prediction_time: None,
             minimum_indent: 0,
             adapter_selection: None,
