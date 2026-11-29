@@ -334,7 +334,13 @@ async fn start_completion(
         prepared.generation.options_mut(),
     )?;
     let session = open_session_after_admission(state, handle, conversational, lease).await?;
-    let generation = submit_completion(handle, prepared.generation, session).await?;
+    let generation = submit_completion(
+        handle,
+        prepared.generation,
+        session,
+        crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
+    )
+    .await?;
     await_driver_admission(generation.admission).await?;
     crate::metrics::add_prompt_tokens(carried_tokens.reprefilled + prepared.prompt_tokens);
     Ok(StartedCompletion {
@@ -835,6 +841,7 @@ async fn run_chat_completion(
             generation_request,
             tool_call_policy,
             pipeline_input,
+            crate::driver::GenerationDelivery::from_stream(request.stream),
         )
         .await
         .map_err(map_generate_submit_error)?;
@@ -988,6 +995,7 @@ async fn stream_chat_completion(
             generation_request,
             tool_call_policy,
             pipeline_input,
+            crate::driver::GenerationDelivery::from_stream(request.stream),
         )
         .await
         .map_err(map_generate_submit_error)?;
@@ -2206,6 +2214,7 @@ async fn submit_completion(
     handle: &ModelHandle,
     generation: CompletionGeneration,
     session: Option<SessionLeaseGuard>,
+    delivery_mode: crate::driver::GenerationDelivery,
 ) -> Result<DriverGeneration, ApiError> {
     match generation {
         CompletionGeneration::Plain(request) => handle
@@ -2215,6 +2224,7 @@ async fn submit_completion(
                 request,
                 onnx_genai_engine::ToolCallPolicy::Disabled,
                 None,
+                delivery_mode,
             )
             .await
             .map_err(map_generate_submit_error),
@@ -2225,7 +2235,7 @@ async fn submit_completion(
                 .ok_or_else(|| ApiError::invalid_request("FIM is not supported by this model"))?;
             handle
                 .engine
-                .generate_fim(tokens, fim_config, options)
+                .generate_fim(tokens, fim_config, options, delivery_mode)
                 .await
                 .map_err(map_generate_submit_error)
         }

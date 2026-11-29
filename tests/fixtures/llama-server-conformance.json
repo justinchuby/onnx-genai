@@ -62,7 +62,14 @@
         "literal_native_cancel",
         "native_history_admission_retry",
         "native_precommit_output_retry",
-        "native_unlimited_owned_history"
+        "native_unlimited_owned_history",
+        "native_stream_prefix_rollback",
+        "native_stream_cold_reset",
+        "native_stream_cancel_race",
+        "native_stream_delivery",
+        "native_stream_publication_identity",
+        "native_stream_publication_worker",
+        "native_stream_publication_entry"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -81,10 +88,13 @@
         "infill_stop_roles",
         "infill_template_bounds",
         "infill_public_token_errors",
-        "server_cli_infill_limits"
+        "server_cli_infill_limits",
+        "infill_context_sse",
+        "infill_context_spm",
+        "infill_context_cancel"
       ],
       "remaining": [
-        "Complete protocol/parameter/default/model/backend cross-product. Linked file-context tests cover synthetic Native CPU PSM requests, errors before SSE and bounded template execution; broader successful SSE/cancellation, SPM, tokenizer and model/device combinations remain open. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing deliberately omit that wire-specific template."
+        "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template."
       ]
     },
     {
@@ -96,10 +106,31 @@
         "alternate_protocols",
         "messages_errors",
         "tool_roundtrip",
-        "literal_http_tool_lark"
+        "literal_http_tool_lark",
+        "alternate_responses_required_and_auto_tools_preserve_typed_lifecycle",
+        "alternate_responses_reasoning_text_identity_and_invalid_choice_retry",
+        "alternate_responses_live_cancel_releases_worker_without_success_terminal",
+        "alternate_responses_runtime_failure_publishes_one_error_without_success_terminal",
+        "alternate_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
+        "alternate_anthropic_reasoning_text_identity_and_invalid_choice_retry",
+        "alternate_anthropic_live_cancel_releases_worker_without_success_terminal",
+        "alternate_anthropic_runtime_failure_publishes_one_error_without_success_terminal",
+        "native_stream_prefix_rollback",
+        "native_stream_cold_reset",
+        "native_stream_state",
+        "native_stream_partial_tool",
+        "native_stream_zero_terminal",
+        "native_stream_cancel_race",
+        "native_stream_delivery",
+        "native_stream_final_publications",
+        "native_stream_publication_completion",
+        "native_stream_publication_identity",
+        "native_stream_publication_worker",
+        "native_stream_publication_entry",
+        "native_stream_effect_admission"
       ],
       "remaining": [
-        "Cross-protocol tools/reasoning/cancellation event conformance; chat-only assertions cannot close alternate-protocol rows."
+        "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants."
       ]
     },
     {
@@ -139,7 +170,10 @@
         "gbnf_node_process_quota",
         "native_unlimited_owned_history",
         "probability_text_exact_identity",
-        "native_probability_text_owner"
+        "native_probability_text_owner",
+        "native_stream_state",
+        "native_stream_partial_tool",
+        "native_stream_zero_terminal"
       ],
       "remaining": [
         "Bounded nonempty literal Replace after proven fused byte decoders is source-linked; Regex/empty contextual Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
@@ -2010,6 +2044,270 @@
         "server binary changed during browser acceptance",
         "Promise.race([runScenario(), uiRequestFault])"
       ]
+    },
+    "alternate_responses_required_and_auto_tools_preserve_typed_lifecycle": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Required/auto typed tool calls preserve stream IDs, output indices, arguments, lifecycle terminals and buffered/streamed usage.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_responses_reasoning_text_identity_and_invalid_choice_retry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_reasoning_text_identity_and_invalid_choice_retry",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Reasoning and text preserve event identity and final content; invalid named tool choice fails before SSE and allows same-model retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_responses_live_cancel_releases_worker_without_success_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Cancel after a real Native generated delta while worker is active; replay ends without success/usage terminal, worker becomes idle, replay lookup fails and retry completes.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_responses_runtime_failure_publishes_one_error_without_success_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_runtime_failure_publishes_one_error_without_success_terminal",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Actual second-step Native Gather failure follows generated output, publishes exactly one actionable error without success terminal, releases worker and permits retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_anthropic_required_and_auto_tools_preserve_typed_lifecycle": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Required/auto typed tool calls preserve stream IDs, output indices, arguments, lifecycle terminals and buffered/streamed usage.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_anthropic_reasoning_text_identity_and_invalid_choice_retry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_reasoning_text_identity_and_invalid_choice_retry",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Reasoning and text preserve event identity and final content; invalid named tool choice fails before SSE and allows same-model retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_anthropic_live_cancel_releases_worker_without_success_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Cancel after a real Native generated delta while worker is active; replay ends without success/usage terminal, worker becomes idle, replay lookup fails and retry completes.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "alternate_anthropic_runtime_failure_publishes_one_error_without_success_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_runtime_failure_publishes_one_error_without_success_terminal",
+      "execution_contract": "Synthetic metadata-authored Native CPU graph through in-process HTTP router; no server tool execution",
+      "assertions": "Actual second-step Native Gather failure follows generated output, publishes exactly one actionable error without success terminal, releases worker and permits retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_stream_prefix_rollback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::streaming_second_forward_failure_preserves_published_named_prefix",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "After a real second Native forward fails, one previously committed event and the named logical prefix survive; exact host and CPU-KV snapshots plus same-session continuation agree with a separate one-token control.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_cold_reset": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::cold_stream_setup_abort_restores_named_session_before_native_forward",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Both cancellation and checkpoint failure after cold reset/setup restore a previously committed named session, including exact KV bytes, logical history, healthy identity and continuation output.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_state": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_cursor_quanta_preserve_sampled_and_greedy_state_against_the_shared_loop",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Actual Native quanta match the shared complete loop for greedy and seeded sampling, retained physical prefix and sixteen subsequent RNG draws.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_partial_tool": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_cursor_keeps_incomplete_tool_syntax_between_committed_quanta",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "A real Native graph and explicit selector seam preserve partial tool syntax across quanta without enforcing complete envelopes at intermediate boundaries.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_zero_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_cursor_zero_token_terminal_is_prepared_before_its_receipt",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "A positive-token-budget request already at its context limit prepares a zero-token length terminal before commit; cancellation during commit preserves its receipt while blocking another quantum/successful terminal.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_cancel_race": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/stream_control.rs",
+      "target": "lib",
+      "test": "pipeline::stream_control::tests::quantum_commit_and_cancellation_share_one_linearization_state",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "128 real two-thread races permit only the commit winner or precommit cancellation, retaining cancellation for subsequent quanta and terminal publication.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_delivery": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/stream_control.rs",
+      "target": "lib",
+      "test": "pipeline::stream_control::tests::committed_delivery_checkpoint_failure_does_not_retract_the_quantum",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Post-commit delivery checkpoint errors remain observable and do not retract an already committed quantum.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_final_publications": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::buffered_and_sse_routes_deliver_only_committed_workflow_publications",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Buffered and streamed routes preserve the same final typed workflow publication frames; provisional or failed response outputs cannot masquerade as final.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "infill_context_sse": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/infill_lifecycle.rs",
+      "target": "test:infill_lifecycle",
+      "test": "native_infill_extra_context_success_sse_matches_buffered",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Independent full PSM context/file prompt drives actual Native prediction; successful native SSE preserves generated token IDs, text, input count and terminal usage versus buffered execution.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "infill_context_spm": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/infill_lifecycle.rs",
+      "target": "test:infill_lifecycle",
+      "test": "native_infill_spm_full_input_order_drives_real_prediction",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "Independent SPM full-prompt oracle validates every input position and proves reversing extra-context file order changes actual Native prediction.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "infill_context_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/infill_lifecycle.rs",
+      "target": "test:infill_lifecycle",
+      "test": "native_infill_cancel_after_generated_token_interrupts_live_producer",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "After an actual generated token, cancel an active Native producer and require stream EOF without success terminal, idle worker, absent replay and successful retry. This wire check alone does not establish device execution progress.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_stream_publication_completion": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_response_publications_require_completion_and_clear_stale_frames",
+      "execution_contract": "Real synthetic Native CPU fixture and exact declared publication/authority boundary",
+      "assertions": "A real Native terminal keeps typed outputs unpublished until successful response completion and clears older final frames at new admission.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_publication_identity": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_response_publications_reject_foreign_or_extended_completion",
+      "execution_contract": "Real synthetic Native CPU fixture and exact declared publication/authority boundary",
+      "assertions": "Reject a same-count foreign response proof or an extra committed quantum on the same authority before releasing final output.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_publication_worker": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_response_publications_reject_other_worker_and_cancelled_response",
+      "execution_contract": "Real synthetic Native CPU fixture and exact declared publication/authority boundary",
+      "assertions": "Reject another worker and cancelled/dropped terminal owners without leaking final output.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_publication_entry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::static_stream_rejection_cannot_return_previous_response_publications",
+      "execution_contract": "Real synthetic Native CPU fixture and exact declared publication/authority boundary",
+      "assertions": "Static request rejection clears stale final frames before admission while preserving exact physical Native state.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_effect_admission": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/stream_cursor.rs",
+      "target": "lib",
+      "test": "native_decode::stream_cursor::tests::native_publication_admission_distinguishes_local_ordering_from_external_effects",
+      "execution_contract": "Real synthetic Native CPU fixture and exact declared publication/authority boundary",
+      "assertions": "Nonempty compiler state/stream ordering remains eligible without external effects; arbitrary named authored workflow/component effects are rejected before execution.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
     }
   },
   "routes": [
@@ -2340,11 +2638,14 @@
         "infill_context_native",
         "infill_context_errors",
         "infill_stop_roles",
-        "infill_template_bounds"
+        "infill_template_bounds",
+        "infill_context_sse",
+        "infill_context_spm",
+        "infill_context_cancel"
       ],
-      "assertions": "Declared FIM and ordered authored file context change actual Native generation; prepared token IDs agree with prefill/counts, explicit stop roles apply, and malformed/oversized context rejects before SSE.",
+      "assertions": "Declared FIM and ordered authored file context change actual Native generation; prepared token IDs agree with prefill/counts, explicit stop roles apply, and malformed/oversized context rejects before SSE. Synthetic Native CPU PSM/SPM full context prompts, file ordering, successful SSE and producer cancellation have dedicated fixtures.",
       "remaining": [
-        "Broader prefix/suffix/template/PSM-SPM/tokenizer/model/device cross-product; successful extra-context SSE event/cancellation acceptance. File-context serialization is specific to native /infill, not OpenAI suffix or convenience API framing."
+        "Broader tokenizer/model/device, multi-row and resource-pressure combinations remain open."
       ]
     },
     {
@@ -2622,11 +2923,17 @@
       "evidence": [
         "alternate_protocols",
         "messages_errors",
-        "tool_roundtrip"
+        "tool_roundtrip",
+        "alternate_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
+        "alternate_anthropic_reasoning_text_identity_and_invalid_choice_retry",
+        "alternate_anthropic_live_cancel_releases_worker_without_success_terminal",
+        "alternate_anthropic_runtime_failure_publishes_one_error_without_success_terminal",
+        "native_stream_prefix_rollback",
+        "native_stream_cold_reset"
       ],
-      "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes.",
+      "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
       "remaining": [
-        "Full Anthropic tool/reasoning/event/cancellation cross-product; chat tool tests alone are insufficient."
+        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open."
       ]
     },
     {
@@ -2674,11 +2981,17 @@
         "aliases_responses",
         "aliases_stream",
         "alternate_protocols",
-        "tool_roundtrip"
+        "tool_roundtrip",
+        "alternate_responses_required_and_auto_tools_preserve_typed_lifecycle",
+        "alternate_responses_reasoning_text_identity_and_invalid_choice_retry",
+        "alternate_responses_live_cancel_releases_worker_without_success_terminal",
+        "alternate_responses_runtime_failure_publishes_one_error_without_success_terminal",
+        "native_stream_prefix_rollback",
+        "native_stream_cold_reset"
       ],
-      "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction.",
+      "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
       "remaining": [
-        "Full Responses tool/reasoning/event/cancellation cross-product; source link to chat tool tests is not Responses tool proof."
+        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open."
       ]
     },
     {

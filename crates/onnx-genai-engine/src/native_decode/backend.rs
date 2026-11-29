@@ -289,8 +289,11 @@ impl Drop for NativeDecodeSession {
     }
 }
 
-pub(crate) struct NativeLoopAdapter<'a> {
-    pub(crate) session: &'a mut NativeDecodeSession,
+/// Owned I/O continuation of a Native decoder loop, independent of a temporary
+/// borrow of the physical session. Sampling/decoder history remains in the
+/// shared DecodeLoopState and ProcessorChain; reborrowing this adapter does not
+/// reconstruct any of those response-scoped owners.
+pub(crate) struct NativeLoopState {
     pub(crate) prompt_tokens: Vec<TokenId>,
     pub(crate) pending_tokens: Vec<TokenId>,
     /// Device-token-loop chain depth (`0` = disabled). When `>= 2`, a greedy
@@ -301,19 +304,24 @@ pub(crate) struct NativeLoopAdapter<'a> {
     pub(crate) lookahead: std::collections::VecDeque<TokenId>,
 }
 
+pub(crate) struct NativeLoopAdapter<'a> {
+    pub(crate) session: &'a mut NativeDecodeSession,
+    pub(crate) state: &'a mut NativeLoopState,
+}
+
 impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     fn context_len(&self) -> usize {
-        self.session.current_len() + self.pending_tokens.len()
+        self.session.current_len() + self.state.pending_tokens.len()
     }
 
     fn processor_prompt_tokens(&self) -> &[TokenId] {
-        &self.prompt_tokens
+        &self.state.prompt_tokens
     }
 
     fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {
         let past_len = self.session.current_len();
         self.session
-            .decode(&self.pending_tokens, past_len)?
+            .decode(&self.state.pending_tokens, past_len)?
             .pop()
             .context("native decoder produced no logits")
     }
@@ -328,40 +336,40 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     }
 
     fn next_token_greedy(&mut self) -> anyhow::Result<TokenId> {
-        if self.pending_tokens.len() != 1 {
+        if self.state.pending_tokens.len() != 1 {
             let past_len = self.session.current_len();
             return self
                 .session
-                .decode_argmax(&self.pending_tokens, past_len)?
+                .decode_argmax(&self.state.pending_tokens, past_len)?
                 .context("native decoder did not return an argmax token");
         }
         // Serve buffered tokens from a prior device-token-loop chain first; the
         // device already advanced past them, so no forward is run here.
-        if let Some(token) = self.lookahead.pop_front() {
+        if let Some(token) = self.state.lookahead.pop_front() {
             return Ok(token);
         }
-        if self.device_loop_k >= 2 {
+        if self.state.device_loop_k >= 2 {
             let past_len = self.session.current_len();
-            let seed = self.pending_tokens[0];
+            let seed = self.state.pending_tokens[0];
             let mut tokens =
                 self.session
-                    .decode_cuda_greedy_loop(seed, past_len, self.device_loop_k)?;
+                    .decode_cuda_greedy_loop(seed, past_len, self.state.device_loop_k)?;
             if tokens.is_empty() {
                 bail!("native device token loop returned no tokens");
             }
             let first = tokens.remove(0);
-            self.lookahead.extend(tokens);
+            self.state.lookahead.extend(tokens);
             return Ok(first);
         }
         let past_len = self.session.current_len();
         self.session
-            .decode_argmax(&self.pending_tokens, past_len)?
+            .decode_argmax(&self.state.pending_tokens, past_len)?
             .context("native decoder did not return an argmax token")
     }
 
     fn commit_token(&mut self, token_id: TokenId) -> anyhow::Result<()> {
-        self.pending_tokens.clear();
-        self.pending_tokens.push(token_id);
+        self.state.pending_tokens.clear();
+        self.state.pending_tokens.push(token_id);
         Ok(())
     }
 }

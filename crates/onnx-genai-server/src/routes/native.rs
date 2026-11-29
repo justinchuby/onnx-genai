@@ -797,7 +797,12 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
     let generation = if let Some(fim_config) = fim_config {
         handle
             .engine
-            .generate_fim(tokens, fim_config, options)
+            .generate_fim(
+                tokens,
+                fim_config,
+                options,
+                crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
+            )
             .await
     } else {
         handle
@@ -810,6 +815,7 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
                 },
                 onnx_genai_engine::ToolCallPolicy::Disabled,
                 None,
+                crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
             )
             .await
     }

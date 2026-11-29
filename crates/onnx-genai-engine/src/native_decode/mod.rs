@@ -34,8 +34,10 @@ mod kv_commit;
 mod load;
 mod paged_gqa;
 mod state_file;
+mod stream_cursor;
 pub(crate) use state_file::DecodedState;
 pub use state_file::NativeStateFileLimits;
+pub(crate) use stream_cursor::{NativeGenerationCursor, NativeQuantumContinuation};
 mod tensor;
 pub use csa::{
     CompressedStateLoadRefusal, CompressedStateTensorPhase, CompressedStateTransitionRefusal,
@@ -52,7 +54,7 @@ mod tests;
 #[cfg(all(test, feature = "native-cuda"))]
 mod leverb_phase0_probe;
 
-use backend::*;
+pub(crate) use backend::{NativeLoopAdapter, NativeLoopState};
 use cpu::DecodeCpuKvState;
 use cpu::*;
 use cuda::DecodeCudaState;
@@ -2174,12 +2176,15 @@ impl NativeDecodeSession {
         }
         self.reset()?;
         let device_loop_k = self.device_token_loop_k();
-        let mut backend = NativeLoopAdapter {
-            session: self,
+        let mut continuation = NativeLoopState {
             prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: prompt_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
+        };
+        let mut backend = NativeLoopAdapter {
+            session: self,
+            state: &mut continuation,
         };
         let mut state = DecodeLoopState::new(
             0,
@@ -2324,12 +2329,15 @@ impl NativeDecodeSession {
             );
         }
         let device_loop_k = self.device_token_loop_k();
-        let mut backend = NativeLoopAdapter {
-            session: self,
+        let mut continuation = NativeLoopState {
             prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: new_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
+        };
+        let mut backend = NativeLoopAdapter {
+            session: self,
+            state: &mut continuation,
         };
         let mut state = DecodeLoopState::new(
             prefix.cached_tokens(),

@@ -317,6 +317,7 @@ struct NativeDecoderTurnParticipant {
 }
 
 #[cfg(feature = "native-backend")]
+#[derive(Clone, Copy)]
 enum NativeSessionTarget {
     /// An implementation cache for a stateless request, not a named conversation.
     CachedRequest(SessionId),
@@ -330,6 +331,12 @@ impl NativeSessionTarget {
             Self::CachedRequest(id) | Self::Conversation(id) => *id,
         }
     }
+}
+
+#[cfg(feature = "native-backend")]
+struct NativePreparedSessionPrompt {
+    prefix: crate::decode_loop::PreparedPrompt,
+    semantic_snapshot: Option<(usize, Arc<NativePrefixSnapshot>)>,
 }
 
 #[cfg(feature = "native-backend")]
@@ -357,11 +364,45 @@ impl NativeTurnBaseline {
 }
 
 #[cfg(feature = "native-backend")]
+#[derive(Clone, Copy)]
+enum NativeTurnPreparation {
+    ResolvePromptPrefix,
+    ResetPhysicalState,
+}
+
+#[cfg(feature = "native-backend")]
 impl NativeDecoderTurnParticipant {
     fn admit(
         engine: &mut Engine,
         target: NativeSessionTarget,
         prompt: &[TokenId],
+    ) -> anyhow::Result<Self> {
+        Self::admit_preparing(
+            engine,
+            target,
+            prompt,
+            NativeTurnPreparation::ResolvePromptPrefix,
+        )
+    }
+
+    fn admit_reset(
+        engine: &mut Engine,
+        target: NativeSessionTarget,
+        prompt: &[TokenId],
+    ) -> anyhow::Result<Self> {
+        Self::admit_preparing(
+            engine,
+            target,
+            prompt,
+            NativeTurnPreparation::ResetPhysicalState,
+        )
+    }
+
+    fn admit_preparing(
+        engine: &mut Engine,
+        target: NativeSessionTarget,
+        prompt: &[TokenId],
+        preparation: NativeTurnPreparation,
     ) -> anyhow::Result<Self> {
         let session_id = target.id();
         let identity = engine.native_turn_identity(session_id)?;
@@ -380,12 +421,15 @@ impl NativeDecoderTurnParticipant {
             let length = native.current_len();
             // Prefix slicing can restore an append, but cannot undo a reset or
             // an overwrite. Generation re-evaluates a fully cached final token.
-            let preserves_prefix = engine
-                .native_sessions
-                .get(&session_id)
-                .is_some_and(|state| {
-                    prompt.len() > length && common_prefix_len(&state.tokens, prompt) >= length
-                });
+            let preserves_prefix =
+                matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                    && engine
+                        .native_sessions
+                        .get(&session_id)
+                        .is_some_and(|state| {
+                            prompt.len() > length
+                                && common_prefix_len(&state.tokens, prompt) >= length
+                        });
             if length > 0 && !preserves_prefix {
                 if !native.supports_past_snapshots() {
                     return Err(PackageExecutionError::NativePromptReplacementUnavailable.into());
@@ -4409,6 +4453,9 @@ impl DecodeLoopBackend for SessionDecodeLoopBackend<'_> {
 // ─── Native session shims and implementation ────────────────────────────────
 
 #[cfg(feature = "native-backend")]
+mod native_stream;
+
+#[cfg(feature = "native-backend")]
 impl Engine {
     /// Override the native turn's staged-output bound for a dependent-crate
     /// regression test. The `test-output-staging` feature is never enabled by
@@ -4417,6 +4464,212 @@ impl Engine {
     #[doc(hidden)]
     pub fn set_native_output_staging_limit_for_test(&mut self, limit: Option<usize>) {
         TEST_NATIVE_OUTPUT_STAGE_LIMIT.with(|stage_limit| stage_limit.set(limit));
+    }
+
+    /// Resolve retained physical/logical prompt state once, shared by atomic
+    /// and streaming generation. This performs no new-token sampling/publication.
+    fn prepare_native_session_prompt(
+        &mut self,
+        target: NativeSessionTarget,
+        identity: crate::native_decode::NativeLogicalStateIdentity,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        control: Option<&crate::pipeline::GenerationControl>,
+    ) -> anyhow::Result<NativePreparedSessionPrompt> {
+        let session_id = target.id();
+        let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
+        let mut pending_semantic_snapshot = None;
+        let active_matches = self.native_active_session == Some(session_id);
+        let semantic_prefix_len = options
+            .semantic_prefix_len
+            .filter(|&len| len > 0 && len < prompt_tokens.len());
+        if !active_matches {
+            let native = self
+                .native_session
+                .as_mut()
+                .context("native decoder session is unavailable")?;
+            native.reset()?;
+            native.bind_logical_state(identity)?;
+            self.native_active_session = Some(session_id);
+        } else {
+            self.native_session
+                .as_ref()
+                .context("native decoder session is unavailable")?
+                .ensure_logical_state(identity)?;
+        }
+
+        let prefix_len = {
+            let state = self
+                .native_sessions
+                .get(&session_id)
+                .with_context(|| format!("session {session_id} not found"))?;
+            common_prefix_len(&state.tokens, prompt_tokens)
+        };
+
+        // Semantic-prefix caching targets recurrent history. Complete
+        // turn snapshots also admit dense host KV, without changing this
+        // cache's scope or its recurrent-prefix telemetry.
+        let prefix_reuse_permitted = self.prefix_reuse_permitted();
+        let supports_past_snapshots = prefix_reuse_permitted
+            && self.native_session.as_ref().is_some_and(|native| {
+                native.has_recurrent_state() && native.supports_past_snapshots()
+            });
+        let mut restored_prefix_len = None;
+        let mut evaluated_semantic_prefix = None;
+        let mut should_store_semantic_snapshot = false;
+        if !active_matches
+            && supports_past_snapshots
+            && let Some(boundary) = semantic_prefix_len
+        {
+            self.native_recurrent_prefix_stats.lookups += 1;
+            if let Some((matched, snapshot)) = self
+                .prefix_cache
+                .lookup_snapshot::<NativePrefixSnapshot>(prompt_tokens)
+                .filter(|(matched, _)| *matched >= boundary && *matched < prompt_tokens.len())
+            {
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?;
+                match native.restore_past_snapshot(&snapshot.snapshot) {
+                    Ok(()) => {
+                        self.native_recurrent_prefix_stats.hits += 1;
+                        self.native_recurrent_prefix_stats.restored_tokens += matched as u64;
+                        restored_prefix_len = Some(matched);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            "skipping native recurrent prefix snapshot restore after failure: \
+                         {error:#}"
+                        );
+                    }
+                }
+            } else {
+                should_store_semantic_snapshot = true;
+            }
+        }
+
+        if should_store_semantic_snapshot
+            && supports_past_snapshots
+            && let Some(boundary) = semantic_prefix_len
+        {
+            if let Some(control) = control {
+                control.report_prompt_progress(crate::pipeline::PromptProgress {
+                    total: prompt_tokens.len(),
+                    cache: 0,
+                    processed: 0,
+                    elapsed: std::time::Duration::ZERO,
+                })?;
+            }
+            let preparation_started = std::time::Instant::now();
+            let snapshot = {
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?;
+                native.prefill_prefix(&prompt_tokens[..boundary])?;
+                native.snapshot_past()
+            };
+            match snapshot {
+                Ok(snapshot) => {
+                    // Borrow the governor field directly, not through
+                    // `governor()`: the closure below runs while
+                    // `self.prefix_cache` is mutably borrowed, and a
+                    // whole-`self` accessor borrow would conflict.
+                    let governor_memory = self.governor.memory();
+                    let reserve_snapshot = || {
+                        onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                            governor_memory,
+                            onnx_runtime_memory_api::Tier::Host,
+                            snapshot.bytes(),
+                            Holder::RecurrentPrefixSnapshot.role(),
+                            Holder::RecurrentPrefixSnapshot.id(),
+                        )
+                    };
+                    let lease = match reserve_snapshot() {
+                        Ok(lease) => Some(lease),
+                        Err(first_error) if self.prefix_cache.evict_lru_snapshot() => {
+                            match reserve_snapshot() {
+                                Ok(lease) => Some(lease),
+                                Err(error) => {
+                                    tracing::debug!(
+                                        "skipping native recurrent prefix snapshot store; cannot \
+                                     reserve {} bytes after evicting an older snapshot: \
+                                     {first_error}; retry: {error}",
+                                        snapshot.bytes()
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                "skipping native recurrent prefix snapshot store; cannot reserve \
+                             {} bytes: {error}",
+                                snapshot.bytes()
+                            );
+                            None
+                        }
+                    };
+                    if let Some(lease) = lease {
+                        pending_semantic_snapshot = Some((
+                            boundary,
+                            Arc::new(NativePrefixSnapshot {
+                                snapshot,
+                                _lease: lease,
+                            }),
+                        ));
+                    }
+                    restored_prefix_len = Some(boundary);
+                    evaluated_semantic_prefix = Some((boundary, preparation_started.elapsed()));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "skipping native recurrent prefix snapshot store after snapshot failure: \
+                     {error:#}"
+                    );
+                }
+            }
+        }
+
+        let native = self
+            .native_session
+            .as_ref()
+            .context("native decoder session is unavailable")?;
+        let mut resume_from = if let Some(restored) = restored_prefix_len {
+            restored
+        } else if active_matches {
+            prefix_len.min(native.current_len())
+        } else {
+            0
+        };
+        if resume_from >= prompt_tokens.len() {
+            resume_from = prompt_tokens.len().saturating_sub(1);
+        }
+        // Reusing an implementation cache obeys the package's prefix
+        // policy. A recurrent/record state cannot be reconstructed by
+        // slicing an earlier token boundary; re-evaluate the complete
+        // prompt instead, under the already admitted turn checkpoint.
+        if (cached_request && !prefix_reuse_permitted)
+            || (native.has_recurrent_state() && resume_from < native.current_len())
+        {
+            resume_from = 0;
+        }
+
+        Ok(NativePreparedSessionPrompt {
+            prefix: match evaluated_semantic_prefix {
+                Some((boundary, elapsed)) if boundary == resume_from => {
+                    crate::decode_loop::PreparedPrompt::Evaluated {
+                        tokens: resume_from,
+                        elapsed,
+                    }
+                }
+                _ => crate::decode_loop::PreparedPrompt::Reused {
+                    tokens: resume_from,
+                },
+            },
+            semantic_snapshot: pending_semantic_snapshot,
+        })
     }
 
     fn generate_native_in_session_with_callbacks(
@@ -4429,7 +4682,6 @@ impl Engine {
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
         let session_id = target.id();
-        let cached_request = matches!(&target, NativeSessionTarget::CachedRequest(_));
         request.options.validate()?;
         let mut options = request.options;
         reject_native_request_speculation(&options)?;
@@ -4490,158 +4742,14 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<GenerateResult> {
-            let active_matches = self.native_active_session == Some(session_id);
-            let semantic_prefix_len = options
-                .semantic_prefix_len
-                .filter(|&len| len > 0 && len < prompt_tokens.len());
-            if !active_matches {
-                let native = self
-                    .native_session
-                    .as_mut()
-                    .context("native decoder session is unavailable")?;
-                native.reset()?;
-                native.bind_logical_state(identity)?;
-                self.native_active_session = Some(session_id);
-            } else {
-                self.native_session
-                    .as_ref()
-                    .context("native decoder session is unavailable")?
-                    .ensure_logical_state(identity)?;
-            }
-
-            let prefix_len = {
-                let state = self
-                    .native_sessions
-                    .get(&session_id)
-                    .with_context(|| format!("session {session_id} not found"))?;
-                common_prefix_len(&state.tokens, &prompt_tokens)
-            };
-
-            // Semantic-prefix caching targets recurrent history. Complete
-            // turn snapshots also admit dense host KV, without changing this
-            // cache's scope or its recurrent-prefix telemetry.
-            let prefix_reuse_permitted = self.prefix_reuse_permitted();
-            let supports_past_snapshots = prefix_reuse_permitted
-                && self.native_session.as_ref().is_some_and(|native| {
-                    native.has_recurrent_state() && native.supports_past_snapshots()
-                });
-            let mut restored_prefix_len = None;
-            let mut evaluated_semantic_prefix = None;
-            let mut should_store_semantic_snapshot = false;
-            if !active_matches
-                && supports_past_snapshots
-                && let Some(boundary) = semantic_prefix_len
-            {
-                self.native_recurrent_prefix_stats.lookups += 1;
-                if let Some((matched, snapshot)) = self
-                    .prefix_cache
-                    .lookup_snapshot::<NativePrefixSnapshot>(&prompt_tokens)
-                    .filter(|(matched, _)| *matched >= boundary && *matched < prompt_tokens.len())
-                {
-                    let native = self
-                        .native_session
-                        .as_mut()
-                        .context("native decoder session is unavailable")?;
-                    match native.restore_past_snapshot(&snapshot.snapshot) {
-                        Ok(()) => {
-                            self.native_recurrent_prefix_stats.hits += 1;
-                            self.native_recurrent_prefix_stats.restored_tokens += matched as u64;
-                            restored_prefix_len = Some(matched);
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                "skipping native recurrent prefix snapshot restore after failure: \
-                             {error:#}"
-                            );
-                        }
-                    }
-                } else {
-                    should_store_semantic_snapshot = true;
-                }
-            }
-
-            if should_store_semantic_snapshot
-                && supports_past_snapshots
-                && let Some(boundary) = semantic_prefix_len
-            {
-                if let Some(control) = control {
-                    control.report_prompt_progress(crate::pipeline::PromptProgress {
-                        total: prompt_tokens.len(),
-                        cache: 0,
-                        processed: 0,
-                        elapsed: std::time::Duration::ZERO,
-                    })?;
-                }
-                let preparation_started = std::time::Instant::now();
-                let snapshot = {
-                    let native = self
-                        .native_session
-                        .as_mut()
-                        .context("native decoder session is unavailable")?;
-                    native.prefill_prefix(&prompt_tokens[..boundary])?;
-                    native.snapshot_past()
-                };
-                match snapshot {
-                    Ok(snapshot) => {
-                        // Borrow the governor field directly, not through
-                        // `governor()`: the closure below runs while
-                        // `self.prefix_cache` is mutably borrowed, and a
-                        // whole-`self` accessor borrow would conflict.
-                        let governor_memory = self.governor.memory();
-                        let reserve_snapshot = || {
-                            onnx_runtime_memory_governor::MemoryGovernor::reserve(
-                                governor_memory,
-                                onnx_runtime_memory_api::Tier::Host,
-                                snapshot.bytes(),
-                                Holder::RecurrentPrefixSnapshot.role(),
-                                Holder::RecurrentPrefixSnapshot.id(),
-                            )
-                        };
-                        let lease = match reserve_snapshot() {
-                            Ok(lease) => Some(lease),
-                            Err(first_error) if self.prefix_cache.evict_lru_snapshot() => {
-                                match reserve_snapshot() {
-                                    Ok(lease) => Some(lease),
-                                    Err(error) => {
-                                        tracing::debug!(
-                                            "skipping native recurrent prefix snapshot store; cannot \
-                                         reserve {} bytes after evicting an older snapshot: \
-                                         {first_error}; retry: {error}",
-                                            snapshot.bytes()
-                                        );
-                                        None
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                tracing::debug!(
-                                    "skipping native recurrent prefix snapshot store; cannot reserve \
-                                 {} bytes: {error}",
-                                    snapshot.bytes()
-                                );
-                                None
-                            }
-                        };
-                        if let Some(lease) = lease {
-                            pending_semantic_snapshot = Some((
-                                boundary,
-                                Arc::new(NativePrefixSnapshot {
-                                    snapshot,
-                                    _lease: lease,
-                                }),
-                            ));
-                        }
-                        restored_prefix_len = Some(boundary);
-                        evaluated_semantic_prefix = Some((boundary, preparation_started.elapsed()));
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            "skipping native recurrent prefix snapshot store after snapshot failure: \
-                         {error:#}"
-                        );
-                    }
-                }
-            }
+            let prepared = self.prepare_native_session_prompt(
+                target,
+                identity,
+                &prompt_tokens,
+                &options,
+                control,
+            )?;
+            pending_semantic_snapshot = prepared.semantic_snapshot;
 
             let mut result = {
                 let mut stage_token = |token| {
@@ -4661,39 +4769,9 @@ impl Engine {
                     .as_mut()
                     .context("native decoder session is unavailable")?;
 
-                let mut resume_from = if let Some(restored) = restored_prefix_len {
-                    restored
-                } else if active_matches {
-                    prefix_len.min(native.current_len())
-                } else {
-                    0
-                };
-                if resume_from >= prompt_tokens.len() {
-                    resume_from = prompt_tokens.len().saturating_sub(1);
-                }
-                // Reusing an implementation cache obeys the package's prefix
-                // policy. A recurrent/record state cannot be reconstructed by
-                // slicing an earlier token boundary; re-evaluate the complete
-                // prompt instead, under the already admitted turn checkpoint.
-                if (cached_request && !prefix_reuse_permitted)
-                    || (native.has_recurrent_state() && resume_from < native.current_len())
-                {
-                    resume_from = 0;
-                }
-
                 native.generate_incremental_with_callback_and_staged_observer(
                     &prompt_tokens,
-                    match evaluated_semantic_prefix {
-                        Some((boundary, elapsed)) if boundary == resume_from => {
-                            crate::decode_loop::PreparedPrompt::Evaluated {
-                                tokens: resume_from,
-                                elapsed,
-                            }
-                        }
-                        _ => crate::decode_loop::PreparedPrompt::Reused {
-                            tokens: resume_from,
-                        },
-                    },
+                    prepared.prefix,
                     &options,
                     &chain,
                     tokenizer,

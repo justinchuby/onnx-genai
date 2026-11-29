@@ -1,0 +1,1024 @@
+//! Resumable Native execution of the existing authored generation loop.
+//!
+//! A successful advance is still provisional. The Engine owns the physical
+//! decoder transaction and must commit it before supplying the matching receipt
+//! to release events. An error consumes this cursor: mutable processor state is
+//! not claimed to support an unimplemented generic rollback operation.
+
+use super::{NativeDecodeSession, NativeLoopAdapter, NativeLoopState};
+use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateToken};
+use crate::decode_loop::{
+    DecodeLoopBackend, DecodeLoopState, PreparedPrompt, finish_result, reached_context_limit,
+};
+use crate::logits::{ProcessorChain, TokenId};
+use crate::pipeline::generation::{
+    DECODE_CORE_CONTRACTS, GenerationNodeHost, GenerationRequest, validate_generation_workflow,
+    verify_emitted_tokens,
+};
+use crate::pipeline::{
+    CommittedStreamingQuantum, CompletedStreamingResponse, GenerationBoundary,
+    PipelineGenerateRequest, PreparedNativePublications, StreamingGenerationControl,
+    StreamingQuantum, StreamingQuantumId, ToolCallStagedOutputObserver, WorkflowGenerationCursor,
+    WorkflowNodeHost, WorkflowRuntime,
+};
+use anyhow::Context as _;
+use onnx_genai_ort::Tokenizer;
+
+pub(crate) struct NativeGenerationCursor {
+    workflow: Option<WorkflowGenerationCursor>,
+    backend: NativeLoopState,
+    state: DecodeLoopState,
+    options: GenerateOptions,
+    chain: ProcessorChain,
+    observer: Option<ToolCallStagedOutputObserver>,
+    authority: StreamingGenerationControl,
+}
+impl std::fmt::Debug for NativeGenerationCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeGenerationCursor")
+            .field("selected_tokens", &self.state.generated_tokens.len())
+            .field("has_workflow", &self.workflow.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeGenerationCursor {
+    /// Call before Engine preparation mutates its session. A streaming request
+    /// must not quietly switch to whole-response buffering on ineligibility.
+    pub(crate) fn validate(runtime: &WorkflowRuntime) -> anyhow::Result<()> {
+        validate_generation_workflow(runtime.workflow_spec())?;
+        WorkflowGenerationCursor::validate_native_publications(runtime)?;
+        Ok(())
+    }
+
+    /// Establish the owned response state and execute authored setup once.
+    /// The Engine supplies an already prepared physical prefix; this method
+    /// never resets or rewinds the Native session. Its first transaction must
+    /// cover setup too. Cursor eligibility rejects hosted decode/policy work in
+    /// setup, and setup token emissions are checked rather than discarded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        native: &mut NativeDecodeSession,
+        runtime: &WorkflowRuntime,
+        tokenizer: &Tokenizer,
+        prompt_tokens: Vec<TokenId>,
+        pending_tokens: Vec<TokenId>,
+        prefix: PreparedPrompt,
+        options: GenerateOptions,
+        chain: ProcessorChain,
+        observer: Option<ToolCallStagedOutputObserver>,
+        authority: &StreamingGenerationControl,
+    ) -> anyhow::Result<Self> {
+        runtime.discard_committed_output_publications();
+        Self::validate(runtime)?;
+        options.validate()?;
+        anyhow::ensure!(
+            !prompt_tokens.is_empty(),
+            "Native streaming requires a nonempty admitted prompt"
+        );
+        anyhow::ensure!(
+            prefix.tokens() <= prompt_tokens.len(),
+            "Native streaming prefix exceeds its prompt; retain the Engine's prepared prefix proof"
+        );
+        anyhow::ensure!(
+            native.current_len() == prefix.tokens(),
+            "Native streaming physical prefix length {} differs from admitted prefix {}; prepare the session before starting its cursor",
+            native.current_len(),
+            prefix.tokens()
+        );
+        anyhow::ensure!(
+            !pending_tokens.is_empty() && pending_tokens == prompt_tokens[prefix.tokens()..],
+            "Native streaming pending input must be the nonempty suffix after its prepared prefix; preserve the Engine's last-token reevaluation policy"
+        );
+        authority
+            .generation_control()
+            .check(GenerationBoundary::BeforeWorkflowNode)?;
+        let mut state = DecodeLoopState::new(
+            prefix.cached_tokens(),
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
+        state.clock.prepare_prompt(prefix);
+        let mut backend_state = NativeLoopState {
+            prompt_tokens,
+            pending_tokens,
+            // A one-token commit cannot retain speculative physical lookahead.
+            // Reuse the Native adapter's ordinary M=1 path, not another backend.
+            device_loop_k: 0,
+            lookahead: std::collections::VecDeque::new(),
+        };
+        let request = PipelineGenerateRequest::new(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(backend_state.prompt_tokens.clone()),
+            options: options.clone(),
+        });
+        let workflow = {
+            let mut backend = NativeLoopAdapter {
+                session: native,
+                state: &mut backend_state,
+            };
+            let mut host = GenerationNodeHost::new(
+                &mut backend,
+                &mut state,
+                &GenerationRequest {
+                    control: Some(authority.generation_control()),
+                    options: &options,
+                    chain: &chain,
+                    tokenizer,
+                    max_context: options.max_context,
+                },
+                None,
+            );
+            let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
+            let workflow = WorkflowGenerationCursor::start_native_publications(
+                runtime,
+                request,
+                DECODE_CORE_CONTRACTS,
+                &mut hosted,
+            )?;
+            anyhow::ensure!(
+                host.can_suspend(),
+                "Native streaming setup left an unread decoder forward; select an authored loop with a complete suspension boundary"
+            );
+            anyhow::ensure!(
+                host.reached_finish().is_none(),
+                "Native streaming setup selected a terminal token before its first quantum; move token policy into the declared iteration"
+            );
+            workflow
+        };
+        anyhow::ensure!(
+            state.generated_tokens.is_empty(),
+            "Native streaming setup selected tokens outside its declared quantum; no setup token may be silently dropped"
+        );
+        verify_emitted_tokens(runtime, &workflow, &state.generated_tokens)?;
+        authority
+            .generation_control()
+            .check(GenerationBoundary::AfterLoopSetup)?;
+        Ok(Self {
+            workflow: Some(workflow),
+            backend: backend_state,
+            state,
+            options,
+            chain,
+            observer,
+            authority: authority.clone(),
+        })
+    }
+
+    /// Consume the response while advancing exactly one authored iteration.
+    /// A pending result exposes only the token IDs needed for Engine history
+    /// admission. Events cannot be removed before a matching commit receipt.
+    pub(crate) fn advance(
+        mut self,
+        native: &mut NativeDecodeSession,
+        runtime: &WorkflowRuntime,
+        tokenizer: &Tokenizer,
+        quantum: &StreamingQuantum,
+    ) -> anyhow::Result<PendingNativeQuantum> {
+        anyhow::ensure!(
+            quantum.belongs_to(&self.authority),
+            "Native streaming quantum belongs to another response; use the cursor's own cancellation/commit authority"
+        );
+        quantum
+            .generation_control()
+            .check(GenerationBoundary::BeforeWorkflowNode)?;
+        let mut events = Vec::new();
+        events.try_reserve_exact(1).context(
+            "prepare one local Native token event before decoder execution; free Host headroom",
+        )?;
+        self.state
+            .generated_tokens
+            .try_reserve(1)
+            .context("prepare Native response token history before decoder execution")?;
+        if let Some(logprobs) = self.state.logprobs.as_mut() {
+            logprobs
+                .try_reserve(1)
+                .context("prepare Native response probability history before decoder execution")?;
+        }
+        let before = self.state.generated_tokens.len();
+        let mut reason;
+        if self.state.step >= self.options.max_new_tokens {
+            reason = Some(FinishReason::MaxTokens);
+        } else {
+            let mut collect = |event: GenerateToken| {
+                anyhow::ensure!(
+                    events.is_empty(),
+                    "one Native streaming iteration selected more than one token; use a declared bounded block transaction"
+                );
+                events.push(event);
+                Ok(())
+            };
+            let mut backend = NativeLoopAdapter {
+                session: native,
+                state: &mut self.backend,
+            };
+            if reached_context_limit(backend.context_len(), self.options.max_context) {
+                reason = Some(FinishReason::Length);
+            } else {
+                let mut host = GenerationNodeHost::new_with_staged_output_observer(
+                    &mut backend,
+                    &mut self.state,
+                    &GenerationRequest {
+                        control: Some(quantum.generation_control()),
+                        options: &self.options,
+                        chain: &self.chain,
+                        tokenizer,
+                        max_context: self.options.max_context,
+                    },
+                    Some(&mut collect),
+                    self.observer.as_mut(),
+                );
+                let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
+                let ran = self.workflow.as_mut().context("Native streaming cursor was already finalized; consume each committed continuation once")?.advance(runtime, &mut hosted)?;
+                anyhow::ensure!(
+                    host.can_suspend(),
+                    "Native streaming iteration left an unread decoder forward; abort this quantum before publishing output"
+                );
+                reason = host.reached_finish();
+                if !ran && reason.is_none() {
+                    reason = Some(FinishReason::MaxTokens);
+                }
+            }
+        }
+        anyhow::ensure!(
+            self.state.generated_tokens.len() == before + events.len(),
+            "Native streaming local event count differs from newly selected token IDs; refuse divergent output before physical commit"
+        );
+        verify_emitted_tokens(
+            runtime,
+            self.workflow
+                .as_ref()
+                .context("Native streaming workflow disappeared before emit verification")?,
+            &self.state.generated_tokens,
+        )?;
+        if reason.is_none() && self.state.step >= self.options.max_new_tokens {
+            reason = Some(FinishReason::MaxTokens);
+        }
+        let disposition = if let Some(mut finish) = reason {
+            // Intermediate tool syntax may be incomplete. Only the actual
+            // response boundary performs required-tool/final-envelope checks.
+            if let Some(observer) = self.observer.as_mut() {
+                observer.finish("Native streaming response terminal").context("validate final Native tool protocol before committing the terminal quantum")?;
+                if !observer.committed_calls().is_empty() {
+                    finish = FinishReason::ToolCalls;
+                }
+            }
+            if let Some(event) = events.last_mut() {
+                event.finish_reason = Some(finish.clone());
+            }
+            let mut result = finish_result(
+                tokenizer,
+                &self.state.generated_tokens,
+                finish,
+                self.state.prefix_cache_hit_len,
+                self.state.logprobs.as_deref(),
+                &self.options,
+                crate::publication_decoder::PublicationContext::from_chain(&self.chain),
+            )?;
+            result.timings = self.state.clock.snapshot();
+            if let Some(observer) = self.observer.as_ref() {
+                result.tool_calls = observer.committed_calls();
+            }
+            let publications = self
+                .workflow
+                .take()
+                .context("Native streaming workflow was already finalized")?
+                .finish_native_publications(runtime)?;
+            PendingDisposition::Terminal {
+                result,
+                publications,
+            }
+        } else {
+            PendingDisposition::Continue
+        };
+        // This is still provisional: require_commit belongs to the Engine's
+        // physical participant, after its history and other final state stage.
+        quantum
+            .generation_control()
+            .check(GenerationBoundary::BeforeWorkflowNode)?;
+        Ok(PendingNativeQuantum {
+            cursor: self,
+            events,
+            disposition,
+            quantum: quantum.id(),
+        })
+    }
+}
+
+#[must_use = "commit physical Native participants before releasing these staged events"]
+pub(crate) struct PendingNativeQuantum {
+    cursor: NativeGenerationCursor,
+    events: Vec<GenerateToken>,
+    disposition: PendingDisposition,
+    quantum: StreamingQuantumId,
+}
+impl std::fmt::Debug for PendingNativeQuantum {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingNativeQuantum")
+            .field("quantum", &self.quantum)
+            .field("events", &self.events.len())
+            .field(
+                "terminal",
+                &matches!(self.disposition, PendingDisposition::Terminal { .. }),
+            )
+            .finish()
+    }
+}
+impl PendingNativeQuantum {
+    pub(crate) fn generated_tokens(&self) -> &[TokenId] {
+        &self.cursor.state.generated_tokens
+    }
+    pub(crate) fn prompt_tokens(&self) -> &[TokenId] {
+        &self.cursor.backend.prompt_tokens
+    }
+    #[cfg(test)]
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self.disposition, PendingDisposition::Terminal { .. })
+    }
+    /// Identity checks and owner moves only: every fallible token materializer,
+    /// decoder finish and tool parser ran while physical rollback was possible.
+    pub(crate) fn commit(
+        self,
+        receipt: CommittedStreamingQuantum,
+    ) -> anyhow::Result<CommittedNativeQuantum> {
+        anyhow::ensure!(
+            receipt.belongs_to(&self.cursor.authority) && receipt.id() == self.quantum,
+            "Native streaming receipt does not match the staged response/quantum; never publish uncommitted or different-response events"
+        );
+        let continuation = match self.disposition {
+            PendingDisposition::Continue => NativeQuantumContinuation::Continue(self.cursor),
+            PendingDisposition::Terminal {
+                result,
+                publications,
+            } => NativeQuantumContinuation::Terminal(NativeResponseCommit {
+                result,
+                prepared: publications,
+                authority: self.cursor.authority.clone(),
+                quantum: self.quantum,
+            }),
+        };
+        Ok(CommittedNativeQuantum {
+            events: self.events,
+            continuation,
+        })
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline owners keep the prepared publication transition allocation-free after physical commit."
+)]
+enum PendingDisposition {
+    Continue,
+    Terminal {
+        result: GenerateResult,
+        publications: PreparedNativePublications,
+    },
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline owners keep the prepared publication transition allocation-free after physical commit."
+)]
+pub(crate) enum NativeQuantumContinuation {
+    Continue(NativeGenerationCursor),
+    Terminal(NativeResponseCommit),
+}
+
+#[must_use = "complete the response with its successful response proof before accessing its result"]
+pub(crate) struct NativeResponseCommit {
+    result: GenerateResult,
+    prepared: PreparedNativePublications,
+    authority: StreamingGenerationControl,
+    quantum: StreamingQuantumId,
+}
+impl NativeResponseCommit {
+    pub(crate) fn complete(
+        self,
+        runtime: &WorkflowRuntime,
+        completed: CompletedStreamingResponse,
+    ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            completed.belongs_to(&self.authority)
+                && self.quantum.get().checked_add(1) == Some(completed.committed_quanta()),
+            "Native response output completion proof does not match its final quantum; publish only the completed response that owns these outputs"
+        );
+        self.prepared.publish(runtime)?;
+        Ok(self.result)
+    }
+}
+
+pub(crate) struct CommittedNativeQuantum {
+    continuation: NativeQuantumContinuation,
+    events: Vec<GenerateToken>,
+}
+impl CommittedNativeQuantum {
+    pub(crate) fn into_parts(self) -> (Vec<GenerateToken>, NativeQuantumContinuation) {
+        (self.events, self.continuation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, ProcessorAllocationScope,
+    };
+
+    fn engine() -> anyhow::Result<Engine> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        Engine::from_dir(
+            &path,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )
+    }
+    fn chain(options: &GenerateOptions, tokenizer: &Tokenizer) -> anyhow::Result<ProcessorChain> {
+        crate::processors::build_processor_chain(
+            options,
+            Some(tokenizer),
+            false,
+            None,
+            ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+        )
+    }
+    fn fresh_cursor(
+        engine: &mut Engine,
+        options: GenerateOptions,
+        authority: &StreamingGenerationControl,
+    ) -> anyhow::Result<NativeGenerationCursor> {
+        let tokenizer = engine.tokenizer.as_ref().unwrap();
+        let prompt = tokenizer.encode("hello")?;
+        let chain = chain(&options, tokenizer)?;
+        let native = engine.native_session.as_mut().unwrap();
+        native.reset()?;
+        NativeGenerationCursor::start(
+            native,
+            &engine.workflow,
+            tokenizer,
+            prompt.clone(),
+            prompt,
+            PreparedPrompt::Reused { tokens: 0 },
+            options,
+            chain,
+            None,
+            authority,
+        )
+    }
+
+    #[test]
+    fn native_cursor_quanta_preserve_sampled_and_greedy_state_against_the_shared_loop()
+    -> anyhow::Result<()> {
+        for greedy in [true, false] {
+            let mut engine = engine()?;
+            let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+            let prompt = tokenizer.encode("hello")?;
+            let options = GenerateOptions {
+                max_new_tokens: 4,
+                stop_on_eos: false,
+                greedy,
+                temperature: 0.7,
+                top_k: 5,
+                top_p: 0.9,
+                seed: Some(42),
+                top_logprobs: Some(2),
+                ..Default::default()
+            };
+            let baseline_chain = chain(&options, &tokenizer)?;
+            let mut baseline_events = Vec::new();
+            let mut collect = |event| {
+                baseline_events.push(event);
+                Ok(())
+            };
+            let baseline = engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .generate_with_callback(
+                    &prompt,
+                    &options,
+                    &baseline_chain,
+                    &tokenizer,
+                    &engine.workflow,
+                    Some(&mut collect),
+                )?;
+            assert_eq!(baseline.token_ids.len(), 4);
+            let authority = StreamingGenerationControl::new();
+            let sample_options = options.clone();
+            let mut expected_rng = crate::sampling::SamplingRng::new(options.seed);
+            let mut cursor = fresh_cursor(&mut engine, options, &authority)?;
+            let mut all_events = Vec::new();
+            let terminal = loop {
+                let quantum = authority.begin_quantum()?;
+                let pending = cursor.advance(
+                    engine.native_session.as_mut().unwrap(),
+                    &engine.workflow,
+                    &tokenizer,
+                    &quantum,
+                )?;
+                let count = pending.generated_tokens().len();
+                assert_eq!(count, all_events.len() + 1);
+                assert!(!pending.prompt_tokens().is_empty());
+                assert_eq!(
+                    engine.native_session.as_ref().unwrap().current_len(),
+                    prompt.len() + count - 1,
+                    "each quantum must continue the existing physical prefix, not repeat prefill"
+                );
+                let _ = expected_rng.value_for(&sample_options);
+                let mut expected_future = expected_rng.clone();
+                let mut actual_future = pending.cursor.state.rng.clone();
+                for _ in 0..16 {
+                    assert_eq!(
+                        actual_future.value_for(&sample_options).to_bits(),
+                        expected_future.value_for(&sample_options).to_bits(),
+                        "quantum {count} must retain the exact request RNG continuation"
+                    );
+                }
+                // This lower-level test has no Engine logical-session owner;
+                // its Native forward already settled the physical participant.
+                // Production callers resolve their Engine transaction here.
+                let committed = pending.commit(quantum.begin_commit()?.finish())?;
+                let (events, continuation) = committed.into_parts();
+                assert_eq!(events.len(), 1);
+                all_events.extend(events);
+                match continuation {
+                    NativeQuantumContinuation::Terminal(response) => {
+                        break response.complete(&engine.workflow, authority.finish_response()?)?;
+                    }
+                    NativeQuantumContinuation::Continue(next) => cursor = next,
+                }
+            };
+            assert!(authority.finish_response().is_err());
+            assert_eq!(terminal.token_ids, baseline.token_ids);
+            assert_eq!(terminal.text, baseline.text);
+            assert_eq!(terminal.finish_reason, baseline.finish_reason);
+            assert_eq!(
+                all_events
+                    .iter()
+                    .map(|event| event.token_id)
+                    .collect::<Vec<_>>(),
+                baseline_events
+                    .iter()
+                    .map(|event| event.token_id)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                all_events
+                    .iter()
+                    .map(|event| event.text.as_str())
+                    .collect::<String>(),
+                baseline_events
+                    .iter()
+                    .map(|event| event.text.as_str())
+                    .collect::<String>()
+            );
+            for (actual, expected) in all_events.iter().zip(&baseline_events) {
+                assert_eq!(actual.logprob, expected.logprob);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_cursor_staged_events_reject_another_responses_same_numbered_receipt()
+    -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let authority = StreamingGenerationControl::new();
+        let other = StreamingGenerationControl::new();
+        let cursor = fresh_cursor(
+            &mut engine,
+            GenerateOptions {
+                max_new_tokens: 1,
+                stop_on_eos: false,
+                ..Default::default()
+            },
+            &authority,
+        )?;
+        let tokenizer = engine.tokenizer.as_ref().unwrap();
+        let quantum = authority.begin_quantum()?;
+        let pending = cursor.advance(
+            engine.native_session.as_mut().unwrap(),
+            &engine.workflow,
+            tokenizer,
+            &quantum,
+        )?;
+        assert!(pending.is_terminal());
+        let foreign = other.begin_quantum()?.begin_commit()?.finish();
+        assert_eq!(foreign.id(), quantum.id());
+        let error = match pending.commit(foreign) {
+            Ok(_) => anyhow::bail!("another response's receipt exposed uncommitted Native events"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("does not match the staged response/quantum"));
+        drop(quantum);
+        assert!(authority.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn native_cursor_refuses_another_response_gate_before_a_native_forward() -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let authority = StreamingGenerationControl::new();
+        let other = StreamingGenerationControl::new();
+        let cursor = fresh_cursor(
+            &mut engine,
+            GenerateOptions {
+                max_new_tokens: 1,
+                ..Default::default()
+            },
+            &authority,
+        )?;
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+        let foreign = other.begin_quantum()?;
+        let error = cursor
+            .advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                engine.tokenizer.as_ref().unwrap(),
+                &foreign,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("belongs to another response"));
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_cursor_zero_token_terminal_is_prepared_before_its_receipt() -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let authority = StreamingGenerationControl::new();
+        let context = engine.tokenizer.as_ref().unwrap().encode("hello")?.len();
+        let cursor = fresh_cursor(
+            &mut engine,
+            GenerateOptions {
+                max_new_tokens: 1,
+                max_context: Some(context),
+                ..Default::default()
+            },
+            &authority,
+        )?;
+        let tokenizer = engine.tokenizer.as_ref().unwrap();
+        let quantum = authority.begin_quantum()?;
+        let pending = cursor.advance(
+            engine.native_session.as_mut().unwrap(),
+            &engine.workflow,
+            tokenizer,
+            &quantum,
+        )?;
+        assert!(pending.is_terminal());
+        assert!(pending.generated_tokens().is_empty());
+        let commit = quantum.begin_commit()?;
+        assert!(
+            authority.cancel(),
+            "cancellation during physical commit must stay latched"
+        );
+        let committed = pending.commit(commit.finish())?;
+        let (events, continuation) = committed.into_parts();
+        assert!(events.is_empty());
+        assert!(matches!(
+            continuation,
+            NativeQuantumContinuation::Terminal(_)
+        ));
+        assert!(authority.begin_quantum().is_err());
+        assert!(authority.finish_response().is_err());
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_cursor_keeps_incomplete_tool_syntax_between_committed_quanta() -> anyhow::Result<()> {
+        struct SelectedSequence {
+            next: usize,
+        }
+        impl crate::sampling::Sampler for SelectedSequence {
+            fn sample(
+                &mut self,
+                _logits: &[f32],
+                context: &crate::logits::ProcessorContext<'_>,
+                _scope: &ProcessorAllocationScope,
+            ) -> TokenId {
+                assert_eq!(
+                    context.step, self.next,
+                    "the same request selector must survive every reborrow"
+                );
+                let token = [5, 15, 26][self.next];
+                self.next += 1;
+                token
+            }
+            fn name(&self) -> &str {
+                "authored-tool-fragment-test-sequence"
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-tool-call");
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::copy(entry.path(), root.path().join(entry.file_name()))?;
+            }
+        }
+        let tokenizer_path = root.path().join("tokenizer.json");
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        tokenizer["decoder"] = serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]});
+        let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+        for (id, text) in [
+            (
+                5,
+                r#"<tool_call>{"id":"call_weather","name":"weather","arguments":"#,
+            ),
+            (15, r#"{"city":"Paris"}}</tool_call>"#),
+        ] {
+            let old = vocab
+                .iter()
+                .find(|(_, value)| value.as_u64() == Some(id))
+                .unwrap()
+                .0
+                .clone();
+            vocab.remove(&old);
+            assert!(vocab.insert(text.into(), serde_json::json!(id)).is_none());
+        }
+        std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer)?)?;
+        let mut engine = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )?;
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let authority = StreamingGenerationControl::new();
+        let mut cursor = fresh_cursor(
+            &mut engine,
+            GenerateOptions {
+                max_new_tokens: 3,
+                stop_on_eos: false,
+                ..Default::default()
+            },
+            &authority,
+        )?;
+        cursor.state.custom_sampler = Some(Box::new(SelectedSequence { next: 0 }));
+        cursor.observer = Some(ToolCallStagedOutputObserver::new(
+            onnx_genai_metadata::ToolProtocol::from_declaration(
+                &onnx_genai_metadata::ToolProtocolDeclaration {
+                    identity: "tagged-json".into(),
+                    version: "v1".into(),
+                },
+            )?,
+            crate::ToolCallPolicy::Required,
+            Default::default(),
+        ));
+        for index in 0..3 {
+            let quantum = authority.begin_quantum()?;
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                &tokenizer,
+                &quantum,
+            )?;
+            assert_eq!(pending.is_terminal(), index == 2);
+            let (events, continuation) = pending
+                .commit(quantum.begin_commit()?.finish())?
+                .into_parts();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].token_id, [5, 15, 26][index]);
+            match continuation {
+                NativeQuantumContinuation::Terminal(response) => {
+                    let terminal =
+                        response.complete(&engine.workflow, authority.finish_response()?)?;
+                    assert_eq!(terminal.finish_reason, FinishReason::ToolCalls);
+                    assert_eq!(terminal.tool_calls.len(), 1);
+                    assert_eq!(terminal.tool_calls[0].name, "weather");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            &terminal.tool_calls[0].arguments
+                        )?,
+                        serde_json::json!({"city":"Paris"})
+                    );
+                    return Ok(());
+                }
+                NativeQuantumContinuation::Continue(next) => cursor = next,
+            }
+        }
+        anyhow::bail!("the explicit terminal fixture never completed")
+    }
+    fn terminal_publications(
+        engine: &mut Engine,
+        authority: &StreamingGenerationControl,
+    ) -> anyhow::Result<NativeResponseCommit> {
+        let cursor = fresh_cursor(
+            engine,
+            GenerateOptions {
+                max_new_tokens: 1,
+                temperature: 0.0,
+                ..Default::default()
+            },
+            authority,
+        )?;
+        let quantum = authority.begin_quantum()?;
+        let pending = cursor.advance(
+            engine.native_session.as_mut().unwrap(),
+            &engine.workflow,
+            engine.tokenizer.as_ref().unwrap(),
+            &quantum,
+        )?;
+        assert!(pending.is_terminal());
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty(),
+            "staged finality cannot escape before physical commit"
+        );
+        let (events, continuation) = pending
+            .commit(quantum.begin_commit()?.finish())?
+            .into_parts();
+        assert_eq!(events.len(), 1);
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty(),
+            "a token quantum receipt alone cannot publish response outputs"
+        );
+        match continuation {
+            NativeQuantumContinuation::Terminal(response) => Ok(response),
+            NativeQuantumContinuation::Continue(_) => {
+                anyhow::bail!("single token fixture did not terminate")
+            }
+        }
+    }
+
+    #[test]
+    fn native_response_publications_require_completion_and_clear_stale_frames() -> anyhow::Result<()>
+    {
+        let mut engine = engine()?;
+        let authority = StreamingGenerationControl::new();
+        let prepared = terminal_publications(&mut engine, &authority)?;
+        prepared.complete(&engine.workflow, authority.finish_response()?)?;
+        let publications = engine.workflow.take_committed_output_publications();
+        assert!(
+            !publications.is_empty(),
+            "the fixture must really emit canonical output publications"
+        );
+        assert!(publications.iter().all(|publication| matches!(
+            publication,
+            crate::pipeline::WorkflowOutputPublication::Materialized {
+                finality: crate::pipeline::OutputFinality::Final,
+                ..
+            } | crate::pipeline::WorkflowOutputPublication::Event {
+                finality: crate::pipeline::OutputFinality::Final,
+                ..
+            }
+        )));
+        // Leave a real earlier response queued, then begin and abandon another.
+        let authority = StreamingGenerationControl::new();
+        terminal_publications(&mut engine, &authority)?
+            .complete(&engine.workflow, authority.finish_response()?)?;
+        let next = StreamingGenerationControl::new();
+        let cursor = fresh_cursor(
+            &mut engine,
+            GenerateOptions {
+                max_new_tokens: 1,
+                ..Default::default()
+            },
+            &next,
+        )?;
+        drop(cursor);
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_response_publications_reject_foreign_or_extended_completion() -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let authority = StreamingGenerationControl::new();
+        let prepared = terminal_publications(&mut engine, &authority)?;
+        let foreign = StreamingGenerationControl::new();
+        let _receipt = foreign.begin_quantum()?.begin_commit()?.finish();
+        let error = prepared
+            .complete(&engine.workflow, foreign.finish_response()?)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("completion proof does not match"));
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        let authority = StreamingGenerationControl::new();
+        let prepared = terminal_publications(&mut engine, &authority)?;
+        let _receipt = authority.begin_quantum()?.begin_commit()?.finish();
+        let error = prepared
+            .complete(&engine.workflow, authority.finish_response()?)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("completion proof does not match"));
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_response_publications_reject_other_worker_and_cancelled_response()
+    -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let other = self::engine()?;
+        let authority = StreamingGenerationControl::new();
+        let prepared = terminal_publications(&mut engine, &authority)?;
+        let error = prepared
+            .complete(&other.workflow, authority.finish_response()?)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("another workflow worker"));
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        let authority = StreamingGenerationControl::new();
+        let prepared = terminal_publications(&mut engine, &authority)?;
+        assert!(authority.cancel());
+        assert!(authority.finish_response().is_err());
+        drop(prepared);
+        assert!(
+            engine
+                .workflow
+                .take_committed_output_publications()
+                .is_empty()
+        );
+        Ok(())
+    }
+    #[test]
+    fn native_publication_admission_distinguishes_local_ordering_from_external_effects()
+    -> anyhow::Result<()> {
+        let engine = engine()?;
+        let workflow = engine.workflow.workflow_spec();
+        let compiled =
+            onnx_genai_metadata::compile_workflow(workflow).map_err(anyhow::Error::msg)?;
+        assert!(
+            !compiled.initial_effects.is_empty(),
+            "the fixture must actually contain compiler-generated ordering domains"
+        );
+        assert!(workflow.effects.is_empty());
+        assert!(
+            workflow
+                .components
+                .values()
+                .all(|component| component.effects.is_empty())
+        );
+        NativeGenerationCursor::validate(&engine.workflow)?;
+        let mut declared = workflow.clone();
+        declared.effects.insert(
+            "arbitrary_external_domain".to_owned(),
+            onnx_genai_metadata::EffectContract {
+                retry: onnx_genai_metadata::EffectRetryClass::Transactional,
+                speculation_safety: Default::default(),
+            },
+        );
+        let error =
+            WorkflowGenerationCursor::validate_native_external_effects(&declared).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("whole-pass external effect participant")
+        );
+        declared.effects.clear();
+        declared
+            .components
+            .values_mut()
+            .next()
+            .context("fixture must contain a real component")?
+            .effects
+            .push("independent_external_domain".to_owned());
+        let error =
+            WorkflowGenerationCursor::validate_native_external_effects(&declared).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("whole-pass external effect participant")
+        );
+        Ok(())
+    }
+}

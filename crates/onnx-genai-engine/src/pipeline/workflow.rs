@@ -9568,9 +9568,68 @@ pub(crate) struct WorkflowGenerationCursor {
     final_state_refs: HashMap<String, String>,
     component_overrides: HashMap<String, String>,
     publication_journal: Option<OutputPublicationJournal>,
+    #[cfg(feature = "native-backend")]
+    publication_turn: Option<NativeResponsePublicationTurn>,
     telemetry: WorkflowRunTelemetry,
     limit: usize,
     index: usize,
+}
+
+/// The actual canonical output transaction for one stateless Native response.
+/// It is separate from token quanta: CommitOnly output finality belongs to the
+/// completed response. Dropping an unpublished response resolves this private
+/// transaction as aborted without exposing final frames.
+#[cfg(feature = "native-backend")]
+struct NativeResponsePublicationTurn {
+    transaction: TurnTransaction,
+    origin: Rc<()>,
+    resolved: bool,
+}
+#[cfg(feature = "native-backend")]
+impl Drop for NativeResponsePublicationTurn {
+    fn drop(&mut self) {
+        if !self.resolved {
+            let _ = self.transaction.abort(TurnAbortReason::ExecutionFailure);
+        }
+    }
+}
+
+#[cfg(feature = "native-backend")]
+pub(crate) struct PreparedNativePublications {
+    journal: OutputPublicationJournal,
+    turn: NativeResponsePublicationTurn,
+}
+#[cfg(feature = "native-backend")]
+impl PreparedNativePublications {
+    /// Only a Native terminal owner holding both its final quantum receipt and
+    /// response-success proof may call this. All materialization/staging was
+    /// completed before that quantum's physical commit. This real stateless
+    /// canonical transaction has no session map writes or post-proof allocation.
+    pub(crate) fn publish(mut self, runtime: &WorkflowRuntime) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Rc::ptr_eq(&self.turn.origin, &runtime.worker.publication_origin),
+            "Native response output transaction belongs to another workflow worker; retain the original runtime until publication"
+        );
+        let outcome = self.turn.transaction.commit(
+            &mut runtime.worker.session_state.borrow_mut(),
+            &mut runtime.worker.session_effects.borrow_mut(),
+            &mut runtime.worker.session_outputs.borrow_mut(),
+        )?;
+        self.turn.resolved = true;
+        self.journal.record_commit(&outcome)?;
+        *runtime.worker.last_output_publications.borrow_mut() = self.journal.take();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-backend")]
+impl WorkflowRuntime {
+    /// Begin a new Native streaming response even if admission subsequently
+    /// rejects it. A previous direct Engine invocation's final frames must not
+    /// be mistaken for publications of this response.
+    pub(crate) fn discard_committed_output_publications(&self) {
+        self.worker.last_output_publications.borrow_mut().clear();
+    }
 }
 
 /// A valid workflow that cannot use the optimized suspend-after-one-token
@@ -9592,6 +9651,56 @@ impl PerTokenCursorIneligible {
 }
 
 impl WorkflowGenerationCursor {
+    /// A stateless response output participant cannot silently take ownership
+    /// of generic session baselines, effects or typed revision transactions.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn validate_native_publications(
+        runtime: &WorkflowRuntime,
+    ) -> Result<(), PerTokenCursorIneligible> {
+        Self::validate_per_token_capability(runtime)?;
+        if runtime.plan.workflow.publication_mode
+            != onnx_genai_metadata::WorkflowPublicationMode::CommitOnly
+        {
+            return Err(PerTokenCursorIneligible::new(
+                "Native committed token streaming requires response-level commit_only output publication",
+            ));
+        }
+        if runtime
+            .plan
+            .compiled_workflow
+            .state_plan
+            .session_cells()
+            .next()
+            .is_some()
+        {
+            return Err(PerTokenCursorIneligible::new(
+                "Native response output publication has no generic workflow session-state baseline",
+            ));
+        }
+        Self::validate_native_external_effects(&runtime.plan.workflow)
+    }
+
+    /// Compiled initial effects also include local SSA ordering for state and
+    /// output emits. Only authored external domains require an additional
+    /// whole-pass participant; local state/output ownership is handled by the
+    /// Native quantum and response output transactions respectively.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn validate_native_external_effects(
+        workflow: &WorkflowSpec,
+    ) -> Result<(), PerTokenCursorIneligible> {
+        if !workflow.effects.is_empty()
+            || workflow
+                .components
+                .values()
+                .any(|component| !component.effects.is_empty())
+        {
+            return Err(PerTokenCursorIneligible::new(
+                "Native response output publication has no whole-pass external effect participant",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the structural restrictions of the optimized cursor before an
     /// engine mutates a session for prefill. A decline is safe to reroute.
     pub(crate) fn validate_per_token_capability(
@@ -9642,6 +9751,61 @@ impl WorkflowGenerationCursor {
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_journal(runtime, request, hosted, host, None)
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn start_native_publications(
+        runtime: &WorkflowRuntime,
+        request: PipelineGenerateRequest,
+        hosted: &[&str],
+        host: &mut Option<&mut dyn WorkflowNodeHost>,
+    ) -> anyhow::Result<Self> {
+        runtime.discard_committed_output_publications();
+        Self::validate_native_publications(runtime)?;
+        anyhow::ensure!(
+            request.session_id.is_none(),
+            "Native response output publication requires a stateless workflow binding; named Native history is owned by the decoder participant, not a guessed generic output session baseline"
+        );
+        let transaction = TurnTransaction::admit(
+            runtime.next_turn_transaction_id(),
+            None,
+            &runtime.plan.compiled_workflow.state_plan,
+            runtime
+                .plan
+                .compiled_workflow
+                .initial_effects
+                .keys()
+                .cloned(),
+            runtime.plan.workflow.outputs.keys().cloned(),
+            &runtime.worker.session_state.borrow(),
+            &runtime.worker.session_effects.borrow(),
+            &runtime.worker.session_outputs.borrow(),
+            TurnPublicationMode::CommitOnly,
+        )?;
+        let journal = OutputPublicationJournal::new_with_publication_mode(
+            transaction.id(),
+            &runtime.plan.workflow,
+            transaction.output_baselines()?,
+            transaction.publication_mode(),
+        )?;
+        let turn = NativeResponsePublicationTurn {
+            transaction,
+            origin: Rc::clone(&runtime.worker.publication_origin),
+            resolved: false,
+        };
+        let mut cursor = Self::start_with_journal(runtime, request, hosted, host, Some(journal))?;
+        cursor.publication_turn = Some(turn);
+        Ok(cursor)
+    }
+
+    fn start_with_journal(
+        runtime: &WorkflowRuntime,
+        request: PipelineGenerateRequest,
+        hosted: &[&str],
+        host: &mut Option<&mut dyn WorkflowNodeHost>,
+        mut publication_journal: Option<OutputPublicationJournal>,
+    ) -> anyhow::Result<Self> {
         Self::validate_per_token_capability(runtime)?;
         let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
         let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
@@ -9664,7 +9828,7 @@ impl WorkflowGenerationCursor {
             &mut emit_counts,
             &mut final_state_refs,
             &component_overrides,
-            &mut None,
+            &mut publication_journal,
             &mut telemetry,
             host,
         )?;
@@ -9676,7 +9840,9 @@ impl WorkflowGenerationCursor {
             emit_counts,
             final_state_refs,
             component_overrides,
-            publication_journal: None,
+            publication_journal,
+            #[cfg(feature = "native-backend")]
+            publication_turn: None,
             telemetry,
             limit,
             index: 0,
@@ -9727,6 +9893,67 @@ impl WorkflowGenerationCursor {
         runtime.publish_workflow_telemetry(self.telemetry);
         let ended_by_predicate = runtime.last_generation_ended_by_predicate();
         Ok((self.values, ended_by_predicate))
+    }
+
+    /// Finalize response-level output while its final Native quantum remains
+    /// provisional. Normal ORT prioritized cursors retain their existing finish
+    /// path and never acquire this response output participant.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn finish_native_publications(
+        mut self,
+        runtime: &WorkflowRuntime,
+    ) -> anyhow::Result<PreparedNativePublications> {
+        let turn = self.publication_turn.take().context("Native workflow cursor has no admitted response output transaction; start it through the Native publication entry")?;
+        anyhow::ensure!(
+            Rc::ptr_eq(&turn.origin, &runtime.worker.publication_origin),
+            "Native workflow cursor belongs to another output worker"
+        );
+        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
+        end_workflow_loop(&loop_plan(loop_node)?, &mut self.values);
+        for output in workflow_emitted_outputs(&runtime.plan.compiled_workflow.graph) {
+            let names = self
+                .values
+                .keys()
+                .filter(|name| {
+                    *name == &output
+                        || name.starts_with(&format!("{output}.row."))
+                        || (name.starts_with(&format!("{output}."))
+                            && name[output.len() + 1..]
+                                .chars()
+                                .all(|character| character.is_ascii_digit()))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for name in names {
+                runtime.materialize_workflow_value(&mut self.values, &name)?;
+            }
+            if let Some(value) = self.values.get(&output) {
+                validate_workflow_value(
+                    &output,
+                    value,
+                    &runtime
+                        .plan
+                        .workflow
+                        .outputs
+                        .get(&output)
+                        .context("Native workflow emitted an undeclared output")?
+                        .contract,
+                    &mut self.symbols,
+                    &self.dynamic_symbols,
+                )?;
+            }
+        }
+        let mut journal = self
+            .publication_journal
+            .take()
+            .context("Native response lost its admitted output publication journal")?;
+        journal.materialize_payloads(|value| runtime.materialize_workflow_value_copy(value))?;
+        journal.finalize_on_commit()?;
+        let mut turn = turn;
+        turn.transaction
+            .stage_outputs(journal.committed_states()?)?;
+        runtime.publish_workflow_telemetry(self.telemetry);
+        Ok(PreparedNativePublications { journal, turn })
     }
 
     /// The token stream this interpretation has emitted so far.
