@@ -144,7 +144,7 @@ fn decode_once(dir: &std::path::Path, budget: u64, capture: bool) -> anyhow::Res
     let elapsed = start.elapsed();
     let stats = onnx_runtime_ep_cuda::global_offload_stats();
     Ok(Some(Run {
-        token_ids: result.token_ids,
+        token_ids: result.token_ids.as_slice().to_vec(),
         stats,
         elapsed,
     }))
