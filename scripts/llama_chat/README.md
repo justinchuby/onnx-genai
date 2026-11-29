@@ -52,7 +52,7 @@ Validation (browser work runs under the shared workload lock):
 node --test scripts/llama_chat/standalone-host.test.mjs
 python3 scripts/update_llama_chat.py --check
 node scripts/test_llama_separate_ui.mjs /path/to/playwright/index.mjs \
-  /path/to/onnx-genai-server /tmp/separate-ui-receipt.json /tmp/separate-ui.png
+  /path/to/onnx-genai /tmp/separate-ui-receipt.json /tmp/separate-ui.png
 ```
 
 The real Chrome driver loads the official application from its own origin,

@@ -42,7 +42,7 @@
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
         "CLI Cargo-built runtime fixtures and maintained [binding wheel smoke](../crates/onnx-genai-python/tests/python_wheel_smoke.py) / [installed console smoke](../crates/onnx-genai-cli/tests/python_wheel_smoke.py) cover synthetic Native CPU workflows without ORT. Remaining installed-artifact acceptance includes release/LTO builds, free-threaded wheels, Linux/Windows, other interpreter versions and broader model/device/format/config permutations; fresh final-revision runs remain required.",
         "CORS transport evidence remains a blank-page fetch contract. The separately hosted official application has its own bounded driver definition; final exact source/binary/browser receipt is still required. Broader revision/browser/proxy/TLS/model/device combinations and WebSocket/media acceptance remain open.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity."
       ]
     },
     {
@@ -67,7 +67,7 @@
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity."
       ]
     },
     {
@@ -147,7 +147,7 @@
       ],
       "remaining": [
         "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity."
       ]
     },
     {
@@ -205,7 +205,7 @@
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
         "External tool-result text/images and deferred definition/reference additions have source-linked unit and Native text/VLM HTTP definitions. Fresh revision-bound execution and broader model/device/reconnect combinations remain required; external harnesses own all tool execution."
       ]
     },
@@ -326,7 +326,7 @@
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
         "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Primitive probability/top-K numeric payloads have bounded source-linked owners and pre-sampler admission. Decoder/projection metadata, record-handle vectors, transport JSON and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
         "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending."
       ]
     },
@@ -1052,10 +1052,12 @@
       "kind": "browser",
       "source": "scripts/test_llama_chat.mjs",
       "execution_contract": "Real Chrome + built fixture server; separate driver under shared workload lock",
-      "assertions": "Chat rendering, no undeclared browser tools, persisted conversation, byte-identical replay, active reload, reader network recovery and Stop cancellation.",
+      "assertions": "Chat rendering through the unified serve CLI, no undeclared browser tools, persisted conversation, byte-identical replay, active reload and reader network recovery. Stop requires complete actual execution metrics, positive selected-token growth below the requested budget before and after cancellation, processing occupancy returning to zero, worker release and replay removal.",
       "source_markers": [
         "activeReload:",
-        "browser replay changed the original streamed bytes"
+        "browser replay changed the original streamed bytes",
+        "executionSnapshot",
+        "selectedAfterStop"
       ]
     },
     "cli_removed_repl": {
@@ -2324,7 +2326,7 @@
       "kind": "browser",
       "source": "scripts/test_llama_separate_ui.mjs",
       "execution_contract": "Real Chrome loading the pinned official application from a distinct static origin and making direct authenticated requests to a real synthetic Native CPU server. Fresh exact binary/source/browser receipt under the shared lock is required; this is a driver definition, not an executed result. Official config.json routing without an integration fetch override; no inference proxy, page.route, WebSocket/media/GPU or full-model claim. Static-host observations must stay within 512 requests without truncation.",
-      "assertions": "The official UI loads its operator-controlled config.json, uses the official transport without an injected fetch adapter, receives401, accepts a key through its login, discovers real models/props, submits authenticated SSE chat and renders its wire text without undeclared tools. Stop cancels an actually active Native worker with DELETE204, releases the worker and discards replay404. Unknown/API requests to the static host fail immediately, observation drop count must remain0, and clean source revision/tree, binary hash, asset provenance and fixture hashes are recorded.",
+      "assertions": "The official UI loads its operator-controlled config.json, uses the official transport without an injected fetch adapter, receives401, accepts a key through its login, discovers real models/props, submits authenticated SSE chat and renders its wire text without undeclared tools. Stop observes actual selected-token growth below the output budget, cancels with DELETE204, proves final selected tokens remain below that budget and processing occupancy returns to zero, releases the worker and discards replay404. Unknown/API requests to the static host fail immediately, observation drop count must remain0, and clean source revision/tree, binary hash, asset provenance and fixture hashes are recorded.",
       "source_markers": [
         "officialServerConfigWithoutIntegrationFetchOverride",
         "authUi401ThenKeyLogin",
@@ -2334,7 +2336,10 @@
         "staticUiObservation",
         "truncated observations cannot prove no-proxy behavior",
         "server binary changed during browser acceptance",
-        "Promise.race([runScenario(), uiRequestFault])"
+        "Promise.race([runScenario(), uiRequestFault])",
+        "executionSnapshot",
+        "actualSelectionAtStop",
+        "admittedModelPath"
       ]
     },
     "alternate_responses_required_and_auto_tools_preserve_typed_lifecycle": {
@@ -4031,7 +4036,7 @@
       "package_manifest": "crates/onnx-genai-server/Cargo.toml",
       "target": "lib",
       "test": "reasoning_request::tests::reasoning_operator_defaults_real_ort_http_and_transport_precedence",
-      "execution_contract": "Real tiny-llm fixture through explicit ORT and in-process HTTP; source-defined test, runtime not yet executed",
+      "execution_contract": "Real tiny-llm fixture through explicit ORT and in-process HTTP; source-defined contract with revision-bound execution; a matching fresh receipt is required for each tested revision",
       "assertions": "Native-protocol exact token receipts and legacy logprob receipts distinguish raw defaults/-1/message rules from chat; chat buffered/SSE and Responses/Messages buffered/SSE prove default inheritance and overrides; operator zero/unrestricted execute; props omits upstream-unpublished fields. Length-limited Responses must retain error:null, incomplete/max_output_tokens, exact projected output and usage; its sole SSE terminal is response.incomplete. Messages must report max_tokens with exact projected buffered/delta output, usage and one message_stop.",
       "source_markers": [
         "reasoning_operator_defaults_real_ort_http_and_transport_precedence"
@@ -4044,7 +4049,7 @@
       "package_manifest": "crates/onnx-genai-server/Cargo.toml",
       "target": "lib",
       "test": "reasoning_request::tests::reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence",
-      "execution_contract": "Real tiny-llm fixture through explicit Native CPU (native-backend feature) and in-process HTTP; source-defined test, runtime not yet executed",
+      "execution_contract": "Real tiny-llm fixture through explicit Native CPU (native-backend feature) and in-process HTTP; source-defined contract with revision-bound execution; a matching fresh receipt is required for each tested revision",
       "assertions": "Native-protocol exact token receipts and legacy logprob receipts distinguish raw defaults/-1/message rules from chat; chat buffered/SSE and Responses/Messages buffered/SSE prove default inheritance and overrides; operator zero/unrestricted execute; props omits upstream-unpublished fields. Length-limited Responses must retain error:null, incomplete/max_output_tokens, exact projected output and usage; its sole SSE terminal is response.incomplete. Messages must report max_tokens with exact projected buffered/delta output, usage and one message_stop.",
       "source_markers": [
         "reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence"

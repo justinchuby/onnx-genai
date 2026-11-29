@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Real-browser chat, network recovery and active-reload tests against ONNX fixtures.
 // Usage: node scripts/test_llama_chat.mjs [playwright/index.mjs] [screenshot.png] [server-binary]
-// Requires a built server binary (default target/debug/onnx-genai-server) and Chrome. Run under the
+// Requires a built server binary (default target/debug/onnx-genai) and Chrome. Run under the
 // host's shared workload lock when other sessions are measuring performance.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -145,6 +145,21 @@ async function longGenerationRequests(page, outputTokens) {
   });
 }
 
+async function executionSnapshot(origin, headers = {}) {
+  const response = await fetch(`${origin}/metrics`, { headers, signal: AbortSignal.timeout(5000) });
+  assert(response.ok, `actual execution metrics unavailable: ${response.status}`);
+  const wire = await response.text();
+  assert(/^onnx_genai_llama_metrics_complete 1$/m.test(wire), `execution metrics must be complete: ${wire}`);
+  const counter = name => {
+    const value = wire.match(new RegExp(`^llamacpp:${name} ([0-9]+)$`, 'm'));
+    assert(value, `missing actual execution metric ${name}: ${wire}`);
+    const parsed = Number(value[1]);
+    assert(Number.isSafeInteger(parsed), `execution metric ${name} exceeds exact integer range`);
+    return parsed;
+  };
+  return { predicted: counter('tokens_predicted_total'), processing: counter('requests_processing') };
+}
+
 async function stopActiveGeneration(browser, origin, outputTokens) {
   const page = await browser.newPage();
   const errors = [];
@@ -155,6 +170,8 @@ async function stopActiveGeneration(browser, origin, outputTokens) {
     const started = page.waitForResponse(response => new URL(response.url()).pathname === '/v1/chat/completions'
       && response.request().headers()['x-conversation-id'], { timeout: 30000 });
     await page.getByRole('textbox').last().fill('Stop this generation while it is computing');
+    const baseline = await executionSnapshot(origin);
+    assert.equal(baseline.processing, 0);
     await page.getByRole('textbox').last().press('Enter');
     const response = await started;
     assert(response.ok(), 'Stop test generation was not admitted');
@@ -169,6 +186,9 @@ async function stopActiveGeneration(browser, origin, outputTokens) {
     const stop = page.getByRole('button', { name: 'Stop', exact: true });
     await stop.waitFor({ state: 'visible' });
     assert.equal(await activeTurns(), 1, 'generation must own a real worker before Stop');
+    const beforeStop = await executionSnapshot(origin);
+    assert.equal(beforeStop.processing, 1);
+    assert(beforeStop.predicted > baseline.predicted && beforeStop.predicted - baseline.predicted < outputTokens, 'Stop must interrupt actual selection before the requested token budget finishes');
     const cancelled = page.waitForResponse(response => new URL(response.url()).pathname === '/v1/stream'
       && response.request().method() === 'DELETE', { timeout: 10000 });
     await stop.click();
@@ -181,8 +201,11 @@ async function stopActiveGeneration(browser, origin, outputTokens) {
     }
     const replay = await fetch(`${origin}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`);
     assert.equal(replay.status, 404, 'Stop must discard the cancelled replay');
+    const afterStop = await executionSnapshot(origin);
+    assert.equal(afterStop.processing, 0);
+    assert(afterStop.predicted - baseline.predicted >= beforeStop.predicted - baseline.predicted && afterStop.predicted - baseline.predicted < outputTokens, 'cancelled producer must stop actual selection before its full output budget');
     assert.deepEqual(errors, [], 'browser runtime errors while stopping generation');
-    console.log(JSON.stringify({ activeStop: 'passed', workerReleased: true, cancelledReplay: replay.status, pageErrors: errors }));
+    console.log(JSON.stringify({ activeStop: 'passed', selectedBeforeStop: beforeStop.predicted - baseline.predicted, selectedAfterStop: afterStop.predicted - baseline.predicted, outputTokens, workerReleased: true, cancelledReplay: replay.status, pageErrors: errors }));
   } finally {
     await page.close();
   }
@@ -192,8 +215,8 @@ async function activeReload(browser, serverBinary) {
   const fixture = await longContextFixture();
   const backendPort = await unusedPort();
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
-  const server = spawn(serverBinary, [fixture.directory,
-    '--model-id', 'browser-reconnect-fixture', '--addr', `127.0.0.1:${backendPort}`,
+  const server = spawn(serverBinary, ['serve', fixture.directory,
+    '--metrics', '--model-id', 'browser-reconnect-fixture', '--addr', `127.0.0.1:${backendPort}`,
     '--max-output-tokens', String(fixture.outputTokens), '--replay-buffer-bytes', String(32 * 1024 * 1024)
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   let diagnostics = '';
@@ -294,15 +317,15 @@ async function activeReload(browser, serverBinary) {
   }
 }
 
-export { longContextFixture, unusedPort, waitForServer };
+export { longContextFixture, unusedPort, waitForServer, executionSnapshot };
 
 async function main() {
-  const serverBinary = process.argv[4] || 'target/debug/onnx-genai-server';
+  const serverBinary = process.argv[4] || 'target/debug/onnx-genai';
   const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
   const port = await unusedPort();
   const origin = `http://127.0.0.1:${port}`;
   const server = spawn(serverBinary, [
-    'tests/fixtures/tiny-llm', '--addr', `127.0.0.1:${port}`, '--max-output-tokens', '32'
+    'serve', 'tests/fixtures/tiny-llm', '--addr', `127.0.0.1:${port}`, '--max-output-tokens', '32'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   let diagnostics = '';
   for (const stream of [server.stdout, server.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-32000); });
