@@ -4,6 +4,11 @@ Measured on Apple M1 Max, macOS arm64, 10 logical CPUs and 32 GiB RAM. Native CP
 
 The identical benchmark source is linked against parent and candidate CPU code. Retained executables run in before/after/after/before/after/before/before/after order under one shared host lock. Each process warms both loan arms, alternates their seven timed samples, and averages five calls per sample. Every timed call invokes live workspace refinement and `execute_with_workspace`; provider admission, model loading and session dispatch are outside the timer. The final table uses 28 samples per source/loan arm. Both arms check exact output bits. An earlier planner-cost matrix is retained separately in `prior_planner_experiment.json`; the tables here use the final full-batch-first fitter.
 
+Baseline CPU source is `59d642dd7`. The measured final candidate CPU sources are
+byte-identical to rebased source `17235e163`; every recorded file hash was
+verified after rebase. JSON preserves the original measurement commit and the
+equivalent rebased commit, including the separate earlier-planner mapping.
+
 ## Representative projection
 
 All rows below use 7 tokens, 16 expert groups, top-k 2, K=1024 and N=512. Repeated routing selects the same two experts across all seven tokens; unique routing uses fourteen distinct experts.
