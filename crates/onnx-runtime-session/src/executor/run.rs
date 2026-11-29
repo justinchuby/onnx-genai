@@ -201,7 +201,7 @@ impl Executor {
                 }
             }
         }
-        for vid in self.omitted_initializer_inputs(inputs, external) {
+        for vid in self.omitted_initializer_inputs(external) {
             if self.value_shapes[&vid].is_none() {
                 resolved.insert(vid, self.graph.initializers[&vid].dims().to_vec());
             }
@@ -226,7 +226,7 @@ impl Executor {
             && stage2.plan.is_none()
             && activation_memory_planning_enabled();
         self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
-        self.restore_omitted_initializer_inputs(inputs, external)?;
+        self.restore_omitted_initializer_inputs(external)?;
         self.bind_run_inputs(inputs, stage2.excluded.is_none())?;
         drop(_phase_setup);
 
@@ -501,33 +501,22 @@ impl Executor {
         Ok(())
     }
 
+    pub(super) fn input_is_supplied(&self, value: ValueId, external: &ExternalBindings) -> bool {
+        self.supplied_host_inputs.contains(value) || external.inputs.contains_key(&value)
+    }
+
     pub(super) fn validate_required_inputs<I>(
-        &self,
+        &mut self,
         inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<()> {
-        let mut supplied = HashSet::new();
-        for (name, _) in inputs {
-            let vid = self.input_index[*name];
-            if !supplied.insert(vid) {
-                return Err(SessionError::Internal(format!(
-                    "input '{name}' is supplied more than once as a host tensor; provide exactly one value for each input"
-                )));
-            }
-            if external.inputs.contains_key(&vid) {
-                return Err(SessionError::Internal(format!(
-                    "input '{name}' is bound both as a host tensor and a persistent device buffer"
-                )));
-            }
-        }
+        self.supplied_host_inputs
+            .validate(inputs, |value| external.inputs.contains_key(&value))?;
 
         // Every required input must be supplied.
         for &vid in &self.required_inputs {
-            let provided = external.inputs.contains_key(&vid)
-                || inputs
-                    .iter()
-                    .any(|(name, _)| self.input_index.get(*name) == Some(&vid));
-            if !provided {
+            if !self.input_is_supplied(vid, external) {
+                self.supplied_host_inputs.clear();
                 let name = self
                     .graph
                     .value(vid)

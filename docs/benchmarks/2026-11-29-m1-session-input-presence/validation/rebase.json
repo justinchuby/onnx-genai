@@ -1,0 +1,25 @@
+{
+  "rebased_main": "5fb902c0644996ca81aab167868b09894c3fe19b",
+  "measured_runtime_base": "5ef40251779efd7569c02896821b5eee7d081759",
+  "measured_session_harness_sources_byte_identical": true,
+  "verified_source_sha256": {
+    "crates/onnx-runtime-session/src/executor/mod.rs": "f7d4f43b17a26fefc4e069ec1c3450e37e05a8752916858d296300fc09eeaa28",
+    "crates/onnx-runtime-session/src/executor/state.rs": "07f8e0fb44adf780a85e9d8cd51d72ac5aa396314df367bebf797bf8251a6dbe",
+    "crates/onnx-runtime-session/src/executor/build.rs": "06c0243a1f1acaa585ef41cac515df264c62f4390fb59246dafb640f56352cec",
+    "crates/onnx-runtime-session/src/executor/bindings.rs": "caca98ec4b8d7bd74962bfd6cbd681ce537ffc7cf58a2721a9983a0f775b78e2",
+    "crates/onnx-runtime-session/src/executor/run.rs": "d64592f28eda747722177193718969e4e724e59d92909f080ae5f92201ba1e9f",
+    "crates/onnx-runtime-session/src/executor/initializer_defaults.rs": "1b4208f59f64950d7a5a68a6b910481efebc2102d8821ca93c38c274f3331be2",
+    "crates/onnx-runtime-session/benches/workspace_loan.rs": "ac3282bdbc3e573fc5b7cd6e758975135c78336738fab491b599eae04ebb6935",
+    "crates/onnx-runtime-session/benches/README.md": "6a067c7b43590ced2be3cac0948e819d09516973a31fe8d6073d9f876d66efc9",
+    "crates/onnx-runtime-session/tests/linear_overlay_defaults.rs": "75812d9db8481877346eec79a8f88925b4279d8b770546feca51117d7ce6df57",
+    "crates/onnx-runtime-session/src/executor/input_presence.rs": "6c025920c334f2d8bddf2ce027be9e77b307e6405bcbb27b0284974254c18bd1"
+  },
+  "lock_delta_only_server_dependencies": {
+    "added": [
+      "onnx-runtime-loader",
+      "prost"
+    ],
+    "removed": []
+  },
+  "no_package_version_changes": true
+}

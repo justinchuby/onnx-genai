@@ -3877,3 +3877,26 @@ coverage for empty-region padding, alignment retention and first overflow.
 Future comparisons must establish benchmark freshness and executable identity,
 as well as source and library provenance. Coarse ownership and quota policy are
 unchanged; no unverified production shortcut is adopted.
+
+
+### Canonical Session input presence (2026-11-29)
+
+[The corrected M1 input-presence cohort](../benchmarks/2026-11-29-m1-session-input-presence/README.md)
+uses newly rebuilt benchmark executables with verified library/worktree source
+identity. Session shape binding now collects canonical host IDs into one reusable
+vector. Required/default presence and default restoration reuse it; no temporary
+presence HashSets or omitted-value lists are needed. Storage follows supplied
+input peaks, while error order and prepare/run default transitions are preserved.
+This is metadata reuse, not a new quota or EP interface.
+
+Six synthetic input-contract cases resolve improvements, including ordered and
+permuted 64/129-supplied cases. The sparse-default case and existing NBits
+intervals remain unresolved; no complete-model speedup or allocation-free run is
+claimed. The first same-executable attempt is explicitly invalid and excluded.
+
+The next source-confirmed admission seam is QMoE's streaming-only serial expert
+path: retained experts already have meaningful independent grants, while zero
+retention can potentially reuse a successful transient payload allowance over
+one operation. This remains unimplemented. A streaming-only proof must exclude
+retained hits; initial rejected experts must keep their existing retry behavior,
+and holding an allowance across expert boundaries is an explicit policy change.

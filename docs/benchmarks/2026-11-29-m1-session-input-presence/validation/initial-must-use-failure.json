@@ -1,0 +1,29 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-session",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 101,
+    "output": "    Checking onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)\n    Checking onnx-runtime-ep-cpu v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu)\n    Checking onnx-runtime-session v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-session)\nerror: unused `onnx_runtime_session::WorkspacePreparationReport` that must be used\n   --> crates/onnx-runtime-session/tests/linear_overlay_defaults.rs:762:5\n    |\n762 | /     session\n763 | |         .prepare_with_device_bindings(&[(\"parameter\", &replacement)], &mut [])\n764 | |         .unwrap();\n    | |_________________^\n    |\n    = note: inspect Complete versus Deferred, or explicitly require a complete metadata bound\n    = note: `-D unused-must-use` implied by `-D warnings`\n    = help: to override `-D warnings` add `#[allow(unused_must_use)]`\nhelp: use `let _ = ...` to ignore the resulting value\n    |\n762 |     let _ = session\n    |     +++++++\n\nerror: unused `onnx_runtime_session::WorkspacePreparationReport` that must be used\n   --> crates/onnx-runtime-session/tests/linear_overlay_defaults.rs:765:5\n    |\n765 |     session.prepare_with_device_bindings(&[], &mut []).unwrap();\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = note: inspect Complete versus Deferred, or explicitly require a complete metadata bound\nhelp: use `let _ = ...` to ignore the resulting value\n    |\n765 |     let _ = session.prepare_with_device_bindings(&[], &mut []).unwrap();\n    |     +++++++\n\nerror: unused `onnx_runtime_session::WorkspacePreparationReport` that must be used\n   --> crates/onnx-runtime-session/tests/linear_overlay_defaults.rs:791:5\n    |\n791 |     session.prepare_with_device_bindings(&[], &mut []).unwrap();\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = note: inspect Complete versus Deferred, or explicitly require a complete metadata bound\nhelp: use `let _ = ...` to ignore the resulting value\n    |\n791 |     let _ = session.prepare_with_device_bindings(&[], &mut []).unwrap();\n    |     +++++++\n\nerror: could not compile `onnx-runtime-session` (test \"linear_overlay_defaults\") due to 3 previous errors\nwarning: build failed, waiting for other jobs to finish...\n"
+  }
+]

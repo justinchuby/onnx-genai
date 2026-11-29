@@ -25,34 +25,25 @@ impl OverridableInputs {
 }
 
 impl Executor {
-    pub(super) fn omitted_initializer_inputs<I>(
-        &self,
-        inputs: &[(&str, I)],
-        external: &ExternalBindings,
-    ) -> SmallVec<[ValueId; 8]> {
-        if self.overridable_inputs.is_empty() {
-            return SmallVec::new();
-        }
-        let supplied = inputs
-            .iter()
-            .filter_map(|(name, _)| self.input_index.get(*name))
-            .chain(external.inputs.keys())
-            .filter(|&&value| self.graph.is_initializer(value))
-            .copied()
-            .collect::<HashSet<_>>();
+    pub(super) fn omitted_initializer_inputs<'a>(
+        &'a self,
+        external: &'a ExternalBindings,
+    ) -> impl Iterator<Item = ValueId> + 'a {
         self.overridable_inputs
             .iter()
             .copied()
-            .filter(|value| !supplied.contains(value))
-            .collect()
+            .filter(|&value| !self.input_is_supplied(value, external))
     }
 
-    pub(super) fn restore_omitted_initializer_inputs<I>(
+    pub(super) fn restore_omitted_initializer_inputs(
         &mut self,
-        inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<()> {
-        for value in self.omitted_initializer_inputs(inputs, external) {
+        for index in 0..self.overridable_inputs.values.len() {
+            let value = self.overridable_inputs.values[index];
+            if self.input_is_supplied(value, external) {
+                continue;
+            }
             // String values are cleared per run and resolve directly through
             // string_initializers, retaining their original admitted owners.
             if self.value_dtypes[&value] == DataType::String {

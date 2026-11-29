@@ -1,0 +1,5 @@
+{
+  "wrapper_pid": 82764,
+  "cargo_started": false,
+  "reason": "Read-only review found bind_symbols and prepare entry points require current-run presence before validation; supersede queued candidate before source correction."
+}

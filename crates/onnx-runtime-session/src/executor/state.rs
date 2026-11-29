@@ -511,6 +511,8 @@ pub(crate) struct Executor {
     pub(super) plan: Vec<NodePlan>,
     /// Name → value id for caller-bindable required and defaulted graph inputs.
     pub(super) input_index: HashMap<String, ValueId>,
+    /// Canonical host input IDs for the current successful validation pass.
+    pub(super) supplied_host_inputs: super::input_presence::SuppliedHostInputs,
     /// Value ids the caller must supply at `run` (graph inputs minus initializers).
     pub(super) required_inputs: Vec<ValueId>,
     /// Modern optional inputs whose immutable source supplies omitted values.

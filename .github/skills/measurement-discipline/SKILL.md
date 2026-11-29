@@ -500,6 +500,40 @@ the change that made the claim. Same failure as the rest of §9, one level up: t
 command returned a real, correct, confidently-formatted answer to the wrong
 query.
 
+### 10. Rebuilt libraries did not rebuild the benchmark executable
+
+#2907 rebuilt selected workspace libraries on a shared Cargo target, then
+asserted their `fresh=false` records. The candidate benchmark itself was still
+`fresh=true`, and both labels copied the same executable SHA. Passing controls
+and numerical checks could not tell that the proposed implementation never
+reached the timed executable. #2908 withdrew the comparison; the first Session
+input-presence attempt caught the same defect before publication.
+
+**Check the executable target, not only its dependencies.** Read its exact
+`compiler-artifact` row, package/target, `manifest_path`, `target.src_path` and
+`executable`; require `fresh=false` for each implementation build. Validate key
+library origins too. On this shared target, invalidating only library checksum
+files did not force the benchmark to relink: invalidate the selected benchmark's
+own tiny checksum under the cooperating lock, or use isolated target directories.
+Never clean another user's shared dependency/artifact cache to make it rebuild.
+
+**Check the labels against the actual source.** The baseline's production source
+must equal the pinned base, allowing only declared common harness changes.
+Freeze source and configuration (runner, analyzer, protocol, lock wrapper), not
+just the benchmark file. Copy the executable from the verified artifact row,
+preserve execute permissions, and hash the copied binary before each run.
+Distinct SHA values establish different artifacts, not semantic provenance;
+correct source/worktree and rebuild evidence are required together. Identical
+bytes require generated-code identity proof, never an assumption that source
+variants were both exercised. `fresh=true` plus the old executable is an invalid
+comparison, not a measured lack of benefit.
+
+**Correct the record where it lives.** Mark invalid cohorts machine-readably,
+keep raw data/build/source evidence, and make analyzers refuse interpretation.
+A new corrected cohort must retain its own protocol and every observation;
+exclude the old one for its demonstrated identity failure, not because of its
+measured sign. Do not relabel accidental same-binary data as a planned null.
+
 ## Reporting rules
 
 - **State the conditions with the number** — platform, model, budget, solo or

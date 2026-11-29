@@ -90,3 +90,25 @@ and smaller effects as unresolved. A local constructor win alone does not justif
 adopting a production change; inspect the real provider/Session results and the
 all-nonempty counterexample as well. No quota, retention, worker width or cache
 configuration changes belong in this comparison.
+
+`--input-presence` measures real Session `run` and output drop for seven synthetic
+input/output-only cases: 1/8/64 required inputs; one required plus 128 defaults
+with either none or all defaults overridden. The 64-required and 129-supplied
+cases also run a fixed permuted input order. Every declared input is an output,
+so none can be eliminated as unused. These isolate binding/validation/collection;
+they are not decoder or model throughput. The TSV `k`/`n` columns hold required
+and default counts; the case label also records the override count. They check
+all outputs, stable manager/issuer charges and workspace identities (which may
+honestly be empty), zero warm issuer changes and zero teardown balance. Fixture
+tensors and general Session metadata are outside the workspace/derived-weight
+budget. Repeated run windows are bracketed by scalar controls. Existing NBits
+Session cases still require nonempty workspace identities.
+
+For an input-presence implementation comparison, use the same eight-position
+baseline/candidate order and balanced rotations specified above, running one
+fresh default process and one fresh input-presence process per position. Freeze
+identical harness sources before either build; vary only Session's input-presence
+implementation. Each case uses five samples and two run repetitions. Apply the
+same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
+rules. Preserve every observation, source identity and before/after host snapshot.
+No allocator/retention/worker/cache policy changes belong in this cohort.
