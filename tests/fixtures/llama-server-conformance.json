@@ -64,6 +64,8 @@
         "native_precommit_output_retry",
         "native_unlimited_owned_history",
         "native_stream_prefix_rollback",
+        "native_stream_named_callback_cancel",
+        "native_stream_named_callback_error",
         "native_stream_cold_reset",
         "native_stream_cancel_race",
         "native_stream_delivery",
@@ -116,6 +118,8 @@
         "alternate_anthropic_live_cancel_releases_worker_without_success_terminal",
         "alternate_anthropic_runtime_failure_publishes_one_error_without_success_terminal",
         "native_stream_prefix_rollback",
+        "native_stream_named_callback_cancel",
+        "native_stream_named_callback_error",
         "native_stream_cold_reset",
         "native_stream_state",
         "native_stream_partial_tool",
@@ -2405,6 +2409,28 @@
       "execution_contract": "Explicit-bound PEFT rank-two F32 factors through synthetic Native CPU HTTP; bounded ASCII Python-compatible pattern subset, no automatic discovery or device-fused claim",
       "assertions": "Independent rank/alpha patterns override disagreeing source globals, match explicit binding policy and drive actual generated tokens and independently expected raw embedding coordinates; positive/negative/zero request scales preserve catalogue defaults.",
       "source_markers": []
+    },
+    "native_stream_named_callback_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::named_stream_callback_cancel_preserves_committed_prefix_and_continuation",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "After the first committed callback explicitly cancels the response, exactly one Native forward occurs; the delivered token, named logical history, exact host/CPU-KV state and same-session continuation agree with an independent ordinary one-token turn. No final response workflow output is published.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_stream_named_callback_error": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::named_stream_callback_error_preserves_committed_prefix_and_continuation",
+      "execution_contract": "Synthetic metadata-authored Native CPU execution; scope is the exact linked fixture and failure boundary",
+      "assertions": "After the first committed callback returns a delivery error, exactly one Native forward occurs; the delivered token, named logical history, exact host/CPU-KV state and same-session continuation agree with an independent ordinary one-token turn. No final response workflow output is published.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
     }
   },
   "routes": [
@@ -3042,6 +3068,8 @@
         "alternate_anthropic_live_cancel_releases_worker_without_success_terminal",
         "alternate_anthropic_runtime_failure_publishes_one_error_without_success_terminal",
         "native_stream_prefix_rollback",
+        "native_stream_named_callback_cancel",
+        "native_stream_named_callback_error",
         "native_stream_cold_reset"
       ],
       "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
@@ -3100,6 +3128,8 @@
         "alternate_responses_live_cancel_releases_worker_without_success_terminal",
         "alternate_responses_runtime_failure_publishes_one_error_without_success_terminal",
         "native_stream_prefix_rollback",
+        "native_stream_named_callback_cancel",
+        "native_stream_named_callback_error",
         "native_stream_cold_reset"
       ],
       "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
