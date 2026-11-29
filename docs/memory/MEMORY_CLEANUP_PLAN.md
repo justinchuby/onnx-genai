@@ -3900,22 +3900,26 @@ Governed, multi-expert zero-retention serial operations reuse the first complete
 successful transient payload allowance through the remaining expert groups.
 The window is constructible only from a streaming bank snapshot, fixes its
 projection sources, and lends only borrowed compute slices through a synchronous
-callback. Each payload dies before the next is built. Initial declines still
-retry through the original OnDemand path; unsuccessful construction establishes
+callback. The first complete payload becomes uniquely owned backing, and later
+experts refill its FC1/FC2/effective FC3 slices before compute. A refill failure
+destroys the partial payload and its grant without publishing a view. Initial
+declines still retry through the original OnDemand path; unsuccessful construction establishes
 no window. Retained cache hits, positive retention, prefetch and the path without
 a cache operation keep their existing admission boundaries. Single-expert and
 ungoverned operations do not construct a window.
 
 This intentionally holds the allowance between groups until operation completion:
 a competing request cannot spend it during that interval. It reduces issuer
-traffic after first success, not decoded-payload allocations; each expert still
-constructs and destroys its own vectors. There is no model throughput, CUDA or
-zero-overhead claim. Correctness and issuer-count validation must cover full
+traffic after first success. The owned-refill follow-up also reuses decoded FC
+backing inside that operation; it does not retain experts across operations.
+Its first Arc-to-Box ownership transfer still allocates Box metadata, and the
+kernel has other allocations, so no whole-operation allocation-free claim
+follows. There is no model throughput, CUDA or zero-overhead claim. Correctness and issuer-count validation must cover full
 projection sets, denial/retry, computation errors/unwind, and the existing
 one-payload serial/two-payload prefetch residency bounds.
 
-The CPU unit suite passes 2,419 tests with 26 existing ignored tests. In the
-real mmap fixture, three serial invocations each issue one nonzero 2,048-byte
+The earlier quota-only version passed 2,419 CPU tests with 26 existing ignored
+tests. In the real mmap fixture, three serial invocations each issue one nonzero 2,048-byte
 payload grant. Memory-source construction separately issues a zero-byte
 authority anchor; the counter does not establish a globally request-free run.
 After an explicit cache-lifetime annotation cleanup, all 74 selected QMoE tests
@@ -3927,3 +3931,28 @@ count observation. All 320 formal rows and rebuilt-executable provenance are
 retained. Single-expert and four-expert CPU/wall differences remain unresolved;
 the four-expert CPU paired contrast is about -86 ns versus about 267 ns of its
 own repeat spread. This establishes no model speedup or zero-overhead guarantee.
+
+The owned-refill implementation is newer than that frozen quota-only study;
+its latency requires separate evidence. Residency now follows the one actual
+backing through the operation, while miss/source-read accounting remains per
+expert. It is not a per-expert allocation counter.
+
+The owned-refill allocator witness separately observes the actual mmap kernel:
+four experts with two 1,024-byte decoded FC buffers allocate those sizes eight
+times in the ungoverned fresh-load control and twice in the governed reuse
+path. Single-expert execution still allocates both FC buffers. Positive allocator
+controls, unchanged cache/mmap accounting, zero final weight charge and bitwise
+outputs accompany the count. This is a size-specific witness, not a whole-kernel
+allocation count or a latency claim.
+
+Owned-refill correctness validation passes the full 2,419-test CPU unit suite
+(26 existing ignored), its real mmap allocation witness, and strict all-target
+CPU clippy. This still does not establish a latency benefit.
+
+The [owned-refill M1 comparison](../benchmarks/2026-11-29-m1-qmoe-owned-refill/README.md)
+retains all 320 formal sample rows. All four intervals qualify but remain unresolved
+under the fixed paired rules. Four-expert CPU paired median is about -0.46 us,
+with pair range -0.69 to +0.06 us; a sign reversal prevents a resolved benefit.
+Single-expert CPU is also unresolved. This does not prove zero overhead or model
+throughput. The separate allocator witness establishes selected FC backing
+allocations dropping from eight to two, not a whole-operation allocation count.
