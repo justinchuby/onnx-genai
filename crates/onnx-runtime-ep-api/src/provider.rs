@@ -1346,6 +1346,7 @@ pub trait ExecutionProvider: Send + Sync {
     fn prepare_static_constants(
         &self,
         _node: &Node,
+        _opset: u64,
         _constant_inputs: &[bool],
         _constants: &[Option<crate::KernelConstantInput<'_>>],
     ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {

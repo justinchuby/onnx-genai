@@ -1615,10 +1615,12 @@ impl Executor {
                     })
                 })
                 .collect::<Vec<_>>();
-            if let Some(state) =
-                exec.ep
-                    .prepare_static_constants(node, &constant_inputs, &constants)?
-            {
+            if let Some(state) = exec.ep.prepare_static_constants(
+                node,
+                effective_opset(&exec.graph, node),
+                &constant_inputs,
+                &constants,
+            )? {
                 exec.cache.static_constant_states.insert(
                     node.id,
                     StaticConstantState {

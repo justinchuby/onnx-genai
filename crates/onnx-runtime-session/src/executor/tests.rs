@@ -9477,9 +9477,11 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
         fn prepare_static_constants(
             &self,
             node: &Node,
+            opset: u64,
             constant_inputs: &[bool],
             constants: &[Option<KernelConstantInput<'_>>],
         ) -> onnx_runtime_ep_api::Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+            assert_eq!(opset, 17);
             assert_eq!(constant_inputs, [false, true]);
             let value = f32::from_le_bytes(
                 constants[1].as_ref().unwrap().bytes[..4]

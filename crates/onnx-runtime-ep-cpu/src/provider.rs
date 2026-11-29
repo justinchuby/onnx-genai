@@ -451,29 +451,16 @@ impl ExecutionProvider for CpuExecutionProvider {
     fn prepare_static_constants(
         &self,
         node: &Node,
+        opset: u64,
         constant_inputs: &[bool],
         constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.context.resources.cache_retention().is_admitted()
-            && ((node.is_default_domain() && node.op_type == "MatMul")
-                || (node.domain == "com.microsoft" && node.op_type == "FusedMatMulBias"))
-        {
-            let mut prepack =
-                crate::kernels::matmul::MatMulPrepack::new(self.context.resources.clone());
-            prepack.set_constant_inputs(constant_inputs);
-            if prepack.prepare_constants(constants)? {
-                return Ok(prepack.shareable_constant_state());
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (
-            self.context.resources.cache_retention().is_admitted(),
-            node,
-            constant_inputs,
-            constants,
-        );
-        Ok(None)
+        self.context
+            .registry
+            .lookup(&node.op_type, &node.domain, opset)
+            .map_or(Ok(None), |factory| {
+                factory.prepare_static_constants(node, constant_inputs, constants)
+            })
     }
 
     fn name(&self) -> &str {
@@ -1287,6 +1274,112 @@ mod host_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_constant_preparation_uses_versioned_factory_without_creating_kernel() {
+        use onnx_runtime_ep_api::{KernelConstantInput, KernelFactory, OpKey, WorkspacePlanning};
+        struct Factory(u32);
+        impl KernelFactory for Factory {
+            fn create(&self, _: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+                panic!("static preparation must not construct a runtime kernel")
+            }
+            fn prepare_static_constants(
+                &self,
+                node: &Node,
+                constant_inputs: &[bool],
+                constants: &[Option<KernelConstantInput<'_>>],
+            ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+                assert_eq!(node.op_type, "ConstantProbe");
+                assert_eq!(constant_inputs, [false, true]);
+                assert!(constants[0].is_none());
+                assert_eq!(constants[1].as_ref().unwrap().bytes, 1.25f32.to_le_bytes());
+                if self.0 == 99 {
+                    return Err(EpError::KernelFailed(
+                        "ConstantProbe: preparation rejected test storage; bind readable immutable bytes".into(),
+                    ));
+                }
+                Ok(Some(std::sync::Arc::new(self.0)))
+            }
+        }
+        struct NoPreparation;
+        impl KernelFactory for NoPreparation {
+            fn create(&self, _: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+                panic!("a factory with no preparation capability must not be created")
+            }
+        }
+        let mut provider = CpuExecutionProvider::new();
+        let registry = &mut std::sync::Arc::get_mut(&mut provider.context)
+            .unwrap()
+            .registry;
+        for (since, through, id) in [(1, 12, 1), (13, 18, 13), (20, 20, 20), (21, 21, 99)] {
+            registry.register_through(
+                OpKey::new("ConstantProbe", "", since),
+                through,
+                WorkspacePlanning::None,
+                Box::new(Factory(id)),
+            );
+        }
+        registry.register(
+            OpKey::new("ConstantProbe", "pkg.nxrt._private", 3),
+            WorkspacePlanning::None,
+            Box::new(Factory(7)),
+        );
+        registry.register(
+            OpKey::new("NoPreparation", "", 1),
+            WorkspacePlanning::None,
+            Box::new(NoPreparation),
+        );
+        let bytes = 1.25f32.to_le_bytes();
+        let constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: onnx_runtime_ir::DataType::Float32,
+                shape: &[1],
+                bytes: &bytes,
+            }),
+        ];
+        for (domain, opset, expected) in [
+            ("", 0, None),
+            ("", 1, Some(1)),
+            ("ai.onnx", 12, Some(1)),
+            ("", 13, Some(13)),
+            ("ai.onnx", 18, Some(13)),
+            ("", 19, None),
+            ("", 20, Some(20)),
+            ("", 22, None),
+            ("other.domain", 20, None),
+            ("pkg.nxrt._private", 2, None),
+            ("pkg.nxrt._private", 3, Some(7)),
+        ] {
+            let mut node = Node::new(onnx_runtime_ir::NodeId(0), "ConstantProbe", vec![], vec![]);
+            node.domain = domain.into();
+            let state = provider
+                .prepare_static_constants(&node, opset, &[false, true], &constants)
+                .unwrap();
+            assert_eq!(
+                state.map(|s| *s.downcast_ref::<u32>().unwrap()),
+                expected,
+                "domain={domain}, opset={opset}"
+            );
+        }
+        let node = Node::new(onnx_runtime_ir::NodeId(0), "ConstantProbe", vec![], vec![]);
+        let error = provider
+            .prepare_static_constants(&node, 21, &[false, true], &constants)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ConstantProbe: preparation rejected test storage")
+        );
+        let node = Node::new(onnx_runtime_ir::NodeId(0), "NoPreparation", vec![], vec![]);
+        assert!(
+            provider
+                .prepare_static_constants(&node, 1, &[false, true], &constants)
+                .unwrap()
+                .is_none()
+        );
+        assert!(provider.context.local_workspace.get().is_none());
+    }
 
     #[test]
     fn logarithmic_reductions_apply_opset_28_float_boundary_at_admission() {

@@ -667,6 +667,24 @@ impl Default for MatMulPrepack {
 }
 
 impl MatMulPrepack {
+    pub(crate) fn prepare_static_state(
+        resources: &CpuMemoryResources,
+        constant_inputs: &[bool],
+        constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
+    ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if resources.cache_retention().is_admitted() {
+            let mut prepack = Self::new(resources.clone());
+            prepack.set_constant_inputs(constant_inputs);
+            if prepack.prepare_constants(constants)? {
+                return Ok(prepack.shareable_constant_state());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = (resources, constant_inputs, constants);
+        Ok(None)
+    }
+
     /// Preserve load-time transpose warming inside the owning kernel’s policy.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn prepare_constants(
@@ -1336,6 +1354,15 @@ impl Default for MatMulFactory {
 }
 
 impl KernelFactory for MatMulFactory {
+    fn prepare_static_constants(
+        &self,
+        _node: &Node,
+        constant_inputs: &[bool],
+        constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
+    ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        MatMulPrepack::prepare_static_state(&self.resources, constant_inputs, constants)
+    }
+
     fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let flops = match (input_shapes.first(), input_shapes.get(1)) {
             (Some(a), Some(b)) => super::flops::matmul_flops(a, b),
@@ -7356,44 +7383,61 @@ mod tests {
         }
         use onnx_runtime_ep_api::{ExecutionProvider, KernelConstantInput};
         use onnx_runtime_ir::NodeId;
-        let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
-        for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
-            let resources = crate::CpuMemoryResources::default()
-                .with_cache_retention(crate::CpuCacheRetention::new(admitted));
-            let provider = crate::CpuExecutionProvider::with_resources(resources.clone());
-            let b = Owned::f16(&[5, 7], &[0.25; 35]);
-            let state = provider
-                .prepare_static_constants(
-                    &node,
-                    &[constant_a, true],
-                    &[
-                        None,
-                        Some(KernelConstantInput {
-                            dtype: b.dtype,
-                            shape: &b.shape,
-                            bytes: &b.bytes,
-                        }),
-                    ],
-                )
-                .unwrap();
-            assert_eq!(state.is_some(), admitted);
-            if let Some(state) = state {
-                let prepack = state.downcast_ref::<SharedMatMulWeights>().unwrap();
-                assert!(prepack.weights.half_transposes.test_first().is_some());
-                let weights = prepack.weights.clone();
-                let mut runtime = MatMulKernel {
-                    prepack: MatMulPrepack::new(resources),
-                    flops: None,
-                };
-                runtime.set_constant_inputs(&[constant_a, true]);
-                assert!(runtime.adopt_shareable_constant_state(state).unwrap());
-                assert!(Arc::ptr_eq(&runtime.prepack.weights, &weights));
-                let a = Owned::f16(&[1, 5], &[0.5; 5]);
-                let mut out = Owned::zeros_f32(&[1, 7]);
-                runtime
-                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+        for (op, domain) in [
+            ("MatMul", ""),
+            ("MatMul", "ai.onnx"),
+            ("FusedMatMulBias", "com.microsoft"),
+        ] {
+            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            node.domain = domain.into();
+            for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
+                let resources = crate::CpuMemoryResources::default()
+                    .with_cache_retention(crate::CpuCacheRetention::new(admitted));
+                let provider = crate::CpuExecutionProvider::with_resources(resources.clone());
+                let b = Owned::f16(&[5, 7], &[0.25; 35]);
+                let state = provider
+                    .prepare_static_constants(
+                        &node,
+                        17,
+                        &[constant_a, true],
+                        &[
+                            None,
+                            Some(KernelConstantInput {
+                                dtype: b.dtype,
+                                shape: &b.shape,
+                                bytes: &b.bytes,
+                            }),
+                        ],
+                    )
                     .unwrap();
-                assert_eq!(out.to_f32(), vec![0.625; 7]);
+                assert_eq!(state.is_some(), admitted);
+                if let Some(state) = state {
+                    let prepack = state.downcast_ref::<SharedMatMulWeights>().unwrap();
+                    assert!(prepack.weights.half_transposes.test_first().is_some());
+                    let weights = prepack.weights.clone();
+                    let mut runtime = provider
+                        .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
+                        .unwrap();
+                    runtime.set_constant_inputs(&[constant_a, true]);
+                    assert!(runtime.adopt_shareable_constant_state(state).unwrap());
+                    let adopted = runtime.shareable_constant_state().unwrap();
+                    assert!(Arc::ptr_eq(
+                        &adopted
+                            .downcast_ref::<SharedMatMulWeights>()
+                            .unwrap()
+                            .weights,
+                        &weights
+                    ));
+                    let a = Owned::f16(&[1, 5], &[0.5; 5]);
+                    let mut out = Owned::zeros_f32(&[1, 7]);
+                    let bias = Owned::zeros_f32(&[7]);
+                    let mut inputs = vec![a.view(), b.view()];
+                    if op == "FusedMatMulBias" {
+                        inputs.push(bias.view());
+                    }
+                    runtime.execute(&inputs, &mut [out.view_mut()]).unwrap();
+                    assert_eq!(out.to_f32(), vec![0.625; 7]);
+                }
             }
         }
     }

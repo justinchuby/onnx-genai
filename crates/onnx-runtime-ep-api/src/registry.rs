@@ -56,6 +56,20 @@ pub trait KernelFactory: Send + Sync {
         None
     }
 
+    /// Prepare immutable initializer state without constructing a runtime kernel.
+    /// The provider selects this versioned factory using the graph's effective
+    /// opset. Missing host bytes do not imply a mutable input. Keep all existing
+    /// retention, memory-admission and owner-lifetime policy in this factory's
+    /// implementation; the default creates no state and obtains no grants.
+    fn prepare_static_constants(
+        &self,
+        _node: &Node,
+        _constant_inputs: &[bool],
+        _constants: &[Option<crate::KernelConstantInput<'_>>],
+    ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        Ok(None)
+    }
+
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>>;
 }
 
