@@ -8,6 +8,7 @@ use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 mod banks;
 use banks::{Bank, Dot, Prepared};
 mod geometry;
+mod tiles;
 use super::host_rows::Rows;
 use geometry::Geometry;
 struct Actual<'a> {
@@ -141,6 +142,19 @@ impl RoutedMoe {
             .collect::<smallvec::SmallVec<[_; 1]>>();
         let g = Geometry::new(self, &metadata, &facts)?;
         let actual = self.actual(inputs, &outputs[0], &g)?;
+        if g.tokens > 1
+            && (matches!(self.first, BankFormat::Packed(_))
+                || matches!(self.down, BankFormat::Packed(_)))
+            && let Some(tile) = tiles::TilePlan::select(
+                &g,
+                self.k,
+                actual.x.scratch_len(),
+                actual.router.scratch_len(),
+                workspace,
+            )?
+        {
+            return tile.run(self, &g, actual, workspace, &mut outputs[0]);
+        }
         let plan = g.plan(self.k, actual.x.scratch_len(), actual.router.scratch_len())?;
         // SAFETY: execution owner supplies exclusive Host workspace disjoint
         // from tensors. Complete binding precedes every source value read.
@@ -211,6 +225,62 @@ impl RoutedMoe {
     }
 }
 impl RoutedMoe {
+    fn route<'a>(
+        &self,
+        logits: &[f32],
+        indices: &'a mut [usize],
+        selected_logits: &mut [f32],
+        probabilities: &mut [f32],
+    ) -> &'a [usize] {
+        // TopK on the reversed expert axis picks larger original IDs on ties.
+        let order = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then_with(|| b.cmp(a));
+        if self.k < indices.len() {
+            indices.select_nth_unstable_by(self.k, order);
+        }
+        let selected = &mut indices[..self.k];
+        selected.sort_unstable_by(order);
+        for (p, &id) in selected_logits.iter_mut().zip(selected.iter()) {
+            *p = logits[id];
+        }
+        super::softmax::softmax_rows(selected_logits, probabilities, 1, self.k);
+        selected
+    }
+    fn activate(&self, gate: f32, up: f32) -> f32 {
+        // ONNX Min propagates NaN, unlike f32::min.
+        let gate = if gate > self.limit { self.limit } else { gate };
+        let up = up.clamp(-self.limit, self.limit) + self.beta;
+        let z = self.alpha * gate;
+        let exp = (-z.abs()).exp();
+        let sigmoid = if z >= 0.0 {
+            1.0 / (1.0 + exp)
+        } else {
+            exp / (1.0 + exp)
+        };
+        (gate * sigmoid) * up
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_expert<A: Dot, B: Dot>(
+        &self,
+        g: &Geometry,
+        banks: (&A, &B),
+        token: &[f32],
+        activated: &mut [f32],
+        output: &mut [f32],
+        route: (usize, f32),
+        decode: &mut [f32; 256],
+    ) {
+        let (expert, probability) = route;
+        let (first, down) = banks;
+        for (col, act) in activated.iter_mut().enumerate() {
+            let row = expert * g.inter2 + col * 2;
+            let gate = first.dot(row, token, decode);
+            let up = first.dot(row + 1, token, decode);
+            *act = self.activate(gate, up);
+        }
+        for (col, sum) in output.iter_mut().enumerate() {
+            *sum += down.dot(expert * g.hidden + col, activated, decode) * probability;
+        }
+    }
     fn compute<A: Dot, B: Dot>(
         &self,
         g: &Geometry,
@@ -234,48 +304,23 @@ impl RoutedMoe {
             *index = id;
         }
         let hidden = g.hidden;
-        let experts = g.experts;
-        let inter2 = g.inter2;
         for (row, output) in y.chunks_exact_mut(hidden).enumerate() {
             let token = x.get(row, x_scratch)?;
             let logits = router.get(row, router_scratch)?;
-            // TopK on the reversed expert axis picks larger original IDs on ties.
-            let order =
-                |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then_with(|| b.cmp(a));
-            if self.k < experts {
-                indices.select_nth_unstable_by(self.k, order);
-            }
-            let selected = &mut indices[..self.k];
-            selected.sort_unstable_by(order);
-            for (p, &id) in selected_logits.iter_mut().zip(selected.iter()) {
-                *p = logits[id];
-            }
-            super::softmax::softmax_rows(selected_logits, probabilities, 1, self.k);
+            let selected = self.route(logits, indices, selected_logits, probabilities);
             for (&expert, &p) in selected.iter().zip(probabilities.iter()) {
                 if p.partial_cmp(&THRESHOLD) != Some(std::cmp::Ordering::Greater) {
                     continue;
                 }
-                for (col, act) in activated.iter_mut().enumerate() {
-                    let row = expert * inter2 + col * 2;
-                    let gate = first.dot(row, token, &mut decode);
-                    // ONNX Min propagates NaN, unlike f32::min.
-                    let gate = if gate > self.limit { self.limit } else { gate };
-                    let up = first
-                        .dot(row + 1, token, &mut decode)
-                        .clamp(-self.limit, self.limit)
-                        + self.beta;
-                    let z = self.alpha * gate;
-                    let exp = (-z.abs()).exp();
-                    let sigmoid = if z >= 0.0 {
-                        1.0 / (1.0 + exp)
-                    } else {
-                        exp / (1.0 + exp)
-                    };
-                    *act = (gate * sigmoid) * up;
-                }
-                for (col, sum) in output.iter_mut().enumerate() {
-                    *sum += down.dot(expert * hidden + col, activated, &mut decode) * p;
-                }
+                self.add_expert(
+                    g,
+                    (first, down),
+                    token,
+                    activated,
+                    output,
+                    (expert, p),
+                    &mut decode,
+                );
             }
         }
         Ok(())

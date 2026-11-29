@@ -67,6 +67,29 @@ impl<'a> Rows<'a> {
     pub(super) fn scratch_len(&self) -> usize {
         if self.borrowed { 0 } else { self.shape[0] }
     }
+    /// Borrow a contiguous row without temporary snapshot storage.
+    pub(super) fn borrowed_row(&self, row: usize) -> Result<&[f32]> {
+        if !self.borrowed || row >= self.count {
+            return Err(fail(
+                self.op,
+                format!(
+                    "{} row {row} cannot be borrowed within {} rows; use the prepared row snapshot for strided or unaligned inputs",
+                    self.name, self.count
+                ),
+            ));
+        }
+        let origin = self.row_origin(row);
+        // SAFETY: validated Host span, row bounds, contiguous last axis and
+        // aligned origin prove this immutable row for the input's lifetime.
+        Ok(unsafe { std::slice::from_raw_parts(origin, self.shape[0]) })
+    }
+    fn row_origin(&self, row: usize) -> *const f32 {
+        let offset = (row / self.leading_last) as isize * self.outer[0]
+            + (row % self.leading_last) as isize * self.outer[1];
+        // SAFETY: callers check row bounds; Host span validation bounds all
+        // row offsets, and the tensor owner supplies live backing.
+        unsafe { self.origin.offset(offset) }
+    }
     pub(super) fn get<'r>(&'r self, row: usize, scratch: &'r mut [f32]) -> Result<&'r [f32]> {
         if row >= self.count || scratch.len() != self.scratch_len() {
             return Err(fail(
@@ -80,19 +103,11 @@ impl<'a> Rows<'a> {
                 ),
             ));
         }
-        let offset = (row / self.leading_last) as isize * self.outer[0]
-            + (row % self.leading_last) as isize * self.outer[1];
-        // SAFETY: complete row offset arithmetic is bounded by the Host storage
-        // span proof; the owner supplies backing bounds and immutable lifetime.
-        let origin = unsafe { self.origin.offset(offset) };
         if self.borrowed {
-            // SAFETY: every row origin preserves f32 alignment; the last axis
-            // is contiguous (or singleton), and all input reads finish before Y
-            // is published. No tensor may alias the exclusive scratch backing.
-            Ok(unsafe { std::slice::from_raw_parts(origin, self.shape[0]) })
+            self.borrowed_row(row)
         } else {
             let view = TensorView::new(
-                DevicePtr(origin.cast()),
+                DevicePtr(self.row_origin(row).cast()),
                 self.view.dtype,
                 &self.shape,
                 &self.stride,

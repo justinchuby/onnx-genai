@@ -129,7 +129,9 @@ impl WorkspaceLane {
             .expect("successful replacement installs backing");
         Ok(WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr()),
-            bytes,
+            // The exclusive loan covers the complete retained allocation.
+            // Kernels may use spare capacity without another resource request.
+            backing.len(),
         ))
     }
 }
