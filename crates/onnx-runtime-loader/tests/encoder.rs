@@ -259,16 +259,55 @@ fn initializer_bytes(graph: &Graph, store: &WeightStore) -> HashMap<String, Vec<
         .collect()
 }
 
-/// The op_types of a graph's nodes in node-id order.
+/// Operator sequence in dependency order; arena IDs can change across export.
 fn op_types(graph: &Graph) -> Vec<(String, String)> {
-    let mut ids: Vec<_> = graph.nodes.keys().collect();
-    ids.sort_by_key(|n| n.0);
-    ids.into_iter()
+    graph
+        .topological_order()
+        .expect("acyclic test graph")
+        .into_iter()
         .map(|id| {
             let n = graph.node(id);
             (n.op_type.clone(), n.domain.clone())
         })
         .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NamedNodeEdges {
+    operator: String,
+    domain: String,
+    inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+}
+fn named_node_edges(graph: &Graph) -> Vec<NamedNodeEdges> {
+    let mut nodes = graph
+        .nodes
+        .values()
+        .map(|node| {
+            let names = |values: &[Option<onnx_runtime_ir::ValueId>]| {
+                values
+                    .iter()
+                    .map(|value| {
+                        value.map(|id| {
+                            graph
+                                .value(id)
+                                .name
+                                .clone()
+                                .expect("fixture SSA edge is named")
+                        })
+                    })
+                    .collect()
+            };
+            NamedNodeEdges {
+                operator: node.op_type.clone(),
+                domain: node.domain.clone(),
+                inputs: names(&node.inputs),
+                outputs: names(&node.outputs),
+            }
+        })
+        .collect::<Vec<_>>();
+    nodes.sort();
+    nodes
 }
 
 fn find_ep_node(graph: &Graph) -> onnx_runtime_ir::NodeId {
@@ -534,6 +573,11 @@ fn real_fixture_round_trips_if_present() {
             op_types(&graph1),
             op_types(&graph2),
             "op_types mismatch for {rel}"
+        );
+        assert_eq!(
+            named_node_edges(&graph1),
+            named_node_edges(&graph2),
+            "SSA edge connectivity mismatch for {rel}"
         );
         assert_eq!(
             initializer_bytes(&graph1, &store1),

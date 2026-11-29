@@ -621,6 +621,19 @@ impl Graph {
     /// Ties are broken by ascending [`NodeId`] for deterministic output.
     /// Returns [`GraphError::CycleDetected`] if the graph has a cycle.
     pub fn topological_order(&self) -> Result<Vec<NodeId>, GraphError> {
+        self.topological_order_with_captured_inputs(&self.captured_inputs_by_node())
+    }
+
+    /// Order using explicit lexical dependencies from the caller's graph view.
+    ///
+    /// This replaces automatic capture discovery from `subgraphs`, allowing a
+    /// borrowed view to resolve inline bodies and indexed overrides without
+    /// cloning the graph. Positional inputs always remain dependencies. Capture
+    /// values and owners must belong to this graph, just like positional edges.
+    pub fn topological_order_with_captured_inputs(
+        &self,
+        captures: &HashMap<NodeId, Vec<ValueId>>,
+    ) -> Result<Vec<NodeId>, GraphError> {
         const VACANT: usize = usize::MAX;
         let mut in_degree = vec![VACANT; self.nodes.capacity()];
         let mut adj = vec![Vec::<NodeId>::new(); self.nodes.capacity()];
@@ -628,7 +641,6 @@ impl Graph {
             in_degree[node.0 as usize] = 0;
         }
 
-        let captures = self.captured_inputs_by_node();
         for (nid, node) in self.nodes.iter() {
             for v in node
                 .input_values()
@@ -1167,6 +1179,30 @@ mod tests {
                 graph.values.remove(value);
             }
         }
+    }
+
+    #[test]
+    fn supplied_capture_view_controls_order_and_cycle_detection() {
+        let mut graph = Graph::new();
+        let x = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(x);
+        let y = graph.create_value(DataType::Float32, vec![]);
+        let z = graph.create_value(DataType::Float32, vec![]);
+        let first = graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        let second = graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![z]));
+        assert_eq!(graph.topological_order().unwrap(), [first, second]);
+        let mut captures = HashMap::from([(first, vec![z])]);
+        assert_eq!(
+            graph
+                .topological_order_with_captured_inputs(&captures)
+                .unwrap(),
+            [second, first]
+        );
+        captures.insert(second, vec![y]);
+        assert_eq!(
+            graph.topological_order_with_captured_inputs(&captures),
+            Err(GraphError::CycleDetected)
+        );
     }
 
     fn reference_topological_order(graph: &Graph) -> Result<Vec<NodeId>, GraphError> {

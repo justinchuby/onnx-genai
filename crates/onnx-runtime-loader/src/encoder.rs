@@ -25,7 +25,8 @@
 //! names stay unchanged, None slots remain optional holes, and generated names
 //! avoid explicit names across nested scopes/functions. Indexed subgraph bodies
 //! are exported even without an inline attribute descriptor. No IR or weight
-//! payload is cloned to assign names.
+//! payload is cloned to assign names. Exported nodes are topologically ordered
+//! using positional edges and captures from these same effective bodies.
 //!
 //! Version checks use the import table actually written to the enclosing model
 //! or function. Nested graph attributes inherit that table. Node-local versions
@@ -416,9 +417,15 @@ fn encode_graph_proto<'a>(
         }
     }
 
-    // 4. Nodes, in ascending node-id (== load) order.
+    // 4. Arena slots can be reused by rewrites. Order by live positional and
+    // effective lexical edges, using the same borrowed bodies as the encoder.
+    let captures = allocator.captured_inputs(graph, &names);
+    let order = graph.topological_order_with_captured_inputs(&captures).map_err(|_| {
+        names::invalid(scope.path, "dataflow or lexical captures contain a cycle; disconnect the cyclic edge or capture before exporting".into())
+    })?;
     let mut node = Vec::with_capacity(graph.num_nodes());
-    for (_, n) in graph.nodes.iter() {
+    for id in order {
+        let n = graph.node(id);
         node.push(encode_node(
             n,
             weights,
