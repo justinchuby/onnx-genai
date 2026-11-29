@@ -3569,3 +3569,42 @@ Fused MoE and packed grouped snapshots share one metadata-only
 checked layouts only if necessary. The layout constructors remain the byte-size
 authority. This avoids repeated full-fit layout queries on small operations and
 does not change grant, completion or retirement policy.
+
+### QMoE input payloads join the operation workspace
+
+Integer `com.microsoft::QMoE` now follows the same descriptor/admission/read
+boundary as the floating and block-quantized MoE kernels. Shape metadata alone
+returns `Deferred` for nonempty row batches. Every dispatch refines the actual
+views, including strides and offsets, even when the metadata result is cached.
+Failed preparation clears the execution plan before validating new bindings.
+
+The complete operation layout contains the existing FC banks, contribution
+storage, decoder and routing regions plus up to fifteen source snapshot regions.
+These regions share one operation owner and one capacity request. Contiguous
+F32 and packed-byte sources are borrowed; noncontiguous sources use only their
+own necessary region. Packed storage is rounded to f32-aligned byte capacity
+without interpreting or changing its payload. There is no unaccounted fallback
+allocation when the complete workspace is unavailable.
+
+`QuantizedExpertMetadata` retains geometry, catalogs, mapping regions and paging
+eligibility from the original views. Runtime expert values contain read-only
+slices borrowed after full binding. A copied source never gains mmap identity
+or paging eligibility from its workspace address. Independently live snapshots
+remain distinct throughout compute and any scoped prefetch worker, so one
+projection cannot overwrite another's input. Workers receive the existing
+read-only source/lease contracts; no raw descriptor receives `unsafe Send`.
+
+The result remains staged until expert reads and worker joins finish. Empty
+row batches read no input payload but retain output descriptor validation and
+route-first metrics/cache-operation bookkeeping. Zero hidden width with
+nonempty rows retains its existing routing behavior. Source catalogs and small
+cache-key/diagnostic metadata may still allocate; this change governs payload
+snapshots, not every process allocation or retained decoded-weight grant.
+
+Host regressions cover each input's exact staging cost, same-metadata layout
+changes, full-capacity refusal before source reads, exact/shifted output aliases,
+original-source paging eligibility, same-address data updates, and empty-row
+behavior. A governed all-strided case warms one owner, then verifies zero issuer
+calls for repeated operation borrow/return and no repeated metadata-prefix
+planning. Those counters establish accounting behavior, not a throughput or
+end-to-end latency result.

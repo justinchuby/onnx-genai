@@ -15,7 +15,6 @@
 //! after all routed tokens consume them. Non-pageable layouts fall back to the
 //! resident path without changing results.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
@@ -35,13 +34,15 @@ use super::moe::{DenseExpertWeights, ExpertProjection, MoeAttributes, MoeWorkspa
 use super::routing_workspace::{
     ExpertGroupCounts, ExpertRoutes, ExpertTasks, RoutedTask, RoutingArena,
 };
-use super::{check_arity, quantized_input_bytes, to_dense_f32, write_dense_f32};
+use super::{check_arity, write_dense_f32};
+mod input_workspace;
 use crate::DerivedWeightMemory;
 use crate::resources::{DerivedWeightGrant, WeightAdmission};
 use crate::weight_offload::{
     WeightOffloadMode, checked_host_budget, effective_host_budget_u64, metrics,
     weight_offload_prefetch_default,
 };
+use input_workspace::Inputs as InputSnapshots;
 
 /// Factory for the ORT contrib `QMoE` operator.
 pub struct QMoEFactory {
@@ -222,16 +223,52 @@ impl QMoEKernel {
         })
     }
 
-    /// Each token selects an expert at most once. Serial experts reuse one
-    /// pair of FC banks. Contributions retain original route slots until all
-    /// experts finish; then the dead input bank becomes the accumulator.
+    /// Preserve original-source eligibility and route/cache bookkeeping even
+    /// when an empty invocation needs no payload reads.
+    fn begin_route_operation<'a>(
+        &'a self,
+        fc1: &QuantizedExpertMetadata,
+        fc2: &QuantizedExpertMetadata,
+        fc3: Option<&QuantizedExpertMetadata>,
+        routes: &ExpertGroupCounts<'_>,
+    ) -> Result<Option<HostCacheOperation<'a>>> {
+        if !self.weight_offload.enabled
+            || !fc1.pageable
+            || !fc2.pageable
+            || fc3.is_some_and(|weights| !weights.pageable)
+        {
+            return Ok(None);
+        }
+        let mut regions = Vec::new();
+        regions.extend_from_slice(&fc1.mapped_regions);
+        regions.extend_from_slice(&fc2.mapped_regions);
+        if let Some(weights) = fc3 {
+            regions.extend_from_slice(&weights.mapped_regions);
+        }
+        metrics().record_mapped_regions(&regions).map_err(error)?;
+        metrics().record_routes(self.layer_id, routes);
+        self.host_cache
+            .begin_operation(
+                ExpertCacheKey::new(self.layer_id, 0, self.bits, self.block_size, fc1, fc2, fc3),
+                fc1.experts,
+                QuantizedExpertMetadata::expanded_bytes(fc1, fc2, fc3)?,
+            )
+            .map(Some)
+    }
+
+    /// Serial experts reuse one pair of FC banks. Contributions retain route
+    /// slots until the dead input bank becomes the final accumulator.
     fn execution_workspace_layout(
         &self,
         dims: &Dimensions,
         has_fc3: bool,
         plan: DecodedProjectionPlan,
         has_router_weights: bool,
-    ) -> Result<WorkspaceLayout<5>> {
+        snapshots: [std::alloc::Layout; input_workspace::COUNT],
+    ) -> Result<WorkspaceLayout<20>> {
+        if dims.rows == 0 {
+            return WorkspaceLayout::new([std::alloc::Layout::new::<()>(); 20]);
+        }
         let [a, b] = MoeWorkspace::bank_layouts(
             dims.rows,
             dims.hidden,
@@ -266,12 +303,17 @@ impl QMoEKernel {
                 has_router_weights,
             )?
         };
-        WorkspaceLayout::new([a, b, contributions, decoder, routing])
+        let mut regions = [std::alloc::Layout::new::<()>(); 20];
+        regions[..5].copy_from_slice(&[a, b, contributions, decoder, routing]);
+        regions[5..].copy_from_slice(&snapshots);
+        WorkspaceLayout::new(regions)
     }
 }
 
 impl QMoEKernel {
-    fn workspace_for_plan(
+    // Descriptor-independent compute/routing prefix. A nonempty operation
+    // still needs live layout refinement for its source snapshot regions.
+    fn workspace_prefix_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
         plan: DecodedProjectionPlan,
@@ -305,6 +347,7 @@ impl QMoEKernel {
             inputs.get(8).is_some_and(|v| v.present),
             plan,
             inputs.get(14).is_some_and(|v| v.present),
+            [std::alloc::Layout::new::<()>(); input_workspace::COUNT],
         )?;
         Ok(WorkspaceRequirement {
             capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
@@ -321,13 +364,17 @@ impl Kernel for QMoEKernel {
         _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
         let plan = DecodedProjectionPlan::for_current_pool(std::num::NonZeroUsize::new(1).unwrap());
-        self.workspace_for_plan(inputs, plan)
-            .map(onnx_runtime_ep_api::WorkspacePreparation::Ready)
+        let requirement = self.workspace_prefix_requirement(inputs, plan)?;
+        Ok(if requirement.capacity.minimum() == 0 {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement)
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        })
     }
 
     fn workspace_requirement_for_execution(
         &self,
-        _inputs: &[TensorView],
+        inputs: &[TensorView],
         _outputs: &[TensorMut],
         metadata: &[TensorMetadata<'_>],
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
@@ -337,12 +384,23 @@ impl Kernel for QMoEKernel {
         // Failed preparation must not leave a previously selected plan usable.
         self.prepared_projection.set(None);
         let plan = DecodedProjectionPlan::for_current_pool(std::num::NonZeroUsize::new(1).unwrap());
-        // The caller already matched this kernel, tensor metadata and provider
-        // context. Preserve the default hook's Ready-cache fast path; capture a
-        // fresh dispatch plan even when no metadata calculation is needed.
-        let requirement = match cached {
-            Some(onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement)) => requirement,
-            _ => self.workspace_for_plan(metadata, plan)?,
+        if cached.is_none() {
+            self.workspace_prefix_requirement(metadata, plan)?;
+        }
+        InputSnapshots::check_metadata(inputs, metadata)?;
+        let sources = InputSnapshots::new(inputs)?;
+        let dims = self.dimensions(metadata[0].shape, metadata[5].shape)?;
+        let layout = self.execution_workspace_layout(
+            &dims,
+            metadata.get(8).is_some_and(|v| v.present),
+            plan,
+            metadata.get(14).is_some_and(|v| v.present),
+            sources.layouts(dims.rows == 0)?,
+        )?;
+        let requirement = WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
+            alignment: layout.alignment(),
+            ..WorkspaceRequirement::NONE
         };
         self.prepared_projection.set(Some(plan));
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
@@ -469,7 +527,7 @@ impl Kernel for QMoEKernel {
             )));
         }
 
-        let fc1 = QuantizedExperts::new(
+        let fc1 = QuantizedExpertMetadata::new(
             "fc1",
             &inputs[2],
             &inputs[3],
@@ -481,7 +539,7 @@ impl Kernel for QMoEKernel {
             self.block_size,
             self.weight_offload.enabled,
         )?;
-        let fc2 = QuantizedExperts::new(
+        let fc2 = QuantizedExpertMetadata::new(
             "fc2",
             &inputs[5],
             &inputs[6],
@@ -496,32 +554,27 @@ impl Kernel for QMoEKernel {
 
         validate_bias("fc1_experts_bias", inputs, 4, experts, fc1_size)?;
         validate_bias("fc2_experts_bias", inputs, 7, experts, hidden)?;
-        let fc1_bias = optional_dense(inputs, 4)?;
-        let fc2_bias = optional_dense(inputs, 7)?;
 
         let has_fc3 = optional_input(inputs, 8).is_some();
         let uses_separate_gate = self.attributes.uses_separate_gate(has_fc3);
-        let (fc3, fc3_bias) = if uses_separate_gate {
+        let fc3 = if uses_separate_gate {
             let weights = optional_input(inputs, 8)
                 .ok_or_else(|| error("unfused swiglu requires input 8 fc3_experts_weights"))?;
             let scales = optional_input(inputs, 9)
                 .ok_or_else(|| error("fc3_experts_weights requires input 9 fc3_scales"))?;
             validate_bias("fc3_experts_bias", inputs, 10, experts, inter)?;
-            (
-                Some(QuantizedExperts::new(
-                    "fc3",
-                    weights,
-                    scales,
-                    optional_input(inputs, 13),
-                    experts,
-                    inter,
-                    hidden,
-                    self.bits,
-                    self.block_size,
-                    self.weight_offload.enabled,
-                )?),
-                optional_dense(inputs, 10)?,
-            )
+            Some(QuantizedExpertMetadata::new(
+                "fc3",
+                weights,
+                scales,
+                optional_input(inputs, 13),
+                experts,
+                inter,
+                hidden,
+                self.bits,
+                self.block_size,
+                self.weight_offload.enabled,
+            )?)
         } else {
             for (index, name) in [
                 (8, "fc3_experts_weights"),
@@ -535,7 +588,7 @@ impl Kernel for QMoEKernel {
                     )));
                 }
             }
-            (None, None)
+            None
         };
 
         if let Some(router_weights) = optional_input(inputs, 14) {
@@ -555,12 +608,31 @@ impl Kernel for QMoEKernel {
         let projection_plan = projection_plan.ok_or_else(|| error(
             "QMoE expert workspace execution plan is absent or consumed; refine workspace_requirement_for_execution in the selected execution context before admission and launch"
         ))?;
+        let sources = InputSnapshots::new(inputs)?;
+        let empty = dims.rows == 0;
+        // SAFETY: one exclusive Host operation loan covers compute and every
+        // independently live source snapshot, including worker-visible banks.
         let [
             bank_a,
             bank_b,
             mut contribution_scratch,
             decoder,
             mut routing_lane,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
         ] = unsafe {
             ProjectionScratch::bind_layout(
                 "QMoE expert workspace",
@@ -569,14 +641,36 @@ impl Kernel for QMoEKernel {
                     has_fc3,
                     projection_plan,
                     has_router_weights,
+                    sources.layouts(empty)?,
                 )?,
                 workspace,
             )?
         };
-        // Route input copies and score reads follow complete operation binding.
-        let x = to_dense_f32(&inputs[0])?;
-        let router = to_dense_f32(&inputs[1])?;
-        let aggregation = optional_dense(inputs, 14)?;
+        if empty {
+            let routes = ExpertRoutes::empty(self.attributes.k)?;
+            drop(self.begin_route_operation(&fc1, &fc2, fc3.as_ref(), routes.counts())?);
+            return write_dense_f32(&mut outputs[0], &[]);
+        }
+        let mut snapshot_lanes = [
+            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14,
+        ];
+        let values = sources.read(&mut snapshot_lanes)?;
+        let x = values.floats(0)?;
+        let router = values.floats(1)?;
+        let fc1_bias = values.optional_floats(4)?;
+        let fc2_bias = values.optional_floats(7)?;
+        let fc3_bias = values.optional_floats(10)?;
+        let aggregation = values.optional_floats(14)?;
+        let fc1 = fc1.bind(values.bank(input_workspace::Bank::First)?);
+        let fc2 = fc2.bind(values.bank(input_workspace::Bank::Second)?);
+        let fc3 = fc3
+            .as_ref()
+            .map(|metadata| {
+                values
+                    .bank(input_workspace::Bank::Third)
+                    .map(|values| metadata.bind(values))
+            })
+            .transpose()?;
         let mut expert_workspace = QMoEWorkspace {
             experts: MoeWorkspace {
                 input: bank_a,
@@ -596,8 +690,8 @@ impl Kernel for QMoEKernel {
                 &mut routing_lane,
             )?
             .build(
-                &router,
-                aggregation.as_deref(),
+                router,
+                aggregation,
                 self.attributes.normalize_routing_weights,
             )?
         };
@@ -639,36 +733,12 @@ impl Kernel for QMoEKernel {
             "routed contribution byte count",
         )?;
         let contributions = contribution_scratch.zeroed_prefix(contribution_elements)?;
-        let route_first = self.weight_offload.enabled
-            && fc1.is_pageable()
-            && fc2.is_pageable()
-            && fc3.as_ref().is_none_or(QuantizedExperts::is_pageable);
-        if route_first {
-            let mut mapped_regions = Vec::new();
-            mapped_regions.extend_from_slice(fc1.mapped_regions());
-            mapped_regions.extend_from_slice(fc2.mapped_regions());
-            if let Some(weights) = &fc3 {
-                mapped_regions.extend_from_slice(weights.mapped_regions());
-            }
-            metrics()
-                .record_mapped_regions(&mapped_regions)
-                .map_err(error)?;
-            metrics().record_routes(self.layer_id, tasks.counts());
-
-            let expanded_bytes = DequantizedExpert::expanded_bytes(&fc1, &fc2, fc3.as_ref())?;
-            let cache_operation = self.host_cache.begin_operation(
-                ExpertCacheKey::new(
-                    self.layer_id,
-                    0,
-                    self.bits,
-                    self.block_size,
-                    &fc1,
-                    &fc2,
-                    fc3.as_ref(),
-                ),
-                experts,
-                expanded_bytes,
-            )?;
+        if let Some(cache_operation) = self.begin_route_operation(
+            fc1.metadata,
+            fc2.metadata,
+            fc3.as_ref().map(|weights| weights.metadata),
+            tasks.counts(),
+        )? {
             // Every bank with an active operation or retained entry participates
             // in the capacity proof. The operation freezes that registry until
             // its worker finishes, so another layer cannot invalidate the proof
@@ -681,16 +751,16 @@ impl Kernel for QMoEKernel {
                 write_grouped_contributions(
                     contributions,
                     &mut expert_workspace,
-                    &x,
+                    x,
                     expert_tasks.iter(),
                     expert,
                     weights,
                     &fc1,
                     &fc2,
                     fc3.as_ref(),
-                    fc1_bias.as_deref(),
-                    fc2_bias.as_deref(),
-                    fc3_bias.as_deref(),
+                    fc1_bias,
+                    fc2_bias,
+                    fc3_bias,
                     fc1_size,
                     hidden,
                     inter,
@@ -754,16 +824,16 @@ impl Kernel for QMoEKernel {
                 write_grouped_contributions(
                     contributions,
                     &mut expert_workspace,
-                    &x,
+                    x,
                     expert_tasks.iter(),
                     expert,
                     &weights,
                     &fc1,
                     &fc2,
                     fc3.as_ref(),
-                    fc1_bias.as_deref(),
-                    fc2_bias.as_deref(),
-                    fc3_bias.as_deref(),
+                    fc1_bias,
+                    fc2_bias,
+                    fc3_bias,
                     fc1_size,
                     hidden,
                     inter,
@@ -836,28 +906,6 @@ impl DequantizedExpert {
             _grant: grant,
         })
     }
-
-    fn expanded_bytes(
-        fc1: &QuantizedExperts<'_>,
-        fc2: &QuantizedExperts<'_>,
-        fc3: Option<&QuantizedExperts<'_>>,
-    ) -> Result<usize> {
-        let mut bytes = fc1.dequantized_bytes()?;
-        bytes = bytes
-            .checked_add(fc2.dequantized_bytes()?)
-            .ok_or_else(|| error("selected expert expanded byte count overflow"))?;
-        if let Some(weights) = fc3 {
-            bytes = bytes
-                .checked_add(weights.dequantized_bytes()?)
-                .ok_or_else(|| error("selected expert expanded byte count overflow"))?;
-        }
-        if bytes > isize::MAX as usize {
-            return Err(error(
-                "selected expert expanded byte count exceeds isize::MAX",
-            ));
-        }
-        Ok(bytes)
-    }
 }
 
 struct DequantizedExpertResidency;
@@ -892,9 +940,9 @@ impl ExpertCacheKey {
         expert: usize,
         bits: usize,
         block_size: usize,
-        fc1: &QuantizedExperts<'_>,
-        fc2: &QuantizedExperts<'_>,
-        fc3: Option<&QuantizedExperts<'_>>,
+        fc1: &QuantizedExpertMetadata,
+        fc2: &QuantizedExpertMetadata,
+        fc3: Option<&QuantizedExpertMetadata>,
     ) -> Self {
         let mut out_and_in_features = vec![
             (fc1.out_features, fc1.in_features),
@@ -994,7 +1042,11 @@ impl ExpertMemoryScope<'_> {
     ) -> Result<ExpertExecution> {
         match self.grant(
             expert,
-            DequantizedExpert::expanded_bytes(fc1, fc2, fc3)?,
+            QuantizedExpertMetadata::expanded_bytes(
+                fc1.metadata,
+                fc2.metadata,
+                fc3.map(|weights| weights.metadata),
+            )?,
             false,
         )? {
             ExpertGrantAdmission::Granted(grant) => Ok(ExpertExecution::Dense(Arc::new(
@@ -1013,7 +1065,11 @@ fn load_transient_expert(
     memory: &DerivedWeightMemory,
     track_residency: bool,
 ) -> Result<ExpertExecution> {
-    match memory.try_grant(DequantizedExpert::expanded_bytes(fc1, fc2, fc3)?)? {
+    match memory.try_grant(QuantizedExpertMetadata::expanded_bytes(
+        fc1.metadata,
+        fc2.metadata,
+        fc3.map(|weights| weights.metadata),
+    )?)? {
         WeightAdmission::Granted(grant) => {
             Ok(ExpertExecution::Dense(Arc::new(DequantizedExpert::load(
                 expert,
@@ -1967,9 +2023,13 @@ fn write_grouped_contributions(
 }
 
 struct QuantizedExperts<'a> {
-    packed: Cow<'a, [u8]>,
-    scales: Cow<'a, [f32]>,
-    zero_points: Option<Cow<'a, [u8]>>,
+    packed: &'a [u8],
+    scales: &'a [f32],
+    zero_points: Option<&'a [u8]>,
+    metadata: &'a QuantizedExpertMetadata,
+}
+
+struct QuantizedExpertMetadata {
     catalogs: Vec<WeightRegionCatalog>,
     mapped_regions: Vec<ExternalMmapRegion>,
     pageable: bool,
@@ -1984,13 +2044,13 @@ struct QuantizedExperts<'a> {
     block_size: usize,
 }
 
-impl<'a> QuantizedExperts<'a> {
+impl QuantizedExpertMetadata {
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
-        packed: &'a TensorView<'a>,
-        scales: &'a TensorView<'a>,
-        zero_points: Option<&'a TensorView<'a>>,
+        packed: &TensorView<'_>,
+        scales: &TensorView<'_>,
+        zero_points: Option<&TensorView<'_>>,
         experts: usize,
         out_features: usize,
         in_features: usize,
@@ -2133,12 +2193,6 @@ impl<'a> QuantizedExperts<'a> {
             && mapped_region(scales).is_some()
             && zero_points.is_none_or(|points| mapped_region(points).is_some());
 
-        // Borrowability is a layout/device property, independent of whether
-        // the complete bank qualifies for mmap paging. Materialize each strided
-        // operand separately instead of copying every tensor in the bank.
-        let packed_data = quantized_input_bytes(packed)?;
-        let scale_data = crate::dtype::to_dense_f32_widen("QMoE scales", scales)?;
-        let zero_point_data = zero_points.map(quantized_input_bytes).transpose()?;
         let mut catalogs = vec![packed_catalog, scale_catalog];
         catalogs.extend(zero_point_catalog);
         let mut mapped_regions = Vec::new();
@@ -2150,9 +2204,6 @@ impl<'a> QuantizedExperts<'a> {
             }
         }
         Ok(Self {
-            packed: packed_data,
-            scales: scale_data,
-            zero_points: zero_point_data,
             catalogs,
             mapped_regions,
             pageable,
@@ -2168,66 +2219,111 @@ impl<'a> QuantizedExperts<'a> {
         })
     }
 
-    fn is_pageable(&self) -> bool {
-        self.pageable
+    fn expanded_bytes(
+        fc1: &QuantizedExpertMetadata,
+        fc2: &QuantizedExpertMetadata,
+        fc3: Option<&QuantizedExpertMetadata>,
+    ) -> Result<usize> {
+        let mut bytes = fc1.dequantized_bytes()?;
+        bytes = bytes
+            .checked_add(fc2.dequantized_bytes()?)
+            .ok_or_else(|| error("selected expert expanded byte count overflow"))?;
+        if let Some(weights) = fc3 {
+            bytes = bytes
+                .checked_add(weights.dequantized_bytes()?)
+                .ok_or_else(|| error("selected expert expanded byte count overflow"))?;
+        }
+        if bytes > isize::MAX as usize {
+            return Err(error(
+                "selected expert expanded byte count exceeds isize::MAX",
+            ));
+        }
+        Ok(bytes)
     }
-
-    fn mapped_regions(&self) -> &[ExternalMmapRegion] {
-        &self.mapped_regions
+    fn dequantized_bytes(&self) -> Result<usize> {
+        checked_byte_count(
+            self.dequantized_elements,
+            std::mem::size_of::<f32>(),
+            "per-expert expanded byte count",
+        )
     }
+    fn bind<'a>(&'a self, values: input_workspace::BankValues<'a>) -> QuantizedExperts<'a> {
+        QuantizedExperts {
+            packed: values.packed,
+            scales: values.scales,
+            zero_points: values.zero_points,
+            metadata: self,
+        }
+    }
+}
 
+impl QuantizedExperts<'_> {
     fn expert_source_bytes(&self, expert: usize) -> Result<usize> {
-        self.catalogs.iter().try_fold(0usize, |total, catalog| {
-            let bytes = catalog
-                .region(expert)
-                .ok_or_else(|| error(format!("missing catalog range for expert {expert}")))?
-                .len;
-            total
-                .checked_add(bytes)
-                .ok_or_else(|| error("per-expert source byte count overflow"))
-        })
+        self.metadata
+            .catalogs
+            .iter()
+            .try_fold(0usize, |total, catalog| {
+                let bytes = catalog
+                    .region(expert)
+                    .ok_or_else(|| error(format!("missing catalog range for expert {expert}")))?
+                    .len;
+                total
+                    .checked_add(bytes)
+                    .ok_or_else(|| error("per-expert source byte count overflow"))
+            })
     }
 
     fn dequantize_expert(&self, expert: usize) -> Result<Vec<f32>> {
-        if expert >= self.experts {
+        if expert >= self.metadata.experts {
             return Err(error(format!(
                 "routed expert {expert} is out of range for {} experts",
-                self.experts
+                self.metadata.experts
             )));
         }
-        let requested = self.dequantized_bytes()? as u64;
+        let requested = self.metadata.dequantized_bytes()? as u64;
         let mut output = Vec::new();
         output
-            .try_reserve_exact(self.dequantized_elements)
+            .try_reserve_exact(self.metadata.dequantized_elements)
             .map_err(|failure| {
                 EpError::Memory(onnx_runtime_memory_api::MemoryError::AllocationFailed { tier: "host", requested, reason: format!("QMoE expert {expert} could not allocate its admitted f32 projection: {failure}; free Host memory or lower concurrent expert demand") })
             })?;
-        output.resize(self.dequantized_elements, 0.0f32);
-        for row in 0..self.out_features {
-            let output_range = checked_range(row, self.in_features, "dequantized output row")?;
+        output.resize(self.metadata.dequantized_elements, 0.0f32);
+        for row in 0..self.metadata.out_features {
+            let output_range =
+                checked_range(row, self.metadata.in_features, "dequantized output row")?;
             self.decode_expert_row(expert, row, &mut output[output_range])?;
         }
         Ok(output)
     }
 
     fn decode_expert_row(&self, expert: usize, row: usize, output: &mut [f32]) -> Result<()> {
-        if expert >= self.experts || row >= self.out_features || output.len() != self.in_features {
+        if expert >= self.metadata.experts
+            || row >= self.metadata.out_features
+            || output.len() != self.metadata.in_features
+        {
             return Err(error(format!(
                 "expert {expert}, output row {row}, decoded length {} do not match [{},{},{}]; use an in-range expert/row and a complete input-feature buffer",
                 output.len(),
-                self.experts,
-                self.out_features,
-                self.in_features
+                self.metadata.experts,
+                self.metadata.out_features,
+                self.metadata.in_features
             )));
         }
         let expert_row = expert
-            .checked_mul(self.out_features)
+            .checked_mul(self.metadata.out_features)
             .and_then(|offset| offset.checked_add(row))
             .ok_or_else(|| error("expert-row offset overflow"))?;
-        let packed_range = checked_range(expert_row, self.packed_in, "packed-weight expert row")?;
-        let scale_range = checked_range(expert_row, self.blocks, "scale expert row")?;
-        let zero_point_range =
-            checked_range(expert_row, self.zero_point_bytes, "zero-point expert row")?;
+        let packed_range = checked_range(
+            expert_row,
+            self.metadata.packed_in,
+            "packed-weight expert row",
+        )?;
+        let scale_range = checked_range(expert_row, self.metadata.blocks, "scale expert row")?;
+        let zero_point_range = checked_range(
+            expert_row,
+            self.metadata.zero_point_bytes,
+            "zero-point expert row",
+        )?;
         dequantize_nbits_row(
             &self.packed[packed_range],
             &self.scales[scale_range],
@@ -2235,18 +2331,10 @@ impl<'a> QuantizedExperts<'a> {
                 .as_ref()
                 .map(|points| &points[zero_point_range]),
             output,
-            self.bits,
-            self.block_size,
+            self.metadata.bits,
+            self.metadata.block_size,
         );
         Ok(())
-    }
-
-    fn dequantized_bytes(&self) -> Result<usize> {
-        checked_byte_count(
-            self.dequantized_elements,
-            std::mem::size_of::<f32>(),
-            "per-expert expanded byte count",
-        )
     }
 }
 
@@ -2256,10 +2344,10 @@ struct QuantizedExpertProjection<'a, 'b> {
 }
 impl ExpertProjection for QuantizedExpertProjection<'_, '_> {
     fn out_features(&self) -> usize {
-        self.source.out_features
+        self.source.metadata.out_features
     }
     fn in_features(&self) -> usize {
-        self.source.in_features
+        self.source.metadata.in_features
     }
 }
 impl QuantizedExpertProjection<'_, '_> {
@@ -2360,10 +2448,6 @@ fn optional_input<'a, 'b>(
     inputs.get(index).filter(|input| !input.is_absent())
 }
 
-fn optional_dense(inputs: &[TensorView], index: usize) -> Result<Option<Vec<f32>>> {
-    optional_input(inputs, index).map(to_dense_f32).transpose()
-}
-
 fn validate_bias(
     name: &str,
     inputs: &[TensorView],
@@ -2427,6 +2511,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    mod snapshot_workspace_tests;
     use crate::kernels::moe::reference_routing_weights;
 
     use super::*;
@@ -2467,6 +2552,31 @@ mod tests {
             .build()
             .unwrap()
             .install(body);
+    }
+
+    fn bank_snapshot_views<'a>(
+        packed: TensorView<'a>,
+        scales: TensorView<'a>,
+        points: Option<TensorView<'a>>,
+    ) -> [TensorView<'a>; input_workspace::COUNT] {
+        let mut views = [TensorView::absent(DataType::Float32); input_workspace::COUNT];
+        views[0] = scales;
+        views[1] = scales;
+        views[2] = packed;
+        views[3] = scales;
+        views[5] = packed;
+        views[6] = scales;
+        if let Some(points) = points {
+            views[11] = points;
+            views[12] = points;
+        }
+        views
+    }
+    fn bank_snapshot_storage(inputs: &InputSnapshots) -> [Vec<f32>; input_workspace::COUNT] {
+        inputs
+            .layouts(false)
+            .unwrap()
+            .map(|layout| vec![f32::NAN; layout.size() / 4])
     }
 
     fn fixed_plan(shards: usize) -> DecodedProjectionPlan {
@@ -2551,8 +2661,19 @@ mod tests {
                         .iter()
                         .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
                         .collect::<Vec<_>>();
+                    let preparation = kernel.workspace_requirement(&metadata, &[]).unwrap();
+                    assert!(matches!(
+                        preparation,
+                        onnx_runtime_ep_api::WorkspacePreparation::Deferred
+                    ));
                     let req = kernel
-                        .workspace_requirement(&metadata, &[])
+                        .workspace_requirement_for_execution(
+                            &inputs,
+                            &[output.view_mut()],
+                            &metadata,
+                            &[],
+                            Some(preparation),
+                        )
                         .unwrap()
                         .require_ready()
                         .unwrap();
@@ -2768,9 +2889,15 @@ mod tests {
                     let mut inputs = [TensorMetadata::new(DataType::Float32, &[], false); 6];
                     inputs[0] = input;
                     inputs[5] = fc2;
-                    kernel
-                        .workspace_requirement(&inputs, &[])
-                        .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
+                    let preparation = kernel.workspace_requirement(&inputs, &[])?;
+                    let prefix = kernel.workspace_prefix_requirement(&inputs, fixed_plan(1))?;
+                    assert!(
+                        matches!(
+                            preparation,
+                            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+                        ) || prefix.capacity.minimum() == 0
+                    );
+                    Ok::<_, EpError>(prefix)
                 };
                 let fc2 = TensorMetadata::new(DataType::Uint8, &[1, 16, 16], true);
                 assert!(
@@ -2985,7 +3112,13 @@ mod tests {
         };
         kernel.attributes.k = usize::MAX;
         let err = kernel
-            .execution_workspace_layout(&dims, false, fixed_plan(1), false)
+            .execution_workspace_layout(
+                &dims,
+                false,
+                fixed_plan(1),
+                false,
+                [std::alloc::Layout::new::<()>(); input_workspace::COUNT],
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("routed contribution element count"), "{err}");
@@ -2999,7 +3132,13 @@ mod tests {
             fc1_size: width,
         };
         let err = kernel
-            .execution_workspace_layout(&dims, false, fixed_plan(1), false)
+            .execution_workspace_layout(
+                &dims,
+                false,
+                fixed_plan(1),
+                false,
+                [std::alloc::Layout::new::<()>(); input_workspace::COUNT],
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -3133,7 +3272,7 @@ mod tests {
                             let pv = packed.view();
                             let sv = scales.view();
                             let zv = points.view();
-                            let source = QuantizedExperts::new(
+                            let metadata = QuantizedExpertMetadata::new(
                                 "decoder comparison",
                                 &pv,
                                 &sv,
@@ -3146,6 +3285,15 @@ mod tests {
                                 false,
                             )
                             .unwrap();
+                            let views = bank_snapshot_views(pv, sv, affine.then_some(zv));
+                            let snapshots = InputSnapshots::new(&views).unwrap();
+                            let mut storage = bank_snapshot_storage(&snapshots);
+                            let mut lanes = storage
+                                .each_mut()
+                                .map(|values| ProjectionScratch::test_binding(values));
+                            let values = snapshots.read(&mut lanes).unwrap();
+                            let source =
+                                metadata.bind(values.bank(input_workspace::Bank::First).unwrap());
                             let projection = QuantizedExpertProjection {
                                 source: &source,
                                 expert: 0,
@@ -3320,10 +3468,19 @@ mod tests {
                 let req = {
                     let kernel = &mut kernel;
                     let metadata = &metadata;
-                    target.install(move || kernel.workspace_requirement(metadata, &[]))
+                    target.install(move || {
+                        assert!(matches!(
+                            kernel.workspace_requirement(metadata, &[])?,
+                            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+                        ));
+                        kernel.workspace_prefix_requirement(
+                            metadata,
+                            DecodedProjectionPlan::for_current_pool(
+                                std::num::NonZeroUsize::new(1).unwrap(),
+                            ),
+                        )
+                    })
                 }
-                .unwrap()
-                .require_ready()
                 .unwrap();
                 let active_width = target.current_num_threads();
                 let active_bytes = with_routing_bytes(
@@ -3393,8 +3550,8 @@ mod tests {
                                     )?
                                     .require_ready()?;
                                 assert_eq!(WORKSPACE_METADATA_QUERIES.with(std::cell::Cell::get) - queries_before,
-                                    usize::from(!matches!(preparation, Some(onnx_runtime_ep_api::WorkspacePreparation::Ready(_)))),
-                                    "Ready reuses metadata, while Deferred/None must run the checked planner");
+                                    usize::from(preparation.is_none()),
+                                    "Ready and Deferred memoize metadata; every dispatch still refines actual source layouts");
                                 kernel.execute_with_workspace(
                                     &inputs,
                                     &mut [output.view_mut()],
@@ -3616,7 +3773,7 @@ mod tests {
                             view.byte_offset = 1;
                             view
                         });
-                        let source = QuantizedExperts::new(
+                        let metadata = QuantizedExpertMetadata::new(
                             "fc1",
                             &packed_view,
                             &scale_view,
@@ -3629,30 +3786,59 @@ mod tests {
                             prefer_mmap,
                         )
                         .unwrap();
+                        let views = bank_snapshot_views(packed_view, scale_view, point_view);
+                        let snapshots = InputSnapshots::new(&views).unwrap();
+                        let layouts = snapshots.layouts(false).unwrap();
+                        assert_eq!(
+                            layouts[2].size(),
+                            if steps[0] == 1 {
+                                0
+                            } else {
+                                quantized.packed.len().div_ceil(4) * 4
+                            }
+                        );
+                        assert_eq!(
+                            layouts[3].size(),
+                            if steps[1] == 1 {
+                                0
+                            } else {
+                                quantized.scales.len() * 4
+                            }
+                        );
+                        let mut storage = bank_snapshot_storage(&snapshots);
+                        let mut lanes = storage
+                            .each_mut()
+                            .map(|values| ProjectionScratch::test_binding(values));
+                        let values = snapshots.read(&mut lanes).unwrap();
+                        let source =
+                            metadata.bind(values.bank(input_workspace::Bank::First).unwrap());
                         assert!(
-                            !source.is_pageable(),
+                            !source.metadata.pageable,
                             "opaque storage never becomes mmap-pageable"
                         );
-                        assert_eq!(matches!(&source.packed, Cow::Borrowed(_)), steps[0] == 1);
-                        assert_eq!(matches!(&source.scales, Cow::Borrowed(_)), steps[1] == 1);
+                        assert_eq!(
+                            source.packed.as_ptr() == packed_view.data_ptr::<u8>(),
+                            steps[0] == 1
+                        );
+                        assert_eq!(
+                            source.scales.as_ptr() == scale_view.data_ptr::<f32>(),
+                            steps[1] == 1
+                        );
                         if steps[0] == 1 {
                             assert_eq!(source.packed.as_ptr(), packed_view.data_ptr::<u8>());
                         }
                         if steps[1] == 1 {
                             assert_eq!(source.scales.as_ptr(), scale_view.data_ptr::<f32>());
                         }
-                        assert_eq!(&*source.packed, &quantized.packed);
-                        assert_eq!(&*source.scales, &quantized.scales);
+                        assert_eq!(source.packed, quantized.packed.as_slice());
+                        assert_eq!(source.scales, quantized.scales.as_slice());
                         match (&source.zero_points, &point_view) {
                             (Some(data), Some(view)) => {
-                                assert_eq!(matches!(data, Cow::Borrowed(_)), steps[2] == 1);
+                                assert_eq!(data.as_ptr() == view.data_ptr::<u8>(), steps[2] == 1);
                                 if steps[2] == 1 {
                                     assert_eq!(data.as_ptr(), view.data_ptr::<u8>());
                                 }
-                                assert_eq!(
-                                    data.as_ref(),
-                                    quantized.zero_points.as_deref().unwrap()
-                                );
+                                assert_eq!(*data, quantized.zero_points.as_deref().unwrap());
                             }
                             (None, None) => {}
                             _ => panic!("optional zero-point storage changed"),
@@ -3681,7 +3867,7 @@ mod tests {
         {
             let mut views = [packed.view(), scales.view(), points.view()];
             views[slot].device = DeviceId::cuda(0);
-            let failure = QuantizedExperts::new(
+            let failure = QuantizedExpertMetadata::new(
                 "fc1",
                 &views[0],
                 &views[1],
@@ -3785,7 +3971,7 @@ mod tests {
         }
     }
 
-    fn overflow_test_kernel() -> Box<dyn Kernel> {
+    fn overflow_test_kernel() -> QMoEKernel {
         let inputs = [
             Some((DataType::Float32, &[1, 16][..])),
             Some((DataType::Float32, &[1, 1])),
@@ -3797,7 +3983,7 @@ mod tests {
         ];
         let attrs = attributes(4, 16, 1, false);
         let (graph, node) = model_node("QMoE", &inputs, &[1, 16], &attrs);
-        Box::new(test_kernel(&graph, node))
+        test_kernel(&graph, node)
     }
 
     fn assert_kernel_failure_contains(result: Result<()>, expected: &str) {
@@ -3930,8 +4116,9 @@ mod tests {
         scale_multiplier: f32,
     ) -> MmapRun {
         const EXPERTS: usize = 4;
-        const ROWS: usize = 4;
         const HIDDEN: usize = 16;
+        assert!(input.len().is_multiple_of(HIDDEN));
+        let rows = input.len() / HIDDEN;
         const INTER: usize = 16;
         const BITS: usize = 4;
         const BLOCK: usize = 16;
@@ -4091,11 +4278,11 @@ mod tests {
             prefetch_experts,
             prepared_projection: std::cell::Cell::new(None),
         };
-        let x = Owned::f32(&[ROWS, HIDDEN], input);
+        let x = Owned::f32(&[rows, HIDDEN], input);
         let mut final_output = None;
         for router in routers {
-            let router = Owned::f32(&[ROWS, EXPERTS], router);
-            let mut output = Owned::zeros_f32(&[ROWS, HIDDEN]);
+            let router = Owned::f32(&[rows, EXPERTS], router);
+            let mut output = Owned::zeros_f32(&[rows, HIDDEN]);
             kernel
                 .execute_prepared(
                     &[
@@ -4149,8 +4336,8 @@ mod tests {
     }
 
     /// Configurable mmap-backed route-first QMoE workload used for A/B
-    /// prefetch benchmarking. Unlike [`run_mmap_qmoe_sequence_prefetch`] (fixed
-    /// 4×16 fixture dims), this builds arbitrarily sized expert-major weights so
+    /// prefetch benchmarking. Unlike [`run_mmap_qmoe_sequence_prefetch`] (small
+    /// 16-wide fixture), this builds arbitrarily sized expert-major weights so
     /// the host-side dequant cost is large enough to observe compute/transfer
     /// overlap. Returns the final output, a stats snapshot, and the wall-clock
     /// elapsed across all decode steps.
@@ -5229,8 +5416,8 @@ mod tests {
                     let pv: [_; 3] = std::array::from_fn(|i| p[i].view());
                     let sv: [_; 3] = std::array::from_fn(|i| sc[i].view());
                     let zv: [_; 3] = std::array::from_fn(|i| zp[i].view());
-                    let sources: [_; 3] = std::array::from_fn(|i| {
-                        QuantizedExperts::new(
+                    let metadata: [_; 3] = std::array::from_fn(|i| {
+                        QuantizedExpertMetadata::new(
                             "test projection",
                             &pv[i],
                             &sv[i],
@@ -5244,9 +5431,34 @@ mod tests {
                         )
                         .unwrap()
                     });
+                    let views: [_; 3] = std::array::from_fn(|i| {
+                        bank_snapshot_views(pv[i], sv[i], affine.then_some(zv[i]))
+                    });
+                    let snapshots: [_; 3] =
+                        std::array::from_fn(|i| InputSnapshots::new(&views[i]).unwrap());
+                    let mut storage = snapshots.each_ref().map(bank_snapshot_storage);
+                    let mut lanes = storage.each_mut().map(|storage| {
+                        storage
+                            .each_mut()
+                            .map(|values| ProjectionScratch::test_binding(values))
+                    });
+                    let [a, b, c] = &mut lanes;
+                    let values = [
+                        snapshots[0].read(a).unwrap(),
+                        snapshots[1].read(b).unwrap(),
+                        snapshots[2].read(c).unwrap(),
+                    ];
+                    let sources: [_; 3] = std::array::from_fn(|i| {
+                        metadata[i].bind(values[i].bank(input_workspace::Bank::First).unwrap())
+                    });
                     let (fc1, fc2) = (&sources[0], &sources[1]);
                     let fc3 = separate.then_some(&sources[2]);
-                    let bytes = DequantizedExpert::expanded_bytes(fc1, fc2, fc3).unwrap();
+                    let bytes = QuantizedExpertMetadata::expanded_bytes(
+                        fc1.metadata,
+                        fc2.metadata,
+                        fc3.map(|weights| weights.metadata),
+                    )
+                    .unwrap();
                     let input = pseudo_random_values(2 * H, 0xdeadbeef);
                     let tasks = [(1, 0, 0.25), (0, 1, 0.75), (1, 2, -0.5)];
                     let biases: [Vec<f32>; 3] = std::array::from_fn(|i| {
