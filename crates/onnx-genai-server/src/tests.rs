@@ -4575,16 +4575,18 @@ fn two_model_state() -> AppState {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let specs = vec![
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-a".to_string(),
-            path: path.clone(),
+            path: path.clone().into(),
             eager: true,
             warmup: false,
         },
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-b".to_string(),
-            path: path.clone(),
+            path: path.clone().into(),
             eager: true,
             warmup: false,
         },
@@ -4787,16 +4789,18 @@ fn lazy_state(config: ServerConfig) -> AppState {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let specs = vec![
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-a".to_string(),
-            path: path.clone(),
+            path: path.clone().into(),
             eager: true,
             warmup: false,
         },
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-b".to_string(),
-            path: path.clone(),
+            path: path.clone().into(),
             eager: false,
             warmup: false,
         },
@@ -5026,9 +5030,10 @@ async fn configured_warmup_runs_when_an_eager_model_loads() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let state = AppState::load_from_specs(
         vec![ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-a".to_string(),
-            path,
+            path: path.into(),
             eager: true,
             warmup: true,
         }],
@@ -6441,16 +6446,18 @@ async fn colliding_two_model_sessions(
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let specs = vec![
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-a".to_string(),
-            path: path.clone(),
+            path: path.clone().into(),
             eager: true,
             warmup: false,
         },
         ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model-b".to_string(),
-            path,
+            path: path.into(),
             eager: true,
             warmup: false,
         },
@@ -12979,9 +12986,10 @@ mod lora_http {
             ["a", "b"]
                 .into_iter()
                 .map(|name| ModelSpec {
+                    preset: None,
                     package_variant: None,
                     id: name.into(),
-                    path: root.path().join(name),
+                    path: root.path().join(name).into(),
                     eager: name == "a",
                     warmup: false,
                 })

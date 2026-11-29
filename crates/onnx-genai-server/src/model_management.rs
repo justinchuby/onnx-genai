@@ -5,6 +5,7 @@ use crate::{
     registry::ModelRegistry,
     routes::ApiError,
 };
+use anyhow::Context;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -14,6 +15,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 #[derive(Clone)]
 pub(crate) struct ModelManager(Arc<Inner>);
+#[derive(Clone)]
+pub(crate) struct WeakModelManager(Weak<Inner>);
+impl WeakModelManager {
+    pub(crate) fn upgrade(&self) -> Option<ModelManager> {
+        self.0.upgrade().map(ModelManager)
+    }
+}
 struct Inner {
     cache: ModelCache,
     registry: ModelRegistry,
@@ -153,8 +161,12 @@ impl ModelManager {
                 }),
                 progress: Mutex::new(ProgressState::default()),
             });
-            manager.0.registry.register_transfer(job)?;
+            manager.0.registry.register_transfer(job, None)?;
         }
+        manager
+            .0
+            .registry
+            .bind_model_manager(WeakModelManager(Arc::downgrade(&manager.0)))?;
         Ok(manager)
     }
     async fn operation(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -176,7 +188,8 @@ impl ModelManager {
         self.0.events.subscribe()
     }
     pub(crate) fn has_transfer(&self, id: &str) -> Result<bool, ApiError> {
-        Ok(self.0.registry.transfer(id).map_err(internal)?.is_some())
+        let id = self.0.registry.managed_operation_id(id).map_err(internal)?;
+        Ok(self.0.registry.transfer(&id).map_err(internal)?.is_some())
     }
     pub(crate) fn ensure_catalog_ready(&self) -> Result<(), ApiError> {
         self.0.cache.ensure_ready().map_err(|error| {
@@ -199,22 +212,124 @@ impl ModelManager {
         Arc::clone(&self.0.permits).try_acquire_owned().map_err(|_|ApiError::too_many_requests("model download concurrency is full; pause an active download or retry after it finishes"))
     }
     pub(crate) async fn start(&self, request: HubModel) -> Result<(), ApiError> {
+        self.start_reserved(request, None).await
+    }
+    /// An opaque file-selection id can only be resumed from a known typed
+    /// record. Never reverse-engineer a repository/file from its display key.
+    pub(crate) fn request_from_wire(
+        &self,
+        id: String,
+        revision: Option<String>,
+        sidecars: Option<Vec<String>>,
+    ) -> Result<HubModel, ApiError> {
+        let known = match self.0.registry.cached_request(&id).map_err(internal)? {
+            Some(known) => Some(known),
+            None => self
+                .0
+                .registry
+                .transfer(&id)
+                .map_err(internal)?
+                .map(|job| job.request().clone()),
+        };
+        let request =
+            if let Some(known) = known.filter(|known| known.file().is_some() && known.id() == id) {
+                let known = if let Some(revision) = revision {
+                    known.with_revision(revision)
+                } else {
+                    Ok(known)
+                };
+                known.and_then(|known| {
+                    if sidecars.is_some() {
+                        known.with_sidecars(sidecars)
+                    } else {
+                        Ok(known)
+                    }
+                })
+            } else {
+                HubModel::new(id, revision.unwrap_or_else(|| "main".into()))
+                    .and_then(|model| model.with_sidecars(sidecars))
+            };
+        request.map_err(|error| ApiError::invalid_request(format!("{error:#}")))
+    }
+    async fn start_reserved(
+        &self,
+        request: HubModel,
+        reservation: Option<Arc<crate::registry::RemotePresetSource>>,
+    ) -> Result<(), ApiError> {
         let held = self.operation(request.id()).await.lock_owned().await;
         let manager = self.clone();
         tokio::spawn(async move {
             let _held = held;
             let _cache_operation = manager.0.cache_operations.lock().await;
-            manager.start_inner(request).await
+            manager.start_inner(request, reservation).await
         })
         .await
         .map_err(|error| internal(format!("model download admission task stopped: {error}")))?
     }
-    async fn start_inner(&self, request: HubModel) -> Result<(), ApiError> {
+    pub(crate) fn resolve_startup_local_path(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        self.0.cache.resolve_configured_path(path)
+    }
+
+    /// Startup owns the waiter until publication or a recoverable terminal
+    /// failure; it never binds HTTP with a transfer still running.
+    pub(crate) async fn download_for_startup(
+        &self,
+        request: HubModel,
+    ) -> anyhow::Result<Arc<crate::model_cache::PublishedPackage>> {
+        self.download_and_wait(request, None).await
+    }
+    pub(crate) async fn download_for_preset(
+        &self,
+        reservation: Arc<crate::registry::RemotePresetSource>,
+    ) -> anyhow::Result<Arc<crate::model_cache::PublishedPackage>> {
+        self.download_and_wait(reservation.request().clone(), Some(reservation))
+            .await
+    }
+    async fn download_and_wait(
+        &self,
+        request: HubModel,
+        reservation: Option<Arc<crate::registry::RemotePresetSource>>,
+    ) -> anyhow::Result<Arc<crate::model_cache::PublishedPackage>> {
+        let id = request.id().to_owned();
+        self.start_reserved(request, reservation).await.map_err(anyhow::Error::new).with_context(|| format!("resolve model download '{id}'; fix the source or retry with the same cache to resume"))?;
+        if let Some(job) = self.0.registry.transfer(&id)? {
+            let wait = {
+                let state = lock(&job.state);
+                match &*state {
+                    JobState::Running { done, .. } => Some(done.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(mut done) = wait {
+                done.wait_for(|finished| *finished).await.context("model download worker stopped; restart with the same cache to recover the persisted transfer")?;
+            }
+            if let Some(job) = self.0.registry.transfer(&id)? {
+                let snapshot = job.snapshot();
+                return Err(anyhow::Error::new(ApiError::unavailable(format!(
+                    "model download '{id}' did not publish: {}; fix the source and retry with the same cache to resume",
+                    snapshot
+                        .error
+                        .as_deref()
+                        .unwrap_or("download is paused or requires cache recovery")
+                ))));
+            }
+        }
+        self.0.registry.cached_packages()?.into_iter().find(|package| package.id() == id).ok_or_else(|| anyhow::Error::new(ApiError::unavailable(format!("managed source '{id}' was cancelled or completed without a published cache owner; retry the load to resolve its configured source, or restart to recover the catalog"))))
+    }
+
+    async fn start_inner(
+        &self,
+        request: HubModel,
+        reservation: Option<Arc<crate::registry::RemotePresetSource>>,
+    ) -> Result<(), ApiError> {
         self.ensure_catalog_ready()?;
         if let Some(job) = self.0.registry.transfer(request.id()).map_err(internal)? {
             if job.request != request {
                 return Err(ApiError::conflict(
-                    "an incomplete download for this model uses another revision; cancel it before changing revisions",
+                    "an incomplete download for this model uses another revision, hf-file or sidecar selection; cancel it before changing the source",
                 ));
             }
             let state = lock(&job.state);
@@ -267,19 +382,30 @@ impl ModelManager {
                 .cached_request(request.id())
                 .map_err(internal)?
             {
-                if cached.revision_identity() != request.revision_identity() {
+                let cached_preset = sources
+                    .iter()
+                    .find(|package| package.id() == request.id())
+                    .is_some_and(|package| package.plan().is_preset());
+                if cached.revision_identity() != request.revision_identity()
+                    && !(cached_preset && cached.same_repository_revision(&request))
+                {
                     return Err(ApiError::conflict(
-                        "this cached model uses another revision; delete it before changing revisions",
+                        "this cached model uses another revision or hf-file selection; delete it before changing the source",
                     ));
                 }
                 if sources
                     .iter()
                     .find(|package| package.id() == request.id())
-                    .is_some_and(|p| p.artifacts().is_none())
+                    .is_some_and(|p| p.is_executable() || p.plan().is_preset())
                 {
                     return Ok(());
                 }
-            } else {
+            } else if !self
+                .0
+                .registry
+                .authorizes_remote_download(&request, reservation.as_ref())
+                .map_err(internal)?
+            {
                 return Err(ApiError::conflict(
                     "model id belongs to an operator-configured source; choose another id or remove that configuration first",
                 ));
@@ -354,7 +480,11 @@ impl ModelManager {
             state: Mutex::new(JobState::Transition),
             progress: Mutex::new(ProgressState::default()),
         });
-        if let Err(rejected) = self.0.registry.register_transfer(Arc::clone(&job)) {
+        if let Err(rejected) = self
+            .0
+            .registry
+            .register_transfer(Arc::clone(&job), reservation.as_ref())
+        {
             match tokio::task::spawn_blocking(move || transfer.cancel()).await {
                 Ok(Ok(())) => {
                     return Err(ApiError::conflict(format!(
@@ -413,6 +543,7 @@ impl ModelManager {
         );
         let manager = self.clone();
         tokio::spawn(async move {
+            async {
             let _permit = permit;
             let outcome = transfer
                 .run(&manager.0.hub, &mut control, |progress| {
@@ -434,7 +565,6 @@ impl ModelManager {
                                     manager.event("download_finished", job.request.id(), json!({}));
                                     manager.event("models_reload", "*", json!({}));
                                     drop(_permit);
-                                    let _ = done.send(true);
                                     return;
                                 }
                                 Err(failure) => {
@@ -446,7 +576,6 @@ impl ModelManager {
                                         json!({"message":format!("{failure:#}")}),
                                     );
                                     drop(_permit);
-                                    let _ = done.send(true);
                                     return;
                                 }
                             }
@@ -464,7 +593,6 @@ impl ModelManager {
                                 json!({"message":message}),
                             );
                             drop(_permit);
-                            let _ = done.send(true);
                             return;
                         }
                         Ok(Err(failure)) => TransferOutcome::Failed(failure),
@@ -506,6 +634,11 @@ impl ModelManager {
                 json!({"status":"incomplete"}),
             );
             drop(_permit);
+            }.await;
+            // Completion means all worker-owned resource capabilities have
+            // been released, not merely that its last event was enqueued.
+            drop(job);
+            drop(manager);
             let _ = done.send(true);
         });
     }
@@ -540,9 +673,10 @@ impl ModelManager {
         );
     }
     pub(crate) async fn pause(&self, id: &str) -> Result<bool, ApiError> {
-        let guard = self.operation(id).await;
+        let id = self.0.registry.managed_operation_id(id).map_err(internal)?;
+        let guard = self.operation(&id).await;
         let _held = guard.lock().await;
-        self.pause_inner(id).await
+        self.pause_inner(&id).await
     }
     async fn pause_inner(&self, id: &str) -> Result<bool, ApiError> {
         let Some(job) = self.0.registry.transfer(id).map_err(internal)? else {
@@ -595,11 +729,11 @@ impl ModelManager {
         .map_err(|e| internal(format!("sidecar deletion task stopped: {e}")))?
     }
     pub(crate) async fn delete(&self, id: &str) -> Result<(), ApiError> {
-        let guard = self.operation(id).await;
+        let id = self.0.registry.managed_operation_id(id).map_err(internal)?;
+        let guard = self.operation(&id).await;
         let held = guard.lock_owned().await;
         // An admitted delete outlives its HTTP waiter, just like registry deletion.
         let manager = self.clone();
-        let id = id.to_owned();
         tokio::spawn(async move {
             let _held = held;
             let _cache_operation = manager.0.cache_operations.lock().await;
@@ -612,6 +746,7 @@ impl ModelManager {
         self.ensure_catalog_ready()?;
         self.pause_inner(id).await?;
         let job = self.0.registry.transfer(id).map_err(internal)?;
+        let cancelled_transfer = job.is_some();
         if let Some(job) = job {
             let previous = {
                 let mut state = lock(&job.state);
@@ -660,6 +795,11 @@ impl ModelManager {
                 }
             }
         }
+        if cancelled_transfer && self.0.registry.is_remote_preset(id).map_err(internal)? {
+            self.event("model_status", id, json!({"status":"unloaded"}));
+            self.event("models_reload", "*", json!({}));
+            return Ok(());
+        }
         self.0
             .registry
             .remove_cached(self.0.cache.clone(), id.into())
@@ -668,6 +808,19 @@ impl ModelManager {
         self.event("model_remove", id, json!({}));
         self.event("models_reload", "*", json!({}));
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn into_test_hub(self, hub: HubClient) -> Self {
+        let mut inner = Arc::try_unwrap(self.0)
+            .unwrap_or_else(|_| panic!("startup dependency injection precedes manager sharing"));
+        inner.hub = hub;
+        let manager = Self(Arc::new(inner));
+        manager
+            .0
+            .registry
+            .bind_model_manager(WeakModelManager(Arc::downgrade(&manager.0)))
+            .unwrap();
+        manager
     }
     #[cfg(test)]
     pub(crate) fn with_test_hub(
@@ -682,6 +835,12 @@ impl ModelManager {
 }
 
 impl TransferJob {
+    pub(crate) fn request(&self) -> &HubModel {
+        &self.request
+    }
+    pub(crate) fn is_executable(&self) -> bool {
+        self.plan.is_executable()
+    }
     pub(crate) fn artifacts(&self) -> Option<&crate::model_hub::GgufArtifacts> {
         self.plan.artifacts()
     }
@@ -1013,7 +1172,13 @@ mod tests {
             );
             assert_eq!(
                 props["nxrt_capabilities"]["managed_model_formats"],
-                json!(["nxrt_package", "ort_model_package", "gguf_artifact_set"])
+                json!([
+                    "nxrt_package",
+                    "ort_model_package",
+                    "gguf_artifact_set",
+                    "llama_server_preset",
+                    "repository_file_artifact_set"
+                ])
             );
             let (status,answer) = call(router.clone(),"POST","/v1/systemone",json!({"model":id,"state":text,"questions":{
                 "select":{"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}
@@ -1066,7 +1231,13 @@ mod tests {
         assert_eq!(props["nxrt_capabilities"]["model_management"], true);
         assert_eq!(
             props["nxrt_capabilities"]["managed_model_formats"],
-            json!(["nxrt_package", "ort_model_package", "gguf_artifact_set"])
+            json!([
+                "nxrt_package",
+                "ort_model_package",
+                "gguf_artifact_set",
+                "llama_server_preset",
+                "repository_file_artifact_set"
+            ])
         );
         assert_eq!(props["nxrt_capabilities"]["server_tools"], false);
         let mut feed = Feed::open(router.clone()).await;
@@ -1392,9 +1563,10 @@ mod tests {
             ..Default::default()
         };
         let spec = crate::ModelSpec {
+            preset: None,
             package_variant: None,
             id: "configured".into(),
-            path: root.path().join("future"),
+            path: root.path().join("future").into(),
             eager: false,
             warmup: false,
         };
@@ -1409,6 +1581,7 @@ mod tests {
         std::fs::write(external.path().join("operator-data"), "keep").unwrap();
         let state = crate::AppState::load_from_specs(
             vec![crate::ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "configured".into(),
                 path: external.path().into(),

@@ -25,6 +25,134 @@ lazy inference) returns an actionable 501 explaining the missing explicit ONNX
 graph/tensor bindings. Bare GGUF graph import remains unimplemented. `/props`
 advertises `gguf_artifact_set` separately from executable package formats.
 
+## Hub files and server presets
+
+Both server entry points accept the upstream source flags and environment names:
+
+```sh
+nxrt serve -hf organization/native-package --model-cache-dir ./model-cache
+nxrt serve --hf-repo organization/gguf:Q4_K_M -hff weights/model-Q8_0-00002-of-00002.gguf --model-cache-dir ./model-cache
+nxrt serve --models-preset ./models.ini --model-cache-dir ./model-cache
+```
+
+`-hf`/`-hfr` mean `--hf-repo` (`LLAMA_ARG_HF_REPO`); `-hff` means
+`--hf-file` (`LLAMA_ARG_HF_FILE`). Supply single-dash options and values as
+separate arguments: upstream does not accept `-hff=file.gguf`. Normalization is
+restricted to the server argument surface and preserves argument values, other
+subcommands, non-Unicode path arguments and `--` positional boundaries.
+
+For an artifact repository, an explicit file selects its exact case-sensitive
+relative path and overrides the repository's filename quant. Any selected GGUF
+shard selects the complete validated shard set, including when the selected
+anchor is not part one. Missing explicit paths fail without quant fallback.
+An explicit non-GGUF file remains an opaque artifact with separately selected
+optional sidecars. Exact file selectors have distinct stable managed keys (an
+opaque digest of the typed repository, variant and exact file), so two presets can select different files from the same
+repository/quant without overwriting each other. Their routing names remain the
+INI section names. Repository, variant, revision and exact file path remain
+structured manifest fields; the server never reconstructs them from that key.
+File-managed keys have no colon, so the pinned INI quant-tag canonicalization
+leaves them unchanged, including for repository names containing dots or dashes
+and Unicode filenames.
+Known cache/transfer keys from `GET /models` can be re-posted as `model` to resume
+their stored selection, preserving omitted revision/sidecar policy. Unknown
+opaque keys reject without network requests; no filename JSON field is added. `--no-mmproj`/`--no-mmproj-auto` disable automatic projector
+selection; `--mmproj-auto` and `LLAMA_ARG_MMPROJ_AUTO` select that policy.
+These flags do not remove assets from an authored executable package. An
+authored package rejects `--hf-file`; use its exact manifest variant instead.
+
+Root `preset.ini` takes priority over quant and explicit file selection, as in
+pinned upstream `common/download.cpp`. Only that bounded configuration file is
+downloaded. HTTP `POST /models` retains upstream's `model`, `revision` and
+`sidecars` contract; it has no `hf_file` extension. Downloading a preset through
+HTTP caches it without silently importing its sections into the running router.
+A cached preset or opaque/GGUF file has `executable:false` and an actionable 501
+load error. Single-model `-hf` downloads its source before binding HTTP and
+loads only an actual executable package; an artifact-only source is retained
+in the cache when this startup correctly refuses to execute it.
+
+`--models-preset` (`LLAMA_ARG_MODELS_PRESET`) interprets a local INI file. Starting
+with `-hf` against a preset repository interprets its pinned cached INI instead.
+For example:
+
+```ini
+version = 1
+[*]
+backend = native
+device = cpu
+ctx-size = 2048
+temp = 0.7
+
+[assistant]
+hf-repo = organization/native-package
+load-on-startup = false
+dedup-cache-models = true
+
+[local]
+model = models/exported-package
+load-on-startup = true
+```
+
+An unloaded remote section is a typed declaration: catalog startup does not
+resolve its Hub metadata, create a stage, reserve download credits or invent a
+model path. First `/models/load` or inference resolves and downloads its source;
+`load-on-startup=true` does that before the listener binds. Concurrent inference
+loads share the managed transfer and serialize Engine construction afterwards.
+The same routing name as the repository is supported without holding its Engine
+load lock across publication. A weak manager connection avoids ownership cycles.
+Failed/paused transfers remain visible and resumable at the original immutable
+commit, including after restart. Admission preserves HTTP 429/409; network or
+paused terminal failures remain actionable unavailable responses. Deleting an
+incomplete transfer cancels its stage and refunds quota while retaining its
+configured remote declaration, so a later load can resolve it again.
+
+Option priority for propagated model controls is explicit CLI > named section
+> cached/directory source fields > `[*]` > inherited environment. Source fields
+remain independent: nonempty `hf-repo` takes precedence over `model`; explicitly
+empty `hf-repo` clears it. Stored cached commit and exact-file provenance survive
+layering until explicitly overridden. Upstream reserves router model/repository
+source flags rather than copying them to every child; `hf-file` and projector
+policy do propagate. Cached sources and future cache loads apply these typed
+source overrides using their stored repository identity, never a path guessed
+from the catalog name.
+Clap's value source distinguishes a default from an explicit default-valued
+argument or `false`; no value-equality heuristic is used. Global options also
+cascade to cached and directory-discovered models. Paths are relative to the
+server working directory, not the INI directory. Values are literal: quotes
+are retained, commas are not lists, `#`/`;` begin comments even within quotes,
+and multiline continuations are not shell syntax. Within a section header,
+`#` and `;` are literal name characters; comments start only after its first
+closing `]`. Trailing noncomment text after that bracket is rejected. Repeated keys keep the last
+value; repeated sections replace that section. Source parsing is pinned to
+upstream `918fe468`, bounded to 1 MiB and 4096 non-version assignments, with source/line
+diagnostics. Named-section quant suffixes use upstream canonicalization without
+rewriting an authored package's variant key. A normalized routing section can
+inherit an existing uniquely matching catalog source; its original case-sensitive
+authored variant remains the executable binding. Ambiguous inherited source
+names diagnose rather than choose a variant.
+
+Implemented INI options are model/HF sources, `load-on-startup`,
+`dedup-cache-models`, backend/device selection, context caps, temperature/top-p/
+top-k defaults (including explicit HTTP zero overriding a positive default), explicit Jinja source/file and `jinja=true`, including their
+supported CLI aliases and environment-name spellings. Model context metadata
+remains authoritative; excessive caps and per-decoder sampling on composed
+workflows reject before Engine construction. An explicit template retains its
+declared BOS/EOS tokens. Global inline and file-template text, model paths, and typed Hub
+repository/revision/file sources share immutable backing across lazy declarations;
+canonical local paths are resolved once per shared source and cache authority.
+The existing 1 MiB input and 4096 non-version assignment limits remain unchanged;
+header-only sections have no separate 4096-section cap, and their metadata grows
+linearly with the bounded input. No resolved-catalog source-size ceiling is
+imposed. Template files are read with the same 1 MiB bound only
+when their model loads, so an unused declaration does not open its file. Unknown and unsupported options (including GPU-layer
+placement, subprocess `stop-timeout` and a non-Jinja interpreter) are diagnosed
+rather than ignored. Resolved option origins remain attached to the model
+policy and appear in debug logs. Managed packages stay owned by registrations
+and workers; preset aliases cannot turn cache paths into unowned configured
+models. `dedup-cache-models=true` hides a duplicate cache row while retaining
+its actual owner, and configured references prevent destructive asset cleanup.
+This does not add bare GGUF graph import or execute tools in the server.
+
 ## Download, pause and resume
 
 ```http
@@ -91,7 +219,7 @@ LFS SHA-256 before planning. All remote file names are validated before index
 requests, including unselected names.
 
 The full selector is the model ID for progress, load, inference, resume and
-deletion. Its separate variant field persists in cache-manifest **version 3**;
+deletion. Its separate variant and exact file-selector fields persist in cache-manifest **version 4**;
 older cache versions are explicitly refused. Use a separate cache directory or a
 compatible build to access an older cache; the server does not rewrite or delete
 operator files to migrate it. Variants are independent cache entries, including
@@ -287,7 +415,7 @@ If transfer registration rejects a retained cache owner after staging, the serve
 cancels that unregistered stage and refunds its credit before returning 409;
 releasing the owner then permits same-process retry. A cleanup failure preserves
 the durable stage/quota and explicitly directs repair and restart recovery. Managed names and regular files are checked before recovery removes
-anything. Cache schema 3 persists purpose, roles, sidecar policy, immutable commit
+anything. Cache schema 4 persists purpose, roles, sidecar policy, exact file selection, immutable commit
 and integrity metadata; older schemas reject explicitly without rewriting user
 files. No migration shim or automatic graph import is provided.
 

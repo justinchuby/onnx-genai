@@ -753,7 +753,7 @@ pub(crate) mod tests {
                 )
                 .await;
                 let model = HubModel::new(id.into(), "main".into()).unwrap();
-                assert_eq!(model.repository, "owner/package");
+                assert_eq!(model.repository(), "owner/package");
                 let limits = HubLimits {
                     bytes: 64 * 1024,
                     files: 16,
@@ -917,7 +917,7 @@ pub(crate) mod tests {
                             precision: Some(precision.into()),
                             ..Default::default()
                         };
-                        for path in [spec.path.as_path(), control.path()] {
+                        for path in [spec.path.as_ref(), control.path()] {
                             let directory =
                                 onnx_genai_ort::ModelDirectory::load_with_package_selection(
                                     path, &selection,
@@ -933,7 +933,7 @@ pub(crate) mod tests {
                         onnx_genai_engine::EngineDecodeBackend::Native,
                         onnx_genai_engine::EngineDecodeBackend::Ort,
                     ] {
-                        let paths = std::iter::once(spec.path.as_path())
+                        let paths = std::iter::once(spec.path.as_ref())
                             .chain(control.as_ref().map(|(_, _, transfer)| transfer.path()));
                         for path in paths {
                             let mut engine = onnx_genai_engine::Engine::from_dir(
@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
                 .chain(
                     control
                         .as_ref()
-                        .map(|(_, _, transfer)| transfer.path().to_path_buf()),
+                        .map(|(_, _, transfer)| transfer.path().into()),
                 );
                 for path in paths {
                     let mut spec = published

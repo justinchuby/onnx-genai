@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
-use onnx_genai_server::{ServeArgs, run_serve};
+use clap::{CommandFactory, FromArgMatches, Parser};
+use onnx_genai_server::{ServeArgs, ServeInvocation, normalize_server_args, run_serve};
 
 /// Standalone entry point for the OpenAI-compatible server. The unified CLI
 /// exposes the same flags via `onnx-genai serve`; both share [`ServeArgs`] and
@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    run_serve(cli.serve).await
+    let matches = Cli::command()
+        .get_matches_from(normalize_server_args(&Cli::command(), std::env::args_os())?);
+    let cli = Cli::from_arg_matches(&matches)?;
+    run_serve(ServeInvocation::from_matches(cli.serve, &matches)?).await
 }

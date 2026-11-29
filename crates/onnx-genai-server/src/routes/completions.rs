@@ -2429,7 +2429,7 @@ fn requests_stochastic_sampling(request: &ChatCompletionRequest) -> bool {
         || request.top_n_sigma > 0.0
         || request.dynatemp_range > 0.0
         || request.seed.is_some()
-        || request.top_k > 0
+        || request.top_k.is_some_and(|top_k| top_k > 0)
         || request.min_p > 0.0
         || request.top_a > 0.0
         || request.typical_p < 1.0
@@ -2463,7 +2463,7 @@ fn build_generate_options(
             },
         ),
         top_p: request.top_p.unwrap_or(NEUTRAL_SAMPLING),
-        top_k: request.top_k,
+        top_k: request.top_k.unwrap_or(0),
         min_p: request.min_p,
         top_a: request.top_a,
         typical_p: request.typical_p,
@@ -2562,11 +2562,8 @@ fn apply_tool_output_constraint(
 /// an explicit request to sample, and a request that carries none of these
 /// defers the greedy decision (`None`) to the model's declared `do_sample`.
 ///
-/// `temperature`/`top_p`/`top_k` are passed as explicit values: the
-/// OpenAI-compatible schema always supplies them with documented defaults and
-/// cannot express "unspecified", so the API defaults win over any model-declared
-/// temperature/top_p/top_k, and only the greedy (do_sample) decision defers to
-/// the model.
+/// Optional wire fields retain presence. Omission inherits model/preset
+/// defaults; an explicitly supplied zero/default remains authoritative.
 pub(super) fn chat_sampling_overrides(request: &ChatCompletionRequest) -> SamplingOverrides {
     let requests_sampling = requests_stochastic_sampling(request);
     let greedy = if requests_sampling { Some(false) } else { None };
@@ -2579,12 +2576,9 @@ pub(super) fn chat_sampling_overrides(request: &ChatCompletionRequest) -> Sampli
         // full distribution, which is how a long agent turn degenerates.
         temperature: request.temperature,
         top_p: request.top_p,
-        // `top_k` is an extension the OpenAI schema never carries, and 0 is its
-        // "disabled" sentinel rather than a caller's choice. Treat an absent
-        // `top_k` as unspecified so a package that declares one keeps it,
-        // instead of every OpenAI client silently widening the model to the
-        // full vocabulary.
-        top_k: (request.top_k > 0).then_some(request.top_k),
+        // Presence is distinct from the disabled sentinel: an explicit zero
+        // must clear a preset's positive top-k while omission inherits it.
+        top_k: request.top_k,
     }
 }
 
@@ -3986,6 +3980,16 @@ mod sampling_resolution_tests {
             &chat_sampling_overrides(&explicit),
         );
         assert_eq!(options.top_k, 5, "an explicit top_k still wins");
+        let disabled = chat_request(json!({ "top_k": 0 }));
+        let mut options = build_generate_options(&disabled, DEFAULT_MAX_OUTPUT_TOKENS);
+        options.resolve_sampling_defaults(
+            Some(&declared_top_k(64)),
+            &chat_sampling_overrides(&disabled),
+        );
+        assert_eq!(
+            options.top_k, 0,
+            "explicit zero must disable the model/preset default rather than look absent"
+        );
     }
 
     // A silent completion request likewise adopts the model's declared regime.

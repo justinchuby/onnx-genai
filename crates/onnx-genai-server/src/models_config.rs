@@ -43,10 +43,14 @@ fn default_true() -> bool {
 /// A single model declaration: where to find it and whether to load it eagerly.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelSpec {
+    /// Startup-resolved policy; file-based model lists retain their own schema.
+    #[serde(skip)]
+    pub preset: Option<crate::ModelPresetRuntime>,
     /// User-defined identifier; used as the routing key in API requests (`"model"` field).
     pub id: String,
     /// Filesystem path to the model directory.
-    pub path: PathBuf,
+    #[serde(with = "shared_path")]
+    pub path: std::sync::Arc<Path>,
     /// Explicit named variant in an authored model-package manifest.
     #[serde(default)]
     pub package_variant: Option<String>,
@@ -59,6 +63,49 @@ pub struct ModelSpec {
     /// runtime allocations before the first user request. Defaults to `false`.
     #[serde(default)]
     pub warmup: bool,
+}
+
+/// Resolve each immutable input backing once per startup/cache authority.
+/// Keeping original Arcs in the map prevents pointer identity reuse.
+#[derive(Default)]
+pub(crate) struct SharedModelPaths(
+    std::collections::HashMap<usize, (std::sync::Arc<Path>, std::sync::Arc<Path>)>,
+);
+impl SharedModelPaths {
+    pub(crate) fn resolve_with(
+        &mut self,
+        source: &std::sync::Arc<Path>,
+        resolve: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    ) -> anyhow::Result<std::sync::Arc<Path>> {
+        let identity = std::sync::Arc::as_ptr(source) as *const () as usize;
+        if let Some((_, resolved)) = self.0.get(&identity) {
+            return Ok(std::sync::Arc::clone(resolved));
+        }
+        let resolved: std::sync::Arc<Path> = resolve(source)?.into();
+        self.0.insert(
+            identity,
+            (
+                std::sync::Arc::clone(source),
+                std::sync::Arc::clone(&resolved),
+            ),
+        );
+        Ok(resolved)
+    }
+}
+
+mod shared_path {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        path: &std::sync::Arc<Path>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        path.as_ref().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::sync::Arc<Path>, D::Error> {
+        PathBuf::deserialize(deserializer).map(Into::into)
+    }
 }
 
 /// Top-level structure for a TOML or JSON multi-model config file.
@@ -160,9 +207,10 @@ pub fn from_models_dir(dir: &Path) -> anyhow::Result<Vec<ModelSpec>> {
             continue;
         }
         specs.push(ModelSpec {
+            preset: None,
             package_variant: None,
             id,
-            path,
+            path: path.into(),
             eager: true,
             warmup: false,
         });
@@ -219,7 +267,7 @@ path = "/models/a"
         let config = config.validate().unwrap();
         assert_eq!(config.models.len(), 1);
         assert_eq!(config.models[0].id, "llm-a");
-        assert_eq!(config.models[0].path, PathBuf::from("/models/a"));
+        assert_eq!(config.models[0].path.as_ref(), Path::new("/models/a"));
         assert!(config.models[0].eager, "eager defaults to true");
         assert!(!config.models[0].warmup, "warmup defaults to false");
     }
@@ -380,7 +428,7 @@ path = "/x"
         assert_eq!(specs[0].id, "model-a");
         assert_eq!(specs[1].id, "model-b");
         assert!(specs[0].eager);
-        assert_eq!(specs[0].path, dir.path().join("model-a"));
+        assert_eq!(specs[0].path, dir.path().join("model-a").into());
     }
 
     #[test]

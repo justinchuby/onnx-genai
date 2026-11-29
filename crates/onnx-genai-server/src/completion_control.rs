@@ -290,9 +290,10 @@ mod tests {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = ["model-a", "model-b", "idle-model"].map(|id| crate::ModelSpec {
+            preset: None,
             package_variant: None,
             id: id.into(),
-            path: fixture.clone(),
+            path: fixture.clone().into(),
             eager: id != "idle-model",
             warmup: false,
         });

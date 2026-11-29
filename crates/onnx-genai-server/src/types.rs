@@ -245,8 +245,9 @@ pub struct ChatCompletionRequest {
     /// [`Self::sampling_overrides`].
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Absent defers to the model/preset; explicit zero disables top-k.
     #[serde(default)]
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     #[serde(default)]
     pub min_p: f32,
     #[serde(default)]
