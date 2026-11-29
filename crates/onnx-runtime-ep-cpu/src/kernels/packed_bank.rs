@@ -59,6 +59,28 @@ impl<'a> Prepared<'a> {
     }
 }
 impl Bank<'_> {
+    pub(super) fn block_width(&self) -> usize {
+        self.width
+    }
+
+    /// Borrow one canonical decoded block in caller-owned scratch. The row and
+    /// block indices come from validated route/projection geometry.
+    #[inline]
+    pub(super) fn decode_block<'scratch>(
+        &self,
+        row: usize,
+        block: usize,
+        scratch: &'scratch mut [f32; 256],
+    ) -> &'scratch [f32] {
+        let blocks = self.depth / self.width;
+        let source = (row * blocks + block) * self.block_bytes;
+        (self.decode)(
+            &self.data[source..source + self.block_bytes],
+            &mut scratch[..self.width],
+        );
+        &scratch[..self.width]
+    }
+
     pub(super) fn dot(&self, row: usize, input: &[f32], scratch: &mut [f32; 256]) -> f32 {
         assert_eq!(
             input.len(),
@@ -68,14 +90,10 @@ impl Bank<'_> {
         let blocks = self.depth / self.width;
         let mut sum = 0f32;
         for block in 0..blocks {
-            let source = (row * blocks + block) * self.block_bytes;
-            (self.decode)(
-                &self.data[source..source + self.block_bytes],
-                &mut scratch[..self.width],
-            );
+            let weights = self.decode_block(row, block, scratch);
             for (&a, &weight) in input[block * self.width..(block + 1) * self.width]
                 .iter()
-                .zip(&scratch[..self.width])
+                .zip(weights)
             {
                 sum += a * weight;
             }

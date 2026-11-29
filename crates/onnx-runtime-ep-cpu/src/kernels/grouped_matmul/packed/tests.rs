@@ -49,15 +49,19 @@ fn requirement(k: &Packed, x: &[TensorView], y: &TensorMut) -> WorkspaceRequirem
     .require_ready()
     .unwrap()
 }
-fn bytes(values: usize, routes: usize) -> usize {
-    (values * 4).next_multiple_of(align_of::<usize>()) + routes * size_of::<usize>()
+fn bytes(values: usize, index_words: usize) -> usize {
+    (values * 4).next_multiple_of(align_of::<usize>()) + index_words * size_of::<usize>()
 }
 fn bits(v: Vec<f32>) -> Vec<u32> {
     v.into_iter().map(f32::to_bits).collect()
 }
 // Previous flattened route/block order, retaining full X and route snapshots.
 fn reference(kernel: &Packed, inputs: &[TensorView]) -> Vec<f32> {
-    let mut y = Owned::zeros_f32(&[2, 2, 2]);
+    let mut y = Owned::zeros_f32(&[
+        inputs[0].shape[0],
+        inputs[2].shape[1],
+        kernel.metadata.shape()[1],
+    ]);
     let l = packed_group_layout(&kernel.metadata, inputs, &[y.view_mut()]).unwrap();
     let routes =
         super::super::route_indices(Op::GroupedMatMul { transposed: true }, &inputs[2], l.groups)
@@ -110,7 +114,7 @@ fn every_profile_and_strided_x_routes_match_previous_accumulation_bits() {
                     requirement(&k, &inputs, &output.view_mut()).bytes,
                     bytes(
                         8 + Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len(),
-                        4
+                        8
                     ) as u64
                 );
                 assert!(k.supports_strided_input(0) && k.supports_strided_input(2));
@@ -329,7 +333,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     use std::sync::Arc;
-    let expected = bytes(72, 4);
+    let expected = bytes(72, 8);
     let books = Arc::new(RecordingGovernor::new_host(expected as u64));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
@@ -344,7 +348,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let mut y = Owned::zeros_f32(&[2, 2, 2]);
     let request = requirement(&k, &inputs, &y.view_mut());
-    assert_eq!(request.bytes, bytes(8, 4) as u64);
+    assert_eq!(request.bytes, bytes(8, 8) as u64);
     let first = provider
         .allocate_workspace(expected, request.alignment, request.role())
         .unwrap();
@@ -378,7 +382,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         let request = requirement(&k, inputs, &y.view_mut());
         assert_eq!(
             request.bytes,
-            bytes(if iteration % 2 == 0 { 8 } else { 72 }, 4) as u64
+            bytes(if iteration % 2 == 0 { 8 } else { 72 }, 8) as u64
         );
         let mut allocation = provider
             .allocate_workspace(request.bytes as usize, request.alignment, request.role())
@@ -434,7 +438,7 @@ fn metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometr
                 .unwrap();
             assert_eq!(
                 req.bytes,
-                bytes(8 + row, 4) as u64,
+                bytes(8 + row, 8) as u64,
                 "{} mode={mode}",
                 format.name()
             );
@@ -472,4 +476,73 @@ fn metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometr
             .is_err()
         );
     }
+}
+
+#[test]
+fn repeated_expert_occurrences_preserve_all_lanes_and_nonfinite_accumulation_bits() {
+    for &format in Format::ALL {
+        let width = format.block().0;
+        let k = kernel(format, [3, 2, 2 * width]);
+        for routes in [[2, 2, 2, 2], [0, 2, 2, 0]] {
+            for nonfinite in [false, true] {
+                let mut f = fixture(format);
+                f[2] = Owned::i64(&[2, 2], &routes);
+                if nonfinite {
+                    f[0].bytes[..4].copy_from_slice(&f32::NAN.to_ne_bytes());
+                    f[0].bytes[4..8].copy_from_slice(&f32::INFINITY.to_ne_bytes());
+                }
+                let expected = reference(&k, &f.iter().map(Owned::view).collect::<Vec<_>>());
+                for mode in [0, 2, 4] {
+                    let x = Repacked::new(&f[0], mode);
+                    let inputs = [x.view(), f[1].view(), f[2].view()];
+                    let mut output = Owned::zeros_f32(&[2, 2, 2]);
+                    k.execute_prepared(&inputs, &mut [output.view_mut()])
+                        .unwrap();
+                    assert_eq!(
+                        bits(output.to_f32()),
+                        bits(expected.clone()),
+                        "{} routes={routes:?} nonfinite={nonfinite} layout={mode}",
+                        format.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unique_experts_keep_original_output_order_and_accumulation_bits() {
+    for &format in Format::ALL {
+        let (width, block_bytes) = format.block();
+        let k = kernel(format, [4, 2, 2 * width]);
+        let mut f = fixture(format);
+        let bytes = (0..16 * block_bytes)
+            .map(|i| ((i * 17 + 93) % 117) as u8)
+            .collect::<Vec<_>>();
+        f[1] = Owned::u8(&[bytes.len()], &bytes);
+        f[2] = Owned::i64(&[2, 2], &[3, 0, 1, 2]);
+        let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+        let expected = reference(&k, &inputs);
+        let mut output = Owned::zeros_f32(&[2, 2, 2]);
+        k.execute_prepared(&inputs, &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(bits(output.to_f32()), bits(expected), "{}", format.name());
+    }
+}
+
+#[test]
+fn single_occurrence_needs_only_the_normalized_route_slot() {
+    let k = kernel(Format::Q4_0, [3, 2, 64]);
+    let mut f = fixture(Format::Q4_0);
+    f[0] = Owned::f32(&[1, 64], &f[0].to_f32()[..64]);
+    f[2] = Owned::i64(&[1, 1], &[2]);
+    let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+    let mut output = Owned::zeros_f32(&[1, 1, 2]);
+    assert_eq!(
+        requirement(&k, &inputs, &output.view_mut()).bytes,
+        bytes(2, 1) as u64
+    );
+    k.execute_prepared(&inputs, &mut [output.view_mut()])
+        .unwrap();
+    assert_eq!(bits(output.to_f32()), bits(reference(&k, &inputs)));
 }
