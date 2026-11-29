@@ -549,6 +549,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/check_documented_commands.py
 
+      - name: Test feature-gate fallback coverage diagnostics
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p test_check_feature_gate_coverage.py
+
       - name: Check feature-gated fast paths have fallback coverage
         if: ${{ !cancelled() }}
         run: python3 scripts/check_feature_gate_coverage.py
