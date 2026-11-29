@@ -3,16 +3,16 @@
 
 The rule
 --------
-Any `#[cfg(feature = "mlas")]` block (or similar unreachable-on-target gate)
+Any `#[cfg(feature = "mlas")]` block (or similar optional-reference gate)
 that guards a performance fast path inside a kernel implementation MUST have
 either:
   1. A non-gated fast path immediately following it (another early-return that
-     does NOT require the unreachable feature), OR
+     does NOT require the optional reference feature), OR
   2. A `_TEST_HITS` counter on the fallback path proving that the slow path is
      monitored via the dispatch manifest.
 
 If neither condition holds, the kernel has a silent performance cliff on
-platforms where the feature is unavailable — exactly the defect that made Clip
+builds where the optional reference feature is disabled — exactly the defect that made Clip
 76.8% of MobileNetV2 runtime (instance #14) and Conv scalar-only on macOS
 (instance #8).
 
@@ -91,11 +91,9 @@ except ModuleNotFoundError:
 
 # ─── Configuration ──────────────────────────────────────────────────────────
 
-# Features that are unreachable on specific platforms we ship on.
-# Format: (feature_name, description_of_unreachability)
-UNREACHABLE_FEATURES = [
-    ("mlas", "mlas-sys is x86_64-linux-gnu only; unreachable on macOS/aarch64"),
-]
+# Non-default reference features omitted from shipped builds. Availability of
+# their optional libraries on the host says nothing about fallback coverage.
+OPTIONAL_REFERENCE_FEATURES = ("mlas",)
 
 # Directory containing kernel implementations.
 KERNEL_DIR = Path("crates/onnx-runtime-ep-cpu/src/kernels")
@@ -103,10 +101,10 @@ KERNEL_DIR = Path("crates/onnx-runtime-ep-cpu/src/kernels")
 # Exemption file: deliberate decisions not to optimize, with Amdahl reasoning.
 EXEMPTION_FILE = Path("feature_gate_exemptions.toml")
 
-# Pattern for cfg(feature = "X") where X is an unreachable feature.
+# Pattern for cfg(feature = "X") where X is an optional reference feature.
 CFG_FEATURE_PATTERN = re.compile(
     r'#\[cfg\((?:all\()?(?:.*,\s*)?feature\s*=\s*"(' +
-    "|".join(re.escape(f) for f, _ in UNREACHABLE_FEATURES) +
+    "|".join(re.escape(f) for f in OPTIONAL_REFERENCE_FEATURES) +
     r')"'
 )
 
@@ -125,7 +123,7 @@ FAST_PATH_CALL_PATTERN = re.compile(
 # Pattern detecting a function defined behind cfg(feature = "mlas").
 GATED_FN_PATTERN = re.compile(
     r'#\[cfg\((?:all\()?(?:.*,\s*)?feature\s*=\s*"(' +
-    "|".join(re.escape(f) for f, _ in UNREACHABLE_FEATURES) +
+    "|".join(re.escape(f) for f in OPTIONAL_REFERENCE_FEATURES) +
     r')"\)?\)\]\s*\n\s*(?:pub(?:\(crate\))?\s+)?fn\s+(\w+)'
 )
 
@@ -164,7 +162,7 @@ def find_gated_calls_in_execute(source: str, start: int, end: int) -> list[dict]
     lines = source.split('\n')
     block_text = '\n'.join(lines[start:end + 1])
     
-    # First, find all functions defined behind the unreachable feature gate.
+    # First, find all functions defined behind the optional reference feature gate.
     gated_fns = set()
     full_lines = source.split('\n')
     for match in GATED_FN_PATTERN.finditer(source):
@@ -443,21 +441,20 @@ def main() -> int:
                     f"  ✗ {v['file']}:{v['line']}: cfg(feature = \"{v['feature']}\") "
                     f"guards a fast path in `execute` but the fallback has no "
                     f"non-gated fast path and no _TEST_HITS counter. The optimization "
-                    f"is unreachable on platforms where '{v['feature']}' is unavailable "
-                    f"(macOS/aarch64). Add a platform-native fast path or instrument "
+                    f"is absent when the optional '{v['feature']}' reference feature "
+                    f"is not enabled, including shipped builds. Add a native fast path or instrument "
                     f"the fallback with a _TEST_HITS counter so the dispatch manifest "
                     f"can track it."
                 )
                 print()
             print(f"{len(unexempted)} unexempted violation(s).")
             print()
-            print("Why this matters: cfg(feature = \"mlas\") is unreachable on macOS/")
-            print("aarch64 (mlas-sys is x86_64-linux-gnu only). Without a non-gated")
-            print("fast path or a monitored fallback, the op silently degrades to a")
-            print("pathologically slow scalar implementation on Apple Silicon.")
+            print("Why this matters: optional reference features are not enabled in")
+            print("shipped builds. A linked-reference research build can hide an")
+            print("unmonitored fallback even when the host supports the library.")
             print()
             print("Fix options:")
-            print("  1. Add a platform-native fast path (NEON/vDSP/Accelerate)")
+            print("  1. Add a native fast path appropriate to the supported CPU targets")
             print("  2. Add a _TEST_HITS counter on the fallback and a manifest row")
             print("     declaring the expected tier (even if tier3/scalar)")
             print("  3. If the fallback is genuinely acceptable (Amdahl: negligible")
