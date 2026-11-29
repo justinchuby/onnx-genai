@@ -21,29 +21,18 @@ pub(crate) struct ArtifactPublications {
     "GGUF cache transaction committed but cleanup/publication is pending: {0}; restart the server to finish its durable transaction before further mutation"
 )]
 pub(crate) struct ArtifactCommitPending(pub(super) String);
+
+use onnx_genai_cache_fs::open_directory_for_durability;
+
 impl CacheRoot {
-    pub(super) fn sync_directory(&self, path: &Path) -> anyhow::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(not(windows))]
-        options.read(true);
+    fn validate_artifact_transaction_durability(&self) -> anyhow::Result<()> {
         #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // CreateFile requires BACKUP_SEMANTICS for directory handles;
-            // FlushFileBuffers (File::sync_all) requires GENERIC_WRITE.
-            // https://learn.microsoft.com/windows/win32/fileio/obtaining-a-handle-to-a-directory
-            // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers
-            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-            options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        }
-        options
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "open cache directory '{}' for transaction durability; ensure the cache directory permits metadata updates",
-                    path.display()
-                )
-            })?
+        drop(open_directory_for_durability(&self.path)?);
+        Ok(())
+    }
+
+    pub(super) fn sync_directory(&self, path: &Path) -> anyhow::Result<()> {
+        open_directory_for_durability(path)?
             .sync_all()
             .with_context(|| {
                 format!(
@@ -183,10 +172,20 @@ impl CacheRoot {
         Ok(())
     }
     pub(super) fn publish_commit_journal(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.publish_commit_journal_with_durability_check(bytes, || {
+            self.validate_artifact_transaction_durability()
+        })
+    }
+    fn publish_commit_journal_with_durability_check(
+        &self,
+        bytes: &[u8],
+        durability_check: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         ensure!(
             bytes.len() as u64 <= STORED_PLAN_BYTES,
             "artifact journal exceeds its independent metadata hard bound; reduce the transaction"
         );
+        durability_check()?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         let mut file = self.directory.open_with(PREPARE, &options).context("create owned artifact journal preparation; repair cache permissions or restart to clean an interrupted preparation")?;
@@ -204,7 +203,21 @@ impl CacheRoot {
         Ok(())
     }
     pub(super) fn recover_artifact_commit(&self) -> anyhow::Result<()> {
-        if self.directory.exists(PREPARE) {
+        self.recover_artifact_commit_with_durability_check(|| {
+            self.validate_artifact_transaction_durability()
+        })
+    }
+    fn recover_artifact_commit_with_durability_check(
+        &self,
+        durability_check: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let has_prepare = self.directory.exists(PREPARE);
+        let has_journal = self.directory.exists(JOURNAL);
+        if !has_prepare && !has_journal {
+            return Ok(());
+        }
+        durability_check()?;
+        if has_prepare {
             let metadata = self.directory.symlink_metadata(PREPARE)?;
             ensure!(
                 metadata.is_file() && metadata.len() <= STORED_PLAN_BYTES,
@@ -212,7 +225,7 @@ impl CacheRoot {
             );
             self.directory.remove_file(PREPARE)?;
         }
-        if !self.directory.exists(JOURNAL) {
+        if !has_journal {
             return Ok(());
         }
         let metadata = self.directory.symlink_metadata(JOURNAL)?;
@@ -347,6 +360,45 @@ impl CacheRoot {
 mod tests {
     use super::*;
     use crate::model_hub::{HubModel, gguf::fixture};
+
+    #[test]
+    fn durability_rejection_precedes_journal_publication_and_replay_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let reject = || anyhow::bail!("unsupported cache filesystem");
+
+        let mut checked = false;
+        cache
+            .0
+            .recover_artifact_commit_with_durability_check(|| {
+                checked = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!checked, "clean caches do not need transaction durability");
+
+        let error = cache
+            .0
+            .publish_commit_journal_with_durability_check(b"{}", reject)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported cache filesystem"), "{error}");
+        assert!(!root.path().join(PREPARE).exists());
+        assert!(!root.path().join(JOURNAL).exists());
+
+        std::fs::write(root.path().join(PREPARE), b"prepared").unwrap();
+        let error = cache
+            .0
+            .recover_artifact_commit_with_durability_check(reject)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported cache filesystem"), "{error}");
+        assert_eq!(
+            std::fs::read(root.path().join(PREPARE)).unwrap(),
+            b"prepared"
+        );
+    }
+
     fn limits() -> CacheLimits {
         CacheLimits {
             bytes: 1024 * 1024,

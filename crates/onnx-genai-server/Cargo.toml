@@ -63,6 +63,7 @@ native-backend = ["onnx-genai-engine/native-backend"]
 mlas = ["native-backend", "onnx-genai-engine/mlas"]
 
 [dependencies]
+onnx-genai-cache-fs = { path = "../onnx-genai-cache-fs", version = "=0.1.0-dev.6" }
 cap-std = "4.0.3"
 onnx-runtime-memory-api = { workspace = true }
 onnx-genai = { path = "../onnx-genai", version = "=0.1.0-dev.6", default-features = false }
