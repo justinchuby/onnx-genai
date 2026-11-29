@@ -1,0 +1,218 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+case	presence_r1_d0_s0_ordered	1	0	charged=0	funded=0	owners=[]
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	0	1240000	16.352	16.340
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	0	18000	1138.456	1138.444
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	0	18000	1169.213	1167.778
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	0	1220000	16.573	16.549
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	1	1240000	16.272	16.272
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	1	18000	1136.991	1136.778
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	1	18000	1156.968	1155.333
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	1	1220000	16.495	16.495
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	2	1260000	16.041	16.042
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	2	18000	1148.127	1146.389
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	2	18000	1148.060	1143.167
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	2	1240000	16.257	16.257
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	3	1220000	16.405	16.406
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	3	18000	1132.363	1132.389
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	3	18000	1127.729	1127.778
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	3	1240000	16.294	16.290
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	4	1220000	16.625	16.592
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	4	18000	1136.232	1136.222
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_run_and_output_drop	1	0	4	18000	1118.856	1118.889
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d0_s0_ordered_scalar_control	1	0	4	1240000	16.281	16.281
+case	presence_r8_d0_s0_ordered	8	0	charged=0	funded=0	owners=[]
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	0	1240000	16.166	16.169
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	0	5000	4919.933	4920.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	0	5000	4862.333	4860.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	0	1260000	16.034	16.034
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	1	1260000	15.917	15.916
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	1	5000	4849.742	4849.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	1	5000	4851.775	4852.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	1	1260000	16.059	16.059
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	2	1260000	16.019	16.020
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	2	5000	4850.425	4850.400
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	2	5000	4851.658	4851.600
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	2	1260000	16.095	16.095
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	3	1260000	16.097	16.097
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	3	5000	4848.642	4848.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	3	5000	4841.000	4841.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	3	1260000	16.090	16.090
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	4	1260000	16.091	16.091
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	4	5000	4846.392	4846.600
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_run_and_output_drop	8	0	4	5000	4859.225	4859.200
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r8_d0_s0_ordered_scalar_control	8	0	4	1260000	16.090	16.091
+case	presence_r64_d0_s0_ordered	64	0	charged=0	funded=0	owners=[]
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	0	1240000	16.154	16.155
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	0	1000	62360.209	62361.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	0	1000	62261.250	62262.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	0	1240000	16.150	16.150
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	1	1240000	16.166	16.167
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	1	1000	62445.500	62441.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	1	1000	61905.625	61906.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	1	1260000	15.913	15.914
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	2	1280000	15.741	15.741
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	2	1000	62499.917	62500.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	2	1000	62463.083	62463.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	2	1260000	15.989	15.989
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	3	1280000	15.737	15.737
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	3	1000	61926.333	61927.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	3	1000	62430.333	62430.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	3	1260000	16.090	16.090
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	4	1280000	15.814	15.814
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	4	1000	62150.334	62151.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_run_and_output_drop	64	0	4	1000	62371.750	62372.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_ordered_scalar_control	64	0	4	1260000	15.983	15.983
+case	presence_r64_d0_s0_permuted	64	0	charged=0	funded=0	owners=[]
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	0	1260000	16.036	16.036
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	0	1000	61787.417	61788.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	0	1000	61897.542	61899.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	0	1240000	16.174	16.174
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	1	1260000	15.913	15.913
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	1	1000	61911.542	61907.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	1	1000	61915.792	61916.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	1	1240000	16.176	16.176
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	2	1280000	15.863	15.863
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	2	1000	61714.709	61714.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	2	1000	61851.459	61851.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	2	1260000	16.099	16.099
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	3	1280000	15.866	15.866
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	3	1000	61776.250	61776.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	3	1000	61958.083	61958.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	3	1260000	16.115	16.116
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	4	1260000	15.873	15.874
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	4	1000	62074.500	62045.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_run_and_output_drop	64	0	4	1000	61927.542	61928.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r64_d0_s0_permuted_scalar_control	64	0	4	1260000	16.032	16.034
+case	presence_r1_d128_s0_ordered	1	128	charged=0	funded=0	owners=[]
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	0	1280000	15.833	15.836
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	0	1000	61964.750	61966.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	0	1000	62591.917	62592.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	0	1260000	15.896	15.896
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	1	1280000	15.774	15.775
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	1	1000	64885.459	64848.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	1	1000	64638.250	64537.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	1	1240000	16.235	16.235
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	2	1240000	16.209	16.209
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	2	1000	63729.625	63672.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	2	1000	65274.041	65275.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	2	1240000	16.314	16.314
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	3	1240000	16.273	16.273
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	3	1000	64618.959	64551.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	3	1000	63265.458	63266.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	3	1240000	16.226	16.227
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	4	1240000	16.294	16.294
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	4	1000	63838.584	63839.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_run_and_output_drop	1	128	4	1000	62819.833	62821.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s0_ordered_scalar_control	1	128	4	1260000	16.030	16.031
+case	presence_r1_d128_s128_ordered	1	128	charged=0	funded=0	owners=[]
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	0	1260000	16.056	16.058
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	0	1000	93445.750	93399.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	0	1000	92801.042	92701.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	0	1260000	15.875	15.875
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	1	1240000	16.320	16.300
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	1	1000	92414.958	92383.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	1	1000	92765.416	92680.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	1	1240000	16.241	16.236
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	2	1240000	16.218	16.219
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	2	1000	92387.416	92331.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	2	1000	91814.667	91772.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	2	1260000	15.935	15.936
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	3	1280000	15.758	15.759
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	3	1000	91603.250	91571.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	3	1000	91957.000	91949.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	3	1240000	16.370	16.319
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	4	1240000	16.340	16.318
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	4	1000	91895.792	91837.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_run_and_output_drop	1	128	4	1000	91968.792	91939.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_ordered_scalar_control	1	128	4	1260000	16.041	16.041
+case	presence_r1_d128_s128_permuted	1	128	charged=0	funded=0	owners=[]
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	0	1280000	15.824	15.827
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	0	1000	91968.959	91938.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	0	1000	92246.541	92246.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	0	1260000	16.055	16.055
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	1	1260000	16.108	16.092
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	1	1000	92398.709	92351.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	1	1000	92333.834	92272.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	1	1220000	16.422	16.423
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	2	1260000	15.908	15.909
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	2	1000	94893.917	94714.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	2	1000	93778.916	93770.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	2	1200000	16.893	16.860
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	3	1240000	16.383	16.383
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	3	1000	93325.583	93250.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	3	1000	91937.625	91905.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	3	1280000	15.746	15.746
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	4	1280000	15.732	15.733
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	4	1000	92034.792	92002.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_run_and_output_drop	1	128	4	1000	93402.958	93333.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	presence_r1_d128_s128_permuted_scalar_control	1	128	4	1260000	15.943	15.943

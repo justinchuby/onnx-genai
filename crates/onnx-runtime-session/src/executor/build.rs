@@ -1459,6 +1459,8 @@ impl Executor {
 
         // 4) name → value id and the set of caller-required inputs.
         let (input_index, required_inputs, name_index) = Self::build_name_indexes(&graph);
+        let supplied_host_inputs =
+            super::input_presence::SuppliedHostInputs::with_capacity(required_inputs.len());
         let overridable_inputs = graph.overridable_initializer_inputs().collect();
 
         let workspace_node_locations =
@@ -1504,6 +1506,7 @@ impl Executor {
             value_dtypes,
             plan,
             input_index,
+            supplied_host_inputs,
             required_inputs,
             overridable_inputs,
             has_symbols,

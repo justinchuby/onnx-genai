@@ -1,0 +1,41 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "command": [
+      "python3",
+      "scripts/ort_ab/test_gate_conformance.py"
+    ],
+    "exit_code": 0,
+    "stdout": "  round 1/2 done\n  round 2/2 done\n  round 1/2 done\n  round 2/2 done\n  round 1/2 done\n  round 2/2 done\nself-test: 0 failure(s)\n  round 1/2 done\n  round 2/2 done\n  round 1/2 done\n  round 2/2 done\n  round 1/4 done\n  round 2/4 done\n  round 3/4 done\n  round 4/4 done\n  round 1/2 done\n  round 2/2 done\n  decode round 1/2 done\n  decode round 2/2 done\n  round 1/2 done\n  round 2/2 done\n",
+    "stderr": ".............................................................................................................................\n----------------------------------------------------------------------\nRan 125 tests in 3.767s\n\nOK\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "stdout": "",
+    "stderr": "    Checking onnx-runtime-session v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-session)\n    Finished `dev` profile [unoptimized] target(s) in 2.38s\n"
+  }
+]

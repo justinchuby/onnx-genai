@@ -751,3 +751,104 @@ fn modern_loop_formal_cannot_also_be_an_initializer_default() {
         "{reason}"
     );
 }
+
+#[test]
+fn prepare_and_run_refresh_input_presence_before_default_shape_binding() {
+    let (graph, _) = parameter_graph(InputContract::Symbolic, false, false);
+    let mut session = InferenceSession::from_graph(graph).unwrap();
+    let allocator = session.host_tensor_allocator().unwrap();
+    let replacement = allocator.from_f32(&[3], &[2., 5., 8.]).unwrap();
+    let wrong_rank = allocator.from_f32(&[1, 3], &[2., 5., 8.]).unwrap();
+    session
+        .prepare_with_device_bindings(&[("parameter", &replacement)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    session
+        .prepare_with_device_bindings(&[], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(
+        session.run(&[]).unwrap()[0].try_as_slice_f32().unwrap(),
+        [4., 9.]
+    );
+    assert_eq!(
+        session.run(&[("parameter", &replacement)]).unwrap()[0]
+            .try_as_slice_f32()
+            .unwrap(),
+        [2., 5., 8.]
+    );
+    // Shape validation historically precedes duplicate-source rejection.
+    let error = session
+        .run(&[("parameter", &replacement), ("parameter", &wrong_rank)])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rank"), "{error}");
+    assert!(!error.contains("more than once"), "{error}");
+    let error = session
+        .prepare_with_device_bindings(
+            &[("parameter", &replacement), ("unknown", &replacement)],
+            &mut [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown"), "{error}");
+    session
+        .prepare_with_device_bindings(&[], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(
+        session.run(&[]).unwrap()[0].try_as_slice_f32().unwrap(),
+        [4., 9.]
+    );
+}
+
+#[test]
+fn many_default_inputs_restore_after_large_then_sparse_host_overrides() {
+    let mut graph = Graph::new();
+    graph.ir_version = Some(10);
+    graph.opset_imports.insert(String::new(), 17);
+    let names = (0..128)
+        .map(|i| format!("parameter_{i}"))
+        .collect::<Vec<_>>();
+    for (index, name) in names.iter().enumerate() {
+        let value = constant(
+            &mut graph,
+            name,
+            DataType::Float32,
+            vec![1],
+            floats(&[index as f32 + 1.]),
+            true,
+        );
+        graph.add_output(value);
+    }
+    let mut session = InferenceSession::from_graph(graph).unwrap();
+    let override_value = session
+        .host_tensor_allocator()
+        .unwrap()
+        .from_f32(&[1], &[-1.])
+        .unwrap();
+    let all = names
+        .iter()
+        .map(|name| (name.as_str(), &override_value))
+        .collect::<Vec<_>>();
+    assert!(
+        session
+            .run(&all)
+            .unwrap()
+            .iter()
+            .all(|output| output.try_as_slice_f32().unwrap() == [-1.])
+    );
+    let sparse = session
+        .run(&[(names[0].as_str(), &override_value)])
+        .unwrap();
+    assert_eq!(sparse[0].try_as_slice_f32().unwrap(), [-1.]);
+    for (index, output) in sparse.iter().enumerate().skip(1) {
+        assert_eq!(output.try_as_slice_f32().unwrap(), [index as f32 + 1.]);
+    }
+    for (index, output) in session.run(&[]).unwrap().iter().enumerate() {
+        assert_eq!(output.try_as_slice_f32().unwrap(), [index as f32 + 1.]);
+    }
+}

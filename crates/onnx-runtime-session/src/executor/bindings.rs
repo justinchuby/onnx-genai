@@ -1123,46 +1123,56 @@ impl Executor {
     /// Bind the graph's symbols to concrete sizes from the actual bound-input
     /// shapes, validating rank and static dims and detecting symbol conflicts.
     pub(super) fn bind_symbols<I: RunInput>(
-        &self,
+        &mut self,
         inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<HashMap<SymbolId, usize>> {
-        let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
-        for (name, tensor) in inputs {
-            let vid = *self
-                .input_index
-                .get(*name)
-                .ok_or_else(|| SessionError::InputNotFound {
-                    name: (*name).to_string(),
-                })?;
-            // Ordinary host uploads borrow/copy a contiguous byte prefix. A
-            // custom strided Tensor must never be silently reinterpreted as
-            // dense storage; explicit fixed-stride bindings carry that layout.
-            if !tensor.is_contiguous() {
-                return Err(SessionError::Internal(format!(
-                    "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary host input uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
-                    tensor.strides(),
-                    tensor.dtype(),
-                    tensor.shape()
-                )));
+        self.supplied_host_inputs.clear();
+        let result = (|| {
+            let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
+            for (argument, (name, tensor)) in inputs.iter().enumerate() {
+                let vid =
+                    *self
+                        .input_index
+                        .get(*name)
+                        .ok_or_else(|| SessionError::InputNotFound {
+                            name: (*name).to_string(),
+                        })?;
+                self.supplied_host_inputs.record(vid, argument);
+                // Ordinary host uploads borrow/copy a contiguous byte prefix. A
+                // custom strided Tensor must never be silently reinterpreted as
+                // dense storage; explicit fixed-stride bindings carry that layout.
+                if !tensor.is_contiguous() {
+                    return Err(SessionError::Internal(format!(
+                        "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary host input uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
+                        tensor.strides(),
+                        tensor.dtype(),
+                        tensor.shape()
+                    )));
+                }
+                self.bind_input_shape(name, vid, tensor.dtype(), tensor.shape(), &mut bindings)?;
             }
-            self.bind_input_shape(name, vid, tensor.dtype(), tensor.shape(), &mut bindings)?;
+            self.supplied_host_inputs.finish();
+            for (&vid, value) in &external.inputs {
+                let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
+                self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;
+            }
+            for vid in self.omitted_initializer_inputs(external) {
+                let weight = &self.graph.initializers[&vid];
+                let name = self
+                    .graph
+                    .value(vid)
+                    .name
+                    .as_deref()
+                    .unwrap_or("<unnamed default>");
+                self.bind_input_shape(name, vid, weight.dtype(), weight.dims(), &mut bindings)?;
+            }
+            Ok(bindings)
+        })();
+        if result.is_err() {
+            self.supplied_host_inputs.clear();
         }
-        for (&vid, value) in &external.inputs {
-            let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
-            self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;
-        }
-        for vid in self.omitted_initializer_inputs(inputs, external) {
-            let weight = &self.graph.initializers[&vid];
-            let name = self
-                .graph
-                .value(vid)
-                .name
-                .as_deref()
-                .unwrap_or("<unnamed default>");
-            self.bind_input_shape(name, vid, weight.dtype(), weight.dims(), &mut bindings)?;
-        }
-        Ok(bindings)
+        result
     }
 
     pub(super) fn bind_input_shape(

@@ -1,0 +1,206 @@
+diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md
+index 2320bf3bd..2d029a926 100644
+--- a/crates/onnx-runtime-session/benches/README.md
++++ b/crates/onnx-runtime-session/benches/README.md
+@@ -90,3 +90,25 @@ and smaller effects as unresolved. A local constructor win alone does not justif
+ adopting a production change; inspect the real provider/Session results and the
+ all-nonempty counterexample as well. No quota, retention, worker width or cache
+ configuration changes belong in this comparison.
++
++`--input-presence` measures real Session `run` and output drop for seven synthetic
++input/output-only cases: 1/8/64 required inputs; one required plus 128 defaults
++with either none or all defaults overridden. The 64-required and 129-supplied
++cases also run a fixed permuted input order. Every declared input is an output,
++so none can be eliminated as unused. These isolate binding/validation/collection;
++they are not decoder or model throughput. The TSV `k`/`n` columns hold required
++and default counts; the case label also records the override count. They check
++all outputs, stable manager/issuer charges and workspace identities (which may
++honestly be empty), zero warm issuer changes and zero teardown balance. Fixture
++tensors and general Session metadata are outside the workspace/derived-weight
++budget. Repeated run windows are bracketed by scalar controls. Existing NBits
++Session cases still require nonempty workspace identities.
++
++For an input-presence implementation comparison, use the same eight-position
++baseline/candidate order and balanced rotations specified above, running one
++fresh default process and one fresh input-presence process per position. Freeze
++identical harness sources before either build; vary only Session's input-presence
++implementation. Each case uses five samples and two run repetitions. Apply the
++same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
++rules. Preserve every observation, source identity and before/after host snapshot.
++No allocator/retention/worker/cache policy changes belong in this cohort.
+diff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs
+index 4019fb825..5dbd7f956 100644
+--- a/crates/onnx-runtime-session/benches/workspace_loan.rs
++++ b/crates/onnx-runtime-session/benches/workspace_loan.rs
+@@ -547,7 +547,6 @@ fn workspace_ids(manager: &ProcessMemoryManager) -> Vec<AllocationIdentity> {
+         .map(|a| a.identity)
+         .collect();
+     ids.sort_by_key(|id| format!("{id:?}"));
+-    assert!(!ids.is_empty());
+     ids
+ }
+ 
+@@ -585,6 +584,7 @@ fn session_case(k: usize, n: usize, samples: usize, smoke: bool, policy_rotation
+         warmed += 1;
+     }
+     let ids = workspace_ids(&manager);
++    assert!(!ids.is_empty());
+     let case = if policy_rotation.is_some() {
+         "session_lane_policy"
+     } else {
+@@ -699,6 +699,134 @@ fn layout_cases(samples: usize, smoke: bool) {
+     }
+ }
+ 
++// Synthetic input/output-only graphs isolate Session binding and collection;
++// they are valid ONNX contracts, not model-throughput measurements.
++fn input_presence_case(
++    required: usize,
++    defaults: usize,
++    overrides: usize,
++    permuted: bool,
++    samples: usize,
++    smoke: bool,
++) {
++    use onnx_runtime_session::{InferenceSession, Tensor as SessionTensor};
++    assert!(overrides <= defaults && required + defaults > 0);
++    let mut model = Graph::new();
++    model.ir_version = Some(10);
++    model.opset_imports.insert(String::new(), 17);
++    let names = (0..required)
++        .map(|i| format!("required_{i}"))
++        .chain((0..defaults).map(|i| format!("default_{i}")))
++        .collect::<Vec<_>>();
++    for (index, name) in names.iter().enumerate() {
++        let value = model.create_named_value(name, DataType::Float32, static_shape([1]));
++        model.add_input(value);
++        model.add_output(value);
++        if index >= required {
++            model.set_initializer(
++                value,
++                WeightRef::Inline(Arc::new(TensorData::from_raw(
++                    DataType::Float32,
++                    vec![1],
++                    9f32.to_le_bytes().to_vec(),
++                ))),
++            );
++        }
++    }
++    let (provider, books, pool, manager) = resources(u64::MAX, 0);
++    let mut session = InferenceSession::from_graph_with_provider(
++        model,
++        Arc::new(onnx_runtime_loader::WeightStore::new()),
++        std::path::Path::new("."),
++        provider.clone(),
++        None,
++    )
++    .unwrap();
++    let input = SessionTensor::from_f32(&[1], &[7.]).unwrap();
++    let mut inputs = names
++        .iter()
++        .take(required + overrides)
++        .map(|name| (name.as_str(), &input))
++        .collect::<Vec<_>>();
++    if permuted {
++        // Fixed fixture permutation, outside timing, exercises unsorted IDs.
++        for index in 0..inputs.len() {
++            let other = (index * 37 + 11) % inputs.len();
++            inputs.swap(index, other);
++        }
++        assert_ne!(
++            inputs[0].0,
++            names[0].as_str(),
++            "permuted fixture must change canonical input order"
++        );
++    }
++    let check = |outputs: &[SessionTensor]| {
++        assert_eq!(outputs.len(), required + defaults);
++        for (index, output) in outputs.iter().enumerate() {
++            assert_eq!(
++                output.try_as_slice_f32().unwrap(),
++                [if index < required + overrides { 7. } else { 9. }]
++            );
++        }
++    };
++    let warm = Instant::now();
++    let mut warmed = 0;
++    while warmed < 2 || (!smoke && warm.elapsed() < std::time::Duration::from_millis(200)) {
++        check(&session.run(&inputs).unwrap());
++        warmed += 1;
++    }
++    let charged = manager.process_used(Tier::Host);
++    let funded = books.used(Tier::Host);
++    let owners = workspace_ids(&manager);
++    let case = format!(
++        "presence_r{required}_d{defaults}_s{overrides}_{}",
++        if permuted { "permuted" } else { "ordered" }
++    );
++    println!(
++        "case\t{case}\t{required}\t{defaults}\tcharged={charged}\tfunded={funded}\towners={owners:?}"
++    );
++    for sample in 0..samples {
++        scalar(
++            &format!("{case}_scalar_control"),
++            required,
++            defaults,
++            sample,
++            smoke,
++        );
++        for _ in 0..2 {
++            let before = books.counts();
++            timed(
++                &format!("{case}_run_and_output_drop"),
++                required,
++                defaults,
++                sample,
++                if smoke { 4 } else { 1000 },
++                smoke,
++                || {
++                    black_box(session.run(&inputs).unwrap());
++                },
++            );
++            guard(before, &books, true);
++            check(&session.run(&inputs).unwrap());
++            assert_eq!(manager.process_used(Tier::Host), charged);
++            assert_eq!(books.used(Tier::Host), funded);
++            assert_eq!(workspace_ids(&manager), owners);
++        }
++        scalar(
++            &format!("{case}_scalar_control"),
++            required,
++            defaults,
++            sample,
++            smoke,
++        );
++    }
++    drop(session);
++    drop(provider);
++    pool.trim_idle(u64::MAX).unwrap();
++    assert_eq!(books.used(Tier::Host), 0);
++    assert_eq!(manager.process_used(Tier::Host), 0);
++}
++
+ fn main() {
+     if std::env::args().any(|a| a == "--test") {
+         return;
+@@ -721,6 +849,20 @@ fn main() {
+         .unwrap_or(0);
+     onnx_runtime_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();
+     println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
++    if std::env::args().any(|arg| arg == "--input-presence") {
++        for (required, defaults, overrides, permuted) in [
++            (1, 0, 0, false),
++            (8, 0, 0, false),
++            (64, 0, 0, false),
++            (64, 0, 0, true),
++            (1, 128, 0, false),
++            (1, 128, 128, false),
++            (1, 128, 128, true),
++        ] {
++            input_presence_case(required, defaults, overrides, permuted, samples, smoke);
++        }
++        return;
++    }
+     let policy = std::env::args().any(|arg| arg == "--session-policy");
+     if !policy {
+         for (k, n, strided, retained) in [
