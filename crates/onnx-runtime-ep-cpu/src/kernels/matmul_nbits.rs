@@ -28,7 +28,7 @@ use std::sync::{Mutex, Weak};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, LazyWeightBoundary, Result, TensorMetadata, TensorMut,
-    TensorView, WorkspaceLayout, WorkspaceRequirement, WorkspaceView,
+    TensorView, WorkspaceRequirement, WorkspaceView,
 };
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node};
 use rayon::prelude::*;
@@ -37,10 +37,13 @@ use super::int4_nibble;
 use super::matmul::gemm;
 use super::weight_cache::{GrantedWeight, WeightCache, WeightCacheKey, WeightLoad, WeightSpec};
 use super::{check_arity, to_dense_bytes, to_dense_f32, to_dense_i64, write_dense_f32};
-use crate::dtype::{to_dense_f32_widen, to_dense_f32_widen_into, write_dense_f32_narrow};
+use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+
+mod floating_workspace;
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
+use floating_workspace::FloatingWorkspace;
 
 /// Temporary, opt-in per-phase timers for the f16-activation MatMulNBits decode
 /// path, gated by `ONNX_GENAI_PROFILE_MM=1`. Zero-cost when unset (one cached
@@ -1884,23 +1887,34 @@ impl Kernel for MatMulNBitsKernel {
                 "activation workspace needs 3..=6 input slots with present A (0); provide complete MatMulNBits metadata",
             ));
         }
-        let layout = self.activation_layout(inputs[0].dtype, inputs[0].shape)?;
-        if layout.bytes() == 0 {
+        self.validate_activation_geometry(inputs[0].dtype, inputs[0].shape)?;
+        if inputs[0].shape.contains(&0) {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
                 WorkspaceRequirement::NONE,
             ));
         }
-        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
-                alignment: layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred)
+    }
+
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _: &[TensorMetadata<'_>],
+        _: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        let [output] = outputs else {
+            return Err(error("float workspace needs one output; bind Y"));
+        };
+        let prepared = FloatingWorkspace::new(self.k, self.n, inputs, output)?;
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            prepared.requirement(),
         ))
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_activation_workspace(inputs, outputs, None)
+        self.execute_with_float_workspace(inputs, outputs, None)
     }
 
     fn execute_with_workspace(
@@ -1909,7 +1923,7 @@ impl Kernel for MatMulNBitsKernel {
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        self.execute_with_activation_workspace(inputs, outputs, workspace)
+        self.execute_with_float_workspace(inputs, outputs, workspace)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -1922,7 +1936,7 @@ impl Kernel for MatMulNBitsKernel {
 }
 
 impl MatMulNBitsKernel {
-    fn activation_layout(&self, dtype: DataType, shape: &[usize]) -> Result<WorkspaceLayout<1>> {
+    fn validate_activation_geometry(&self, dtype: DataType, shape: &[usize]) -> Result<()> {
         require_float_compute_dtype("A", dtype)?;
         if shape.last() != Some(&self.k) {
             return Err(error(format!(
@@ -1936,19 +1950,11 @@ impl MatMulNBitsKernel {
             shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
                 .ok_or_else(|| error(format!("activation shape {shape:?} element count overflows usize; reduce the activation dimensions")))?
         };
-        let full = std::alloc::Layout::array::<f32>(elements).map_err(|_| error(format!("activation shape {shape:?} exceeds addressable f32 conversion storage; reduce the activation dimensions")))?;
-        // Contiguous f32 is borrowed. Metadata cannot prove strides, so f32
-        // strided gathers remain a separate scratch migration; do not reserve
-        // a matrix-sized conversion buffer for every ordinary f32 invocation.
-        let region = if dtype == DataType::Float32 {
-            std::alloc::Layout::new::<[f32; 0]>()
-        } else {
-            full
-        };
-        WorkspaceLayout::new([region])
+        std::alloc::Layout::array::<f32>(elements).map_err(|_| error(format!("activation shape {shape:?} exceeds addressable f32 conversion storage; reduce the activation dimensions")))?;
+        Ok(())
     }
 
-    fn execute_with_activation_workspace(
+    fn execute_with_float_workspace(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
@@ -1961,45 +1967,16 @@ impl MatMulNBitsKernel {
         require_float_compute_dtype("Y", outputs[0].dtype)?;
 
         let a_shape = inputs[0].shape;
-        if a_shape.is_empty() || a_shape[a_shape.len() - 1] != self.k {
-            return Err(error(format!(
-                "A must have rank >= 1 and last dimension K={}, got {:?}",
-                self.k, a_shape
-            )));
-        }
-        let expected_output_shape = [&a_shape[..a_shape.len() - 1], &[self.n]].concat();
-        if outputs[0].shape != expected_output_shape {
-            return Err(error(format!(
-                "Y must have shape {expected_output_shape:?}, got {:?}",
-                outputs[0].shape
-            )));
-        }
-
-        let [activation_region] = self
-            .activation_layout(inputs[0].dtype, a_shape)?
-            .bind(workspace)
-            .map_err(|source| EpError::Backend {
-                operation: "MatMulNBits activation workspace binding",
-                source: Box::new(source),
-            })?;
-        let activation_scratch: &mut [std::mem::MaybeUninit<f32>] =
-            if activation_region.bytes() == 0 {
-                &mut []
-            } else {
-                let elements = activation_region.bytes() / std::mem::size_of::<f32>();
-                // SAFETY: WorkspaceLayout checked complete capacity/alignment. The
-                // executor lends exclusive Host backing until this call returns.
-                // Fresh storage need not be initialized; widening initializes it
-                // inside the existing phase timer before forming f32 references.
-                unsafe {
-                    std::slice::from_raw_parts_mut(
-                        activation_region
-                            .ptr()
-                            .as_ptr::<std::mem::MaybeUninit<f32>>(),
-                        elements,
-                    )
-                }
-            };
+        let prepared = FloatingWorkspace::new(self.k, self.n, inputs, &outputs[0])?;
+        // SAFETY: executor lends live exclusive Host backing for this dispatch.
+        // Full composite binding precedes conversions and every cache read/build.
+        let [mut activation_lane, mut bias_lane, mut output_lane] = unsafe {
+            super::decoded_projection::ProjectionScratch::bind_layout(
+                "MatMulNBits float workspace binding",
+                prepared.layout,
+                workspace,
+            )?
+        };
 
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
@@ -2063,20 +2040,22 @@ impl MatMulNBitsKernel {
             require_shape("B", inputs[1].shape, &[self.n, k_blocks, blob_size])?;
         }
 
-        let bias = if let Some(bias) = optional_input(inputs, 5) {
-            require_float_compute_dtype("bias", bias.dtype)?;
-            require_shape("bias", bias.shape, &[self.n])?;
-            Some(to_dense_compute_f32(bias)?)
-        } else {
-            None
-        };
+        if prepared.output_elements == 0 {
+            crate::trace::record_kernel_metrics(inputs, outputs, || 0);
+            return Ok(());
+        }
+        let bias = prepared
+            .bias
+            .as_ref()
+            .map(|source| source.read(&mut bias_lane))
+            .transpose()?;
 
         let can_prepack = self.constant_inputs[1]
             && self.constant_inputs[2]
             && zero_points.is_none_or(|_| self.constant_inputs[3])
             && group_indices.is_none_or(|_| self.constant_inputs[4]);
         let activations =
-            mm_profile::time_widen(|| compute_activations_cow(&inputs[0], activation_scratch))?;
+            mm_profile::time_widen(|| prepared.activation.read(&mut activation_lane))?;
         let m = if a_shape.contains(&0) {
             0
         } else {
@@ -2099,22 +2078,17 @@ impl MatMulNBitsKernel {
             ))
         })?;
         std::alloc::Layout::array::<f32>(result_len).map_err(|_| error(format!("output [{m}, {}] exceeds addressable f32 compute storage; reduce the activation rows or N", self.n)))?;
-        // Empty byte buffers need not provide a non-null, f32-aligned address.
-        // Return before constructing a typed output slice or invoking packing.
+        // Empty results create no typed output slice and invoke no packing.
         if result_len == 0 {
             return Ok(());
         }
-        let direct_result = outputs[0].dtype == DataType::Float32
-            && outputs[0].is_contiguous()
-            && outputs[0].device.is_host_accessible();
-        let mut owned_result;
+        let direct_result = prepared.direct_output;
         let result: &mut [f32] = if direct_result {
-            // SAFETY: the executor provides an exclusive, in-bounds contiguous
-            // output buffer whose validated shape contains `result_len` f32s.
+            // SAFETY: preparation proves aligned contiguous Host f32 output,
+            // addressable geometry and disjointness from all live input spans.
             unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), result_len) }
         } else {
-            owned_result = vec![0.0f32; result_len];
-            &mut owned_result
+            output_lane.initialized_prefix(prepared.output_elements)?
         };
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
@@ -2124,13 +2098,13 @@ impl MatMulNBitsKernel {
                 &inputs[2],
                 zero_points,
                 group_indices,
-                &activations,
+                activations,
                 m,
                 result,
             )?;
             if let Some(bias) = bias {
                 for row in result.chunks_exact_mut(self.n) {
-                    for (value, bias) in row.iter_mut().zip(&bias) {
+                    for (value, bias) in row.iter_mut().zip(bias) {
                         *value += bias;
                     }
                 }
@@ -2190,10 +2164,10 @@ impl MatMulNBitsKernel {
                 // SAFETY (feature contract): `has_simd_x86()` above is the
                 // AVX2 + FMA check the packed microkernel requires.
                 crate::kernels::matmul::x86_sgemm::quant_prefill_gebp(
-                    &activations,
+                    activations,
                     &weight,
                     |index| scales.get(index),
-                    bias.as_deref(),
+                    bias,
                     result,
                     m,
                     self.k,
@@ -2220,11 +2194,11 @@ impl MatMulNBitsKernel {
                     && self.block_size.is_multiple_of(32)
                 {
                     borrowed_affine_int4_matmul_prefill(
-                        &activations,
+                        activations,
                         packed,
                         scales,
                         borrowed_zero_points,
-                        bias.as_deref(),
+                        bias,
                         result,
                         m,
                         self.k,
@@ -2242,11 +2216,11 @@ impl MatMulNBitsKernel {
                     #[cfg(all(test, target_arch = "x86_64"))]
                     BORROWED_INT4_NBLOCK_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
                     borrowed_affine_int4_matmul_nblock(
-                        &activations,
+                        activations,
                         packed,
                         scales,
                         borrowed_zero_points,
-                        bias.as_deref(),
+                        bias,
                         result,
                         m,
                         self.k,
@@ -2256,11 +2230,11 @@ impl MatMulNBitsKernel {
                     return;
                 }
                 borrowed_affine_int4_matmul(
-                    &activations,
+                    activations,
                     packed,
                     scales,
                     borrowed_zero_points,
-                    bias.as_deref(),
+                    bias,
                     result,
                     m,
                     self.k,
@@ -2288,9 +2262,9 @@ impl MatMulNBitsKernel {
                 zero_points,
                 group_indices,
                 can_prepack,
-                &activations,
+                activations,
                 m,
-                bias.as_deref(),
+                bias,
                 result,
             ) {
                 Ok(routed) => routed,
@@ -2320,7 +2294,7 @@ impl MatMulNBitsKernel {
             if m == 1 {
                 with_decode_pool_lazy(|| {
                     packed_nbits_gemv(
-                        &activations,
+                        activations,
                         &packed_weight,
                         result,
                         self.k,
@@ -2331,7 +2305,7 @@ impl MatMulNBitsKernel {
                 })?;
             } else {
                 packed_nbits_gemm(
-                    &activations,
+                    activations,
                     &packed_weight,
                     result,
                     m,
@@ -2358,7 +2332,7 @@ impl MatMulNBitsKernel {
                 let packed_weight = &*prepared_weight;
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
-                        &activations,
+                        activations,
                         packed_weight,
                         result,
                         self.k,
@@ -2378,7 +2352,7 @@ impl MatMulNBitsKernel {
                 let packed_weight = &*prepared_weight;
                 with_decode_pool(|| {
                     n16_sdot_matmul_m1(
-                        &activations,
+                        activations,
                         packed_weight,
                         result,
                         self.k,
@@ -2398,7 +2372,7 @@ impl MatMulNBitsKernel {
                 let packed_weight = &*prepared_weight;
                 with_decode_pool(|| {
                     int4_matmul_m1(
-                        &activations,
+                        activations,
                         packed_weight,
                         result,
                         self.k,
@@ -2427,7 +2401,7 @@ impl MatMulNBitsKernel {
             record_int4_route(Int4Route::PackedNibble);
             with_decode_pool(|| {
                 int4_nibble_matmul(
-                    &activations,
+                    activations,
                     &packed_weight,
                     result,
                     m,
@@ -2449,7 +2423,7 @@ impl MatMulNBitsKernel {
             if m == 1 {
                 with_decode_pool(|| {
                     int8_matmul(
-                        &activations,
+                        activations,
                         int8_weight,
                         result,
                         m,
@@ -2467,7 +2441,7 @@ impl MatMulNBitsKernel {
                         && amx::amx_int8_available()
                     {
                         amx::int8_matmul_amx(
-                            &activations,
+                            activations,
                             int8_weight,
                             result,
                             m,
@@ -2477,7 +2451,7 @@ impl MatMulNBitsKernel {
                         );
                     } else {
                         int8_matmul(
-                            &activations,
+                            activations,
                             int8_weight,
                             result,
                             m,
@@ -2491,7 +2465,7 @@ impl MatMulNBitsKernel {
                 #[cfg(not(target_arch = "x86_64"))]
                 {
                     int8_matmul(
-                        &activations,
+                        activations,
                         int8_weight,
                         result,
                         m,
@@ -2535,7 +2509,7 @@ impl MatMulNBitsKernel {
                 let packed_weight = &*prepared_weight;
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
-                        &activations,
+                        activations,
                         packed_weight,
                         result,
                         self.k,
@@ -2559,7 +2533,7 @@ impl MatMulNBitsKernel {
                 let packed_weight = &*prepared_weight;
                 with_decode_pool(|| {
                     n16_sdot_u8_i16_matmul_m1(
-                        &activations,
+                        activations,
                         packed_weight,
                         result,
                         self.k,
@@ -2588,7 +2562,7 @@ impl MatMulNBitsKernel {
                         // compute type, so it is gated on `accuracy_level` -- see
                         // `reduced_precision_activation_allowed`.
                         gemv_nk_u8_i16(
-                            &activations,
+                            activations,
                             &weight_u8.values,
                             &weight_u8.scales,
                             &weight_u8.scaled_zero_points,
@@ -2599,7 +2573,7 @@ impl MatMulNBitsKernel {
                         );
                     } else {
                         gemv_nk_u8(
-                            &activations,
+                            activations,
                             &weight_u8.values,
                             &weight_u8.scales,
                             &weight_u8.scaled_zero_points,
@@ -2621,14 +2595,14 @@ impl MatMulNBitsKernel {
                 WeightLayout::Nk,
             )? {
                 Some(weight) => with_decode_pool_lazy(|| {
-                    gemv_nk(&activations, weight.as_slice(), result, self.k, self.n);
+                    gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
                 })?,
                 None => self.project_dense_rows(
                     &inputs[1],
                     &inputs[2],
                     zero_points,
                     group_indices,
-                    &activations,
+                    activations,
                     m,
                     result,
                 )?,
@@ -2673,7 +2647,7 @@ impl MatMulNBitsKernel {
                     &inputs[2],
                     zero_points,
                     group_indices,
-                    &activations,
+                    activations,
                     m,
                     result,
                 );
@@ -2686,7 +2660,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                     group_indices,
                     can_prepack,
-                    &activations,
+                    activations,
                     m,
                     result,
                 )?;
@@ -2716,7 +2690,7 @@ impl MatMulNBitsKernel {
                     &inputs[2],
                     zero_points,
                     group_indices,
-                    &activations,
+                    activations,
                     m,
                     result,
                 );
@@ -2732,14 +2706,14 @@ impl MatMulNBitsKernel {
                         WeightLayout::Kn,
                     )? {
                         Some(weight) => {
-                            gemm(&activations, weight.as_slice(), result, m, self.k, self.n)?
+                            gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
                         }
                         None => self.project_dense_rows(
                             &inputs[1],
                             &inputs[2],
                             zero_points,
                             group_indices,
-                            &activations,
+                            activations,
                             m,
                             result,
                         )?,
@@ -2749,7 +2723,7 @@ impl MatMulNBitsKernel {
         }
         if let Some(bias) = bias {
             for row in result.chunks_exact_mut(self.n) {
-                for (value, bias) in row.iter_mut().zip(&bias) {
+                for (value, bias) in row.iter_mut().zip(bias) {
                     *value += bias;
                 }
             }
@@ -11298,48 +11272,6 @@ fn to_dense_compute_f32(view: &TensorView) -> Result<Vec<f32>> {
     }
 }
 
-/// Materialize the activation operand as a contiguous `f32` slice for the GEMV /
-/// MLAS SQNBit kernels, **borrowing** it in place when it is already a
-/// contiguous, host-resident `f32` tensor (the common case: these int4 decoder
-/// graphs carry `float32` activations). All downstream kernels only *read* the
-/// activations, so borrowing skips a redundant per-call `m*k` copy that
-/// `to_dense_compute_f32` would otherwise allocate on every `MatMulNBits`
-/// invocation. Lower-precision (`f16`/`bf16`) inputs widen into executor-owned
-/// scratch. Strided f32 keeps its existing call-owned gather buffer.
-fn compute_activations_cow<'a>(
-    view: &'a TensorView<'_>,
-    scratch: &'a mut [std::mem::MaybeUninit<f32>],
-) -> Result<Cow<'a, [f32]>> {
-    if matches!(view.dtype, DataType::Float16 | DataType::BFloat16) {
-        for value in scratch.iter_mut() {
-            value.write(0.0);
-        }
-        // SAFETY: every element is initialized above; the exclusive scratch
-        // borrow covers the entire returned activation reader. Keep this fill
-        // within time_widen, matching the previous Vec initialization scope.
-        let initialized = unsafe {
-            std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<f32>(), scratch.len())
-        };
-        to_dense_f32_widen_into("MatMulNBits activation", view, initialized)?;
-        return Ok(Cow::Borrowed(initialized));
-    }
-    if view.dtype == DataType::Float32 && view.is_contiguous() && view.device.is_host_accessible() {
-        view.validate()?;
-        let n = numel(view.shape);
-        if n == 0 {
-            return Ok(Cow::Borrowed(&[]));
-        }
-        // SAFETY: the validated, host-accessible, contiguous `f32` view describes
-        // `n` consecutive readable `f32` from its element origin, bounds-checked
-        // against the backing allocation by the owning EP (ep-api safety
-        // invariant #1). `f32` has no invalid bit patterns and the borrow is tied
-        // to the view's lifetime, which outlives this kernel call.
-        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<f32>(), n) };
-        return Ok(Cow::Borrowed(slice));
-    }
-    Ok(Cow::Owned(to_dense_compute_f32(view)?))
-}
-
 /// Preserve the original f32 writer exactly; f16/bf16 outputs reuse the shared
 /// narrowing path, which has portable scalar conversion on every processor.
 fn write_compute_f32(out: &mut TensorMut, data: &[f32]) -> Result<()> {
@@ -11382,6 +11314,7 @@ fn error(message: impl Into<String>) -> EpError {
 
 #[cfg(test)]
 mod tests {
+    mod floating_workspace_tests;
     use super::*;
     use crate::kernels::testutil::PreparedTestKernel;
     use crate::test_support::{
@@ -11479,32 +11412,27 @@ mod tests {
     fn activation_workspace_tracks_dtype_shape_and_rejects_unaddressable_metadata() {
         let kernel = test_kernel(16, 2, 16);
         let requirement = |dtype, shape: &[usize]| {
-            kernel
-                .workspace_requirement(
-                    &[
-                        TensorMetadata::new(dtype, shape, true),
-                        TensorMetadata::new(DataType::Uint8, &[2, 1, 8], true),
-                        TensorMetadata::new(DataType::Float32, &[2, 1], true),
-                    ],
-                    &[],
-                )
-                .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
+            kernel.workspace_requirement(
+                &[
+                    TensorMetadata::new(dtype, shape, true),
+                    TensorMetadata::new(DataType::Uint8, &[2, 1, 8], true),
+                    TensorMetadata::new(DataType::Float32, &[2, 1], true),
+                ],
+                &[],
+            )
         };
         assert_eq!(
             requirement(DataType::Float32, &[2, 16]).unwrap(),
-            WorkspaceRequirement::NONE
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
         );
         for dtype in [DataType::Float16, DataType::BFloat16] {
-            let r = requirement(dtype, &[2, 3, 16]).unwrap();
-            assert_eq!(r.capacity.minimum(), 384);
-            assert_eq!(r.alignment, 4);
             assert_eq!(
-                r.lifetime,
-                onnx_runtime_ep_api::WorkspaceLifetime::StepScoped
+                requirement(dtype, &[2, 3, 16]).unwrap(),
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
             );
             assert_eq!(
                 requirement(dtype, &[2, 0, 16]).unwrap(),
-                WorkspaceRequirement::NONE
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(WorkspaceRequirement::NONE)
             );
         }
         assert!(
@@ -11577,7 +11505,7 @@ mod tests {
                     .unwrap_err()
                     .to_string();
                 assert!(
-                    e.contains("MatMulNBits activation workspace") && e.contains("prepare"),
+                    e.contains("MatMulNBits float workspace") && e.contains("prepare"),
                     "{e}"
                 );
                 assert_eq!(output.to_f32(), [73.; 4]);
@@ -11647,14 +11575,14 @@ mod tests {
         ];
         let b = Owned::u8(&[2, 1, 8], &[0x99; 16]);
         let scales = Owned::f32(&[2, 1], &[1.; 2]);
+        let mut request_output = Owned::zeros_f32(&[1, 2]);
         let request = kernels[0]
-            .workspace_requirement(
-                &[
-                    TensorMetadata::new(a[0].dtype, &a[0].shape, true),
-                    TensorMetadata::new(b.dtype, &b.shape, true),
-                    TensorMetadata::new(scales.dtype, &scales.shape, true),
-                ],
+            .workspace_requirement_for_execution(
+                &[a[0].view(), b.view(), scales.view()],
+                &[request_output.view_mut()],
                 &[],
+                &[],
+                None,
             )
             .unwrap()
             .require_ready()
@@ -11942,7 +11870,7 @@ mod tests {
         // guarding the wrong name. If this list needs editing, a probe counter
         // moved -- check that whatever observes it still locks.
         let mut expected: Vec<String> = [
-            "execute_with_activation_workspace(",
+            "execute_with_float_workspace(",
             "try_int8_prefill_gebp(",
             "try_mlas_sqnbit(",
             "with_decode_pool_lazy(",
@@ -17343,11 +17271,11 @@ mod tests {
         run_accuracy4_case(3, 141, 7, 128);
     }
 
-    /// Regression for the zero-copy activation borrow (`compute_activations_cow`):
+    /// Regression for the shared zero-copy activation descriptor:
     /// a contiguous host `f32` activation is passed straight through to the GEMV /
     /// MLAS kernels without the old per-call `to_dense_compute_f32` copy. A
     /// strided (non-contiguous) `f32` view of the *same* logical values still
-    /// takes the owned-materialization path. The kernel output MUST be
+    /// takes the admitted workspace conversion path. The kernel output MUST be
     /// byte-for-byte identical between the borrowed and copied activation for both
     /// the `m == 1` decode and `m > 1` batched/prefill routes; otherwise the
     /// borrow shortcut changed numerics.
@@ -17382,7 +17310,7 @@ mod tests {
                 .unwrap();
 
             // Same values exposed as a NON-contiguous view (padded row stride) ->
-            // forces the owned `to_dense_compute_f32` materialization path.
+            // forces conversion into the admitted activation region.
             let pad = 3usize;
             let mut padded = vec![0.0f32; m * (k + pad)];
             for r in 0..m {

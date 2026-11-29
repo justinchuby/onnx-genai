@@ -3644,3 +3644,29 @@ metadata preparation from actual origins. No new memory owner or resource API
 is introduced. Host regressions cover every registered packed format, all four
 output dtypes, exact and bidirectional shifted overlaps, stale cached disjoint
 requirements, byte guards, short workspace, and empty/overflow descriptors.
+
+### MatMulNBits external float boundary shares one operation layout
+
+Activation conversion, bias conversion and final output staging now occupy
+three regions of one executor-owned operation workspace. Contiguous aligned
+f32 A/bias borrow their original views; strided or half-precision values use
+only their exact conversion regions. Final Y is borrowed directly only for
+aligned contiguous Host f32 storage proven disjoint from every present input
+byte span, including negative strides and byte offsets. Otherwise one f32
+output region is narrowed or published after computation. Empty results read
+no source payload, but still validate descriptors and operator geometry.
+
+Nonempty metadata preparation is Deferred: actual layout, alignment and alias
+facts are resolved on every live execution, even with cached Ready preparation.
+The complete composite binding precedes conversion and cache source reads.
+Weight prepack keys, constant-input proofs and cache builders continue to use
+the original views/backing; no snapshot address becomes initializer identity.
+The shared ProjectionInput/ProjectionScratch contracts replace the private
+activation Cow and the separately owned bias/non-direct-output vectors.
+
+This governs the external float boundary, not all MatMulNBits scratch. The
+NBitsDenseRows source snapshots and project_dense_rows decoder/column staging
+remain the next migration. Their layout must cover cache-admission decline
+without changing the existing deferred/NUMA/SPMD scheduler's concurrency
+budget. Retained derived-weight grants and optional MLAS prepared buffers keep
+their existing admission contracts.
