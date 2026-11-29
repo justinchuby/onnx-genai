@@ -3749,8 +3749,9 @@ separate when required by aliases or dtype. This additional mandatory capacity
 competes with derived-weight retention on the same ledger;
 prior unaccounted scratch must not remain available as fictional cache headroom.
 The prefill plan is built from the live caller Rayon pool, not the ambient pool
-at kernel construction time. M=1 keeps the existing NUMA/SPMD/Flat scheduler and
-still needs a worker-scoped decoder borrowing interface. No per-tile loan, new
+at kernel construction time. At this batched-migration revision, M=1 retained
+the NUMA/SPMD/Flat scheduler and callback-local decoders; its subsequent borrowing
+interface is described below. No per-tile loan, new
 pool, metadata cache or scratch lock is introduced by the batched migration.
 
 The [M1 Max prefill workspace probe](../benchmarks/2026-11-29-m1-nbits-prefill-workspace/README.md)
@@ -3787,11 +3788,62 @@ fixed-revision links above remain historical evidence.
   This agrees with the existing nxrt rule: reuse a complete serial phase, while
   independently live buffers have disjoint regions.
 
-The next single-row NBits migration should therefore lend one decoder row to
+These upstream observations set the single-row NBits requirement: lend one decoder row to
 an executing worker for its complete drain loop, with a separate caller slot
 when that caller participates. Preserve existing tile/grain decisions and
 successful-only output publication. Native SPMD already exposes a worker index;
 the optional MLAS reference needs its worker-aware callback seam at `run_job`,
 not another task queue. Flat host preference must still be decided only once,
-and NUMA retains node-local partitioning. These are implementation requirements,
-not claims that single-row scratch has already been migrated.
+and NUMA retains node-local partitioning. The implementation below follows these
+requirements; the upstream inspection itself supplies no nxrt performance evidence.
+
+
+### Single-row decoder: operation admission, worker/task borrowing
+
+The single-row implementation extends the existing eight-region operation
+layout. Its decoder region contains N output-staging values followed by
+`slots * K` decoder values. SPMD fixed and stealing dispatch lend one K-row
+per executing worker, including any participating caller; tile count does not
+increase this bound. The optional MLAS research executor passes the execution
+worker index through its existing loop instead of adding a queue or changing
+claim/grain policy. NUMA retains one slot per node-local Rayon chunk, which can
+exceed the node worker count; Flat retains one slot per actual indexed task.
+All dimensions come from live execution geometry.
+
+Admission happens before dispatch. A short bound fails before callbacks; a
+rejected native launch uses only slot zero for the original full-range serial
+fallback. Host preference is probed once at actual launch, while its conservative
+capacity bound can be queried outside the Host scope without constructing the
+native pool. Successful callbacks neither request nor return quota and acquire
+no scratch mutex. Returned callback errors are collected only on failure and
+reported after join; final Y publication follows successful completion.
+
+Retained-weight hits reserve the same conservative fallback capacity but do not
+initialize its decoder region. Generic fallback initializes the full region on
+the dispatcher before lending slots, so NUMA first-touch placement differs from
+callback-local allocations; this change does not establish unchanged NUMA
+locality. The public stateless task API shares the indexed dispatch core through
+a static adapter. Source-level absence of a mode branch does not prove unchanged
+code generation or latency. Focused correctness coverage and matched parent/head
+measurements must accompany the change; previous prefill measurements remain
+historical evidence for their own recorded trees.
+
+
+The single-row planner remains live on retained hits as well as misses.
+Non-resident Flat planning can resolve configured width and task-width policy
+again during refinement and execution. With decode explicitly opted out, asking
+Rayon for the ambient/global width can initialize the global pool on its first
+observation. Only the native task-bound query has a non-construction contract;
+this implementation does not claim all planning is allocation-free. A later
+width-observation simplification must preserve runtime configuration before the
+first fan-out and observed pool geometry, without a new metadata cache.
+
+
+The decoder plan is borrowed during region calculation and fallback; retained
+hits do not construct a separate decoder-workspace owner. The [M1 Max worker
+workspace study](../benchmarks/2026-11-29-m1-nbits-worker-workspace/README.md)
+retains both the initial and borrowed-plan candidates (3,200 CPU/wall samples).
+The simpler borrowing API does not remove all fixed cost: final small dense M=1
+retained cases still show about 80–147 ns overhead. Scratch accounting and zero
+warm issuer callbacks are established separately from executor loan latency,
+which that probe excludes. No zero-overhead inference claim follows.

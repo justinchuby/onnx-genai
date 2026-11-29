@@ -81,11 +81,12 @@ fn every_dense_source_snapshot_has_exact_cost_and_correct_values() {
         });
         let mut output = Owned::zeros_f32(&[1, 4]);
         let req = requirement(&kernel, &actual, &output.view_mut());
-        let expected: usize = [32, 16, 4, 64]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, bytes)| (mask & (1 << i) != 0).then_some(bytes))
-            .sum();
+        let expected: usize = 80
+            + [32, 16, 4, 64]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, bytes)| (mask & (1 << i) != 0).then_some(bytes))
+                .sum::<usize>();
         assert_eq!(req.capacity.minimum(), expected as u64, "mask {mask}");
         kernel
             .execute_prepared(&actual, &mut [output.view_mut()])
@@ -132,7 +133,7 @@ fn staged_weight_sources_may_alias_y_on_dense_and_rounded_routes() {
                 output.byte_offset = 32;
                 assert_eq!(
                     requirement(&kernel, &actual, &output).capacity.minimum(),
-                    132
+                    212
                 );
                 let before =
                     unsafe { std::slice::from_raw_parts(base, std::mem::size_of_val(&backing)) }
@@ -195,9 +196,9 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
     );
     let mut output = Owned::f32(&[1, 4], &[73.; 4]);
     let req = requirement(&kernel, &actual, &output.view_mut());
-    assert_eq!(req.capacity.minimum(), 116);
-    let mut scratch = [0xababababababababababababababababu128; 8];
-    let short = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 115);
+    assert_eq!(req.capacity.minimum(), 196);
+    let mut scratch = [0xababababababababababababababababu128; 13];
+    let short = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 195);
     let error = kernel
         .execute_with_workspace(&actual, &mut [output.view_mut()], Some(short))
         .unwrap_err();
@@ -216,12 +217,12 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
         &[2],
         DeviceId::cpu(),
     );
-    let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 116);
+    let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 196);
     let error = kernel
         .execute_with_workspace(&actual, &mut [output.view_mut()], Some(full))
         .unwrap_err();
     assert!(error.to_string().contains("g_idx[15]=1"), "{error}");
-    let bytes = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 116) };
+    let bytes = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 196) };
     assert!(bytes[..52].iter().all(|&v| v == 0xab));
     assert_eq!(output.to_f32(), [73.; 4]);
 }
@@ -235,7 +236,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     let _probe = lock_dispatch_probe();
-    let books = Arc::new(RecordingGovernor::new_host(372));
+    let books = Arc::new(RecordingGovernor::new_host(452));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
@@ -270,7 +271,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
             DeviceId::cpu(),
         );
         let req = requirement(kernel.as_ref(), &actual, &output.view_mut());
-        assert_eq!(req.capacity.minimum(), 116);
+        assert_eq!(req.capacity.minimum(), 196);
         let mut allocation = provider
             .allocate_workspace(req.capacity, req.alignment, req.role())
             .unwrap();
@@ -283,7 +284,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
         // Fresh execution borrows uninitialized scratch, so poison it to prove
         // warm cache hits never materialize source snapshots or clear backing.
         unsafe {
-            std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, 116);
+            std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, 196);
         }
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
@@ -300,7 +301,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
         );
         if iteration != 0 {
             let bytes =
-                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 116) };
+                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 196) };
             assert!(bytes.iter().all(|&v| v == 0xab));
         }
         provider.deallocate_workspace(allocation).unwrap();
@@ -310,13 +311,13 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
         } else {
             cold_issuer = Some(issuer);
         }
-        assert_eq!(books.used(Tier::Host), 372);
+        assert_eq!(books.used(Tier::Host), 452);
     }
     let concrete = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
     assert_eq!(concrete.dense_weights.stats(), (1, 256));
     drop(kernel);
     drop(provider);
-    pool.trim_idle(116).unwrap();
+    pool.trim_idle(196).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
 }
 
@@ -368,7 +369,7 @@ fn reversed_and_unaligned_groups_keep_logical_order_in_admitted_i32_storage() {
             requirement(&kernel, &actual, &output.view_mut())
                 .capacity
                 .minimum(),
-            128
+            272
         );
         kernel
             .execute_prepared(&actual, &mut [output.view_mut()])

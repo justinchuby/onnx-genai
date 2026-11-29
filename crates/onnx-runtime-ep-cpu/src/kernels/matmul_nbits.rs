@@ -42,13 +42,13 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
 mod dense_inputs;
 use dense_inputs::DenseInputWorkspace;
+mod decoder_workspace;
 mod floating_workspace;
-mod prefill_workspace;
+mod single_row_workspace;
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
-use prefill_workspace::PrefillWorkspace;
 
 /// Temporary, opt-in per-phase timers for the f16-activation MatMulNBits decode
 /// path, gated by `ONNX_GENAI_PROFILE_MM=1`. Zero-cost when unset (one cached
@@ -507,15 +507,15 @@ where
     if wide < MIN_ROUTED_FAN_OUT_WIDTH {
         return PrefillFanOut::Wide;
     }
+    if fan_out_macs < HOT_FAN_OUT_MACS || calls < HOT_FAN_OUT_CALLS {
+        return PrefillFanOut::TaskRuntime;
+    }
     // Rayon is not actually wider than the pool, so the runtime's SMT cap costs
     // nothing and its cheaper dispatch is free money.
     if wide <= lanes() {
         return PrefillFanOut::TaskRuntime;
     }
-    if fan_out_macs >= HOT_FAN_OUT_MACS && calls >= HOT_FAN_OUT_CALLS {
-        return PrefillFanOut::Wide;
-    }
-    PrefillFanOut::TaskRuntime
+    PrefillFanOut::Wide
 }
 
 /// Smallest amount of multiply-accumulate work worth handing to another thread
@@ -1983,7 +1983,7 @@ impl MatMulNBitsKernel {
             scales_lane,
             points_lane,
             groups_lane,
-            prefill_lane,
+            mut decoded_lane,
         ] = unsafe {
             super::decoded_projection::ProjectionScratch::bind_layout(
                 "MatMulNBits float workspace binding",
@@ -1996,7 +1996,6 @@ impl MatMulNBitsKernel {
             &prepared.weights,
             [packed_lane, scales_lane, points_lane, groups_lane],
         );
-        let mut prefill = PrefillWorkspace::new(prepared.prefill, prefill_lane);
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
         require_flat_or_matrix_shape("scales", inputs[2].shape, self.n, k_blocks)?;
@@ -2112,7 +2111,13 @@ impl MatMulNBitsKernel {
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
             // the factored block dot cannot replace that rounding boundary.
-            self.project_dense_rows(&mut dense_inputs, &mut prefill, activations, m, result)?;
+            decoder_workspace::project(
+                prepared.decoder.as_ref(),
+                &mut decoded_lane,
+                &mut dense_inputs,
+                activations,
+                result,
+            )?;
             if let Some(bias) = bias {
                 for row in result.chunks_exact_mut(self.n) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -2601,11 +2606,11 @@ impl MatMulNBitsKernel {
                 Some(weight) => with_decode_pool_lazy(|| {
                     gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
                 })?,
-                None => self.project_dense_rows(
+                None => decoder_workspace::project(
+                    prepared.decoder.as_ref(),
+                    &mut decoded_lane,
                     &mut dense_inputs,
-                    &mut prefill,
                     activations,
-                    m,
                     result,
                 )?,
             }
@@ -2700,11 +2705,11 @@ impl MatMulNBitsKernel {
                         Some(weight) => {
                             gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
                         }
-                        None => self.project_dense_rows(
+                        None => decoder_workspace::project(
+                            prepared.decoder.as_ref(),
+                            &mut decoded_lane,
                             &mut dense_inputs,
-                            &mut prefill,
                             activations,
-                            m,
                             result,
                         )?,
                     }
@@ -4251,76 +4256,6 @@ impl MatMulNBitsKernel {
             WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
             WeightLoad::Declined(_) => Ok(None),
         }
-    }
-
-    fn project_dense_rows(
-        &self,
-        sources: &mut DenseInputWorkspace<'_, '_>,
-        prefill: &mut PrefillWorkspace<'_>,
-        activations: &[f32],
-        m: usize,
-        result: &mut [f32],
-    ) -> Result<()> {
-        let rows = sources.rows()?;
-        if prefill.project(&rows, activations, result)? {
-            return Ok(());
-        }
-        // Keep independent staging: allocation/decoder/dispatch failures must
-        // not partially publish into a direct Float32 tensor output.
-        let mut output = super::decoded_projection::zeroed_f32(
-            "MatMulNBits",
-            "decoded output staging",
-            result.len(),
-        )?;
-        super::decoded_projection::linear_decoded_grouped_into::<1, _>(
-            "MatMulNBits",
-            activations,
-            m,
-            self.k,
-            self.n,
-            None,
-            &mut output,
-            || {
-                |feature, output: &mut [f32]| {
-                    rows.decode_row(feature, output);
-                    Ok(())
-                }
-            },
-            |input, row, output, rows, k, _features| {
-                if rows == 1 {
-                    output[0] = dot_f32(input, row);
-                    Ok(())
-                } else {
-                    super::matmul::gemm_bt_serial(input, row, output, rows, k, 1)
-                }
-            },
-            |columns, rows, compute| {
-                if rows != 1 {
-                    return super::decoded_projection::rayon_decoded_columns(
-                        columns, rows, compute,
-                    );
-                }
-                // The same scheduler as a full-weight GEMV: deferred flat
-                // installs and resident NUMA/SPMD scopes keep their budget.
-                let failure = std::sync::Mutex::new(None);
-                with_decode_pool_lazy(|| {
-                    parallel_output_rows(columns, self.k, |start, output| {
-                        if let Err(error) = compute(start, output) {
-                            failure
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(error);
-                        }
-                    })
-                })?;
-                match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
-            },
-        )?;
-        result.copy_from_slice(&output);
-        Ok(())
     }
 
     fn dequantize_weight(
@@ -11539,7 +11474,7 @@ mod tests {
             HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
         };
         let _probe = lock_dispatch_probe();
-        let books = Arc::new(RecordingGovernor::new_host(64));
+        let books = Arc::new(RecordingGovernor::new_host(136));
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let providers = [true, false].map(|retention| {
@@ -11586,7 +11521,7 @@ mod tests {
         assert!(
             providers[1]
                 .allocate_workspace(
-                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    onnx_runtime_ep_api::CapacityRange::exact(136),
                     4,
                     request.role()
                 )
@@ -11599,7 +11534,7 @@ mod tests {
             let index = iteration % 2;
             let mut allocation = providers[index]
                 .allocate_workspace(
-                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    onnx_runtime_ep_api::CapacityRange::exact(136),
                     4,
                     request.role(),
                 )
@@ -11621,15 +11556,15 @@ mod tests {
             providers[index].deallocate_workspace(allocation).unwrap();
         }
         assert_eq!((books.claims(), books.releases()), calls);
-        assert_eq!(books.used(Tier::Host), 64);
+        assert_eq!(books.used(Tier::Host), 136);
         let pressure = books
-            .reserve(Tier::Host, 64, MemoryRole::KvCache, HolderId::new(27))
+            .reserve(Tier::Host, 136, MemoryRole::KvCache, HolderId::new(27))
             .unwrap();
         assert_eq!(manager.process_used(Tier::Host), 0);
         drop(pressure);
         let allocation = providers[0]
             .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact(64),
+                onnx_runtime_ep_api::CapacityRange::exact(136),
                 4,
                 request.role(),
             )
@@ -11641,7 +11576,7 @@ mod tests {
         providers[0].deallocate_workspace(allocation).unwrap();
         drop(kernels);
         drop(providers);
-        pool.trim_idle(64).unwrap();
+        pool.trim_idle(136).unwrap();
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
@@ -29015,7 +28950,12 @@ mod tests {
     #[test]
     fn flat_fan_out_keeps_one_shot_fan_outs_on_the_runtime() {
         assert_eq!(
-            flat_fan_out(usize::MAX, 1, || 16, 32),
+            flat_fan_out(
+                usize::MAX,
+                1,
+                || panic!("one-shot routing must not query or initialize native lanes"),
+                32
+            ),
             PrefillFanOut::TaskRuntime
         );
     }

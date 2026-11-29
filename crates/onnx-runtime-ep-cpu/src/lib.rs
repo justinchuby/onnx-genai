@@ -63,6 +63,7 @@ pub mod optimizer;
 pub(crate) mod persistent_pool_width;
 pub mod provider;
 mod resources;
+mod scoped_scratch;
 pub mod strided;
 pub mod task_runtime;
 #[cfg(test)]

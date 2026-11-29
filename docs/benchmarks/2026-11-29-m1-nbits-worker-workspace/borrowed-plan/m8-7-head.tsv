@@ -1,0 +1,121 @@
+kind	case	k	n	workspace_bytes	sample	iterations	wall_ns	cpu_ns
+sample	scalar_control	64	1	0	0	10000	16.137	16.300
+sample	scalar_control	64	1	0	1	10000	16.150	16.200
+sample	scalar_control	64	1	0	2	10000	15.900	15.900
+sample	scalar_control	64	1	0	3	10000	16.150	16.100
+sample	scalar_control	64	1	0	4	10000	15.942	15.900
+result	scalar_control	64	1	1098907648	0
+sample	relu_control	1024	1	0	0	10000	75.892	76.000
+sample	relu_control	1024	1	0	1	10000	75.583	75.700
+sample	relu_control	1024	1	0	2	10000	75.558	75.700
+sample	relu_control	1024	1	0	3	10000	75.608	75.700
+sample	relu_control	1024	1	0	4	10000	76.108	76.100
+result	relu_control	1024	1	0	0
+sample	nbits_m8_dense_cached	16	4	192	0	10000	707.921	707.500
+sample	nbits_m8_dense_cached	16	4	192	1	10000	703.804	703.900
+sample	nbits_m8_dense_cached	16	4	192	2	10000	712.317	712.400
+sample	nbits_m8_dense_cached	16	4	192	3	10000	712.717	712.700
+sample	nbits_m8_dense_cached	16	4	192	4	10000	712.375	712.400
+result	nbits_m8_dense_cached	16	4	9912741932580282948	256
+sample	nbits_m8_strided_cached	16	4	304	0	10000	713.896	713.900
+sample	nbits_m8_strided_cached	16	4	304	1	10000	711.562	711.500
+sample	nbits_m8_strided_cached	16	4	304	2	10000	712.892	712.900
+sample	nbits_m8_strided_cached	16	4	304	3	10000	712.650	712.600
+sample	nbits_m8_strided_cached	16	4	304	4	10000	713.742	713.800
+result	nbits_m8_strided_cached	16	4	9912741932580282948	256
+sample	nbits_m8_dense_declined	16	4	192	0	10000	1230.275	1230.300
+sample	nbits_m8_dense_declined	16	4	192	1	10000	1230.175	1230.200
+sample	nbits_m8_dense_declined	16	4	192	2	10000	1230.079	1230.000
+sample	nbits_m8_dense_declined	16	4	192	3	10000	1229.900	1229.900
+sample	nbits_m8_dense_declined	16	4	192	4	10000	1229.467	1229.600
+result	nbits_m8_dense_declined	16	4	9912741932580282948	0
+sample	nbits_m8_strided_declined	16	4	304	0	10000	1278.450	1278.600
+sample	nbits_m8_strided_declined	16	4	304	1	10000	1278.058	1278.000
+sample	nbits_m8_strided_declined	16	4	304	2	10000	1278.029	1278.100
+sample	nbits_m8_strided_declined	16	4	304	3	10000	1277.367	1277.500
+sample	nbits_m8_strided_declined	16	4	304	4	10000	1279.008	1279.100
+result	nbits_m8_strided_declined	16	4	9912741932580282948	0
+sample	nbits_m8_dense_cached	256	1	1056	0	3906	863.212	863.287
+sample	nbits_m8_dense_cached	256	1	1056	1	3906	863.554	863.543
+sample	nbits_m8_dense_cached	256	1	1056	2	3906	865.069	864.823
+sample	nbits_m8_dense_cached	256	1	1056	3	3906	863.981	864.055
+sample	nbits_m8_dense_cached	256	1	1056	4	3906	863.373	863.287
+result	nbits_m8_dense_cached	256	1	2033499346699323150	1024
+sample	nbits_m8_strided_cached	256	1	2272	0	3906	866.061	866.103
+sample	nbits_m8_strided_cached	256	1	2272	1	3906	865.154	865.079
+sample	nbits_m8_strided_cached	256	1	2272	2	3906	867.245	867.384
+sample	nbits_m8_strided_cached	256	1	2272	3	3906	868.482	868.408
+sample	nbits_m8_strided_cached	256	1	2272	4	3906	868.280	868.408
+result	nbits_m8_strided_cached	256	1	2033499346699323150	1024
+sample	nbits_m8_dense_declined	256	1	1056	0	3906	2485.866	2485.919
+sample	nbits_m8_dense_declined	256	1	1056	1	3906	2485.311	2485.151
+sample	nbits_m8_dense_declined	256	1	1056	2	3906	2485.215	2485.407
+sample	nbits_m8_dense_declined	256	1	1056	3	3906	2485.855	2485.919
+sample	nbits_m8_dense_declined	256	1	1056	4	3906	2495.274	2495.392
+result	nbits_m8_dense_declined	256	1	2033499346699323150	0
+sample	nbits_m8_strided_declined	256	1	2272	0	3906	2776.327	2773.425
+sample	nbits_m8_strided_declined	256	1	2272	1	3906	2669.099	2669.227
+sample	nbits_m8_strided_declined	256	1	2272	2	3906	2685.100	2685.100
+sample	nbits_m8_strided_declined	256	1	2272	3	3906	2743.173	2742.192
+sample	nbits_m8_strided_declined	256	1	2272	4	3906	2667.552	2667.691
+result	nbits_m8_strided_declined	256	1	2033499346699323150	0
+sample	nbits_m8_dense_cached	256	64	3072	0	61	2616.803	2622.951
+sample	nbits_m8_dense_cached	256	64	3072	1	61	2631.148	2639.344
+sample	nbits_m8_dense_cached	256	64	3072	2	61	2607.246	2606.557
+sample	nbits_m8_dense_cached	256	64	3072	3	61	2605.197	2606.557
+sample	nbits_m8_dense_cached	256	64	3072	4	61	2616.131	2622.951
+result	nbits_m8_dense_cached	256	64	0	65536
+sample	nbits_m8_strided_cached	256	64	16384	0	61	2635.934	2639.344
+sample	nbits_m8_strided_cached	256	64	16384	1	61	2649.590	2655.738
+sample	nbits_m8_strided_cached	256	64	16384	2	61	2642.066	2655.738
+sample	nbits_m8_strided_cached	256	64	16384	3	61	2634.557	2639.344
+sample	nbits_m8_strided_cached	256	64	16384	4	61	2626.361	2622.951
+result	nbits_m8_strided_cached	256	64	0	65536
+sample	nbits_m8_dense_declined	256	64	3072	0	61	101412.574	101426.230
+sample	nbits_m8_dense_declined	256	64	3072	1	61	101733.607	101737.705
+sample	nbits_m8_dense_declined	256	64	3072	2	61	104831.967	104852.459
+sample	nbits_m8_dense_declined	256	64	3072	3	61	105387.984	105377.049
+sample	nbits_m8_dense_declined	256	64	3072	4	61	105588.115	105524.590
+result	nbits_m8_dense_declined	256	64	0	0
+sample	nbits_m8_strided_declined	256	64	16384	0	61	104379.787	104409.836
+sample	nbits_m8_strided_declined	256	64	16384	1	61	104267.066	104278.689
+sample	nbits_m8_strided_declined	256	64	16384	2	61	105114.066	105131.148
+sample	nbits_m8_strided_declined	256	64	16384	3	61	106383.885	106393.443
+sample	nbits_m8_strided_declined	256	64	16384	4	61	106226.770	106229.508
+result	nbits_m8_strided_declined	256	64	0	0
+sample	nbits_m8_dense_cached	1024	256	12288	0	10	27995.800	28100.000
+sample	nbits_m8_dense_cached	1024	256	12288	1	10	28104.100	28100.000
+sample	nbits_m8_dense_cached	1024	256	12288	2	10	28100.000	28200.000
+sample	nbits_m8_dense_cached	1024	256	12288	3	10	28070.900	28100.000
+sample	nbits_m8_dense_cached	1024	256	12288	4	10	28062.500	28000.000
+result	nbits_m8_dense_cached	1024	256	0	1048576
+sample	nbits_m8_strided_cached	1024	256	212992	0	10	28058.300	28000.000
+sample	nbits_m8_strided_cached	1024	256	212992	1	10	28208.300	28200.000
+sample	nbits_m8_strided_cached	1024	256	212992	2	10	28233.400	28200.000
+sample	nbits_m8_strided_cached	1024	256	212992	3	10	28225.000	28200.000
+sample	nbits_m8_strided_cached	1024	256	212992	4	10	28208.300	28200.000
+result	nbits_m8_strided_cached	1024	256	0	1048576
+sample	nbits_m8_dense_declined	1024	256	12288	0	10	1640429.200	1640800.000
+sample	nbits_m8_dense_declined	1024	256	12288	1	10	1640287.500	1640300.000
+sample	nbits_m8_dense_declined	1024	256	12288	2	10	1641375.000	1641400.000
+sample	nbits_m8_dense_declined	1024	256	12288	3	10	1640870.800	1640900.000
+sample	nbits_m8_dense_declined	1024	256	12288	4	10	1646300.000	1646300.000
+result	nbits_m8_dense_declined	1024	256	0	0
+sample	nbits_m8_strided_declined	1024	256	212992	0	10	1710391.600	1709400.000
+sample	nbits_m8_strided_declined	1024	256	212992	1	10	1676862.500	1676600.000
+sample	nbits_m8_strided_declined	1024	256	212992	2	10	1651945.900	1652100.000
+sample	nbits_m8_strided_declined	1024	256	212992	3	10	1655704.100	1655800.000
+sample	nbits_m8_strided_declined	1024	256	212992	4	10	1653208.400	1653200.000
+result	nbits_m8_strided_declined	1024	256	0	0
+sample	scalar_control	64	1	0	0	10000	15.787	15.800
+sample	scalar_control	64	1	0	1	10000	15.883	15.900
+sample	scalar_control	64	1	0	2	10000	15.938	16.100
+sample	scalar_control	64	1	0	3	10000	16.113	16.100
+sample	scalar_control	64	1	0	4	10000	15.938	15.900
+result	scalar_control	64	1	1098907648	0
+sample	relu_control	1024	1	0	0	10000	74.487	74.500
+sample	relu_control	1024	1	0	1	10000	74.675	74.700
+sample	relu_control	1024	1	0	2	10000	74.696	74.700
+sample	relu_control	1024	1	0	3	10000	74.700	74.700
+sample	relu_control	1024	1	0	4	10000	74.158	74.200
+result	relu_control	1024	1	0	0

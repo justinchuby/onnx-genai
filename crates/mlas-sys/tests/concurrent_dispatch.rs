@@ -76,7 +76,7 @@ fn overlapping_dispatches_never_return_with_work_unexecuted() {
                 for round in 0..rounds {
                     let tag = dispatcher * rounds + round + 1;
                     let slots: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
-                    pool.parallel_for(0, len, 1, |begin, end| {
+                    pool.parallel_for(0, len, 1, |_worker, begin, end| {
                         for slot in &slots[begin..end] {
                             slot.store(tag, Ordering::Relaxed);
                         }
@@ -132,7 +132,7 @@ fn parallel_for_returns_only_after_every_worker_has_left_the_closure() {
             let peak = AtomicUsize::new(0);
             let mut verdict = Ok(0);
             for _ in 0..2000 {
-                pool.parallel_for(0, 64, 1, |begin, end| {
+                pool.parallel_for(0, 64, 1, |_worker, begin, end| {
                     let now = inside.fetch_add(1, Ordering::AcqRel) + 1;
                     peak.fetch_max(now, Ordering::AcqRel);
                     std::hint::black_box(end - begin);

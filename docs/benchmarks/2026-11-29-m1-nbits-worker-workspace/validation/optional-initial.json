@@ -1,0 +1,83 @@
+[
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "scratch_callback_panic"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2444 filtered out; finished in 0.03s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "mlas-sys",
+      "--lib",
+      "work_stealing_pool::"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 9 tests\n.........\ntest result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 2.16s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "mlas-sys",
+      "--test",
+      "concurrent_dispatch"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--features",
+      "mlas",
+      "--lib",
+      "scratch_"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 32 tests\ni...................i...........\ntest result: ok. 30 passed; 0 failed; 2 ignored; 0 measured; 2517 filtered out; finished in 0.06s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "check",
+      "-q",
+      "-p",
+      "mlas-sys",
+      "--all-targets"
+    ],
+    "exit_code": 0,
+    "output": ""
+  }
+]

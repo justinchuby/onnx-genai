@@ -654,7 +654,7 @@ unsafe extern "C" fn work_stealing_parallel_for(
         let total = iterations as usize;
         MLAS_PARALLEL_FOR_BLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
         MLAS_PARALLEL_FOR_BLOCKS_CLAIMED.fetch_add(total, Ordering::Relaxed);
-        pool.parallel_for(0, total, 1, |begin, end| {
+        pool.parallel_for(0, total, 1, |_worker, begin, end| {
             for tid in begin..end {
                 // SAFETY: `task_ctx` is valid for the whole MLAS call that
                 // drives this parallel-for; each `tid` touches a disjoint
