@@ -1,0 +1,103 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+case	session_lane_policy	16	4	charged=80	retained=256	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(2, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(2, 3)), provider_context: ProviderContextIdentity(opaque(2, 2)), authority: AuthorityIdentity(opaque(2, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	16	4	0	1240000	16.328	16.330
+sample	session_returned_run_and_output_drop	16	4	0	5000	4012.875	4013.200
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	0	6000	3927.132	3927.333
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	0	6000	3903.452	3904.333
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	0	6000	3977.903	3978.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	0	1260000	15.931	15.931
+sample	session_scalar_control	16	4	1	1280000	15.804	15.805
+sample	session_pinned_run_and_output_drop	16	4	1	6000	3846.326	3846.333
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	1	5000	4047.858	4048.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	1	5000	4013.983	4014.200
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	1	6000	3920.347	3919.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	1	1220000	16.547	16.508
+sample	session_scalar_control	16	4	2	1260000	15.907	15.899
+sample	session_returned_run_and_output_drop	16	4	2	5000	4034.683	4034.800
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	2	6000	3984.827	3985.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	2	6000	3925.354	3925.167
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	2	5000	4171.750	4166.200
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	2	1220000	16.412	16.413
+sample	session_scalar_control	16	4	3	1260000	16.085	16.086
+sample	session_pinned_run_and_output_drop	16	4	3	6000	3937.514	3935.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	3	5000	4129.317	4127.400
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	3	5000	4049.317	4049.600
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	3	6000	3892.000	3891.833
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	3	1260000	16.006	15.997
+sample	session_scalar_control	16	4	4	1260000	16.095	16.095
+sample	session_returned_run_and_output_drop	16	4	4	6000	3948.326	3948.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	4	6000	3941.195	3935.833
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	4	6000	3885.694	3885.667
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	4	6000	3985.104	3985.167
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	4	1260000	16.093	16.094
+case	session_lane_policy	256	64	charged=1280	retained=65536	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(4, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(4, 3)), provider_context: ProviderContextIdentity(opaque(4, 2)), authority: AuthorityIdentity(opaque(4, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	256	64	0	1260000	16.058	16.063
+sample	session_returned_run_and_output_drop	256	64	0	4000	5754.739	5753.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	0	4000	5424.333	5424.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	0	4000	5424.844	5425.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	0	4000	5526.656	5527.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	0	1280000	15.782	15.782
+sample	session_scalar_control	256	64	1	1280000	15.756	15.756
+sample	session_pinned_run_and_output_drop	256	64	1	4000	5422.031	5422.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	1	4000	5569.812	5567.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	1	4000	5567.396	5567.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	1	4000	5438.948	5439.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	1	1280000	15.832	15.832
+sample	session_scalar_control	256	64	2	1280000	15.757	15.757
+sample	session_returned_run_and_output_drop	256	64	2	4000	5569.594	5569.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	2	4000	5530.646	5530.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	2	4000	5535.406	5535.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	2	4000	5678.136	5678.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	2	1280000	15.856	15.856
+sample	session_scalar_control	256	64	3	1280000	15.750	15.751
+sample	session_pinned_run_and_output_drop	256	64	3	4000	5439.302	5439.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	3	4000	5643.354	5643.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	3	4000	5657.636	5657.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	3	4000	5549.364	5549.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	3	1260000	15.874	15.875
+sample	session_scalar_control	256	64	4	1280000	15.748	15.748
+sample	session_returned_run_and_output_drop	256	64	4	4000	5612.229	5610.750
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	4	4000	5463.323	5463.500
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	4	4000	5515.125	5515.250
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	4	4000	5647.542	5648.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	4	1280000	15.796	15.796

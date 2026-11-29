@@ -1,0 +1,88 @@
+{
+  "base": "8b774f43c22a1129026cff8f49ac2ce1ac527bcb",
+  "scope": "same-binary provider preborrow/refine/compute versus refine/checkout/compute/return; loan-only separately; real Session.run+output drop separately",
+  "source_sha256": {
+    "crates/onnx-runtime-session/benches/workspace_loan.rs": "cbfb47a43dcf618c40767a1fe07daf965e4b520ba4d1466522133bea38489f10",
+    "crates/onnx-runtime-session/benches/README.md": "d7948ce2c467c34b2b9ffa5f44b93d0ddc17c489fac16edf0c91c336b11a0e14",
+    "crates/onnx-runtime-session/Cargo.toml": "4fb60724a6610d7103cd2e14b71b8d9d58a6e43fb71f48950f8c8d6ef295dc7a",
+    "crates/onnx-runtime-ep-cpu/benches/common/mod.rs": "80773d66be68def117ab4eb074afad5e90d958f8f95c00677d3d4702240b07a0",
+    "Cargo.lock": "54e2ebc12dce6f4c87d4b59029f6491da096713cfa52818f3b53f6244937b488"
+  },
+  "runs": [
+    {
+      "index": 0,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "rotation": 1,
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "rotation": 0,
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "rotation": 1,
+      "exit_code": 0
+    }
+  ],
+  "invalidated_checksums": [
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-093719fe16d572df/lib-onnx_runtime_quantization",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit"
+  ],
+  "build": {
+    "command": [
+      "cargo",
+      "build",
+      "--release",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--message-format=json"
+    ],
+    "exit_code": 0
+  },
+  "binary_sha256": "d7cc63ec170dbe4cfe3480bf8630abdb49a0219d28efdd4af0bc92c0751bba90",
+  "resumed_after_executable_copy_mode_fix": true,
+  "smoke_exit_code": 0,
+  "completed": true
+}

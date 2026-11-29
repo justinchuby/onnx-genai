@@ -40,6 +40,8 @@ half = { workspace = true }
 smallvec = { workspace = true }
 
 [dev-dependencies]
+libc = "0.2"
+onnx-runtime-hostmon = { workspace = true }
 onnx-runtime-ort-testkit = { workspace = true }
 prost = { workspace = true }
 onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
@@ -52,3 +54,7 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "workspace_loan"
+harness = false

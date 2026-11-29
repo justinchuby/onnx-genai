@@ -1,0 +1,1110 @@
+{
+  "cases": [
+    {
+      "case": "dense_cached",
+      "k": 16,
+      "n": 4,
+      "controls_qualified": true,
+      "scalar_process_median_ratio": 1.0647869475685094,
+      "controls": [
+        {
+          "process": 0,
+          "scalar_before_after_ratio": 1.0058321566701454,
+          "preborrow_repetition_ratio": 1.0087796720397642
+        },
+        {
+          "process": 1,
+          "scalar_before_after_ratio": 1.002469135802469,
+          "preborrow_repetition_ratio": 1.007380251796826
+        },
+        {
+          "process": 2,
+          "scalar_before_after_ratio": 1.022882860040568,
+          "preborrow_repetition_ratio": 1.0048074679113186
+        },
+        {
+          "process": 3,
+          "scalar_before_after_ratio": 1.0025931313642402,
+          "preborrow_repetition_ratio": 1.0050461361014995
+        },
+        {
+          "process": 4,
+          "scalar_before_after_ratio": 1.0001190192811238,
+          "preborrow_repetition_ratio": 1.0082928617245486
+        },
+        {
+          "process": 5,
+          "scalar_before_after_ratio": 1.0045702678684778,
+          "preborrow_repetition_ratio": 1.0022973102326025
+        },
+        {
+          "process": 6,
+          "scalar_before_after_ratio": 1.0005541530693922,
+          "preborrow_repetition_ratio": 1.0036676541120046
+        },
+        {
+          "process": 7,
+          "scalar_before_after_ratio": 1.0038585615788476,
+          "preborrow_repetition_ratio": 1.000096033803899
+        }
+      ],
+      "stats": {
+        "scalar_control": {
+          "cpu_ns": 15.876999999999999,
+          "cpu_range": [
+            15.782499999999999,
+            16.805
+          ],
+          "wall_ns": 15.876750000000001,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 16.3575,
+              "wall": 16.3735
+            },
+            {
+              "process": 1,
+              "cpu": 15.811,
+              "wall": 15.811
+            },
+            {
+              "process": 2,
+              "cpu": 15.9185,
+              "wall": 15.919
+            },
+            {
+              "process": 3,
+              "cpu": 15.82,
+              "wall": 15.818999999999999
+            },
+            {
+              "process": 4,
+              "cpu": 16.805,
+              "wall": 16.805
+            },
+            {
+              "process": 5,
+              "cpu": 15.782499999999999,
+              "wall": 15.783
+            },
+            {
+              "process": 6,
+              "cpu": 16.243000000000002,
+              "wall": 16.2425
+            },
+            {
+              "process": 7,
+              "cpu": 15.8355,
+              "wall": 15.8345
+            }
+          ]
+        },
+        "preborrow_compute": {
+          "cpu_ns": 1055.725,
+          "cpu_range": [
+            1041.35,
+            1097.325
+          ],
+          "wall_ns": 1055.70675,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 1080.075,
+              "wall": 1081.0425
+            },
+            {
+              "process": 1,
+              "cpu": 1042.875,
+              "wall": 1042.8615
+            },
+            {
+              "process": 2,
+              "cpu": 1071.8,
+              "wall": 1075.029
+            },
+            {
+              "process": 3,
+              "cpu": 1043.025,
+              "wall": 1043.1935
+            },
+            {
+              "process": 4,
+              "cpu": 1097.325,
+              "wall": 1100.2265
+            },
+            {
+              "process": 5,
+              "cpu": 1046.15,
+              "wall": 1046.1325000000002
+            },
+            {
+              "process": 6,
+              "cpu": 1065.3,
+              "wall": 1065.281
+            },
+            {
+              "process": 7,
+              "cpu": 1041.35,
+              "wall": 1041.3615
+            }
+          ]
+        },
+        "loan_compute": {
+          "cpu_ns": 1108.4,
+          "cpu_range": [
+            1086.875,
+            1157.4
+          ],
+          "wall_ns": 1109.34475,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 1129.225,
+              "wall": 1130.615
+            },
+            {
+              "process": 1,
+              "cpu": 1087.075,
+              "wall": 1087.0555
+            },
+            {
+              "process": 2,
+              "cpu": 1115.6750000000002,
+              "wall": 1116.609
+            },
+            {
+              "process": 3,
+              "cpu": 1110.25,
+              "wall": 1110.2365
+            },
+            {
+              "process": 4,
+              "cpu": 1157.4,
+              "wall": 1159.452
+            },
+            {
+              "process": 5,
+              "cpu": 1100.275,
+              "wall": 1100.2325
+            },
+            {
+              "process": 6,
+              "cpu": 1106.5500000000002,
+              "wall": 1108.453
+            },
+            {
+              "process": 7,
+              "cpu": 1086.875,
+              "wall": 1086.8915000000002
+            }
+          ]
+        },
+        "loan_only": {
+          "cpu_ns": 37.528499999999994,
+          "cpu_range": [
+            36.911,
+            38.848
+          ],
+          "wall_ns": 37.5275,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 38.211,
+              "wall": 38.209
+            },
+            {
+              "process": 1,
+              "cpu": 36.911,
+              "wall": 36.91
+            },
+            {
+              "process": 2,
+              "cpu": 37.785,
+              "wall": 37.784
+            },
+            {
+              "process": 3,
+              "cpu": 36.982,
+              "wall": 36.98
+            },
+            {
+              "process": 4,
+              "cpu": 38.848,
+              "wall": 38.847
+            },
+            {
+              "process": 5,
+              "cpu": 37.272,
+              "wall": 37.271
+            },
+            {
+              "process": 6,
+              "cpu": 37.856,
+              "wall": 37.854
+            },
+            {
+              "process": 7,
+              "cpu": 37.052,
+              "wall": 37.051
+            }
+          ]
+        }
+      },
+      "delta_ns": 52.67500000000018,
+      "own_arm_spread_ns": 70.52500000000009,
+      "attributable": false
+    },
+    {
+      "case": "dense_cached",
+      "k": 256,
+      "n": 64,
+      "controls_qualified": true,
+      "scalar_process_median_ratio": 1.052735849056604,
+      "controls": [
+        {
+          "process": 0,
+          "scalar_before_after_ratio": 1.0017340349198756,
+          "preborrow_repetition_ratio": 1.0023631571033762
+        },
+        {
+          "process": 1,
+          "scalar_before_after_ratio": 1.0195302687766892,
+          "preborrow_repetition_ratio": 1.0025992239472872
+        },
+        {
+          "process": 2,
+          "scalar_before_after_ratio": 1.0158387772710467,
+          "preborrow_repetition_ratio": 1.0049246965694232
+        },
+        {
+          "process": 3,
+          "scalar_before_after_ratio": 1.0042272783787145,
+          "preborrow_repetition_ratio": 1.0035935605580995
+        },
+        {
+          "process": 4,
+          "scalar_before_after_ratio": 1.0004309548728685,
+          "preborrow_repetition_ratio": 1.0205519985622769
+        },
+        {
+          "process": 5,
+          "scalar_before_after_ratio": 1.0070257611241218,
+          "preborrow_repetition_ratio": 1.0012818461444946
+        },
+        {
+          "process": 6,
+          "scalar_before_after_ratio": 1.002276923076923,
+          "preborrow_repetition_ratio": 1.0109819787551195
+        },
+        {
+          "process": 7,
+          "scalar_before_after_ratio": 1.0012586532410321,
+          "preborrow_repetition_ratio": 1.0068326402794627
+        }
+      ],
+      "stats": {
+        "scalar_control": {
+          "cpu_ns": 16.2575,
+          "cpu_range": [
+            15.9,
+            16.738500000000002
+          ],
+          "wall_ns": 16.2625,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 16.738500000000002,
+              "wall": 16.759999999999998
+            },
+            {
+              "process": 1,
+              "cpu": 16.121000000000002,
+              "wall": 16.134999999999998
+            },
+            {
+              "process": 2,
+              "cpu": 16.282,
+              "wall": 16.2915
+            },
+            {
+              "process": 3,
+              "cpu": 16.119999999999997,
+              "wall": 16.136000000000003
+            },
+            {
+              "process": 4,
+              "cpu": 16.246499999999997,
+              "wall": 16.256999999999998
+            },
+            {
+              "process": 5,
+              "cpu": 16.283,
+              "wall": 16.282
+            },
+            {
+              "process": 6,
+              "cpu": 16.2685,
+              "wall": 16.268
+            },
+            {
+              "process": 7,
+              "cpu": 15.9,
+              "wall": 15.898499999999999
+            }
+          ]
+        },
+        "preborrow_compute": {
+          "cpu_ns": 2221.5165,
+          "cpu_range": [
+            2199.0265,
+            2256.8135
+          ],
+          "wall_ns": 2224.8485,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 2256.8135,
+              "wall": 2259.8405000000002
+            },
+            {
+              "process": 1,
+              "cpu": 2210.451,
+              "wall": 2211.9645
+            },
+            {
+              "process": 2,
+              "cpu": 2235.9629999999997,
+              "wall": 2243.6795
+            },
+            {
+              "process": 3,
+              "cpu": 2202.7155000000002,
+              "wall": 2205.36
+            },
+            {
+              "process": 4,
+              "cpu": 2223.0535,
+              "wall": 2229.7875
+            },
+            {
+              "process": 5,
+              "cpu": 2238.8320000000003,
+              "wall": 2242.9605
+            },
+            {
+              "process": 6,
+              "cpu": 2219.9795000000004,
+              "wall": 2219.9094999999998
+            },
+            {
+              "process": 7,
+              "cpu": 2199.0265,
+              "wall": 2199.031
+            }
+          ]
+        },
+        "loan_compute": {
+          "cpu_ns": 2295.3949999999995,
+          "cpu_range": [
+            2251.844,
+            2326.161
+          ],
+          "wall_ns": 2296.95425,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 2326.161,
+              "wall": 2329.6215
+            },
+            {
+              "process": 1,
+              "cpu": 2251.844,
+              "wall": 2251.812
+            },
+            {
+              "process": 2,
+              "cpu": 2297.5294999999996,
+              "wall": 2299.3345
+            },
+            {
+              "process": 3,
+              "cpu": 2282.3315000000002,
+              "wall": 2282.218
+            },
+            {
+              "process": 4,
+              "cpu": 2299.835,
+              "wall": 2300.837
+            },
+            {
+              "process": 5,
+              "cpu": 2299.8635,
+              "wall": 2302.1144999999997
+            },
+            {
+              "process": 6,
+              "cpu": 2293.2605,
+              "wall": 2294.574
+            },
+            {
+              "process": 7,
+              "cpu": 2261.424,
+              "wall": 2261.4265
+            }
+          ]
+        },
+        "loan_only": {
+          "cpu_ns": 37.704499999999996,
+          "cpu_range": [
+            37.246,
+            38.658
+          ],
+          "wall_ns": 37.7775,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 38.658,
+              "wall": 38.898
+            },
+            {
+              "process": 1,
+              "cpu": 37.461,
+              "wall": 37.497
+            },
+            {
+              "process": 2,
+              "cpu": 37.861,
+              "wall": 37.987
+            },
+            {
+              "process": 3,
+              "cpu": 37.283,
+              "wall": 37.284
+            },
+            {
+              "process": 4,
+              "cpu": 38.613,
+              "wall": 38.652
+            },
+            {
+              "process": 5,
+              "cpu": 37.548,
+              "wall": 37.568
+            },
+            {
+              "process": 6,
+              "cpu": 37.996,
+              "wall": 37.993
+            },
+            {
+              "process": 7,
+              "cpu": 37.246,
+              "wall": 37.245
+            }
+          ]
+        }
+      },
+      "delta_ns": 73.87849999999935,
+      "own_arm_spread_ns": 74.31700000000001,
+      "attributable": false
+    },
+    {
+      "case": "strided_declined",
+      "k": 256,
+      "n": 64,
+      "controls_qualified": true,
+      "scalar_process_median_ratio": 1.0353658536585366,
+      "controls": [
+        {
+          "process": 0,
+          "scalar_before_after_ratio": 1.0163965560901493,
+          "preborrow_repetition_ratio": 1.0037090620836089
+        },
+        {
+          "process": 1,
+          "scalar_before_after_ratio": 1.0075532441802872,
+          "preborrow_repetition_ratio": 1.0011883212734225
+        },
+        {
+          "process": 2,
+          "scalar_before_after_ratio": 1.0101328390485018,
+          "preborrow_repetition_ratio": 1.0135772080169343
+        },
+        {
+          "process": 3,
+          "scalar_before_after_ratio": 1.0190001844678103,
+          "preborrow_repetition_ratio": 1.00473517080224
+        },
+        {
+          "process": 4,
+          "scalar_before_after_ratio": 1.0206603947611141,
+          "preborrow_repetition_ratio": 1.017248022914257
+        },
+        {
+          "process": 5,
+          "scalar_before_after_ratio": 1.0001230163611763,
+          "preborrow_repetition_ratio": 1.0032434547293574
+        },
+        {
+          "process": 6,
+          "scalar_before_after_ratio": 1.031409062693979,
+          "preborrow_repetition_ratio": 1.0004728291181517
+        },
+        {
+          "process": 7,
+          "scalar_before_after_ratio": 1.0053148754712316,
+          "preborrow_repetition_ratio": 1.0047652735387234
+        }
+      ],
+      "stats": {
+        "scalar_control": {
+          "cpu_ns": 16.29025,
+          "cpu_range": [
+            15.99,
+            16.555500000000002
+          ],
+          "wall_ns": 16.29025,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 15.99,
+              "wall": 15.9895
+            },
+            {
+              "process": 1,
+              "cpu": 16.213,
+              "wall": 16.2245
+            },
+            {
+              "process": 2,
+              "cpu": 16.3215,
+              "wall": 16.3215
+            },
+            {
+              "process": 3,
+              "cpu": 16.424,
+              "wall": 16.447000000000003
+            },
+            {
+              "process": 4,
+              "cpu": 16.555500000000002,
+              "wall": 16.589
+            },
+            {
+              "process": 5,
+              "cpu": 16.259,
+              "wall": 16.259
+            },
+            {
+              "process": 6,
+              "cpu": 16.451500000000003,
+              "wall": 16.458
+            },
+            {
+              "process": 7,
+              "cpu": 16.223,
+              "wall": 16.238500000000002
+            }
+          ]
+        },
+        "preborrow_compute": {
+          "cpu_ns": 77972.592,
+          "cpu_range": [
+            77240.2665,
+            78876.0245
+          ],
+          "wall_ns": 78089.0005,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 77245.389,
+              "wall": 77244.7065
+            },
+            {
+              "process": 1,
+              "cpu": 77682.889,
+              "wall": 77730.554
+            },
+            {
+              "process": 2,
+              "cpu": 78876.0245,
+              "wall": 78939.93299999999
+            },
+            {
+              "process": 3,
+              "cpu": 78365.7785,
+              "wall": 78800.61
+            },
+            {
+              "process": 4,
+              "cpu": 78031.25,
+              "wall": 78111.36
+            },
+            {
+              "process": 5,
+              "cpu": 77915.47099999999,
+              "wall": 78159.00349999999
+            },
+            {
+              "process": 6,
+              "cpu": 78029.713,
+              "wall": 78066.641
+            },
+            {
+              "process": 7,
+              "cpu": 77240.2665,
+              "wall": 77271.452
+            }
+          ]
+        },
+        "loan_compute": {
+          "cpu_ns": 77839.65175,
+          "cpu_range": [
+            77517.9305,
+            78667.5205
+          ],
+          "wall_ns": 77906.5915,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 77598.3605,
+              "wall": 77627.049
+            },
+            {
+              "process": 1,
+              "cpu": 77849.3855,
+              "wall": 77940.97899999999
+            },
+            {
+              "process": 2,
+              "cpu": 77860.656,
+              "wall": 77872.204
+            },
+            {
+              "process": 3,
+              "cpu": 77728.4835,
+              "wall": 77789.5105
+            },
+            {
+              "process": 4,
+              "cpu": 78667.5205,
+              "wall": 78755.72099999999
+            },
+            {
+              "process": 5,
+              "cpu": 77829.918,
+              "wall": 78003.01
+            },
+            {
+              "process": 6,
+              "cpu": 77955.4305,
+              "wall": 78013.3195
+            },
+            {
+              "process": 7,
+              "cpu": 77517.9305,
+              "wall": 77571.38
+            }
+          ]
+        },
+        "loan_only": {
+          "cpu_ns": 37.748000000000005,
+          "cpu_range": [
+            37.404,
+            37.952
+          ],
+          "wall_ns": 37.757,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 37.724,
+              "wall": 37.725
+            },
+            {
+              "process": 1,
+              "cpu": 37.952,
+              "wall": 37.95
+            },
+            {
+              "process": 2,
+              "cpu": 37.744,
+              "wall": 37.796
+            },
+            {
+              "process": 3,
+              "cpu": 37.763,
+              "wall": 37.763
+            },
+            {
+              "process": 4,
+              "cpu": 37.404,
+              "wall": 37.402
+            },
+            {
+              "process": 5,
+              "cpu": 37.752,
+              "wall": 37.751
+            },
+            {
+              "process": 6,
+              "cpu": 37.794,
+              "wall": 37.801
+            },
+            {
+              "process": 7,
+              "cpu": 37.676,
+              "wall": 37.673
+            }
+          ]
+        }
+      },
+      "delta_ns": -132.94024999999965,
+      "own_arm_spread_ns": 1635.7580000000016,
+      "attributable": false
+    },
+    {
+      "case": "session",
+      "k": 16,
+      "n": 4,
+      "controls_qualified": true,
+      "scalar_process_median_ratio": 1.0208481769461912,
+      "controls": [
+        {
+          "process": 0,
+          "scalar_before_after_ratio": 1.019638115234978,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 1,
+          "scalar_before_after_ratio": 1.0004308222550466,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 2,
+          "scalar_before_after_ratio": 1.0001224065120267,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 3,
+          "scalar_before_after_ratio": 1.0124623979372582,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 4,
+          "scalar_before_after_ratio": 1.0085818361424954,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 5,
+          "scalar_before_after_ratio": 1.005980271270037,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 6,
+          "scalar_before_after_ratio": 1.0037506148548943,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 7,
+          "scalar_before_after_ratio": 1.0011778563015312,
+          "preborrow_repetition_ratio": null
+        }
+      ],
+      "stats": {
+        "scalar_control": {
+          "cpu_ns": 16.30675,
+          "cpu_range": [
+            16.1405,
+            16.477
+          ],
+          "wall_ns": 16.31875,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 16.477,
+              "wall": 16.4775
+            },
+            {
+              "process": 1,
+              "cpu": 16.2515,
+              "wall": 16.251
+            },
+            {
+              "process": 2,
+              "cpu": 16.34,
+              "wall": 16.3395
+            },
+            {
+              "process": 3,
+              "cpu": 16.454,
+              "wall": 16.481499999999997
+            },
+            {
+              "process": 4,
+              "cpu": 16.295499999999997,
+              "wall": 16.295499999999997
+            },
+            {
+              "process": 5,
+              "cpu": 16.308500000000002,
+              "wall": 16.308500000000002
+            },
+            {
+              "process": 6,
+              "cpu": 16.305,
+              "wall": 16.329
+            },
+            {
+              "process": 7,
+              "cpu": 16.1405,
+              "wall": 16.168
+            }
+          ]
+        },
+        "session_run_and_output_drop": {
+          "cpu_ns": 4013.1335,
+          "cpu_range": [
+            3907.667,
+            4061.2
+          ],
+          "wall_ns": 4015.7415,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 4041.2,
+              "wall": 4042.625
+            },
+            {
+              "process": 1,
+              "cpu": 3907.667,
+              "wall": 3907.715
+            },
+            {
+              "process": 2,
+              "cpu": 3962.833,
+              "wall": 3963.535
+            },
+            {
+              "process": 3,
+              "cpu": 4020.6,
+              "wall": 4020.775
+            },
+            {
+              "process": 4,
+              "cpu": 4029.4,
+              "wall": 4033.1
+            },
+            {
+              "process": 5,
+              "cpu": 4061.2,
+              "wall": 4061.075
+            },
+            {
+              "process": 6,
+              "cpu": 3985.833,
+              "wall": 3985.701
+            },
+            {
+              "process": 7,
+              "cpu": 4005.667,
+              "wall": 4010.708
+            }
+          ]
+        }
+      }
+    },
+    {
+      "case": "session",
+      "k": 256,
+      "n": 64,
+      "controls_qualified": true,
+      "scalar_process_median_ratio": 1.0383567718231344,
+      "controls": [
+        {
+          "process": 0,
+          "scalar_before_after_ratio": 1.0007602635580333,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 1,
+          "scalar_before_after_ratio": 1.0153443113772453,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 2,
+          "scalar_before_after_ratio": 1.0128856163514028,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 3,
+          "scalar_before_after_ratio": 1.0075883768276883,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 4,
+          "scalar_before_after_ratio": 1.0104443600455753,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 5,
+          "scalar_before_after_ratio": 1.000427141811081,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 6,
+          "scalar_before_after_ratio": 1.0058060531192092,
+          "preborrow_repetition_ratio": null
+        },
+        {
+          "process": 7,
+          "scalar_before_after_ratio": 1.0053102809509107,
+          "preborrow_repetition_ratio": null
+        }
+      ],
+      "stats": {
+        "scalar_control": {
+          "cpu_ns": 16.14875,
+          "cpu_range": [
+            15.786000000000001,
+            16.3915
+          ],
+          "wall_ns": 16.159750000000003,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 15.786000000000001,
+              "wall": 15.785
+            },
+            {
+              "process": 1,
+              "cpu": 16.070500000000003,
+              "wall": 16.0835
+            },
+            {
+              "process": 2,
+              "cpu": 15.918,
+              "wall": 15.921
+            },
+            {
+              "process": 3,
+              "cpu": 16.329,
+              "wall": 16.328
+            },
+            {
+              "process": 4,
+              "cpu": 15.811,
+              "wall": 15.810500000000001
+            },
+            {
+              "process": 5,
+              "cpu": 16.3915,
+              "wall": 16.405
+            },
+            {
+              "process": 6,
+              "cpu": 16.237000000000002,
+              "wall": 16.236
+            },
+            {
+              "process": 7,
+              "cpu": 16.227,
+              "wall": 16.2405
+            }
+          ]
+        },
+        "session_run_and_output_drop": {
+          "cpu_ns": 5618.25,
+          "cpu_range": [
+            5429.75,
+            5714.25
+          ],
+          "wall_ns": 5620.505,
+          "processes": [
+            {
+              "process": 0,
+              "cpu": 5429.75,
+              "wall": 5429.667
+            },
+            {
+              "process": 1,
+              "cpu": 5714.25,
+              "wall": 5723.75
+            },
+            {
+              "process": 2,
+              "cpu": 5518.5,
+              "wall": 5518.364
+            },
+            {
+              "process": 3,
+              "cpu": 5706.25,
+              "wall": 5706.281
+            },
+            {
+              "process": 4,
+              "cpu": 5555.0,
+              "wall": 5559.656
+            },
+            {
+              "process": 5,
+              "cpu": 5681.5,
+              "wall": 5681.354
+            },
+            {
+              "process": 6,
+              "cpu": 5688.0,
+              "wall": 5687.917
+            },
+            {
+              "process": 7,
+              "cpu": 5504.5,
+              "wall": 5512.521
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "host_activity": [
+    {
+      "process": 0,
+      "observed_process_cpu_delta": 6.260000000002214,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 1,
+      "observed_process_cpu_delta": 6.719999999994348,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 2,
+      "observed_process_cpu_delta": 6.130000000000923,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 3,
+      "observed_process_cpu_delta": 6.6500000000010875,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 4,
+      "observed_process_cpu_delta": 7.01000000000146,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 5,
+      "observed_process_cpu_delta": 6.079999999997366,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 6,
+      "observed_process_cpu_delta": 6.27000000000143,
+      "foreign_build_or_model_activity": []
+    },
+    {
+      "process": 7,
+      "observed_process_cpu_delta": 6.33000000000011,
+      "foreign_build_or_model_activity": []
+    }
+  ]
+}

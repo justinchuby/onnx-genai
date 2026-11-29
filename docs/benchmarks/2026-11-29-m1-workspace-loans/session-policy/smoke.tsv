@@ -1,0 +1,23 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+case	session_lane_policy	16	4	charged=80	retained=256	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(2, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(2, 3)), provider_context: ProviderContextIdentity(opaque(2, 2)), authority: AuthorityIdentity(opaque(2, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	16	4	0	4	31.250	750.000
+sample	session_pinned_run_and_output_drop	16	4	0	4	4479.250	4750.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	0	4	4416.750	4750.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	16	4	0	4	4364.500	4500.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	16	4	0	4	4156.250	4250.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	16	4	0	4	20.750	250.000
+case	session_lane_policy	256	64	charged=1280	retained=65536	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(4, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(4, 3)), provider_context: ProviderContextIdentity(opaque(4, 2)), authority: AuthorityIdentity(opaque(4, 1)) }, generation: AllocationGeneration(6) }]
+sample	session_scalar_control	256	64	0	4	20.750	250.000
+sample	session_pinned_run_and_output_drop	256	64	0	4	6041.500	9000.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	0	4	6281.250	6250.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_returned_run_and_output_drop	256	64	0	4	6250.000	6250.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_pinned_run_and_output_drop	256	64	0	4	6166.500	6500.000
+issuer	workspace=0	weights=0	other=0	releases=0
+sample	session_scalar_control	256	64	0	4	21.000	0.000

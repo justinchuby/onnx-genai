@@ -2821,11 +2821,13 @@ version = "0.1.0-dev.6"
 dependencies = [
  "cudarc",
  "half",
+ "libc",
  "onnx-genai-runtime-config",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-cuda",
+ "onnx-runtime-hostmon",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory",

@@ -1,0 +1,25 @@
+[
+  {
+    "command": [
+      "cargo",
+      "check",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "python3",
+      "scripts/ort_ab/test_gate_conformance.py",
+      "EpRustBenches",
+      "SessionRustBenches"
+    ],
+    "exit_code": 0,
+    "output": "......\n----------------------------------------------------------------------\nRan 6 tests in 0.002s\n\nOK\n"
+  }
+]

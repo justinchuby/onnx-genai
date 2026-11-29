@@ -1,0 +1,43 @@
+[
+  {
+    "command": [
+      "python3",
+      "scripts/ort_ab/test_gate_conformance.py"
+    ],
+    "exit_code": 0,
+    "output": "...........  round 1/2 done\n  round 2/2 done\n..  round 1/2 done\n  round 2/2 done\n.  round 1/2 done\n  round 2/2 done\n...self-test: 0 failure(s)\n  round 1/2 done\n  round 2/2 done\n  round 1/2 done\n  round 2/2 done\n................................................................  round 1/4 done\n  round 2/4 done\n  round 3/4 done\n  round 4/4 done\n.  round 1/2 done\n  round 2/2 done\n.  decode round 1/2 done\n  decode round 2/2 done\n....................  round 1/2 done\n  round 2/2 done\n......................\n----------------------------------------------------------------------\nRan 125 tests in 3.925s\n\nOK\n"
+  },
+  {
+    "command": [
+      "python3",
+      ".github/scripts/verify_documented_env_vars.py"
+    ],
+    "exit_code": 0,
+    "output": "env var honesty: 145 documented, 14 known-unimplemented, all accounted for\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--check"
+    ],
+    "exit_code": 0,
+    "output": ""
+  }
+]
