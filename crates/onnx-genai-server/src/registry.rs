@@ -188,6 +188,7 @@ pub(crate) struct ModelStatus {
     pub(crate) id: String,
     pub(crate) loaded: bool,
     pub(crate) cached: bool,
+    pub(crate) artifacts: Option<crate::model_hub::GgufArtifacts>,
     pub(crate) transfer: Option<crate::model_management::TransferSnapshot>,
     pub(crate) is_default: bool,
     /// `last_request_at` (epoch millis) if the model is currently loaded.
@@ -205,7 +206,7 @@ impl Registration {
     fn spec(&self) -> anyhow::Result<ModelSpec> {
         match self {
             Self::Configured(spec) => Ok(spec.clone()),
-            Self::Cached(package) => Ok(package.spec()),
+            Self::Cached(package) => package.executable_spec(),
             Self::Transfer(job) => Err(ModelDownloadPending {
                 model: job.id().into(),
             }
@@ -460,10 +461,17 @@ impl ModelRegistry {
             );
             available.insert(package.id().into(), Registration::Cached(package));
         }
-        let default_id = specs
-            .first()
-            .map(|spec| spec.id.clone())
-            .or_else(|| available.keys().min().cloned());
+        let default_id = specs.first().map(|spec| spec.id.clone()).or_else(|| {
+            available
+                .iter()
+                .filter(|(_, source)| match source {
+                    Registration::Cached(package) => package.artifacts().is_none(),
+                    _ => true,
+                })
+                .map(|(id, _)| id)
+                .min()
+                .cloned()
+        });
         let inner = RegistryInner {
             models: HashMap::new(),
             order: Vec::new(),
@@ -560,6 +568,19 @@ impl ModelRegistry {
         Ok(self.read()?.available.contains_key(id))
     }
 
+    pub(crate) fn cached_packages(
+        &self,
+    ) -> Result<Vec<Arc<crate::model_cache::PublishedPackage>>, RegistryError> {
+        Ok(self
+            .read()?
+            .available
+            .values()
+            .filter_map(|source| match source {
+                Registration::Cached(package) => Some(Arc::clone(package)),
+                _ => None,
+            })
+            .collect())
+    }
     pub(crate) fn cached_request(
         &self,
         id: &str,
@@ -594,6 +615,11 @@ impl ModelRegistry {
                     id: id.clone(),
                     loaded: loaded.is_some(),
                     cached: matches!(inner.available.get(id), Some(Registration::Cached(_))),
+                    artifacts: match inner.available.get(id) {
+                        Some(Registration::Cached(package)) => package.artifacts().cloned(),
+                        Some(Registration::Transfer(job)) => job.artifacts().cloned(),
+                        _ => None,
+                    },
                     transfer: match inner.available.get(id) {
                         Some(Registration::Transfer(job)) => Some(job.snapshot()),
                         _ => None,
@@ -741,8 +767,13 @@ impl ModelRegistry {
     ) -> anyhow::Result<()> {
         let mut inner = self.write()?;
         anyhow::ensure!(
-            !inner.available.contains_key(job.id()),
-            "model '{}' is already registered; refresh /models before starting another source",
+            match inner.available.get(job.id()) {
+                None => true,
+                Some(Registration::Cached(package)) =>
+                    package.artifacts().is_some() && Arc::strong_count(package) == 1,
+                _ => false,
+            },
+            "model '{}' is already registered or retains active cache owners; release active owners and refresh /models before starting another source",
             job.id()
         );
         inner
@@ -804,7 +835,7 @@ impl ModelRegistry {
                 },
                 "model '{id}' is already registered; delete its managed cache entry or choose a different model identifier"
             );
-            if inner.default_id.is_none() {
+            if inner.default_id.is_none() && package.artifacts().is_none() {
                 inner.default_id = Some(id.clone());
             }
             inner
@@ -813,6 +844,38 @@ impl ModelRegistry {
             Ok(())
         })();
         result.map_err(|cause| crate::model_cache::CacheOperationError { package, cause })
+    }
+
+    pub(crate) async fn remove_sidecar(
+        &self,
+        cache: crate::model_cache::ModelCache,
+        id: String,
+        kind: crate::model_hub::SidecarKind,
+    ) -> anyhow::Result<()> {
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut inner=registry.write()?;
+            let Some(Registration::Cached(target))=inner.available.get(&id) else {anyhow::bail!("model '{id}' is not a managed cached artifact set; download its GGUF artifacts before deleting a sidecar")};
+            let Some(artifacts)=target.artifacts() else {anyhow::bail!("model '{id}' is an executable package; sidecars cannot be removed from its authored runtime assets")};
+            let Some(sidecar)=artifacts.sidecars.iter().find(|s|s.kind==kind) else {return Ok(())};
+            let removed=sidecar.files.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+            for source in inner.available.values() {
+                if let Registration::Transfer(job)=source && job.conflicts_with_files(target.plan(),&removed) {
+                    anyhow::bail!("sidecar deletion for '{id}' conflicts with incomplete transfer '{}' sharing the same repository/commit/file; finish or cancel that transfer and retry",job.id());
+                }
+            }
+            let mut affected=Vec::new();
+            for source in inner.available.values() {
+                if let Registration::Cached(package)=source && package.artifacts().is_some() && package.plan().same_source(target.plan()) && package.plan().files().any(|(name,_)|removed.contains(name)) {
+                    anyhow::ensure!(Arc::strong_count(package)==1,"model '{}' still has active cache owners; finish active requests before deleting its shared sidecar",package.id());
+                    affected.push(Arc::clone(package));
+                }
+            }
+            let replacements=cache.shrink_artifacts(&affected,&removed)?;
+            for package in replacements.published {inner.available.insert(package.id().into(),Registration::Cached(package));}
+            for id in replacements.removed {inner.available.remove(&id);}
+            Ok(())
+        }).await.context("shared sidecar deletion task stopped; restart to recover any durable transaction")?
     }
 
     pub(crate) async fn remove_cached(
@@ -874,7 +937,11 @@ impl ModelRegistry {
             inner.default_id = inner
                 .available
                 .iter()
-                .filter(|(_, source)| !matches!(source, Registration::Transfer(_)))
+                .filter(|(_, source)| match source {
+                    Registration::Configured(_) => true,
+                    Registration::Cached(package) => package.artifacts().is_none(),
+                    Registration::Transfer(_) => false,
+                })
                 .map(|(id, _)| id)
                 .min()
                 .cloned();
@@ -1144,7 +1211,10 @@ mod tests {
     #[tokio::test]
     async fn cached_models_stop_their_workers_before_deleting_their_files() {
         let (_root, cache, package, task) = cached_fixture().await;
-        let path = package.spec().path;
+        let path = package
+            .executable_spec()
+            .expect("executable package fixture")
+            .path;
         let registry = ModelRegistry::new_for_test();
         registry.register_cached(package, None).await.unwrap();
         let handle = registry.load("owner/package").await.unwrap();

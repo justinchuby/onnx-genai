@@ -1,4 +1,6 @@
 //! Server-owned, durable package transfers and atomic cache publications.
+mod artifact_shrink;
+mod artifact_transaction;
 use crate::{
     model_hub::{
         DownloadPlan, DownloadStatus, HubClient, HubLimits, HubProgress, STORED_PLAN_BYTES,
@@ -6,6 +8,7 @@ use crate::{
     models_config::ModelSpec,
 };
 use anyhow::{Context, ensure};
+pub(crate) use artifact_transaction::ArtifactCommitPending;
 use cap_std::fs::{Dir, OpenOptions};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +24,7 @@ pub(crate) struct CacheLimits {
     pub(crate) files: usize,
     pub(crate) models: usize,
 }
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Usage {
     bytes: u64,
     files: usize,
@@ -78,6 +81,8 @@ struct CacheRoot {
     _process_lock: std::fs::File,
     limits: CacheLimits,
     usage: Mutex<Usage>,
+    mutation: Mutex<()>,
+    cleanup_recovery_required: std::sync::atomic::AtomicBool,
 }
 #[derive(Clone)]
 pub(crate) struct ModelCache(Arc<CacheRoot>);
@@ -98,7 +103,22 @@ impl PublishedPackage {
     pub(crate) fn commit(&self) -> &str {
         self.plan.commit()
     }
-    pub(crate) fn spec(&self) -> ModelSpec {
+    pub(crate) fn plan(&self) -> &Arc<DownloadPlan> {
+        &self.plan
+    }
+    pub(crate) fn artifacts(&self) -> Option<&crate::model_hub::GgufArtifacts> {
+        self.plan.artifacts()
+    }
+    pub(crate) fn executable_spec(&self) -> anyhow::Result<ModelSpec> {
+        if self.artifacts().is_some() {
+            return Err(CacheOnlyArtifacts {
+                model: self.id().into(),
+            }
+            .into());
+        }
+        Ok(self.make_spec())
+    }
+    fn make_spec(&self) -> ModelSpec {
         ModelSpec {
             package_variant: self.plan.model().variant().map(str::to_owned),
             id: self.id().into(),
@@ -107,6 +127,13 @@ impl PublishedPackage {
             warmup: false,
         }
     }
+}
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "model '{model}' is a cache-only GGUF artifact set: GGUF execution requires an explicitly imported ONNX graph and tensor bindings; publish and download an nxrt executable package before loading it"
+)]
+pub(crate) struct CacheOnlyArtifacts {
+    model: String,
 }
 pub(crate) struct CacheOperationError {
     pub(crate) package: Arc<PublishedPackage>,
@@ -178,6 +205,9 @@ impl PendingTransfer {
         pause: &mut tokio::sync::watch::Receiver<bool>,
         progress: impl Fn(HubProgress<'_>),
     ) -> TransferOutcome {
+        if let Err(cause) = ModelCache(Arc::clone(&self.stage.root)).ensure_can_grow() {
+            return TransferOutcome::Failed(TransferFailure{transfer:self,cause:cause.context("resume would grow a cache above its current admission quotas; delete cached data or raise cache limits before resuming")});
+        }
         match client.download(&mut self, pause, progress).await {
             Ok(DownloadStatus::Complete) => {
                 TransferOutcome::Complete(CompletedTransfer { stage: self.stage })
@@ -313,7 +343,10 @@ impl ModelCache {
             _process_lock: lock,
             limits,
             usage: Mutex::new(Usage::default()),
+            mutation: Mutex::new(()),
+            cleanup_recovery_required: std::sync::atomic::AtomicBool::new(false),
         }));
+        cache.0.recover_artifact_commit()?;
         let names = cache
             .0
             .directory
@@ -347,19 +380,23 @@ impl ModelCache {
             if name.starts_with(".nxrt-prepare-") {
                 let children = dir
                     .entries()?
-                    .map(|entry| Ok(entry?.file_name()))
+                    .map(|e| Ok(e?.file_name()))
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                ensure!(
-                    children.iter().all(|child| child == MANIFEST),
-                    "unexpected files in incomplete cache initialization {name:?}; preserve them and repair the cache"
-                );
-                // No artifact transfer starts until the plan directory has its stable name.
-                drop(dir);
-                cache
-                    .0
-                    .directory
-                    .remove_dir_all(&name)
-                    .context("recover interrupted download initialization")?;
+                if children.iter().all(|name| name == MANIFEST) {
+                    drop(dir);
+                    cache.0.directory.remove_dir_all(&name)?;
+                } else if !children.is_empty() {
+                    let plan = cache.0.read_plan(&dir)?;
+                    verify_files(&dir, &plan, true)?;
+                    drop(dir);
+                    cache
+                        .0
+                        .purge(&name, &plan)
+                        .context("recover interrupted admitted cache initialization")?;
+                } else {
+                    drop(dir);
+                    cache.0.directory.remove_dir(&name)?;
+                }
                 continue;
             }
             ensure!(
@@ -381,13 +418,9 @@ impl ModelCache {
                 .read_to_end(&mut bytes)?;
             // A smaller new admission quota must not prevent cleanup of an
             // already committed deletion. Manifest size/path checks still apply.
-            let manifest_limits = if name.starts_with(".nxrt-trash-") {
-                HubLimits {
-                    bytes: u64::MAX,
-                    files: usize::MAX,
-                }
-            } else {
-                cache.hub_limits()
+            let manifest_limits = HubLimits {
+                bytes: u64::MAX,
+                files: usize::MAX,
             };
             let plan = Arc::new(DownloadPlan::decode(&bytes, manifest_limits)?);
             if name.starts_with(".nxrt-trash-") {
@@ -407,14 +440,13 @@ impl ModelCache {
                 "cache directory {name:?} does not match its immutable model id; restore the original entry"
             );
             ensure!(
-                ids.insert(plan.id().to_owned()),
+                ids.insert((plan.id().to_owned(), partial)),
                 "cache has multiple entries for model '{}'; recover the duplicated stage before startup",
                 plan.id()
             );
             verify_files(&dir, &plan, partial)?;
             let credit = usage_for(&plan, bytes.len())?;
             usage = usage.add(credit)?;
-            usage.admit(limits)?;
             if partial {
                 pending.push(PendingTransfer {
                     stage: Stage {
@@ -434,6 +466,19 @@ impl ModelCache {
                 }));
             }
         }
+        // An augmentation retains the old publication until the new set commits.
+        for package in &packages {
+            if let Some(stage) = pending.iter().find(|stage| stage.id() == package.id()) {
+                ensure!(
+                    package.artifacts().is_some()
+                        && stage.plan().artifacts().is_some()
+                        && stage.plan().same_source(package.plan()),
+                    "cached model '{}' has incompatible staged and published sources; preserve files and restore the original transaction",
+                    package.id()
+                );
+            }
+        }
+        packages.retain(|package| !pending.iter().any(|stage| stage.id() == package.id()));
         *cache
             .0
             .usage
@@ -487,13 +532,68 @@ impl ModelCache {
         );
         Ok(resolved)
     }
+    pub(crate) fn ensure_ready(&self) -> anyhow::Result<()> {
+        if self
+            .0
+            .cleanup_recovery_required
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(ArtifactCommitPending("sidecar cleanup committed but completion failed; restart to recover its files, catalog and accounting".into()).into());
+        }
+        Ok(())
+    }
+    pub(crate) fn ensure_can_grow(&self) -> anyhow::Result<()> {
+        self.ensure_ready()?;
+        self.0
+            .usage
+            .lock()
+            .map_err(|_| {
+                anyhow::anyhow!("cache accounting lock poisoned; restart to recover usage")
+            })?
+            .admit(self.0.limits)
+    }
     pub(crate) fn hub_limits(&self) -> HubLimits {
         HubLimits {
             bytes: self.0.limits.bytes,
             files: self.0.limits.files,
         }
     }
-    pub(crate) fn begin(&self, plan: DownloadPlan) -> anyhow::Result<PendingTransfer> {
+    pub(crate) fn published(&self, id: &str) -> anyhow::Result<Option<Arc<PublishedPackage>>> {
+        let directory = package_name(id);
+        let dir = match self.0.directory.open_dir(&directory) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("open existing cache publication"),
+        };
+        let plan = self.0.read_plan(&dir)?;
+        ensure!(
+            plan.id() == id,
+            "cached publication identity mismatch; restore its original manifest"
+        );
+        verify_files(&dir, &plan, false)?;
+        let manifest_bytes = usize::try_from(dir.symlink_metadata(MANIFEST)?.len())
+            .context("existing manifest byte count does not fit cache accounting")?;
+        let usage = usage_for(&plan, manifest_bytes)?;
+        Ok(Some(Arc::new(PublishedPackage {
+            root: Arc::clone(&self.0),
+            directory,
+            plan,
+            usage,
+        })))
+    }
+    pub(crate) fn begin_seeded(
+        &self,
+        plan: DownloadPlan,
+        sources: &[Arc<PublishedPackage>],
+    ) -> anyhow::Result<PendingTransfer> {
+        let _mutation = self.0.mutation.lock().map_err(|_| {
+            anyhow::anyhow!("cache mutation lock poisoned; restart to recover durable records")
+        })?;
+        self.ensure_ready()?;
+        ensure!(
+            !self.0.directory.exists(".nxrt-artifact-commit.json"),
+            "an artifact commit needs recovery; restart the server before starting another download"
+        );
         let manifest = plan.encode()?;
         let credit = usage_for(&plan, manifest.len())?;
         let mut usage = self
@@ -504,10 +604,16 @@ impl ModelCache {
         let total = usage.add(credit)?;
         total.admit(self.0.limits)?;
         let name = stage_name(plan.id());
-        for target in [&name, &package_name(plan.id())] {
+        ensure!(
+            matches!(self.0.directory.symlink_metadata(&name),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
+            "model '{}' already has a staged cache transfer; resume or delete it through /models, or restart to recover its persisted transfer",
+            plan.id()
+        );
+        if let Ok(dir) = self.0.directory.open_dir(package_name(plan.id())) {
+            let old = self.0.read_plan(&dir)?;
             ensure!(
-                matches!(self.0.directory.symlink_metadata(target),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
-                "model '{}' already has a staged or published cache entry; resume or explicitly delete that entry",
+                plan.artifacts().is_some() && old.artifacts().is_some() && plan.same_source(&old),
+                "model '{}' already has a published executable or different-commit cache entry; delete it before changing its source",
                 plan.id()
             );
         }
@@ -523,6 +629,56 @@ impl ModelCache {
             .context("write immutable transfer plan")?;
         file.sync_all().context("persist immutable transfer plan")?;
         drop(file);
+        let destination = Dir::open_ambient_dir(temporary.path(), cap_std::ambient_authority())?;
+        for (name, expected_bytes) in plan.files() {
+            if let Some(source) = sources
+                .iter()
+                .find(|source| source.plan.shares_file(&plan, name))
+            {
+                ensure!(
+                    Arc::ptr_eq(&source.root, &self.0),
+                    "seed source belongs to another cache"
+                );
+                let source_dir = self.0.directory.open_dir(&source.directory)?;
+                if let Some(parent) = Path::new(name).parent() {
+                    destination.create_dir_all(parent)?;
+                }
+                let metadata = source_dir.symlink_metadata(name)?;
+                ensure!(
+                    metadata.is_file() && metadata.len() == expected_bytes,
+                    "cached GGUF seed {name:?} changed type or size; delete and redownload its owning artifact set"
+                );
+                let mut source_options = OpenOptions::new();
+                source_options.read(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    source_options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+                }
+                let mut input = source_dir.open_with(name, &source_options)?;
+                ensure!(
+                    input.metadata()?.is_file(),
+                    "cached GGUF seed {name:?} is not regular; delete and redownload its owning artifact set"
+                );
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut output = destination.open_with(name, &options)?;
+                let copied=std::io::copy(&mut (&mut input).take(expected_bytes),&mut output).with_context(||format!("copy bounded immutable GGUF artifact {name:?} into admitted augmentation stage"))?;
+                let mut extra = [0u8; 1];
+                ensure!(
+                    copied == expected_bytes && input.read(&mut extra)? == 0,
+                    "cached GGUF seed {name:?} changed length while copying; delete and redownload its owning artifact set"
+                );
+                output.sync_all()?;
+            }
+        }
+        drop(destination);
+        self.0.sync_directory(temporary.path())?;
         self.0
             .directory
             .rename(
@@ -536,6 +692,7 @@ impl ModelCache {
             .context("publish durable pending transfer")?;
         let _ = temporary.keep();
         *usage = total;
+        self.0.sync_directory(&self.0.path).context("pending cache plan is committed but directory sync failed; restart to recover it before retrying")?;
         Ok(PendingTransfer {
             stage: Stage {
                 root: Arc::clone(&self.0),
@@ -547,6 +704,14 @@ impl ModelCache {
         })
     }
     pub(crate) fn remove(&self, package: Arc<PublishedPackage>) -> Result<(), CacheOperationError> {
+        if self.0.directory.exists(".nxrt-artifact-commit.json") || self.ensure_ready().is_err() {
+            return Err(CacheOperationError {
+                package,
+                cause: anyhow::anyhow!(
+                    "an artifact transaction needs recovery; restart before deleting cached models"
+                ),
+            });
+        }
         if !Arc::ptr_eq(&self.0, &package.root) {
             return Err(CacheOperationError {
                 cause: anyhow::anyhow!(
@@ -572,6 +737,13 @@ impl CacheRoot {
         plan: &DownloadPlan,
         credit: Usage,
     ) -> anyhow::Result<()> {
+        ensure!(
+            !self.directory.exists(".nxrt-artifact-commit.json")
+                && !self
+                    .cleanup_recovery_required
+                    .load(std::sync::atomic::Ordering::Acquire),
+            "an artifact transaction needs recovery; restart before cancelling or deleting cache entries"
+        );
         let mut usage = self
             .usage
             .lock()
@@ -697,20 +869,32 @@ fn verify_files(directory: &Dir, plan: &DownloadPlan, partial: bool) -> anyhow::
 impl Stage {
     fn publish(self) -> Result<Arc<PublishedPackage>, TransferFailure> {
         let result = (|| -> anyhow::Result<()> {
-            let selection = self.plan.model().package_selection();
-            if onnx_genai_ort::PipelineModelDirectory::load_if_declared_with_selection(
-                &self.path, &selection,
-            )?
-            .is_none()
-            {
-                onnx_genai_ort::ModelDirectory::load_with_package_selection(&self.path, &selection)
+            let _mutation = self.root.mutation.lock().map_err(|_| {
+                anyhow::anyhow!("cache mutation lock poisoned; restart to recover durable records")
+            })?;
+            if self.plan.artifacts().is_none() {
+                let selection = self.plan.model().package_selection();
+                if onnx_genai_ort::PipelineModelDirectory::load_if_declared_with_selection(
+                    &self.path, &selection,
+                )?
+                .is_none()
+                {
+                    onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                        &self.path, &selection,
+                    )
                     .context("validate downloaded model package before publication")?;
+                }
             }
             let dir = self.root.directory.open_dir(&self.directory)?;
             verify_files(&dir, &self.plan, false)?;
             // Windows refuses to rename a directory while this verification
             // handle is still open. Publication no longer needs it.
             drop(dir);
+            if self.plan.artifacts().is_some() {
+                return self
+                    .root
+                    .commit_artifact_stages(&[self.plan.id().to_owned()], &[]);
+            }
             let _usage = self
                 .root
                 .usage
@@ -755,7 +939,7 @@ pub(crate) mod tests {
         client: &HubClient,
         plan: DownloadPlan,
     ) -> Arc<PublishedPackage> {
-        let transfer = cache.begin(plan).unwrap();
+        let transfer = cache.begin_seeded(plan, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         match transfer.run(client, &mut pause, |_| {}).await {
             TransferOutcome::Complete(complete) => {
@@ -799,7 +983,14 @@ pub(crate) mod tests {
         let package = complete(&cache, &client, plan(&client).await).await;
         assert_eq!(package.id(), "owner/package");
         assert_eq!(package.commit(), "a".repeat(40));
-        crate::AppState::load(&package.spec().path, Some(package.id().into())).unwrap();
+        crate::AppState::load(
+            &package
+                .executable_spec()
+                .expect("executable package fixture")
+                .path,
+            Some(package.id().into()),
+        )
+        .unwrap();
         drop(package);
         drop(cache);
         let (cache, mut packages, pending) = ModelCache::open(root.path(), limits()).unwrap();
@@ -807,7 +998,10 @@ pub(crate) mod tests {
         assert!(pending.is_empty());
         let package = packages.pop().unwrap();
         assert_eq!(package.id(), "owner/package");
-        let path = package.spec().path;
+        let path = package
+            .executable_spec()
+            .expect("executable package fixture")
+            .path;
         cache.remove(package).unwrap();
         assert!(!path.exists());
         drop(cache);
@@ -833,17 +1027,26 @@ pub(crate) mod tests {
         let (client, task) = hub(Transfer::Valid).await;
         let plan = plan(&client).await;
         let stage = cache
-            .begin(DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap())
+            .begin_seeded(
+                DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap(),
+                &[],
+            )
             .unwrap();
         assert!(!root.path().join(package_name(plan.id())).exists());
         let error = cache
-            .begin(DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap())
+            .begin_seeded(
+                DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap(),
+                &[],
+            )
             .err()
             .expect("pending reservations count against quota");
         assert!(error.to_string().contains("quota exhausted"), "{error:#}");
         stage.cancel().unwrap();
         let stage = cache
-            .begin(DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap())
+            .begin_seeded(
+                DownloadPlan::decode(&plan.encode().unwrap(), cache.hub_limits()).unwrap(),
+                &[],
+            )
             .unwrap();
         stage.cancel().unwrap();
         assert_eq!(
@@ -872,7 +1075,13 @@ pub(crate) mod tests {
         let failure = cache.remove(package).unwrap_err();
         assert!(failure.to_string().contains("active cache owners"));
         let package = failure.package;
-        assert!(package.spec().path.is_dir());
+        assert!(
+            package
+                .executable_spec()
+                .expect("executable package fixture")
+                .path
+                .is_dir()
+        );
         drop(live);
         cache.remove(package).unwrap();
         task.abort();
@@ -882,7 +1091,7 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
         let (client, task) = hub(Transfer::Corrupt).await;
-        let transfer = cache.begin(plan(&client).await).unwrap();
+        let transfer = cache.begin_seeded(plan(&client).await, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         let TransferOutcome::Failed(failure) = transfer.run(&client, &mut pause, |_| {}).await
         else {
@@ -934,7 +1143,13 @@ pub(crate) mod tests {
         let failure = cache.remove(package).unwrap_err();
         assert!(failure.to_string().contains("active cache owners"));
         let package = failure.package;
-        assert!(package.spec().path.is_dir());
+        assert!(
+            package
+                .executable_spec()
+                .expect("executable package fixture")
+                .path
+                .is_dir()
+        );
         finish.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while Arc::strong_count(&package) > 1 {
@@ -952,7 +1167,10 @@ pub(crate) mod tests {
         let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
         let (client, task) = hub(Transfer::Valid).await;
         let package = complete(&cache, &client, plan(&client).await).await;
-        let path = package.spec().path;
+        let path = package
+            .executable_spec()
+            .expect("executable package fixture")
+            .path;
         let registry = crate::registry::ModelRegistry::new_for_test();
         registry.register_cached(package, None).await.unwrap();
         let (entered, ready) = tokio::sync::oneshot::channel();
@@ -999,7 +1217,7 @@ pub(crate) mod tests {
         };
         let (cache, _, _) = ModelCache::open(root.path(), bounds).unwrap();
         let (client, task) = hub(Transfer::Valid).await;
-        let transfer = cache.begin(plan(&client).await).unwrap();
+        let transfer = cache.begin_seeded(plan(&client).await, &[]).unwrap();
         let (control, mut pause) = tokio::sync::watch::channel(false);
         let outcome = transfer
             .run(&client, &mut pause, |state| {
@@ -1023,7 +1241,7 @@ pub(crate) mod tests {
             DownloadPlan::decode(&transfer.plan().encode().unwrap(), cache.hub_limits()).unwrap();
         assert!(
             cache
-                .begin(same)
+                .begin_seeded(same, &[])
                 .err()
                 .unwrap()
                 .to_string()
@@ -1038,7 +1256,14 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        crate::AppState::load(&package.spec().path, Some(package.id().into())).unwrap();
+        crate::AppState::load(
+            &package
+                .executable_spec()
+                .expect("executable package fixture")
+                .path,
+            Some(package.id().into()),
+        )
+        .unwrap();
         cache.remove(package).unwrap();
         task.abort();
     }
@@ -1106,7 +1331,7 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
         let (client, task) = hub(Transfer::Valid).await;
-        let mut transfer = cache.begin(plan(&client).await).unwrap();
+        let mut transfer = cache.begin_seeded(plan(&client).await, &[]).unwrap();
         let first = transfer.open_file("tokenizer.json").await.unwrap();
         let error = transfer.open_file("tokenizer.json").await.unwrap_err();
         assert!(error.to_string().contains("still owned"), "{error:#}");

@@ -328,10 +328,37 @@
         "mp4_pcm_budget",
         "mp4_legacy_default",
         "mp4_staging_policy",
-        "native_mp4_workflow"
+        "native_mp4_workflow",
+        "gguf_files_quant",
+        "gguf_files_shards",
+        "gguf_files_sidecar_order",
+        "gguf_files_sidecar_kinds",
+        "gguf_files_unsafe",
+        "gguf_files_restart",
+        "gguf_files_augmentation",
+        "gguf_files_transaction",
+        "gguf_files_quota",
+        "gguf_files_roles",
+        "gguf_files_owners",
+        "gguf_files_http",
+        "gguf_files_unrelated_transfer",
+        "gguf_files_related_transfer",
+        "gguf_files_draft_only_plan",
+        "gguf_files_registration_refund",
+        "gguf_files_draft_only_http",
+        "gguf_files_draft_only_transaction",
+        "gguf_files_idempotent",
+        "gguf_files_missing_coverage",
+        "model_explicit_distinct_roots",
+        "model_manifest_purpose_syntax",
+        "gguf_files_cleanup_capacity",
+        "gguf_files_cleanup_tightened",
+        "gguf_files_cleanup_recovery",
+        "gguf_files_cleanup_metadata_bound",
+        "gguf_files_tightened_resume"
       ],
       "remaining": [
-        "Bare GGUF import, filename quantization, selective sidecars; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
         "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required."
       ]
@@ -2939,6 +2966,303 @@
       "execution_contract": "Actual synthetic Native CPU authored waveform workflow, not production model/HTTP/browser proof",
       "assertions": "Unsupported timeline preserves corrected retry; an exact crop and media-clock conversion produce independent PCM, authored scaling and actual ONNX head values.",
       "source_markers": []
+    },
+    "gguf_files_quant": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::quant_defaults_boundaries_and_explicit_failure",
+      "execution_contract": "Pure bounded repository filename selection; no graph import or inference; source definition requires a fresh revision-bound run",
+      "assertions": "Default Q4_K_M then Q8_0 then listing order, case-insensitive whole-token selection, explicit mismatch rejection.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_shards": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::shards_are_complete_and_ordered",
+      "execution_contract": "Pure bounded repository filename selection; no graph import or inference; source definition requires a fresh revision-bound run",
+      "assertions": "Complete numbered shards are selected in order; missing shards reject.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_sidecar_order": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::sidecar_directory_tag_distance_and_listing_order",
+      "execution_contract": "Pure bounded repository filename selection; no graph import or inference; source definition requires a fresh revision-bound run",
+      "assertions": "Same/ancestor directory depth, exact draft tag, bit distance and stable listing ties determine sidecars.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_sidecar_kinds": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::all_sidecar_kinds_are_optional_and_unknown_names_are_actionable",
+      "execution_contract": "Pure bounded repository filename selection; no graph import or inference; source definition requires a fresh revision-bound run",
+      "assertions": "All five optional sidecar kinds select; missing kinds remain absent and unknown names explain accepted values.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_unsafe": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::unsafe_unselected_names_and_incomplete_sidecar_shards_reject",
+      "execution_contract": "Pure bounded repository filename selection; no graph import or inference; source definition requires a fresh revision-bound run",
+      "assertions": "Unsafe or duplicate unselected names and incomplete sidecar shards reject.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_restart": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_artifact_restart_keeps_roles_and_rejects_executable_spec",
+      "execution_contract": "Actual local Hub socket HTTP and owned cache files/restart; opaque synthetic GGUF payloads, no inference; source definition requires a fresh revision-bound run",
+      "assertions": "Actual payload transfer and cache restart preserve purpose, shard/sidecar roles and refuse runtime ModelSpec.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_augmentation": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_pending_augmentation_restart_preserves_old_until_commit_and_does_not_redownload",
+      "execution_contract": "Actual local Hub socket HTTP and owned cache files/restart; opaque synthetic GGUF payloads, no inference; source definition requires a fresh revision-bound run",
+      "assertions": "A persisted augmentation stage coexists with the old publication; restart/resume fetches only missing sidecars.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_transaction": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_durable_multi_replace_recovers_between_old_and_new_directory_renames",
+      "execution_contract": "Actual local Hub HTTP and injected staged-publication journal recovery; in-place deletion has separate cleanup evidence; source definition requires a fresh revision-bound run",
+      "assertions": "Interruption after an old directory rename recovers multiple immutable staged quant publications and their role metadata. This is the stage-publication primitive, not evidence of payload-free cleanup.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_quota": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_augmentation_capacity_denial_preserves_committed_artifacts",
+      "execution_contract": "Actual local Hub socket HTTP and owned cache files/restart; opaque synthetic GGUF payloads, no inference; source definition requires a fresh revision-bound run",
+      "assertions": "Full staging quota rejection preserves old artifacts and creates no stage.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_roles": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_invalid_roles_and_missing_shards_reject_without_publication",
+      "execution_contract": "Actual local Hub socket HTTP and owned cache files/restart; opaque synthetic GGUF payloads, no inference; source definition requires a fresh revision-bound run",
+      "assertions": "Invalid persisted roles and absent payloads cannot publish.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_owners": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_shared_sidecar_active_owner_rejects_then_retries_without_touching_primary",
+      "execution_contract": "Actual local Hub socket HTTP and owned cache files/restart; opaque synthetic GGUF payloads, no inference; source definition requires a fresh revision-bound run",
+      "assertions": "Retained cache owner blocks shared sidecar deletion; release/retry preserves primary shards.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_default_explicit_sidecars_augmentation_shared_delete_and_cache_only_load",
+      "execution_contract": "Actual local Hub HTTP plus in-process management router/SSE; opaque artifact payloads, no GGUF execution; source definition requires a fresh revision-bound run",
+      "assertions": "Omitted versus empty sidecars, quant/shard transfer progress, same-commit augmentation without base/projector refetch, shared deletion, independent model deletion and truthful 501 load rejection.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_unrelated_transfer": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_unrelated_transfer_allows_sidecar_delete_and_both_survive_restart_resume",
+      "execution_contract": "Actual barrier-controlled local Hub socket HTTP plus in-process management HTTP/SSE and owned cache; source definition requires a fresh revision-bound run",
+      "assertions": "An actual unrelated-repository payload writes a prefix then waits at a barrier without blocking stable sidecar deletion; pause/restart performs actual HTTP Range 206 suffix resume with LFS verification, then a second restart preserves both independent entries.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_related_transfer": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_same_source_sidecar_transfer_conflicts_without_mutating_cached_selection",
+      "execution_contract": "Actual barrier-controlled local Hub socket HTTP plus in-process management HTTP/SSE and owned cache; source definition requires a fresh revision-bound run",
+      "assertions": "An actual same-source payload barrier preserves a pending shared-sidecar reference: deletion returns precise 409, leaves the cached selection intact, and succeeds after completion.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_draft_only_plan": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/gguf.rs",
+      "target": "lib",
+      "test": "model_hub::gguf::tests::draft_only_selection_follows_upstream_without_a_matching_primary",
+      "execution_contract": "Pure bounded filename/role selection; no graph import; source definition requires a fresh revision-bound run",
+      "assertions": "All four draft kinds resolve without primary or with mismatched primary quant; absent requested draft and projector-only roles reject, and empty-path sibling scope is root-only.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_registration_refund": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_registration_owner_rejection_refunds_stage_and_same_process_retry_succeeds",
+      "execution_contract": "Actual local Hub HTTP, management HTTP/SSE and model-limit2 quota admission; source definition requires a fresh revision-bound run",
+      "assertions": "Retained cache Arc rejects registration after staging; stage disappears and quota refunds, release permits same-process augmentation retry and a second independent model without leaked model credit.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_draft_only_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_draft_only_restart_load_refusal_and_last_sidecar_delete_remove_catalog_entry",
+      "execution_contract": "Actual local Hub HTTP plus management HTTP/SSE, persisted draft-only files and restarts; source definition requires a fresh revision-bound run",
+      "assertions": "An mtp-only repo and a multi-draft repo cache without primary, remain non-executable across restart, retain another draft on partial deletion and atomically disappear with load404 after the last draft is deleted.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_draft_only_transaction": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_transaction.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_transaction::tests::gguf_last_draft_deletion_journal_recovers_after_unpublish_and_leaves_no_catalog_entry",
+      "execution_contract": "Actual local Hub HTTP and injected persisted mixed replacement/removal transaction recovery; source definition requires a fresh revision-bound run",
+      "assertions": "Interruption after draft-only unpublish recovers a primary replacement and last-draft removal together; lower new quotas apply after cleanup, the remaining primary survives and removed catalog/backup/journal stay absent.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_idempotent": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_cached_post_is_idempotent_under_one_model_quota_and_retained_owner",
+      "execution_contract": "Actual local Hub HTTP plus management HTTP/SSE, model-limit1 admission and retained Arc proof; source definition requires a fresh revision-bound run",
+      "assertions": "Completed same/default/empty/subset POSTs are200 with no new Hub request, stage, quota or owner replacement; a real new draft remains429 and a changed revision remains409.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_missing_coverage": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_known_missing_optional_coverage_is_persisted_and_idempotent_after_restart",
+      "execution_contract": "Actual local Hub HTTP, restart and persisted typed immutable-kind coverage under model-limit1; source definition requires a fresh revision-bound run",
+      "assertions": "Missing optional kinds, including unrequested absent kinds, are established only by real bounded listing selection; persisted coverage allows repeated/default/subset POST200 after restart with no new Hub request, while an unrequested actual draft remains uncovered and requires peak capacity.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "model_explicit_distinct_roots": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/package.rs",
+      "target": "lib",
+      "test": "model_hub::package::tests::explicit_named_variant_roots_transfer_and_execute_distinct_native_graphs",
+      "execution_contract": "Actual local Hub payloads, selected authored roots and distinct synthetic Native CPU graph execution; source definition requires a fresh revision-bound run",
+      "assertions": "Explicit small and large variants download separate roots, load their selected graph paths and yield analytically different token sequences; irrelevant sentinel payloads stay excluded.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "model_manifest_purpose_syntax": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_hub/package.rs",
+      "target": "lib",
+      "test": "model_hub::package::tests::purpose_probe_distinguishes_invalid_json_from_unrelated_valid_manifest_without_refetch",
+      "execution_contract": "Actual local Hub bounded metadata/manifest HTTP, no payload or graph execution; source definition requires a fresh revision-bound run",
+      "assertions": "Without an explicit legacy Native entry, invalid manifest JSON preserves actionable parse-index failure instead of becoming a GGUF filename fallback; valid unrelated application JSON still selects artifacts. Both paths read metadata plus exactly one manifest and no payload. Existing legacy invalid/oversized controls remain separate.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_cleanup_capacity": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_sidecar_cleanup_preserves_primary_inodes_at_one_model_and_near_byte_quota",
+      "execution_contract": "Actual local Hub HTTP with 2 MiB opaque primary shards and 64 KiB projector, management HTTP/SSE and owned cache; source definition requires a fresh revision-bound run",
+      "assertions": "At a near-full byte quota, models1 and models2 both delete a sidecar without staging, network payload refetch or primary inode/byte changes. Freed byte credit admits new draft data when a model slot exists; genuine augmentation remains subject to peak credit.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_cleanup_tightened": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_management.rs",
+      "target": "lib",
+      "test": "model_management::tests::http_gguf_cleanup_after_tighter_model_file_and_byte_quotas_keeps_both_cached_quants",
+      "execution_contract": "Actual local Hub HTTP, tightened-quota restart, shared sidecar deletion and second restart; source definition requires a fresh revision-bound run",
+      "assertions": "Two owned quant entries remain listable after models/files/bytes limits shrink to1. Shared cleanup succeeds for both, retains primary backing and persists, while new payloads remain429 and covered empty selections remain200.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_cleanup_recovery": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_shrink.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_shrink::tests::cleanup_recovers_journal_unlink_partial_manifest_and_atomic_swap_without_copying_primary",
+      "execution_contract": "Actual local Hub HTTP plus four injected durable cleanup interruption phases and smaller-quota recovery; source definition requires a fresh revision-bound run",
+      "assertions": "Journal-only, partial replacement manifest, post-unlink and post-manifest-swap states recover exact retained primary bytes/Unix inodes and exact committed credit without a payload copy or second model slot.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_cleanup_metadata_bound": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_shrink.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_shrink::tests::cleanup_metadata_hard_bound_fails_before_mutating_even_when_payload_quota_is_tighter",
+      "execution_contract": "Actual owned cache with bounded oversized metadata and a separately tightened payload admission quota; source definition requires a fresh revision-bound run",
+      "assertions": "The independent cleanup metadata bound rejects before commit/unlink, leaves old files/credit intact and creates no replacement manifest or journal; payload cleanup does not borrow an unbounded metadata allowance.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "gguf_files_tightened_resume": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_cache/artifact_shrink.rs",
+      "target": "lib",
+      "test": "model_cache::artifact_shrink::tests::tightened_cache_quota_blocks_actual_pending_payload_resume_but_allows_cancellation",
+      "execution_contract": "Actual persisted transfer restart and direct production PendingTransfer.run boundary; source definition requires a fresh revision-bound run",
+      "assertions": "An owned pending transfer remains recoverable after quota tightening, but actual resume refuses before payload HTTP. Cancellation still releases its entire reservation.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -2948,11 +3272,28 @@
       "scope": "server",
       "evidence": [
         "model_download",
-        "model_gates"
+        "model_gates",
+        "gguf_files_http",
+        "gguf_files_transaction",
+        "gguf_files_owners",
+        "gguf_files_unrelated_transfer",
+        "gguf_files_related_transfer",
+        "gguf_files_draft_only_plan",
+        "gguf_files_registration_refund",
+        "gguf_files_draft_only_http",
+        "gguf_files_draft_only_transaction",
+        "gguf_files_idempotent",
+        "gguf_files_missing_coverage",
+        "model_explicit_distinct_roots",
+        "gguf_files_cleanup_capacity",
+        "gguf_files_cleanup_tightened",
+        "gguf_files_cleanup_recovery",
+        "gguf_files_cleanup_metadata_bound",
+        "gguf_files_tightened_resume"
       ],
-      "assertions": "Owned downloaded artifacts can be removed; operator paths remain protected.",
+      "assertions": "Owned downloaded artifacts can be removed; operator paths remain protected. Cache-only GGUF quants/shards and optional sidecars have independent typed plans; their completion grants no graph execution authority.",
       "remaining": [
-        "Selective sidecar deletion and broader concurrent reader/removal acceptance."
+        "Fresh revision-bound shared-sidecar transaction and broader concurrent reader/removal acceptance."
       ]
     },
     {
@@ -3034,9 +3375,26 @@
       "path": "/models",
       "scope": "server",
       "evidence": [
-        "discovery"
+        "discovery",
+        "gguf_files_http",
+        "gguf_files_transaction",
+        "gguf_files_owners",
+        "gguf_files_unrelated_transfer",
+        "gguf_files_related_transfer",
+        "gguf_files_draft_only_plan",
+        "gguf_files_registration_refund",
+        "gguf_files_draft_only_http",
+        "gguf_files_draft_only_transaction",
+        "gguf_files_idempotent",
+        "gguf_files_missing_coverage",
+        "model_explicit_distinct_roots",
+        "gguf_files_cleanup_capacity",
+        "gguf_files_cleanup_tightened",
+        "gguf_files_cleanup_recovery",
+        "gguf_files_cleanup_metadata_bound",
+        "gguf_files_tightened_resume"
       ],
-      "assertions": "Admitted metadata, no-load polling and health aliases.",
+      "assertions": "Admitted metadata, no-load polling and health aliases. Cache-only GGUF quants/shards and optional sidecars have independent typed plans; their completion grants no graph execution authority.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
       ]
@@ -3108,11 +3466,28 @@
       "scope": "server",
       "evidence": [
         "router_lifecycle",
-        "model_download"
+        "model_download",
+        "gguf_files_http",
+        "gguf_files_transaction",
+        "gguf_files_owners",
+        "gguf_files_unrelated_transfer",
+        "gguf_files_related_transfer",
+        "gguf_files_draft_only_plan",
+        "gguf_files_registration_refund",
+        "gguf_files_draft_only_http",
+        "gguf_files_draft_only_transaction",
+        "gguf_files_idempotent",
+        "gguf_files_missing_coverage",
+        "model_explicit_distinct_roots",
+        "gguf_files_cleanup_capacity",
+        "gguf_files_cleanup_tightened",
+        "gguf_files_cleanup_recovery",
+        "gguf_files_cleanup_metadata_bound",
+        "gguf_files_tightened_resume"
       ],
-      "assertions": "Model lifecycle/status events and real package per-file transfer progress.",
+      "assertions": "Model lifecycle/status events and real package per-file transfer progress. Cache-only GGUF quants/shards and optional sidecars have independent typed plans; their completion grants no graph execution authority.",
       "remaining": [
-        "Fresh browser catalogue/reconnect acceptance; bare GGUF and selective sidecars remain open."
+        "Fresh browser catalogue/reconnect acceptance; bare GGUF executable graph import remains open; cache-only artifact source cases require fresh revision-bound runs."
       ]
     },
     {
@@ -3329,11 +3704,38 @@
         "model_default_legacy",
         "model_default_unrelated_manifest",
         "model_default_probe_integrity",
-        "model_default_planning_limits"
+        "model_default_planning_limits",
+        "gguf_files_quant",
+        "gguf_files_shards",
+        "gguf_files_sidecar_order",
+        "gguf_files_sidecar_kinds",
+        "gguf_files_unsafe",
+        "gguf_files_restart",
+        "gguf_files_augmentation",
+        "gguf_files_transaction",
+        "gguf_files_quota",
+        "gguf_files_roles",
+        "gguf_files_owners",
+        "gguf_files_http",
+        "gguf_files_unrelated_transfer",
+        "gguf_files_related_transfer",
+        "gguf_files_draft_only_plan",
+        "gguf_files_registration_refund",
+        "gguf_files_draft_only_http",
+        "gguf_files_draft_only_transaction",
+        "gguf_files_idempotent",
+        "gguf_files_missing_coverage",
+        "model_explicit_distinct_roots",
+        "model_manifest_purpose_syntax",
+        "gguf_files_cleanup_capacity",
+        "gguf_files_cleanup_tightened",
+        "gguf_files_cleanup_recovery",
+        "gguf_files_cleanup_metadata_bound",
+        "gguf_files_tightened_resume"
       ],
-      "assertions": "Opt-in bounded package download, immutable retry/resume and progress. Explicit named variants select their authored roots. Defaults preserve all declared component/variant/shared roots because runtime provider/precision selection is not known to the downloader; only undeclared roots are pruned. Oversized unclassified indexes retain the complete legacy plan.",
+      "assertions": "Opt-in bounded package download, immutable retry/resume and progress. Explicit named variants select their authored roots. Defaults preserve all declared component/variant/shared roots because runtime provider/precision selection is not known to the downloader; only undeclared roots are pruned. Oversized unclassified indexes retain the complete legacy plan. Cache-only GGUF quants/shards and optional sidecars have independent typed plans; their completion grants no graph execution authority.",
       "remaining": [
-        "Bare GGUF graph inference, filename quantization and sidecar selection."
+        "Bare GGUF executable graph import; current revision-bound execution, preset.ini/explicit hf_file resolution, broader concurrent transfer/delete and browser catalogue acceptance."
       ]
     },
     {
@@ -3342,9 +3744,11 @@
       "scope": "server",
       "evidence": [
         "router_lifecycle",
-        "model_download"
+        "model_download",
+        "gguf_files_http",
+        "gguf_files_draft_only_http"
       ],
-      "assertions": "Load/unload registry state is committed before acknowledgement.",
+      "assertions": "Load/unload registry state is committed before acknowledgement. Cache-only GGUF artifacts reject with an actionable 501. Nonempty draft-only entries also reject execution; deleting their final role removes the entry and later load returns404.",
       "remaining": [
         "Broader concurrent download/load/unload/reader acceptance."
       ]

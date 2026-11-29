@@ -1,6 +1,8 @@
 //! Immutable Hub download plans. Remote names never become unvalidated local paths.
+pub(crate) mod gguf;
 mod package;
 use anyhow::{Context, ensure};
+pub(crate) use gguf::{GgufArtifacts, SidecarKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
@@ -37,6 +39,7 @@ pub(crate) struct HubModel {
     repository: String,
     variant: Option<String>,
     revision: String,
+    sidecars: Option<Vec<SidecarKind>>,
 }
 impl HubModel {
     pub(crate) fn new(id: String, revision: String) -> anyhow::Result<Self> {
@@ -54,13 +57,13 @@ impl HubModel {
         if let Some(variant) = &variant {
             ensure!(
                 valid_component(variant),
-                "model variant {variant:?} must be a nonempty package variant identifier using letters, digits, '.', '_' or '-'; use an explicitly published manifest variant"
+                "model variant {variant:?} must be a nonempty package variant or GGUF quant identifier using letters, digits, '.', '_' or '-'; use an explicitly published manifest variant or GGUF filename quant"
             );
         }
         let parts = repository.split('/').collect::<Vec<_>>();
         ensure!(
             (1..=2).contains(&parts.len()) && parts.iter().all(|part| valid_component(part)),
-            "model {repository:?} must be a Hugging Face repository or owner/repository identifier; URLs and local paths are not package identifiers; use owner/repository[:variant] with an explicitly published model-package variant"
+            "model {repository:?} must be a Hugging Face repository or owner/repository identifier; URLs and local paths are not package identifiers; use owner/repository[:variant] with an explicitly published model-package variant or GGUF filename quant"
         );
         ensure!(
             !revision.is_empty()
@@ -77,13 +80,32 @@ impl HubModel {
             repository,
             variant,
             revision,
+            sidecars: None,
         })
+    }
+    pub(crate) fn revision_identity(&self) -> (&str, Option<&str>, &str) {
+        (&self.repository, self.variant(), &self.revision)
+    }
+    pub(crate) fn with_sidecars(mut self, sidecars: Option<Vec<String>>) -> anyhow::Result<Self> {
+        self.sidecars = sidecars
+            .map(|values| {
+                let mut kinds = BTreeSet::new();
+                for value in values {
+                    kinds.insert(SidecarKind::parse(&value)?);
+                }
+                Ok::<_, anyhow::Error>(kinds.into_iter().collect())
+            })
+            .transpose()?;
+        Ok(self)
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
     pub(crate) fn variant(&self) -> Option<&str> {
         self.variant.as_deref()
+    }
+    fn requested_sidecars(&self) -> &[SidecarKind] {
+        self.sidecars.as_deref().unwrap_or(&[SidecarKind::Mmproj])
     }
     pub(crate) fn package_selection(&self) -> onnx_genai_ort::ModelPackageSelection {
         onnx_genai_ort::ModelPackageSelection {
@@ -109,27 +131,180 @@ pub(crate) struct HubLimits {
     pub(crate) bytes: u64,
     pub(crate) files: usize,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DownloadFile {
     name: String,
     bytes: u64,
     sha256: Option<String>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(tag = "kind", content = "artifacts", rename_all = "snake_case")]
+pub(crate) enum DownloadPurpose {
+    ExecutablePackage,
+    GgufArtifacts(GgufArtifacts),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct DownloadPlan {
     model: HubModel,
     commit: String,
     files: Vec<DownloadFile>,
     bytes: u64,
+    purpose: DownloadPurpose,
 }
 impl DownloadPlan {
+    pub(crate) fn covers_request(&self, request: &HubModel) -> bool {
+        self.model.revision_identity() == request.revision_identity()
+            && self.artifacts().is_some_and(|artifacts| {
+                request
+                    .requested_sidecars()
+                    .iter()
+                    .all(|kind| artifacts.resolved_sidecars.contains(kind))
+            })
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        self.model.repository == other.model.repository && self.commit == other.commit
+    }
+    pub(crate) fn shares_file(&self, other: &Self, name: &str) -> bool {
+        self.same_source(other)
+            && self.files.iter().any(|f| f.name == name)
+            && other.files.iter().any(|f| f.name == name)
+    }
+    /// Retain previously requested roles when adding sidecars at the same commit.
+    pub(crate) fn augment(mut self, old: &Self, limits: HubLimits) -> anyhow::Result<Self> {
+        ensure!(
+            self.id() == old.id() && self.same_source(old),
+            "GGUF augmentation for '{}' resolved another immutable commit; delete the old artifact set before changing revisions",
+            self.id()
+        );
+        let DownloadPurpose::GgufArtifacts(new_artifacts) = &mut self.purpose else {
+            anyhow::bail!("augmentation requires a GGUF artifact set")
+        };
+        let Some(old_artifacts) = old.artifacts() else {
+            anyhow::bail!("cannot augment an executable package with GGUF artifacts")
+        };
+        ensure!(
+            new_artifacts.primary == old_artifacts.primary,
+            "GGUF augmentation changed the primary files for '{}'; delete the old artifact set before selecting another primary",
+            self.model.id()
+        );
+        for sidecar in &old_artifacts.sidecars {
+            if !new_artifacts
+                .sidecars
+                .iter()
+                .any(|s| s.kind == sidecar.kind)
+            {
+                new_artifacts.sidecars.push(sidecar.clone());
+            }
+        }
+        new_artifacts
+            .resolved_sidecars
+            .extend(old_artifacts.resolved_sidecars.iter().copied());
+        for file in &old.files {
+            if !self.files.iter().any(|f| f.name == file.name) {
+                self.files.push(file.clone());
+            }
+        }
+        self.recount(limits)?;
+        Ok(self)
+    }
+    pub(crate) fn validate_artifact_shrink(&self, old: &Self) -> anyhow::Result<()> {
+        ensure!(
+            self.model == old.model && self.same_source(old),
+            "GGUF sidecar cleanup changed model/source identity; restore the original immutable cache plan"
+        );
+        let new = self
+            .artifacts()
+            .context("sidecar cleanup requires artifact roles, not executable package assets")?;
+        let old_roles = old
+            .artifacts()
+            .context("sidecar cleanup source has no GGUF artifact roles")?;
+        ensure!(
+            new.primary == old_roles.primary
+                && new
+                    .sidecars
+                    .iter()
+                    .all(|role| old_roles.sidecars.contains(role))
+                && new
+                    .resolved_sidecars
+                    .is_subset(&old_roles.resolved_sidecars),
+            "GGUF cleanup may only remove complete sidecar roles and coverage; preserve every primary and its exact immutable metadata"
+        );
+        ensure!(
+            self.files.iter().all(|file| old.files.contains(file)),
+            "GGUF cleanup changed retained file size/hash metadata; preserve immutable source facts"
+        );
+        for removed in old_roles
+            .sidecars
+            .iter()
+            .filter(|role| !new.sidecars.contains(role))
+        {
+            ensure!(
+                !new.resolved_sidecars.contains(&removed.kind),
+                "GGUF cleanup left stale coverage for removed sidecar {:?}; invalidate it before publication",
+                removed.kind
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn remove_sidecar_files(
+        mut self,
+        removed: &BTreeSet<String>,
+        limits: HubLimits,
+    ) -> anyhow::Result<Option<Self>> {
+        let DownloadPurpose::GgufArtifacts(artifacts) = &mut self.purpose else {
+            anyhow::bail!("sidecar deletion requires cache-only GGUF artifacts")
+        };
+        ensure!(
+            !artifacts.primary.iter().any(|name| removed.contains(name)),
+            "sidecar deletion would remove primary GGUF files for '{}'; delete the model instead",
+            self.model.id()
+        );
+        for sidecar in &artifacts.sidecars {
+            if sidecar.files.iter().any(|name| removed.contains(name)) {
+                artifacts.resolved_sidecars.remove(&sidecar.kind);
+            }
+        }
+        artifacts
+            .sidecars
+            .retain(|s| !s.files.iter().any(|name| removed.contains(name)));
+        let retained = artifacts.names();
+        self.files.retain(|f| retained.contains(f.name.as_str()));
+        if self.files.is_empty() {
+            return Ok(None);
+        }
+        self.recount(limits)?;
+        Ok(Some(self))
+    }
+    fn recount(&mut self, limits: HubLimits) -> anyhow::Result<()> {
+        if let Some(artifacts) = self.artifacts() {
+            artifacts.validate(&self.files.iter().map(|f| f.name.clone()).collect())?;
+        }
+        self.bytes = self.files.iter().try_fold(0u64, |sum, f| {
+            sum.checked_add(f.bytes)
+                .context("GGUF artifact byte accounting overflow")
+        })?;
+        ensure!(
+            self.bytes <= limits.bytes && self.files.len() <= limits.files,
+            "GGUF artifact set '{}' exceeds configured cache byte/file limits; remove artifacts or raise cache limits",
+            self.id()
+        );
+        Ok(())
+    }
+
+    pub(crate) fn artifacts(&self) -> Option<&GgufArtifacts> {
+        match &self.purpose {
+            DownloadPurpose::GgufArtifacts(a) => Some(a),
+            DownloadPurpose::ExecutablePackage => None,
+        }
+    }
     pub(crate) fn model(&self) -> &HubModel {
         &self.model
     }
     pub(crate) fn id(&self) -> &str {
         self.model.id()
     }
-    #[cfg(test)]
     pub(crate) fn commit(&self) -> &str {
         &self.commit
     }
@@ -145,7 +320,8 @@ impl DownloadPlan {
             "lfs":file.sha256.as_ref().map(|hash|serde_json::json!({"size":file.bytes,"sha256":hash}))
         })).collect::<Vec<_>>();
         let bytes = serde_json::to_vec(&serde_json::json!({
-            "version":2, "repository":self.model.repository, "variant":self.model.variant, "revision":self.model.revision,
+            "version":3, "repository":self.model.repository, "variant":self.model.variant, "revision":self.model.revision,
+            "sidecars":self.model.sidecars, "purpose":self.purpose,
             "sha":self.commit, "siblings":siblings
         }))
         .context("encode immutable cached model manifest")?;
@@ -163,6 +339,8 @@ impl DownloadPlan {
             repository: String,
             variant: Option<String>,
             revision: String,
+            sidecars: Option<Vec<SidecarKind>>,
+            purpose: DownloadPurpose,
             sha: String,
             siblings: Vec<RepositoryFile>,
         }
@@ -171,19 +349,22 @@ impl DownloadPlan {
             "cached model manifest exceeds {INFO_BYTES} bytes; restore a valid bounded cache manifest"
         );
         let stored: Stored = serde_json::from_slice(bytes)
-            .context("parse cached model manifest; restore valid version-2 cache metadata")?;
+            .context("parse cached model manifest; restore valid version-3 cache metadata")?;
         ensure!(
-            stored.version == 2,
+            stored.version == 3,
             "unsupported cached model manifest version {}; use a compatible nxrt build or a separate cache",
             stored.version
         );
-        Self::from_info(
-            HubModel::from_parts(stored.repository, stored.variant, stored.revision)?,
+        let mut model = HubModel::from_parts(stored.repository, stored.variant, stored.revision)?;
+        model.sidecars = stored.sidecars;
+        Self::from_selected_info(
+            model,
             RepositoryInfo {
                 sha: stored.sha,
                 siblings: stored.siblings,
             },
             limits,
+            stored.purpose,
         )
     }
     pub(crate) fn files(&self) -> impl Iterator<Item = (&str, u64)> {
@@ -192,6 +373,14 @@ impl DownloadPlan {
             .map(|file| (file.name.as_str(), file.bytes))
     }
     fn from_info(model: HubModel, info: RepositoryInfo, limits: HubLimits) -> anyhow::Result<Self> {
+        Self::from_selected_info(model, info, limits, DownloadPurpose::ExecutablePackage)
+    }
+    fn from_selected_info(
+        model: HubModel,
+        info: RepositoryInfo,
+        limits: HubLimits,
+        purpose: DownloadPurpose,
+    ) -> anyhow::Result<Self> {
         validate_commit(&info.sha, model.id())?;
         ensure!(
             !info.siblings.is_empty() && info.siblings.len() <= limits.files,
@@ -225,21 +414,26 @@ impl DownloadPlan {
                 sha256,
             });
         }
-        ensure!(
-            onnx_genai_metadata::METADATA_FILE_NAMES
-                .iter()
-                .any(|name| names.contains(*name))
-                || names.contains("genai_config.json")
-                || names.contains("manifest.json"),
-            "Hub model '{}' is not an nxrt model package: no supported inference_metadata.yaml/yml/json, genai_config.json or model-package manifest.json; export an ONNX package with explicit metadata before downloading it for serving",
-            model.id()
-        );
-        ensure!(
-            model.variant().is_none() || names.contains("manifest.json"),
-            "Hub model '{}' requests a named variant but has no model-package manifest.json; publish the selected variant explicitly instead of inferring a graph or quantization from filenames",
-            model.id()
-        );
+        if let DownloadPurpose::GgufArtifacts(artifacts) = &purpose {
+            artifacts.validate(&names)?;
+        } else {
+            ensure!(
+                onnx_genai_metadata::METADATA_FILE_NAMES
+                    .iter()
+                    .any(|name| names.contains(*name))
+                    || names.contains("genai_config.json")
+                    || names.contains("manifest.json"),
+                "Hub model '{}' is not an nxrt model package: no supported inference_metadata.yaml/yml/json, genai_config.json or model-package manifest.json; export an ONNX package with explicit metadata before downloading it for serving",
+                model.id()
+            );
+            ensure!(
+                model.variant().is_none() || names.contains("manifest.json"),
+                "Hub model '{}' requests a named variant but has no model-package manifest.json; publish the selected variant explicitly instead of inferring a graph or quantization from filenames",
+                model.id()
+            );
+        }
         Ok(Self {
+            purpose,
             model,
             commit: info.sha,
             files,
@@ -290,6 +484,7 @@ struct LfsFile {
     sha256: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct HubClient {
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -326,9 +521,17 @@ impl HubClient {
         model: HubModel,
         limits: HubLimits,
     ) -> anyhow::Result<DownloadPlan> {
+        self.plan_at_commit(model, limits, None).await
+    }
+    pub(crate) async fn plan_at_commit(
+        &self,
+        model: HubModel,
+        limits: HubLimits,
+        commit: Option<&str>,
+    ) -> anyhow::Result<DownloadPlan> {
         let mut segments = vec!["api", "models"];
         segments.extend(model.repository.split('/'));
-        segments.extend(["revision", &model.revision]);
+        segments.extend(["revision", commit.unwrap_or(&model.revision)]);
         let mut url = self.url(&segments);
         url.query_pairs_mut().append_pair("blobs", "true");
         let mut response = self
@@ -364,8 +567,39 @@ impl HubClient {
         }
         let mut info: RepositoryInfo = serde_json::from_slice(&data)
             .context("parse Hub repository metadata; expected sha and sized file siblings")?;
-        self.select_package_files(&model, &mut info, limits).await?;
-        DownloadPlan::from_info(model, info, limits)
+        let executable = info.siblings.iter().any(|file| {
+            file.rfilename == "genai_config.json"
+                || onnx_genai_metadata::METADATA_FILE_NAMES.contains(&file.rfilename.as_str())
+        });
+        let has_gguf = info
+            .siblings
+            .iter()
+            .any(|file| file.rfilename.ends_with(".gguf"));
+        let prepared = if !executable && has_gguf {
+            self.probe_package_manifest(&model, &info, limits).await?
+        } else {
+            None
+        };
+        let executable = executable || !has_gguf || prepared.as_ref().is_some_and(|p| p.declared);
+        if executable {
+            ensure!(
+                model.sidecars.as_ref().is_none_or(Vec::is_empty),
+                "sidecars select GGUF artifacts, but model '{}' declares an executable nxrt package; omit sidecars to preserve its authored manifest assets",
+                model.id()
+            );
+            self.select_package_files(&model, &mut info, limits, prepared)
+                .await?;
+            DownloadPlan::from_info(model, info, limits)
+        } else {
+            let requested = model.requested_sidecars();
+            let artifacts = gguf::select(&mut info, model.variant(), requested, limits.files)?;
+            DownloadPlan::from_selected_info(
+                model,
+                info,
+                limits,
+                DownloadPurpose::GgufArtifacts(artifacts),
+            )
+        }
     }
     pub(crate) fn file_url(&self, plan: &DownloadPlan, name: &str) -> reqwest::Url {
         self.immutable_file_url(&plan.model, &plan.commit, name)
@@ -600,8 +834,8 @@ pub(crate) mod tests {
         let plan = parse(info(), limits()).unwrap();
         let encoded = plan.encode().unwrap();
         let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(value["version"], 2);
-        for version in [1, 3] {
+        assert_eq!(value["version"], 3);
+        for version in [1, 2, 4] {
             value["version"] = json!(version);
             let error =
                 DownloadPlan::decode(&serde_json::to_vec(&value).unwrap(), limits()).unwrap_err();
@@ -610,7 +844,7 @@ pub(crate) mod tests {
                 "{error:#}"
             );
         }
-        value["version"] = json!(2);
+        value["version"] = json!(3);
         value["repository"] = json!("owner/package:hidden");
         let error =
             DownloadPlan::decode(&serde_json::to_vec(&value).unwrap(), limits()).unwrap_err();
@@ -893,7 +1127,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let transfer = cache.begin(plan).unwrap();
+        let transfer = cache.begin_seeded(plan, &[]).unwrap();
         (root, cache, transfer)
     }
     #[tokio::test]

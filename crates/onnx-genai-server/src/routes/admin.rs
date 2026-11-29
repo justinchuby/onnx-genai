@@ -17,6 +17,11 @@ pub(crate) async fn models(
     State(state): State<AppState>,
 ) -> Result<Json<ModelsResponse>, ApiError> {
     let statuses = state.registry.statuses().map_err(map_registry_error)?;
+    // A writer may have committed cleanup while this read waited for the
+    // registry lock. Check recovery after acquiring the snapshot, not before it.
+    if let Some(manager) = &state.model_manager {
+        manager.ensure_catalog_ready()?;
+    }
     let mut data = Vec::with_capacity(statuses.len());
     for status in statuses {
         let handle = state
@@ -47,6 +52,15 @@ pub(crate) async fn models(
             status: model_status,
             architecture,
             context_length: handle.as_ref().and_then(|h| h.model_max_context),
+            executable: status.artifacts.is_none(),
+            sidecars: if let Some(transfer) = &status.transfer {
+                transfer.sidecars.clone()
+            } else {
+                status
+                    .artifacts
+                    .map(|a| a.sidecars.into_iter().map(|s| s.kind).collect())
+            },
+            incomplete_sidecars: status.transfer.and_then(|s| s.incomplete_sidecars),
             in_cache: status.cached,
             can_remove: owned,
             source: if owned { "cache" } else { "models_dir" },

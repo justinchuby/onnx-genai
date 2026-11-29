@@ -113,6 +113,11 @@ struct ModelObject {
     architecture: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_length: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
+    executable: bool,
     in_cache: bool,
     can_remove: bool,
     source: &'static str,
@@ -788,7 +793,14 @@ pub(crate) async fn resolve_model(
         .map_err(|error| map_model_load_error(&id, error))
 }
 fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
-    if error.is::<crate::registry::ModelDownloadPending>() {
+    if error.is::<crate::model_cache::CacheOnlyArtifacts>() {
+        ApiError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            kind: "not_supported_error",
+            message: format!("{error:#}"),
+            retry_after_secs: None,
+        }
+    } else if error.is::<crate::registry::ModelDownloadPending>() {
         ApiError::unavailable(format!("{error:#}"))
     } else {
         ApiError::internal(format!("failed to load model '{id}': {error:#}"))

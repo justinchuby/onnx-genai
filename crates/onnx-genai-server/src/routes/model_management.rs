@@ -9,7 +9,7 @@ pub(crate) struct DownloadRequest {
     #[serde(default = "main_revision")]
     revision: String,
     #[serde(default)]
-    sidecars: Vec<String>,
+    sidecars: Option<Vec<String>>,
 }
 fn main_revision() -> String {
     "main".into()
@@ -22,18 +22,13 @@ pub(crate) struct DeleteQuery {
 fn manager(state: &AppState) -> Result<&crate::model_management::ModelManager, ApiError> {
     state.model_manager.as_ref().ok_or_else(||ApiError{status:StatusCode::FORBIDDEN,kind:"feature_disabled",message:"model downloads and deletion are disabled; start nxrt serve with --model-cache-dir <operator-owned-directory> to enable them".into(),retry_after_secs:None})
 }
-fn unsupported_sidecar() -> ApiError {
-    ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:"selective GGUF sidecars require an imported sidecar contract; use an nxrt package with its declared artifacts, without sidecars, or select a compatible source".into(),retry_after_secs:None}
-}
 pub(crate) async fn download(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<DownloadRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let manager = manager(&state)?;
-    if !request.sidecars.is_empty() {
-        return Err(unsupported_sidecar());
-    }
     let model = crate::model_hub::HubModel::new(request.model, request.revision)
+        .and_then(|model| model.with_sidecars(request.sidecars))
         .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
     manager.start(model).await?;
     Ok(Json(json!({"success":true})))
@@ -53,13 +48,12 @@ pub(crate) async fn delete(
             "model must be a non-empty query string; supply ?model=<model-id>",
         ));
     }
-    if query
-        .sidecar
-        .as_ref()
-        .is_some_and(|value| !value.is_empty())
-    {
-        return Err(unsupported_sidecar());
+    if let Some(sidecar) = query.sidecar {
+        let kind = crate::model_hub::SidecarKind::parse(&sidecar)
+            .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
+        manager.delete_sidecar(&query.model, kind).await?;
+    } else {
+        manager.delete(&query.model).await?;
     }
-    manager.delete(&query.model).await?;
     Ok(Json(json!({"success":true})))
 }
