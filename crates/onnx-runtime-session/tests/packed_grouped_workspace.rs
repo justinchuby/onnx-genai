@@ -11,7 +11,12 @@ fn bytes(t: usize) -> u64 {
     if t == 0 {
         0
     } else {
-        ((4 * t * 4).next_multiple_of(align_of::<usize>()) + 2 * t * size_of::<usize>()) as u64
+        let routes = 2 * t;
+        // Contiguous inner rows (including padded outer strides) need no
+        // activation snapshot. Each route uses an index and a permutation slot
+        // for decoded-block reuse.
+        let staging = (2 * routes * size_of::<f32>()).next_multiple_of(align_of::<usize>());
+        (staging + 2 * routes * size_of::<usize>()) as u64
     }
 }
 fn model(int32: bool, echo: bool) -> Vec<u8> {
