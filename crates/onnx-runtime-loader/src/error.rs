@@ -6,7 +6,7 @@ pub enum LoaderError {
     #[error("cannot encode ONNX {scope}: {detail}")]
     InvalidEncoding { scope: String, detail: String },
     #[error(
-        "What: node {node} ({op_type}) carries opset version {node_version}, but the graph \
+        "What: {scope}: node {node} ({op_type}) carries opset version {node_version}, but the serialized scope \
          imports version {graph_version} for domain {domain:?}, and this model cannot be \
          written out. \
          Why: a per-node opset is an in-memory IR concept with no representation in ONNX's \
@@ -16,6 +16,7 @@ pub enum LoaderError {
          that fusion disabled."
     )]
     NodeVersionNotRepresentable {
+        scope: String,
         node: String,
         op_type: String,
         domain: String,

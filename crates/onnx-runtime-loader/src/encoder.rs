@@ -27,6 +27,11 @@
 //! are exported even without an inline attribute descriptor. No IR or weight
 //! payload is cloned to assign names.
 //!
+//! Version checks use the import table actually written to the enclosing model
+//! or function. Nested graph attributes inherit that table. Node-local versions
+//! and conflicting local graph imports that cannot be represented are rejected
+//! with their nested location instead of silently changing operator semantics.
+//!
 //! ### STRING attributes are byte-preserving (§55.3/§55.4)
 //!
 //! ONNX `STRING` attributes are arbitrary byte strings — a compiled-vendor blob,
@@ -52,7 +57,7 @@ mod names;
 use attributes::{ExportAttribute, ExportAttributes};
 use names::{ExportNames, GraphNames};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use prost::Message;
@@ -179,30 +184,64 @@ impl<'a> Model<'a> {
 ///
 /// Checked here rather than at each caller: this is the single funnel every
 /// serialisation path goes through, so no future writer can bypass it.
-fn reject_unrepresentable_node_versions(graph: &Graph) -> Result<(), LoaderError> {
-    for node in graph.nodes.values() {
-        let Some(node_version) = node.version else {
-            continue;
-        };
-        let graph_version = graph
-            .opset_imports
-            .get(node.domain.as_str())
-            .copied()
-            .unwrap_or(0);
-        if u64::try_from(node_version).is_ok_and(|version| version == graph_version) {
-            continue;
+fn reject_unrepresentable_node_versions(
+    graph: &Graph,
+    imports: &HashMap<String, u64>,
+    scope: &str,
+) -> Result<(), LoaderError> {
+    let mut local_imports = HashMap::with_capacity(graph.opset_imports.len());
+    for (domain, &version) in &graph.opset_imports {
+        let domain = onnx_runtime_ir::normalize_domain(domain);
+        if version == 0 || version > i64::MAX as u64 {
+            return Err(names::invalid(
+                scope,
+                format!(
+                    "local domain {domain:?} has invalid opset {version}; declare a positive version representable by ONNX's signed 64-bit import field"
+                ),
+            ));
         }
-        return Err(LoaderError::NodeVersionNotRepresentable {
-            node: if node.name.is_empty() {
-                format!("#{}", node.id.0)
-            } else {
-                node.name.clone()
-            },
-            op_type: node.op_type.clone(),
-            domain: node.domain.clone(),
-            node_version,
-            graph_version,
-        });
+        if local_imports.insert(domain, version).is_some() {
+            return Err(names::invalid(
+                scope,
+                format!(
+                    "local domain {domain:?} has duplicate canonical opset imports; declare each canonical domain once"
+                ),
+            ));
+        }
+    }
+    for node in graph.nodes.values() {
+        let domain = onnx_runtime_ir::normalize_domain(&node.domain);
+        let graph_version = imports.get(domain).copied().unwrap_or(0);
+        if let Some(node_version) = node.version {
+            if u64::try_from(node_version)
+                .is_ok_and(|version| version > 0 && version == graph_version)
+            {
+                continue;
+            }
+            return Err(LoaderError::NodeVersionNotRepresentable {
+                scope: scope.to_owned(),
+                node: if node.name.is_empty() {
+                    format!("#{}", node.id.0)
+                } else {
+                    node.name.clone()
+                },
+                op_type: node.op_type.clone(),
+                domain: node.domain.clone(),
+                node_version,
+                graph_version,
+            });
+        }
+        if let Some(&local_version) = local_imports.get(domain)
+            && local_version != graph_version
+        {
+            return Err(names::invalid(
+                scope,
+                format!(
+                    "node #{} {:?} ({}) resolves domain {domain:?} at local opset {local_version}, but the serialized scope imports {graph_version}; align the enclosing model/function imports or preserve this node's intended version explicitly before exporting",
+                    node.id.0, node.name, node.op_type
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -225,16 +264,8 @@ pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderEr
 /// caller wants to mutate the proto before encoding, e.g. the §55.4 writer
 /// splicing in `EPContext` nodes).
 pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
-    reject_unrepresentable_node_versions(model.graph)?;
     let meta = &model.metadata;
     let mut names = ExportNames::new(model.graph)?;
-    let graph = encode_graph_proto(
-        model.graph,
-        model.weights,
-        &meta.graph_name,
-        &mut names,
-        None,
-    )?;
 
     // Opset imports sorted by domain for deterministic output.
     let mut opset_import: Vec<OperatorSetIdProto> = model
@@ -258,6 +289,18 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
         });
     }
     opset_import.sort_by(|a, b| a.domain.cmp(&b.domain));
+    let imports = crate::graph_builder::import_opsets(&opset_import, "model export")?;
+    let graph = encode_graph_proto(
+        model.graph,
+        model.weights,
+        &meta.graph_name,
+        &mut names,
+        None,
+        &ExportScope {
+            imports: &imports,
+            path: &format!("model graph {:?}", meta.graph_name),
+        },
+    )?;
 
     let metadata_props = meta
         .metadata_props
@@ -294,7 +337,11 @@ fn encode_function_proto<'a>(
     weights: Option<&WeightStore>,
     names: &mut ExportNames<'a>,
 ) -> Result<FunctionProto, LoaderError> {
-    reject_unrepresentable_node_versions(&function.body)?;
+    let scope = format!(
+        "function {}::{} [{}]",
+        function.declaration.domain, function.declaration.name, function.declaration.overload
+    );
+    let imports = crate::graph_builder::import_opsets(&function.declaration.opset_import, &scope)?;
     let mut declaration = function.declaration.clone();
     let encoded = encode_graph_proto(
         &function.body,
@@ -302,9 +349,20 @@ fn encode_function_proto<'a>(
         "",
         names,
         Some(&function.declaration),
+        &ExportScope {
+            imports: &imports,
+            path: &scope,
+        },
     )?;
     declaration.node = encoded.node;
     Ok(declaration)
+}
+
+/// ONNX graph attributes inherit imports; only a model or function introduces
+/// an import scope. Diagnostic paths are independent of serialized graph names.
+struct ExportScope<'a> {
+    imports: &'a HashMap<String, u64>,
+    path: &'a str,
 }
 
 /// Encode one lexical graph scope, keeping its live edges distinct from holes.
@@ -314,12 +372,10 @@ fn encode_graph_proto<'a>(
     name: &str,
     allocator: &mut ExportNames<'a>,
     formal: Option<&'a FunctionProto>,
+    scope: &ExportScope,
 ) -> Result<GraphProto, LoaderError> {
-    let scope = formal.map_or_else(
-        || format!("graph {name:?}"),
-        |f| format!("function {}::{}", f.domain, f.name),
-    );
-    let names = GraphNames::new(graph, allocator, &scope, formal)?;
+    reject_unrepresentable_node_versions(graph, scope.imports, scope.path)?;
+    let names = GraphNames::new(graph, allocator, scope.path, formal)?;
     let attributes = ExportAttributes::new(graph)?;
     // 1. Initializers, ordered by value id for determinism.
     let mut init_ids: Vec<ValueId> = graph.initializers.keys().copied().collect();
@@ -363,7 +419,14 @@ fn encode_graph_proto<'a>(
     // 4. Nodes, in ascending node-id (== load) order.
     let mut node = Vec::with_capacity(graph.num_nodes());
     for (_, n) in graph.nodes.iter() {
-        node.push(encode_node(n, weights, &names, allocator, &attributes)?);
+        node.push(encode_node(
+            n,
+            weights,
+            &names,
+            allocator,
+            &attributes,
+            scope,
+        )?);
     }
 
     Ok(GraphProto {
@@ -398,6 +461,7 @@ fn encode_node<'a>(
     names: &GraphNames<'a>,
     allocator: &mut ExportNames<'a>,
     attributes: &ExportAttributes<'a>,
+    scope: &ExportScope,
 ) -> Result<NodeProto, LoaderError> {
     let input: Vec<String> = node
         .inputs
@@ -418,7 +482,9 @@ fn encode_node<'a>(
 
     let mut attribute = Vec::new();
     for (key, value) in attributes.for_node(node)? {
-        attribute.push(encode_attribute(key, value, weights, allocator)?);
+        attribute.push(encode_attribute(
+            key, value, weights, allocator, scope, node,
+        )?);
     }
 
     Ok(NodeProto {
@@ -441,21 +507,53 @@ fn encode_attribute<'a>(
     attr: ExportAttribute<'a>,
     weights: Option<&WeightStore>,
     allocator: &mut ExportNames<'a>,
+    scope: &ExportScope,
+    node: &Node,
 ) -> Result<AttributeProto, LoaderError> {
     let mut ap = AttributeProto {
         name: name.to_string(),
         ..Default::default()
     };
+    // Build diagnostic paths only for graph-valued attributes.
+    let body_path = || {
+        format!(
+            "{} / node {} ({}) attribute {name:?}",
+            scope.path, node.id.0, node.op_type
+        )
+    };
     let attr = match attr {
         ExportAttribute::Graph(body) => {
-            ap.g = Some(encode_graph_proto(body, weights, "", allocator, None)?);
+            ap.g = Some(encode_graph_proto(
+                body,
+                weights,
+                "",
+                allocator,
+                None,
+                &ExportScope {
+                    imports: scope.imports,
+                    path: &body_path(),
+                },
+            )?);
             ap.r#type = AttributeType::Graph as i32;
             return Ok(ap);
         }
         ExportAttribute::Graphs(bodies) => {
             ap.graphs = bodies
                 .into_iter()
-                .map(|body| encode_graph_proto(body, weights, "", allocator, None))
+                .enumerate()
+                .map(|(index, body)| {
+                    encode_graph_proto(
+                        body,
+                        weights,
+                        "",
+                        allocator,
+                        None,
+                        &ExportScope {
+                            imports: scope.imports,
+                            path: &format!("{}[{index}]", body_path()),
+                        },
+                    )
+                })
                 .collect::<Result<_, _>>()?;
             ap.r#type = AttributeType::Graphs as i32;
             return Ok(ap);
@@ -679,8 +777,9 @@ mod node_version_tests {
     #[test]
     fn refuses_to_write_a_node_whose_version_the_format_cannot_hold() {
         let graph = graph_with_node_version(Some(24));
-        let error = reject_unrepresentable_node_versions(&graph)
-            .expect_err("a mixed-version graph must not serialise");
+        let error =
+            reject_unrepresentable_node_versions(&graph, &graph.opset_imports, "test graph")
+                .expect_err("a mixed-version graph must not serialise");
         let text = error.to_string();
         assert!(text.contains("swish"), "must name the node: {text}");
         assert!(text.contains("24"), "must give the node's version: {text}");
@@ -694,9 +793,17 @@ mod node_version_tests {
     /// A node that agrees with the graph, or states nothing, writes normally.
     #[test]
     fn allows_versions_the_format_can_represent() {
-        reject_unrepresentable_node_versions(&graph_with_node_version(None))
-            .expect("an unversioned node is the ordinary case");
-        reject_unrepresentable_node_versions(&graph_with_node_version(Some(13)))
-            .expect("a node agreeing with the graph loses nothing when written");
+        reject_unrepresentable_node_versions(
+            &graph_with_node_version(None),
+            &graph_with_node_version(None).opset_imports,
+            "test graph",
+        )
+        .expect("an unversioned node is the ordinary case");
+        reject_unrepresentable_node_versions(
+            &graph_with_node_version(Some(13)),
+            &graph_with_node_version(Some(13)).opset_imports,
+            "test graph",
+        )
+        .expect("a node agreeing with the graph loses nothing when written");
     }
 }
