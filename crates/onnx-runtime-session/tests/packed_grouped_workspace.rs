@@ -19,11 +19,19 @@ fn bytes(t: usize) -> u64 {
         (staging + 2 * routes * size_of::<usize>()) as u64
     }
 }
-fn model(int32: bool, echo: bool) -> Vec<u8> {
+fn model(int32: bool, echo: bool, transposed: bool) -> Vec<u8> {
     let mut g = Graph::new();
     g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    if transposed {
+        g.opset_imports.insert(String::new(), 29);
+    }
     let t = Dim::Symbolic(g.create_symbol(Some("tokens".into())));
-    let x = g.create_named_value("x", DataType::Float32, vec![t, Dim::Static(64)]);
+    let x_shape = if transposed {
+        vec![Dim::Static(64), t]
+    } else {
+        vec![t, Dim::Static(64)]
+    };
+    let x = g.create_named_value("x", DataType::Float32, x_shape);
     let w = g.create_named_value("weights", DataType::Uint8, static_shape([216]));
     let r = g.create_named_value(
         "routes",
@@ -37,6 +45,18 @@ fn model(int32: bool, echo: bool) -> Vec<u8> {
     for v in [x, w, r] {
         g.add_input(v);
     }
+    let activation = if transposed {
+        let activation =
+            g.create_named_value("transposed_x", DataType::Float32, vec![t, Dim::Static(64)]);
+        let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![activation]);
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+        g.insert_node(transpose);
+        activation
+    } else {
+        x
+    };
     let y = g.create_named_value(
         "y",
         DataType::Float32,
@@ -46,7 +66,7 @@ fn model(int32: bool, echo: bool) -> Vec<u8> {
     let mut node = Node::new(
         NodeId(0),
         onnx_runtime_ir::quantized_grouped::PACKED_OP,
-        vec![Some(x), Some(w), Some(r)],
+        vec![Some(activation), Some(w), Some(r)],
         vec![y],
     );
     node.domain = RUNTIME_DOMAIN.into();
@@ -65,6 +85,19 @@ fn setup(
     budget: u64,
     int32: bool,
     echo: bool,
+) -> (
+    InferenceSession,
+    Arc<LedgerGovernor>,
+    HostWorkspacePool,
+    ProcessMemoryManager,
+) {
+    setup_with_transpose(budget, int32, echo, false)
+}
+fn setup_with_transpose(
+    budget: u64,
+    int32: bool,
+    echo: bool,
+    transposed: bool,
 ) -> (
     InferenceSession,
     Arc<LedgerGovernor>,
@@ -90,7 +123,7 @@ fn setup(
     let cpu =
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let session = InferenceSession::builder()
-        .model_bytes(&model(int32, echo))
+        .model_bytes(&model(int32, echo, transposed))
         .execution_provider(Arc::new(cpu))
         .build()
         .unwrap();
@@ -339,4 +372,52 @@ fn ordinary_logical_prefix_binding_uses_the_same_static_capacity_rule() {
     drop(session);
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn transposed_snapshot_rows_receive_minimum_partial_or_preferred_operation_capacity() {
+    let (tokens, depth) = (3, 64);
+    let minimum = (4 * tokens * 4 + depth * 4 + 2 * tokens * size_of::<usize>()) as u64;
+    let capacity = |rows: usize| {
+        (4 * tokens * 4 + rows * depth * 4 + (2 * tokens + 2 * rows) * size_of::<usize>()) as u64
+    };
+    for budget in [minimum, capacity(2), capacity(3)] {
+        let (mut session, books, pool, manager) = setup_with_transpose(budget, false, false, true);
+        let values = (0..depth * tokens)
+            .map(|i| (i % tokens + 1) as f32 * 0.125)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&[depth, tokens], &values).unwrap();
+        let expected = (0..tokens)
+            .flat_map(|token| [8. * (token + 1) as f32; 4])
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let b = banks(tokens, false);
+        let inputs = [("x", &x), ("weights", &b[0]), ("routes", &b[1])];
+        let mut identity = None;
+        for _ in 0..8 {
+            let output = session.run(&inputs).unwrap();
+            assert_eq!(output[0].shape, [tokens, 2, 2]);
+            assert_eq!(output[0].as_bytes(), expected);
+            assert_eq!(books.used(Tier::Host), budget);
+            assert_eq!(manager.process_used(Tier::Host), budget);
+            let snapshot = manager.snapshot().unwrap();
+            assert_eq!(
+                snapshot.allocations.len(),
+                1,
+                "one operation owner, without a dense activation snapshot allocation"
+            );
+            assert_eq!(
+                snapshot.allocations[0].identity,
+                *identity.get_or_insert(snapshot.allocations[0].identity),
+                "warm native dispatch reuses the same funded owner"
+            );
+            assert_eq!(
+                snapshot.allocations[0].role,
+                onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true }
+            );
+        }
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
 }

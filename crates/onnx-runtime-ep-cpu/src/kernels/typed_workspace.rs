@@ -146,8 +146,77 @@ impl<T: Copy + Default, const N: usize> ValueIndexWorkspace<T, N> {
     }
 }
 
+/// Largest reusable tile (at least two rows), using checked monotone layouts.
+/// `make` must grow required bytes monotonically; overflow rejects that size and
+/// larger candidates. This computes metadata only, without resource admission.
+/// Whole batches commonly fit, so try that once before searching partial tiles.
+pub(super) fn largest_fitting_tile<P>(
+    rows: usize,
+    available: usize,
+    make: impl Fn(usize) -> Result<P>,
+    bytes: impl Fn(&P) -> usize,
+) -> Option<P> {
+    if rows < 2 {
+        return None;
+    }
+    let fit = |rows| make(rows).ok().filter(|plan| bytes(plan) <= available);
+    if let Some(full) = fit(rows) {
+        return Some(full);
+    }
+    let (mut low, mut high) = (2, rows - 1);
+    let mut selected = None;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        if let Some(plan) = fit(mid) {
+            selected = Some(plan);
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_tile_needs_one_checked_layout() {
+        let calls = std::cell::Cell::new(0);
+        let chosen = super::largest_fitting_tile(
+            7,
+            128,
+            |rows| {
+                calls.set(calls.get() + 1);
+                Ok(rows * 8)
+            },
+            |bytes| *bytes,
+        );
+        assert_eq!(chosen, Some(56));
+        assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn partial_tiles_preserve_minimum_rows_and_treat_overflow_as_non_fit() {
+        for (rows, limit, expected) in [
+            (0, 40, None),
+            (1, 40, None),
+            (2, 15, None),
+            (2, 16, Some(16)),
+            (100, 40, Some(40)),
+            (usize::MAX, 40, Some(40)),
+        ] {
+            let chosen = super::largest_fitting_tile(
+                rows,
+                limit,
+                |rows| {
+                    rows.checked_mul(8).ok_or_else(|| {
+                        onnx_runtime_ep_api::EpError::KernelFailed("optional tile overflow".into())
+                    })
+                },
+                |bytes| *bytes,
+            );
+            assert_eq!(chosen, expected, "rows={rows},limit={limit}");
+        }
+    }
     use super::*;
     use onnx_runtime_ep_api::DevicePtrMut;
     use std::mem::MaybeUninit;

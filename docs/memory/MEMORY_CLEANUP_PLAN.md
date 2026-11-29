@@ -220,7 +220,7 @@ Upstream comparison, inspected at fixed revisions:
 
 | Capability | Current nxrt position | Next integration boundary |
 |---|---|---|
-| Reuse an expert across a token batch | CPU `BlockQuantizedMoE` groups routed tokens; standard CPU `PackedGroupedMatMul` also reuses canonical decoded blocks for repeated experts with borrowable activation rows | Preserve grouping and exact arithmetic; [M1 Max measurements](../benchmarks/2026-11-28-m1-packed-grouped-reuse/README.md) cover the standard packed projection. Whole fused routed-MoE token tiling remains the next bounded integration boundary |
+| Reuse an expert across a token batch | CPU `BlockQuantizedMoE`, fused routed MoE and standard `PackedGroupedMatMul` reuse canonical decoded blocks across repeated expert occurrences. Fused MoE and snapshot-requiring packed grouped rows use bounded operation tiles | Preserve per-output arithmetic and one operation loan. Quantized-domain dots and asynchronous CPU/GPU overlap remain separate capabilities; the older [borrowed-row measurements](../benchmarks/2026-11-28-m1-packed-grouped-reuse/README.md) apply only to their recorded revision |
 | Compute cold experts from compressed weights | CPU `BlockQuantizedMoE` decodes rows when a complete expert f32 projection set exceeds the existing dense-cache budget; fitting sets retain dense GEMM/cache | All 15 formats reuse canonical decoders; this bounds decoded-weight scratch per call. Quantized-domain dots and GPU overlap remain separate work |
 | Use CPU and GPU experts within one layer | Static engine placement is advisory; native sessions still own one EP | Requires an executable partition and synchronization contract, plus real-device numerical and failure tests |
 | Overlap expert loading and compute | CPU QMoE has a guarded route-first prefetch path; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards; do not copy callbacks into a second unaccounted scheduler |
@@ -3543,3 +3543,29 @@ retain their distinct lifetime. Ordered device providers and unregistered or
 non-host compute placement continue to use ORT minimum-only step scratch; they
 have no completion proof allowing synchronous return. No new whole-model or GPU
 performance measurement is implied by this integration.
+
+
+### Packed grouped snapshot tiles
+
+Standard `PackedGroupedMatMul` keeps its previous correctness minimum: output
+staging, one activation row when required, and the normalized routes. Strided or
+unaligned multi-row X may prefer a bounded tile of row snapshots and an occurrence
+permutation, at most 256 KiB beyond that minimum. Both refinement and execution
+use the same checked layout selection. Execution selects the largest tile that
+fits the actual owner span; a minimum-only provider still uses the original
+one-row path, with no compatibility interface or extra admission.
+
+Each complete operation layout is bound before source reads. All route values
+are validated before any X snapshot or packed-bank read. Within each tile,
+repeated expert occurrences share canonical decoded blocks while each output
+retains its original accumulation order. Full Y staging is published once after
+all tiles, preserving shifted source/output aliases. Borrowed and snapshotted
+rows share the same grouped projection loop and the same operator-independent
+`host_rows::TileRows` representation as fused routed MoE. No dense expert bank,
+per-expert grant or tile-local resource request is introduced.
+
+Fused MoE and packed grouped snapshots share one metadata-only
+`largest_fitting_tile` rule: check the full batch once, then search smaller
+checked layouts only if necessary. The layout constructors remain the byte-size
+authority. This avoids repeated full-fit layout queries on small operations and
+does not change grant, completion or retirement policy.

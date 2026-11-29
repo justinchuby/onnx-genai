@@ -1,7 +1,10 @@
 //! One admitted operation lane for packed grouped output, X rows and routes.
 use super::RouteSource;
 use crate::{
-    kernels::{host_rows::Rows, typed_workspace::ValueIndexWorkspace},
+    kernels::{
+        host_rows::{Rows, TileRows},
+        typed_workspace::ValueIndexWorkspace,
+    },
     strided::validate_host_storage,
 };
 use onnx_runtime_ep_api::{
@@ -12,6 +15,8 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{
     dequantize_packed::Metadata, packed_routed::Op, quantized_grouped::PACKED_OP,
 };
+mod tiles;
+
 pub(super) struct Packed {
     pub(super) metadata: Metadata,
 }
@@ -20,8 +25,8 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 }
 impl Packed {
     fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
-        // Snapshot rows use the scalar traversal, so only borrowable rows need
-        // a permutation. Preparation and execution share this exact layout.
+        // The snapshot minimum uses scalar traversal, so only borrowable rows
+        // need an unconditional permutation. Optional tiles extend this layout.
         let indices = if l.k != 0 && l.routes > 1 && row_elements == 0 {
             l.routes.checked_mul(2).ok_or_else(|| {
                 error("routing order workspace length overflows; reduce group_indices dimensions")
@@ -71,7 +76,15 @@ impl Packed {
         } else {
             Some(Rows::new(PACKED_OP, "X", &x[0])?)
         };
-        let plan = Self::plan(l, rows.as_ref().map_or(0, Rows::scratch_len))?;
+        let row_elements = rows.as_ref().map_or(0, Rows::scratch_len);
+        let baseline = Self::plan(l, row_elements)?;
+        let tiled = tiles::Plan::fit(
+            l,
+            row_elements,
+            baseline.requirement().capacity.minimum() as usize,
+            workspace.map_or(0, WorkspaceView::bytes),
+        )?;
+        let plan = tiled.as_ref().map_or(&baseline, |plan| &plan.workspace);
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
         unsafe {
@@ -83,72 +96,45 @@ impl Packed {
                 if let Some(rows) = rows {
                     let bank = bank.read();
                     let mut values = [0f32; 256];
-                    let reusable_rows = rows.scratch_len() == 0 && !order.is_empty();
-                    if reusable_rows {
-                        // Sort an occurrence permutation within the same admitted
-                        // lane. Source route values and output positions stay intact.
-                        for (index, slot) in order.iter_mut().enumerate() {
-                            *slot = index;
-                        }
-                        order.sort_unstable_by_key(|&index| routes[index]);
-                    }
-                    let repeated_experts = reusable_rows
-                        && order
-                            .windows(2)
-                            .any(|pair| routes[pair[0]] == routes[pair[1]]);
-                    if repeated_experts {
-                        // Same-expert occurrences share decoded blocks, not a
-                        // decoded bank. All reads use the existing operation lane.
-                        let mut start = 0;
-                        while start < order.len() {
-                            let expert = routes[order[start]];
-                            let mut end = start + 1;
-                            while end < order.len() && routes[order[end]] == expert {
-                                end += 1;
+                    if let Some(tile) = &tiled {
+                        for start in (0..l.routes / l.selections).step_by(tile.rows) {
+                            let count = tile.rows.min(l.routes / l.selections - start);
+                            let snapshots = &mut row_scratch[..count * l.k];
+                            for (local, snapshot) in snapshots.chunks_exact_mut(l.k).enumerate() {
+                                rows.get(start + local, snapshot)?;
                             }
-                            let occurrences = &order[start..end];
-                            if occurrences.len() == 1 {
-                                let occurrence = occurrences[0];
-                                let activation =
-                                    rows.get(occurrence / l.selections, row_scratch)?;
-                                for (column, out) in output
-                                    [occurrence * l.n..(occurrence + 1) * l.n]
-                                    .iter_mut()
-                                    .enumerate()
-                                {
-                                    *out = bank.dot(expert * l.n + column, activation, &mut values);
-                                }
-                            } else {
-                                let width = bank.block_width();
-                                for column in 0..l.n {
-                                    for block in 0..l.k / width {
-                                        let weights = bank.decode_block(
-                                            expert * l.n + column,
-                                            block,
-                                            &mut values,
-                                        );
-                                        let offset = block * width;
-                                        for &occurrence in occurrences {
-                                            let activation =
-                                                rows.get(occurrence / l.selections, row_scratch)?;
-                                            let out = &mut output[occurrence * l.n + column];
-                                            let mut sum = *out;
-                                            for (&a, &weight) in activation[offset..offset + width]
-                                                .iter()
-                                                .zip(weights)
-                                            {
-                                                sum += a * weight;
-                                            }
-                                            *out = sum;
-                                        }
-                                    }
-                                }
-                            }
-                            start = end;
+                            let begin = start * l.selections;
+                            let end = (start + count) * l.selections;
+                            Self::compute_groups(
+                                l,
+                                &bank,
+                                &TileRows::Dense {
+                                    values: snapshots,
+                                    width: l.k,
+                                },
+                                &routes[begin..end],
+                                &mut order[..end - begin],
+                                &mut output[begin * l.n..end * l.n],
+                                &mut values,
+                            )?;
                         }
+                    } else if rows.scratch_len() == 0 && !order.is_empty() {
+                        Self::compute_groups(
+                            l,
+                            &bank,
+                            &TileRows::Borrowed {
+                                rows: &rows,
+                                start: 0,
+                                width: l.k,
+                            },
+                            routes,
+                            order,
+                            output,
+                            &mut values,
+                        )?;
                     } else {
-                        // Unique routes and strided/unaligned rows retain the
-                        // original one-snapshot-per-token traversal.
+                        // Minimum-only snapshot loans and single occurrences
+                        // retain the original one-snapshot-per-token traversal.
                         for (token, outputs) in
                             output.chunks_exact_mut(l.selections * l.n).enumerate()
                         {
@@ -170,6 +156,77 @@ impl Packed {
         }
     }
 }
+impl Packed {
+    fn compute_groups(
+        l: GroupLayout,
+        bank: &crate::kernels::packed_bank::Bank<'_>,
+        rows: &TileRows<'_, '_>,
+        routes: &[usize],
+        order: &mut [usize],
+        output: &mut [f32],
+        values: &mut [f32; 256],
+    ) -> Result<()> {
+        for (index, slot) in order.iter_mut().enumerate() {
+            *slot = index;
+        }
+        order.sort_unstable_by_key(|&index| routes[index]);
+        if !order
+            .windows(2)
+            .any(|pair| routes[pair[0]] == routes[pair[1]])
+        {
+            for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
+                let activation = rows.get(token)?;
+                for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
+                    let expert = routes[token * l.selections + selection];
+                    for (column, out) in row.iter_mut().enumerate() {
+                        *out = bank.dot(expert * l.n + column, activation, values);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut start = 0;
+        while start < order.len() {
+            let expert = routes[order[start]];
+            let mut end = start + 1;
+            while end < order.len() && routes[order[end]] == expert {
+                end += 1;
+            }
+            let occurrences = &order[start..end];
+            if let [occurrence] = *occurrences {
+                let activation = rows.get(occurrence / l.selections)?;
+                for (column, out) in output[occurrence * l.n..(occurrence + 1) * l.n]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *out = bank.dot(expert * l.n + column, activation, values);
+                }
+            } else {
+                let width = bank.block_width();
+                for column in 0..l.n {
+                    for block in 0..l.k / width {
+                        let weights = bank.decode_block(expert * l.n + column, block, values);
+                        let offset = block * width;
+                        for &occurrence in occurrences {
+                            let activation = rows.get(occurrence / l.selections)?;
+                            let out = &mut output[occurrence * l.n + column];
+                            let mut sum = *out;
+                            for (&a, &weight) in
+                                activation[offset..offset + width].iter().zip(weights)
+                            {
+                                sum += a * weight;
+                            }
+                            *out = sum;
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+}
+
 impl Kernel for Packed {
     fn supports_strided_input(&self, index: usize) -> bool {
         matches!(index, 0 | 2)
@@ -224,9 +281,20 @@ impl Kernel for Packed {
         } else {
             Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len()
         };
-        Ok(WorkspaceExecutionPreparation::Ready(
-            Self::plan(l, row_elements)?.requirement(),
-        ))
+        let mut requirement = Self::plan(l, row_elements)?.requirement();
+        if let Some(tile) = tiles::Plan::fit(
+            l,
+            row_elements,
+            requirement.capacity.minimum() as usize,
+            usize::MAX,
+        )? {
+            requirement.capacity = onnx_runtime_ep_api::CapacityRange::new(
+                requirement.capacity.minimum(),
+                tile.workspace.requirement().capacity.minimum(),
+            )
+            .expect("snapshot tiles extend the original minimum");
+        }
+        Ok(WorkspaceExecutionPreparation::Ready(requirement))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)

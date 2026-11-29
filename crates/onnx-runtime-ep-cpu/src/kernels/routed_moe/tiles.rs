@@ -1,10 +1,8 @@
 //! Opportunistic rank-ordered token tiles within an existing operation loan.
 use std::num::NonZeroUsize;
 
-use super::{
-    Actual, Dot, Geometry, Result, RoutedMoe, THRESHOLD, WorkspaceView, banks::TileRows, error,
-};
-use crate::kernels::typed_workspace::ValueIndexWorkspace;
+use super::{Actual, Dot, Geometry, Result, RoutedMoe, THRESHOLD, WorkspaceView, error};
+use crate::kernels::{host_rows::TileRows, typed_workspace::ValueIndexWorkspace};
 
 // Expansion beyond the existing single-token minimum, never a new admission.
 // Bounding bytes rather than model dimensions keeps wide projections portable.
@@ -111,28 +109,20 @@ impl TilePlan {
         if available <= baseline || g.tokens < 2 {
             return Ok(None);
         }
-        let mut low = 2;
-        let mut high = g.tokens;
-        let mut selected = None;
-        while low <= high {
-            let mid = low + (high - low) / 2;
-            let candidate = Self::new(
-                g,
-                k,
-                x_row,
-                router_row,
-                NonZeroUsize::new(mid).expect("mid >= 2"),
-            );
-            if let Ok(plan) = candidate
-                && plan.workspace.requirement().capacity.minimum() as usize <= available
-            {
-                selected = Some(plan);
-                low = mid + 1;
-            } else {
-                high = mid - 1;
-            }
-        }
-        Ok(selected)
+        Ok(crate::kernels::typed_workspace::largest_fitting_tile(
+            g.tokens,
+            available,
+            |rows| {
+                Self::new(
+                    g,
+                    k,
+                    x_row,
+                    router_row,
+                    NonZeroUsize::new(rows).expect("reusable tiles have at least two rows"),
+                )
+            },
+            |plan| plan.workspace.requirement().capacity.minimum() as usize,
+        ))
     }
     pub(super) fn run(
         self,
