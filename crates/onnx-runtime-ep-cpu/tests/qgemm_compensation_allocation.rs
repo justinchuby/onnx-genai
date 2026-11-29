@@ -161,8 +161,8 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                 .unwrap();
             assert_eq!(
                 requirement.capacity.minimum(),
-                3 * 9 * 4,
-                "one accumulator tile is reused across all batches"
+                3 * 9 * 4 + 3 * 4 + 3 * 4 + 9 * 4 + 9 * 4,
+                "one accumulator and per-axis parameter lanes are reused across all batches"
             );
             assert_eq!(requirement.alignment, std::mem::align_of::<i32>());
             let mut backing = vec![
@@ -174,7 +174,7 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                 DevicePtrMut(backing.as_mut_ptr().cast()),
                 requirement.capacity.minimum() as usize,
             ));
-            let mut run = || {
+            let run = |y: &mut [u8]| {
                 kernel
                     .execute_with_workspace(
                         &inputs,
@@ -189,11 +189,14 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                     )
                     .unwrap()
             };
-            run();
-            let calls = observed(&mut run);
-            assert!(
-                calls > 0,
-                "prepared execution still allocates parameter/geometry storage"
+            run(&mut y);
+            // Warmup must not make a skipped observed execution look correct.
+            // Every expected result is nonzero, so the observed call must write it.
+            y.fill(0);
+            let calls = observed(|| run(&mut y));
+            assert_eq!(
+                calls, 1,
+                "only broadcast-shape rank metadata may allocate; portable parameter payloads borrow their admitted lanes"
             );
             for (index, &value) in y.iter().enumerate() {
                 let row = (index / 9) % 3;
