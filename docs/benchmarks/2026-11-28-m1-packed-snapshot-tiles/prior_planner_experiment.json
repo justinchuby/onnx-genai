@@ -1,0 +1,2170 @@
+{
+  "candidate_loan_measurement": {
+    "binary_sha256": "ef66d1da0cb09510e7f325c0ab0f61ee5a03f0d23cd523c1f9e0a85b3d9d0dd8",
+    "source_commit": "811afd490fe5442bfd5e84b560e92567e6f85c13",
+    "runs": [
+      {
+        "processes_before": {
+          "total_processes": 886,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 1,
+              "ppid": 0,
+              "cpu_percent": 4.4,
+              "executable": "launchd"
+            },
+            {
+              "pid": 367,
+              "ppid": 1,
+              "cpu_percent": 1.1,
+              "executable": "logd"
+            },
+            {
+              "pid": 372,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "fseventsd"
+            },
+            {
+              "pid": 397,
+              "ppid": 1,
+              "cpu_percent": 1.1,
+              "executable": "mds"
+            },
+            {
+              "pid": 409,
+              "ppid": 1,
+              "cpu_percent": 13.2,
+              "executable": "opendirectoryd"
+            },
+            {
+              "pid": 433,
+              "ppid": 1,
+              "cpu_percent": 0.7,
+              "executable": "notifyd"
+            },
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 3.5,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 442,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "cfprefsd"
+            },
+            {
+              "pid": 518,
+              "ppid": 1,
+              "cpu_percent": 8.7,
+              "executable": "syspolicyd"
+            },
+            {
+              "pid": 522,
+              "ppid": 1,
+              "cpu_percent": 1.3,
+              "executable": "mDNSResponder"
+            },
+            {
+              "pid": 592,
+              "ppid": 1,
+              "cpu_percent": 1.5,
+              "executable": "com.apple.DriverKit-AppleBCMWLAN"
+            },
+            {
+              "pid": 649,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "Finder"
+            },
+            {
+              "pid": 674,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "fontd"
+            },
+            {
+              "pid": 692,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "coreaudiod"
+            },
+            {
+              "pid": 28501,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "ChatGPT"
+            },
+            {
+              "pid": 28565,
+              "ppid": 28501,
+              "cpu_percent": 10.2,
+              "executable": "codex"
+            },
+            {
+              "pid": 29044,
+              "ppid": 28565,
+              "cpu_percent": 0.7,
+              "executable": "codex-code-mode-host"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 11.2,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 2.1,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 62586,
+              "ppid": 1,
+              "cpu_percent": 20.3,
+              "executable": "ReportMemoryException"
+            },
+            {
+              "pid": 62594,
+              "ppid": 96116,
+              "cpu_percent": 11.3,
+              "executable": "Google Chrome Helper (Aperitif Renderer)"
+            },
+            {
+              "pid": 62595,
+              "ppid": 96116,
+              "cpu_percent": 0.9,
+              "executable": "Google Chrome Helper (Aperitif Renderer)"
+            },
+            {
+              "pid": 62602,
+              "ppid": 28565,
+              "cpu_percent": 29.1,
+              "executable": "rustfmt"
+            },
+            {
+              "pid": 62613,
+              "ppid": 1,
+              "cpu_percent": 8.7,
+              "executable": "(ReportCrashServi)"
+            },
+            {
+              "pid": 76013,
+              "ppid": 1,
+              "cpu_percent": 1.5,
+              "executable": "mds_stores"
+            },
+            {
+              "pid": 96116,
+              "ppid": 1,
+              "cpu_percent": 4.7,
+              "executable": "Google Chrome"
+            },
+            {
+              "pid": 96124,
+              "ppid": 96116,
+              "cpu_percent": 2.2,
+              "executable": "Google Chrome Helper (Aperitif)"
+            },
+            {
+              "pid": 98360,
+              "ppid": 1,
+              "cpu_percent": 1.2,
+              "executable": "diagnosticservicesd"
+            },
+            {
+              "pid": 98362,
+              "ppid": 1,
+              "cpu_percent": 0.7,
+              "executable": "coresymbolicationd"
+            },
+            {
+              "pid": 98467,
+              "ppid": 1,
+              "cpu_percent": 2.9,
+              "executable": "trustd"
+            },
+            {
+              "pid": 98805,
+              "ppid": 1,
+              "cpu_percent": 1.0,
+              "executable": "tccd"
+            },
+            {
+              "pid": 98837,
+              "ppid": 1,
+              "cpu_percent": 2.5,
+              "executable": "trustd"
+            },
+            {
+              "pid": 99193,
+              "ppid": 1,
+              "cpu_percent": 45.5,
+              "executable": "XprotectService"
+            }
+          ]
+        },
+        "processes_after": {
+          "total_processes": 888,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 1,
+              "ppid": 0,
+              "cpu_percent": 3.3,
+              "executable": "launchd"
+            },
+            {
+              "pid": 367,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "logd"
+            },
+            {
+              "pid": 409,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "opendirectoryd"
+            },
+            {
+              "pid": 432,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "bluetoothd"
+            },
+            {
+              "pid": 433,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "notifyd"
+            },
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 3.8,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 592,
+              "ppid": 1,
+              "cpu_percent": 1.1,
+              "executable": "com.apple.DriverKit-AppleBCMWLAN"
+            },
+            {
+              "pid": 692,
+              "ppid": 1,
+              "cpu_percent": 0.7,
+              "executable": "coreaudiod"
+            },
+            {
+              "pid": 28501,
+              "ppid": 1,
+              "cpu_percent": 1.0,
+              "executable": "ChatGPT"
+            },
+            {
+              "pid": 28565,
+              "ppid": 28501,
+              "cpu_percent": 6.1,
+              "executable": "codex"
+            },
+            {
+              "pid": 28589,
+              "ppid": 28501,
+              "cpu_percent": 0.6,
+              "executable": "Codex (Aperitif Renderer)"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 11.4,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 62586,
+              "ppid": 1,
+              "cpu_percent": 26.1,
+              "executable": "ReportMemoryException"
+            },
+            {
+              "pid": 62674,
+              "ppid": 1,
+              "cpu_percent": 95.1,
+              "executable": "ReportCrashService"
+            },
+            {
+              "pid": 98362,
+              "ppid": 1,
+              "cpu_percent": 1.2,
+              "executable": "coresymbolicationd"
+            },
+            {
+              "pid": 98837,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "trustd"
+            }
+          ]
+        },
+        "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014334, 0.0013832, 0.0013834000000000001, 0.001375, 0.0013668, 0.00135, 0.0013584] pref_ms=[0.0014084, 0.0013834000000000001, 0.0013666, 0.001375, 0.0013582, 0.0016583999999999998, 0.0013666]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.0036999999999999997, 0.0036584, 0.0036499999999999996, 0.0036668, 0.0036584, 0.0036666, 0.0036499999999999996] pref_ms=[0.0037916, 0.0037334, 0.003725, 0.0037166000000000005, 0.0037418, 0.003725, 0.00375]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0018084000000000004, 0.0017332, 0.0017166, 0.0017167999999999999, 0.0017167999999999999, 0.0017332, 0.0017000000000000001] pref_ms=[0.0018084000000000004, 0.0016583999999999998, 0.001675, 0.00165, 0.0016832, 0.0016668, 0.0016666]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.001225, 0.00115, 0.00115, 0.0011416, 0.00125, 0.0010999999999999998, 0.0011084] pref_ms=[0.0011834, 0.0012334000000000002, 0.00115, 0.0011582, 0.0011166, 0.0011250000000000001, 0.0011166]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0037834, 0.0036666, 0.0036584, 0.0036333999999999997, 0.0036249999999999998, 0.0036249999999999998, 0.0036331999999999996] pref_ms=[0.0033666, 0.0033666, 0.00335, 0.0033416, 0.00335, 0.0033334000000000003, 0.00335]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0018416, 0.0017915999999999997, 0.0017833999999999999, 0.0017334, 0.0017334, 0.0017249999999999998, 0.0017249999999999998] pref_ms=[0.0014084, 0.001325, 0.001375, 0.0013668, 0.0012916, 0.0012749999999999999, 0.0013]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.4148832, 6.572225, 6.436008200000001, 6.30345, 6.3524584, 6.303825000000001, 6.3121583999999995] pref_ms=[6.367675, 6.5411168, 6.4111, 6.3151084, 6.31065, 6.3220084, 6.3514083999999995]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.3509666000000005, 6.397283400000001, 6.3445, 6.3423666, 6.345599999999999, 6.3451334, 6.3424416] pref_ms=[6.3461582, 6.356666599999999, 6.341816799999999, 6.3522084, 6.3440418, 6.36135, 6.6526832]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.484083200000001, 6.3531166, 6.3363666, 6.3097666, 6.39775, 6.496416600000001, 6.485716599999999] pref_ms=[6.389575, 6.5098834, 6.31495, 6.3138834, 6.3447666, 6.343775, 6.6144832]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.6220166, 2.5940668, 2.581475, 2.573975, 2.5447168, 2.533175, 2.5232750000000004] pref_ms=[2.5899332, 2.5807168, 2.5531416, 2.6210584, 2.5668832, 2.5537582, 2.5666166]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.4148166, 6.3846832000000004, 6.3411166, 6.377041799999999, 6.3493417999999995, 6.3792916, 6.3384084] pref_ms=[1.9520415999999998, 1.9825665999999997, 1.9581999999999997, 2.0006581999999997, 1.9591334, 1.95985, 1.9540918]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.3066084, 6.3231666, 6.3056916, 6.439725, 6.334950000000001, 6.326066599999999, 6.316075] pref_ms=[1.9415749999999998, 1.9280832, 1.9274666, 1.9531084, 1.9248082, 1.9257666, 1.9295834000000003]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.033725, 0.033683399999999995, 0.033675000000000004, 0.0342416, 0.0336832, 0.0336916, 0.0336832] pref_ms=[0.0337, 0.033675000000000004, 0.033683399999999995, 0.033683399999999995, 0.0337, 0.0336918, 0.033683399999999995]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0498834, 0.050475000000000006, 0.0499, 0.049908400000000006, 0.0498834, 0.0499, 0.050458199999999995] pref_ms=[0.0501834, 0.050166600000000006, 0.050191799999999995, 0.050175000000000004, 0.0501916, 0.0501916, 0.050233400000000004]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.0341332, 0.0346834, 0.034116600000000004, 0.0341332, 0.034116600000000004, 0.034133399999999994, 0.034116799999999996] pref_ms=[0.0343832, 0.0343334, 0.034325, 0.0348584, 0.034866799999999996, 0.0343, 0.0342918]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0119, 0.011883399999999999, 0.0118832, 0.011866600000000001, 0.011875, 0.01185, 0.011875] pref_ms=[0.011875, 0.0118668, 0.0118668, 0.0118584, 0.01185, 0.0118584, 0.0118584]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.0507166, 0.049891599999999994, 0.049908400000000006, 0.0529334, 0.0504334, 0.049916800000000004, 0.0499] pref_ms=[0.028249999999999997, 0.028774999999999995, 0.028216800000000004, 0.0282084, 0.028233400000000002, 0.0282084, 0.028249999999999997]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.0342418, 0.0346834, 0.034116600000000004, 0.03415, 0.034133399999999994, 0.0341332, 0.0346666] pref_ms=[0.012358399999999999, 0.012325, 0.0123082, 0.0123084, 0.0123084, 0.0123084, 0.012300000000000002]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.047733400000002, 17.033425, 17.0545416, 17.040383400000003, 17.0324334, 17.037058199999997, 17.0625834] pref_ms=[17.034608400000003, 17.0318334, 17.040241599999998, 17.028283199999997, 17.076133399999996, 17.072416800000003, 17.2075084]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.382575, 17.0882918, 17.0880584, 17.082575, 17.1051, 17.082925, 17.0744084] pref_ms=[17.187291800000004, 17.1200418, 17.1294334, 17.498966799999998, 17.071675, 17.075841599999997, 17.117124999999998]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.0498084, 17.0411, 17.089774999999996, 17.042533400000003, 17.0542832, 17.08045, 17.059975] pref_ms=[17.0746666, 17.0500166, 17.489874999999998, 17.5558166, 17.0482082, 17.1202, 17.046275]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8676668, 5.8676584, 6.0991584, 6.0752666, 6.1063582, 6.065858400000001, 6.049575] pref_ms=[5.8649332, 5.8727415999999995, 6.151575, 5.9203833999999995, 6.0901166, 6.081658200000001, 6.0824416]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.6629584, 17.6445, 17.6686332, 17.742925000000003, 17.6164, 17.2284332, 17.595066600000003] pref_ms=[6.0050666, 6.006925, 6.022175, 6.0219582, 5.9330416, 5.8245, 5.8260418000000005]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.4597834, 17.262375, 17.383375, 17.3094666, 17.22415, 17.4135666, 17.324575000000003] pref_ms=[6.0625082, 5.9901083999999996, 5.7893416, 5.9959916, 6.075950000000001, 6.015625, 5.9375418]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 8.01s\n\n",
+        "exit_code": 0,
+        "wall_seconds": 8.052062458009459,
+        "cpu_seconds": 8.00931
+      },
+      {
+        "processes_before": {
+          "total_processes": 888,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 1,
+              "ppid": 0,
+              "cpu_percent": 2.0,
+              "executable": "launchd"
+            },
+            {
+              "pid": 367,
+              "ppid": 1,
+              "cpu_percent": 0.5,
+              "executable": "logd"
+            },
+            {
+              "pid": 432,
+              "ppid": 1,
+              "cpu_percent": 0.7,
+              "executable": "bluetoothd"
+            },
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 4.2,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 522,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "mDNSResponder"
+            },
+            {
+              "pid": 592,
+              "ppid": 1,
+              "cpu_percent": 1.2,
+              "executable": "com.apple.DriverKit-AppleBCMWLAN"
+            },
+            {
+              "pid": 28501,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "ChatGPT"
+            },
+            {
+              "pid": 28565,
+              "ppid": 28501,
+              "cpu_percent": 5.3,
+              "executable": "codex"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 12.1,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 0.3,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 62586,
+              "ppid": 1,
+              "cpu_percent": 16.2,
+              "executable": "ReportMemoryException"
+            },
+            {
+              "pid": 62674,
+              "ppid": 1,
+              "cpu_percent": 93.2,
+              "executable": "ReportCrashService"
+            },
+            {
+              "pid": 98362,
+              "ppid": 1,
+              "cpu_percent": 1.5,
+              "executable": "coresymbolicationd"
+            },
+            {
+              "pid": 98837,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "trustd"
+            }
+          ]
+        },
+        "processes_after": {
+          "total_processes": 883,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 409,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "opendirectoryd"
+            },
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 4.7,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 592,
+              "ppid": 1,
+              "cpu_percent": 1.0,
+              "executable": "com.apple.DriverKit-AppleBCMWLAN"
+            },
+            {
+              "pid": 28501,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "ChatGPT"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 14.2,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            }
+          ]
+        },
+        "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014500000000000001, 0.001425, 0.0013918, 0.001325, 0.0013415999999999999, 0.0018499999999999999, 0.0014] pref_ms=[0.001425, 0.0014, 0.001425, 0.0013415999999999999, 0.0013334, 0.0013415999999999999, 0.0014]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.0038166, 0.0035831999999999995, 0.0036668, 0.0035416, 0.0035582, 0.0036834, 0.0036668] pref_ms=[0.0037750000000000006, 0.003725, 0.0037168, 0.0037834, 0.0036499999999999996, 0.0036331999999999996, 0.003725]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0017249999999999998, 0.0016833999999999998, 0.0016583999999999998, 0.0016666, 0.00165, 0.0017000000000000001, 0.001675] pref_ms=[0.0017166, 0.0016082, 0.0016249999999999997, 0.0016084, 0.0016334000000000001, 0.0016084, 0.0016166]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.00115, 0.0011082, 0.0010999999999999998, 0.0011416, 0.0011166, 0.0011250000000000001, 0.0011250000000000001] pref_ms=[0.00115, 0.00115, 0.0010999999999999998, 0.001175, 0.0011166, 0.0011166, 0.0011250000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0037166000000000005, 0.0035583999999999998, 0.0036000000000000003, 0.0036499999999999996, 0.0036415999999999996, 0.0036499999999999996, 0.0036499999999999996] pref_ms=[0.0032833999999999997, 0.0032332, 0.0032499999999999994, 0.0033750000000000004, 0.0034499999999999995, 0.0033416, 0.003475]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0017915999999999997, 0.0017416, 0.0017166, 0.0017666000000000001, 0.0017915999999999997, 0.0017166, 0.0017666000000000001] pref_ms=[0.001425, 0.0013084, 0.0012916, 0.0012832, 0.0013, 0.0012834, 0.0012749999999999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.3666165999999995, 6.350899999999999, 6.501250000000001, 6.3086166, 6.488241599999999, 6.5741834, 6.6544916] pref_ms=[6.5179416, 6.3759999999999994, 6.476233400000001, 6.3044916, 6.449666599999999, 6.3104916, 6.583891599999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.5722000000000005, 6.4820666000000005, 6.67395, 6.605624999999999, 6.444624999999999, 6.5018084, 6.3742084000000006] pref_ms=[6.626124999999999, 6.5952916, 6.5053584, 6.509566799999999, 6.4503334, 6.401608400000001, 6.415424999999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.3388916, 6.312833199999999, 6.3134834, 6.3073418000000006, 6.305358399999999, 6.307625, 6.626375] pref_ms=[6.3287832, 6.347008399999999, 6.305175, 6.3815083999999995, 6.306749999999999, 6.305175, 6.497083400000001]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.5021584, 2.5014416, 2.5050166, 2.5027, 2.5074334, 2.5050499999999998, 2.5037666] pref_ms=[2.508575, 2.5052, 2.5056084, 2.5061168, 2.5123666, 2.5345, 2.5028334]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.3387, 6.357741799999999, 6.3567916, 6.3594918, 6.389, 6.3385416, 6.3374416] pref_ms=[1.9592668, 1.9530918, 1.9566666000000001, 1.9610834000000001, 1.9582918000000002, 1.9597666, 1.959525]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.305574999999999, 6.3107, 6.307250000000001, 6.307225, 6.307525, 6.3059584, 6.319175] pref_ms=[1.9266834, 1.9285916, 1.9244417999999999, 1.933275, 1.9224083999999997, 1.9254165999999997, 1.9201834000000002]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.03375, 0.0337916, 0.0343, 0.033725, 0.0337166, 0.0337168, 0.0337418] pref_ms=[0.033725, 0.0338416, 0.033775, 0.033766599999999994, 0.0337332, 0.033733400000000004, 0.0337416]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0499, 0.050525, 0.0498834, 0.049874999999999996, 0.049908400000000006, 0.0499332, 0.05046659999999999] pref_ms=[0.05025, 0.05028320000000001, 0.05026660000000001, 0.050258199999999996, 0.050233400000000004, 0.0502834, 0.05026660000000001]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.0341332, 0.0351582, 0.034116600000000004, 0.034116600000000004, 0.034675, 0.034133399999999994, 0.0341416] pref_ms=[0.034325, 0.034325, 0.0343166, 0.034325, 0.0343834, 0.0349084, 0.034325]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0119, 0.0119584, 0.0118918, 0.0124416, 0.011891599999999999, 0.011925, 0.011875] pref_ms=[0.011883399999999999, 0.012, 0.011875, 0.011891599999999999, 0.011866600000000001, 0.0118582, 0.011933200000000001]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.04996659999999999, 0.0499, 0.049858200000000005, 0.0499, 0.0498834, 0.0499332, 0.0504584] pref_ms=[0.0287584, 0.028200000000000003, 0.028200000000000003, 0.028166600000000003, 0.028175, 0.0281916, 0.028183400000000004]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.034125, 0.034116799999999996, 0.0341, 0.0340918, 0.0341, 0.034116600000000004, 0.0341] pref_ms=[0.0122832, 0.0122584, 0.0122666, 0.0122584, 0.0122666, 0.0122418, 0.0122582]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.029441600000002, 17.0585082, 17.0363584, 17.0530584, 17.0448666, 17.131700000000002, 17.048825] pref_ms=[17.034925, 17.2747084, 17.070358399999996, 17.025199999999998, 17.0286, 17.0327416, 17.0256166]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.156608400000003, 17.3229416, 17.10025, 17.0768834, 17.108325, 17.090275, 17.126525] pref_ms=[17.1184, 17.096, 17.07095, 17.1848084, 17.0779584, 17.0927082, 17.076075]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.0874668, 17.0611666, 17.058, 17.072558199999996, 17.172191599999998, 17.0731418, 17.124299999999998] pref_ms=[17.0407, 17.049125, 17.063375, 17.043691799999998, 17.563591600000002, 17.156816799999998, 17.0476834]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8809666, 5.8658166, 5.8667, 5.882, 5.8724, 5.873749999999999, 5.8664834] pref_ms=[5.8683666, 5.8803415999999995, 5.8664916, 5.8712582, 5.8795834, 5.8729084, 5.8677]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.0808666, 17.13295, 17.0831834, 17.0815084, 17.1045168, 17.0761416, 17.209058399999996] pref_ms=[5.810925, 5.810474999999999, 5.8179, 5.8303332, 5.8248166, 5.8221416, 6.0677334]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.3890666, 17.0537666, 17.2894832, 17.122016600000002, 17.060624999999998, 17.050175000000003, 17.04965] pref_ms=[5.7931666, 5.832974999999999, 5.7922166, 5.7996416, 5.7936250000000005, 5.8057416, 5.8142166]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 7.96s\n\n",
+        "exit_code": 0,
+        "wall_seconds": 8.005992125021294,
+        "cpu_seconds": 7.966519000000005
+      },
+      {
+        "processes_before": {
+          "total_processes": 884,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 409,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "opendirectoryd"
+            },
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 4.7,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 592,
+              "ppid": 1,
+              "cpu_percent": 1.0,
+              "executable": "com.apple.DriverKit-AppleBCMWLAN"
+            },
+            {
+              "pid": 28501,
+              "ppid": 1,
+              "cpu_percent": 0.8,
+              "executable": "ChatGPT"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 14.1,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 0.3,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            }
+          ]
+        },
+        "processes_after": {
+          "total_processes": 880,
+          "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+          "processes": [
+            {
+              "pid": 439,
+              "ppid": 1,
+              "cpu_percent": 4.7,
+              "executable": "WindowServer"
+            },
+            {
+              "pid": 692,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "coreaudiod"
+            },
+            {
+              "pid": 48011,
+              "ppid": 1,
+              "cpu_percent": 13.7,
+              "executable": "Shop"
+            },
+            {
+              "pid": 59903,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61341,
+              "ppid": 59903,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61516,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "python"
+            },
+            {
+              "pid": 61542,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61596,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 61812,
+              "ppid": 28565,
+              "cpu_percent": 0.0,
+              "executable": "Python"
+            },
+            {
+              "pid": 98908,
+              "ppid": 1,
+              "cpu_percent": 0.6,
+              "executable": "Discord"
+            }
+          ]
+        },
+        "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014166, 0.0013916, 0.0013916, 0.0014, 0.0016833999999999998, 0.0014166, 0.0014166] pref_ms=[0.0014082, 0.0014082, 0.0013916, 0.001425, 0.0014, 0.0013916, 0.001375]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.003875, 0.0037750000000000006, 0.0037750000000000006, 0.0038334, 0.0038832, 0.00385, 0.0037082000000000005] pref_ms=[0.0039584, 0.0037750000000000006, 0.0037918, 0.0039668, 0.0038918, 0.0038832, 0.0038]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0018082, 0.0017334, 0.0017000000000000001, 0.0017249999999999998, 0.0017082, 0.0017334, 0.0017167999999999999] pref_ms=[0.0017499999999999998, 0.0016666, 0.00165, 0.0016416, 0.0016666, 0.0016582000000000003, 0.001675]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.001175, 0.0011166, 0.0011082, 0.0011082, 0.0011166, 0.0011084, 0.0011082] pref_ms=[0.0012000000000000001, 0.0011665999999999998, 0.0011334000000000001, 0.0011168, 0.0011084, 0.0011084, 0.0011084]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0038415999999999997, 0.0037916, 0.003825, 0.0037750000000000006, 0.0038331999999999997, 0.0038, 0.0037581999999999997] pref_ms=[0.0036331999999999996, 0.0034832, 0.0034833999999999998, 0.0034499999999999995, 0.0034332, 0.0034916, 0.0034583999999999995]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0018499999999999999, 0.0018000000000000002, 0.0018165999999999998, 0.0017832, 0.0018000000000000002, 0.0017918, 0.0017918] pref_ms=[0.0014168, 0.0013334, 0.0013415999999999999, 0.001325, 0.0013415999999999999, 0.0013334, 0.001325]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.427216800000001, 6.5234499999999995, 6.5109084, 6.5162918, 6.5280084, 6.511875000000001, 6.5146] pref_ms=[6.4954084, 6.551716600000001, 6.50465, 6.512491800000001, 6.5114, 6.5200834, 6.5183166]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.582966599999999, 6.5471666, 6.5927166, 6.6289834, 6.4115584, 6.5806834, 6.667199999999999] pref_ms=[6.5684668, 6.6082166, 6.633, 6.5838166000000005, 6.4835832, 6.664866599999999, 6.6818416]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.507733400000001, 6.567824999999999, 6.718083399999999, 6.7440916, 6.756925, 6.506658399999999, 6.585875] pref_ms=[6.718775000000001, 6.599183399999999, 6.552883399999999, 6.5672082000000005, 6.650333399999999, 6.5126334, 10.5491918]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.6195916, 2.5171415999999995, 2.5094166, 2.6416332000000002, 2.5910916, 2.558975, 2.5515166] pref_ms=[2.6891000000000003, 2.6127084, 2.6236666, 2.609975, 2.5575668, 2.5569416, 2.5494250000000003]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.3382416, 6.475741599999999, 6.6464832000000005, 6.348624999999999, 6.352425, 6.5505416, 6.410499999999999] pref_ms=[1.9605416000000002, 1.9739165999999997, 2.00645, 1.96645, 1.9549166, 1.9839665999999998, 1.9580000000000002]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.470525, 6.328024999999999, 6.309475000000001, 6.3872416, 6.5132332, 6.3051416, 6.4982916] pref_ms=[2.0085166, 2.0166250000000003, 1.9313750000000003, 1.9295668, 1.9571749999999999, 1.9277834000000003, 1.9996750000000003]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.035316600000000004, 0.0352918, 0.0347834, 0.0347416, 0.034775, 0.034775, 0.035333199999999995] pref_ms=[0.0347918, 0.0348334, 0.0349166, 0.0347416, 0.034850000000000006, 0.0347916, 0.0347584]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0514584, 0.051449999999999996, 0.05267499999999999, 0.0498832, 0.0499166, 0.0499, 0.049925000000000004] pref_ms=[0.051774999999999995, 0.05175820000000001, 0.05210819999999999, 0.050350000000000006, 0.0503834, 0.0502834, 0.050258199999999996]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.0342, 0.034216800000000006, 0.0341918, 0.0341584, 0.03415, 0.03415, 0.034175] pref_ms=[0.0346834, 0.0344, 0.034425, 0.034366600000000004, 0.034350000000000006, 0.0343418, 0.034375]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.011908199999999999, 0.0118584, 0.0119084, 0.0118832, 0.011891599999999999, 0.0118582, 0.011875] pref_ms=[0.0119334, 0.011875, 0.01185, 0.0118584, 0.0119, 0.01185, 0.0119]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.050675000000000005, 0.049916800000000004, 0.0499584, 0.0499166, 0.0498832, 0.049874999999999996, 0.049908400000000006] pref_ms=[0.0281832, 0.028125, 0.028166600000000003, 0.028216599999999998, 0.02815, 0.0281918, 0.028175]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.03415, 0.0341916, 0.0342082, 0.0341582, 0.034133399999999994, 0.034133399999999994, 0.034125] pref_ms=[0.0122832, 0.0122666, 0.0122666, 0.012275, 0.012275, 0.0122666, 0.012266800000000001]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.4358332, 17.565258399999998, 17.6867834, 17.031241599999998, 17.0333416, 17.0269418, 17.0306668] pref_ms=[17.5719416, 17.8887166, 17.151083399999997, 17.0670666, 17.037225, 17.0373418, 17.023699999999998]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.0731416, 17.099141600000003, 17.080716600000002, 17.0907084, 17.082358199999998, 17.1782082, 17.0813416] pref_ms=[17.0863584, 17.1745166, 17.080175, 17.099125, 17.074341800000003, 17.0904834, 17.0862166]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.135566599999997, 17.176949999999998, 17.090908399999996, 17.143566800000002, 17.4901668, 17.0622082, 17.1041334] pref_ms=[17.0355666, 17.0714832, 17.044583199999998, 17.0472584, 17.2153334, 17.103524999999998, 17.0467]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8930168, 5.8682082, 5.878475, 5.8667416, 5.8662832, 5.872974999999999, 5.8660166] pref_ms=[5.9218666, 5.933241600000001, 5.8656082, 5.888675, 5.8659332, 5.8670916, 5.8762832000000005]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.0786666, 17.086883399999998, 17.080091799999998, 17.0876084, 17.1045832, 17.09185, 17.1171334] pref_ms=[5.8575418, 5.840475, 5.825, 5.8295834, 5.8366, 5.8252084, 5.8275418000000005]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.047375, 17.072241599999998, 17.0908582, 17.055666600000002, 17.067474999999998, 17.053825, 17.059475] pref_ms=[5.8021, 5.7948, 5.7835916, 5.7798084, 5.7872168, 5.7847916, 5.7937666]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 8.04s\n\n",
+        "exit_code": 0,
+        "wall_seconds": 8.080054583959281,
+        "cpu_seconds": 8.019965999999982
+      }
+    ],
+    "host_lock": {
+      "path": "/tmp/onnx-genai-hostlock-darwin.flock",
+      "inode": 344052582,
+      "scope": "whole build, all processes and semantic checks; inherited fd"
+    },
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_bank.rs": "6c6280b519c0b121536492a7252115339c2ee2762fc069e9e83d2a612009ea73",
+      "crates/onnx-runtime-ep-cpu/src/kernels/typed_workspace.rs": "ff67ff040132b6247e158d5de7b57b15b875239f7e3b25dc3b6fb45f574223c8",
+      "crates/onnx-runtime-ep-cpu/src/kernels/host_rows.rs": "981a07aac25507796c2529210a25efc6a5a17fd3c14c9034855045f824c49919",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "19b70f70ac3fcf17a0a69ef48387d2a4d0d5fff26a91081c39065339824deab9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tiles.rs": "c4731799b8f64968813ba1653c6c368e6037807e0a07b8045d0316b4f2201132",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "5b99120bdb80bb9396e9938784f977a17a6849962131c51fb628a5e6ae6e75c5"
+    },
+    "selector_list": "kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab: test\n\n1 test, 0 benchmarks\n",
+    "platform": {
+      "cpu": "Apple M1 Max",
+      "logical_cpus": 10,
+      "memory_bytes": 34359738368,
+      "rayon_threads": 4,
+      "kernel_execution": "serial",
+      "profile": "release, CPU codegen-units=1, MLAS disabled",
+      "timing": "live workspace refinement plus execute_with_workspace; no provider admission, model load or session boundary"
+    },
+    "artifact": {
+      "reason": "compiler-artifact",
+      "package_id": "path+file:///private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu#0.1.0-dev.6",
+      "manifest_path": "/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu/Cargo.toml",
+      "target": {
+        "kind": [
+          "lib"
+        ],
+        "crate_types": [
+          "lib"
+        ],
+        "name": "onnx_runtime_ep_cpu",
+        "src_path": "/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu/src/lib.rs",
+        "edition": "2024",
+        "doc": true,
+        "doctest": true,
+        "test": true
+      },
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": true
+      },
+      "features": [
+        "default",
+        "full",
+        "ops-cnn",
+        "ops-core",
+        "ops-elementwise",
+        "ops-quantized",
+        "ops-reduction",
+        "ops-sequence",
+        "ops-transformer"
+      ],
+      "filenames": [
+        "/tmp/nxrt-ci-triage-target/release/deps/onnx_runtime_ep_cpu-849637bed68309f1"
+      ],
+      "executable": "/tmp/nxrt-ci-triage-target/release/deps/onnx_runtime_ep_cpu-849637bed68309f1",
+      "fresh": false
+    },
+    "compiler": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+    "release_semantics": {
+      "output": "\nrunning 19 tests\ntest kernels::grouped_matmul::packed::tests::preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank ... ok\ntest kernels::grouped_matmul::packed::tests::metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometry ... ok\ntest kernels::grouped_matmul::packed::tests::short_or_misaligned_lane_refuses_before_value_reads_or_initialization ... ok\ntest kernels::grouped_matmul::packed::tests::single_occurrence_needs_only_the_normalized_route_slot ... ok\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... ignored, release measurement; hold the shared host lock\ntest kernels::grouped_matmul::packed::tests::one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly ... ok\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_publish_after_all_shifted_alias_sources_and_tail_reads ... ok\ntest kernels::grouped_matmul::packed::tests::repeated_expert_occurrences_preserve_all_lanes_and_nonfinite_accumulation_bits ... ok\ntest kernels::grouped_matmul::packed::tests::unsupported_packed_stride_and_invalid_routes_never_publish_output ... ok\ntest kernels::grouped_matmul::packed::tests::y_publication_follows_all_three_aliased_sources_and_keeps_padding_untouched ... ok\ntest kernels::grouped_matmul::packed::tests::every_profile_and_strided_x_routes_match_previous_accumulation_bits ... ok\ntest kernels::grouped_matmul::packed::tests::zero_lanes_remain_read_free_without_admission_even_with_nonempty_bad_routes ... ok\ntest kernels::grouped_matmul::packed::tests::zero_k_still_checks_routes_and_host_access_without_reading_empty_banks ... ok\ntest kernels::grouped_matmul::packed::tiles::tests::wide_rows_keep_the_original_minimum_without_an_optional_tile ... ok\ntest kernels::grouped_matmul::packed::tiles::tests::optional_tiles_use_the_largest_layout_within_the_extra_byte_ceiling ... ok\ntest kernels::grouped_matmul::packed::tests::unique_experts_keep_original_output_order_and_accumulation_bits ... ok\ntest kernels::grouped_matmul::packed_host_tests::packed_host_storage_supports_byte_offsets_and_empty_execution_remains_read_free ... ok\ntest kernels::grouped_matmul::packed_host_tests::rejects_unreadable_packed_storage_before_any_route_or_activation_read ... ok\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_keep_minimum_and_bound_preference_across_partial_and_tail_tiles ... ok\n\ntest result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 2380 filtered out; finished in 0.02s\n\n",
+      "exit_code": 0
+    }
+  },
+  "parent_commit": "59d642dd70637183277d4be215ac604d304f0e13",
+  "benchmark_sha256": "ffea6435443fd7b99bb3bedf0c24290275819043b1f1fcfe7f4be9dc5d2d11bd",
+  "host_lock": {
+    "path": "/tmp/onnx-genai-hostlock-darwin.flock",
+    "inode": 344052582,
+    "scope": "whole build, all processes and semantic checks; inherited fd"
+  },
+  "parent_source_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/packed_bank.rs": "6c6280b519c0b121536492a7252115339c2ee2762fc069e9e83d2a612009ea73",
+    "crates/onnx-runtime-ep-cpu/src/kernels/typed_workspace.rs": "ff67ff040132b6247e158d5de7b57b15b875239f7e3b25dc3b6fb45f574223c8",
+    "crates/onnx-runtime-ep-cpu/src/kernels/host_rows.rs": "eac6cd449e24676282e017f9794649036a2fb490469fa4229c0911b6450cd310",
+    "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "9db890b0ad9e822bdcde48a6dd658c05acad1f6e012f9316156ee0ccf6e51d1d",
+    "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "96c73f0f005d446aeb7e7d5c7e9aa78e633f19e4b7279578457d2703d5150879"
+  },
+  "binaries": {
+    "before": "8235aba705b8d8b2dd1e4cc8a71adacd62264bb7d418f64514ccaecb945d829d",
+    "after": "ef66d1da0cb09510e7f325c0ab0f61ee5a03f0d23cd523c1f9e0a85b3d9d0dd8"
+  },
+  "runs": [
+    {
+      "arm": "before",
+      "processes_before": {
+        "total_processes": 876,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 1.2,
+            "executable": "launchd"
+          },
+          {
+            "pid": 367,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "logd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 2.2,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 6.0,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 0.9,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 518,
+            "ppid": 1,
+            "cpu_percent": 13.9,
+            "executable": "syspolicyd"
+          },
+          {
+            "pid": 522,
+            "ppid": 1,
+            "cpu_percent": 1.0,
+            "executable": "mDNSResponder"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 4.0,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 649,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "Finder"
+          },
+          {
+            "pid": 24904,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "duetexpertd"
+          },
+          {
+            "pid": 28565,
+            "ppid": 28501,
+            "cpu_percent": 1.0,
+            "executable": "codex"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 15.9,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 5.2,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 96116,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "Google Chrome"
+          },
+          {
+            "pid": 96134,
+            "ppid": 96116,
+            "cpu_percent": 0.5,
+            "executable": "Google Chrome Helper (Aperitif Renderer)"
+          },
+          {
+            "pid": 98467,
+            "ppid": 1,
+            "cpu_percent": 4.4,
+            "executable": "trustd"
+          },
+          {
+            "pid": 99193,
+            "ppid": 1,
+            "cpu_percent": 38.0,
+            "executable": "XprotectService"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 877,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 397,
+            "ppid": 1,
+            "cpu_percent": 2.3,
+            "executable": "mds"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.6,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 935,
+            "ppid": 888,
+            "cpu_percent": 0.5,
+            "executable": "Notion Helper (Renderer)"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 15.1,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 66328,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "mdworker_shared"
+          },
+          {
+            "pid": 66631,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "mdworker_shared"
+          },
+          {
+            "pid": 76013,
+            "ppid": 1,
+            "cpu_percent": 2.7,
+            "executable": "mds_stores"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0015584, 0.0014916, 0.0014916, 0.0014918000000000002, 0.0014834, 0.001475, 0.0014666] pref_ms=[0.0015168, 0.0015, 0.0014832, 0.0014834, 0.0018165999999999998, 0.0014666, 0.0014500000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=480 min_ms=[0.0038834, 0.0038331999999999997, 0.0038166, 0.003825, 0.0038166, 0.0038168, 0.003808400000000001] pref_ms=[0.0038334, 0.0038334, 0.0038166, 0.003825, 0.003825, 0.0038334, 0.003825]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=480 min_ms=[0.001775, 0.0017583999999999998, 0.0017582000000000001, 0.0017499999999999998, 0.0017668, 0.0017499999999999998, 0.0017499999999999998] pref_ms=[0.0017666000000000001, 0.0017583999999999998, 0.0017583999999999998, 0.0017583999999999998, 0.0017499999999999998, 0.0017499999999999998, 0.0017499999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0013166, 0.0012834, 0.0012918, 0.0012749999999999999, 0.0012749999999999999, 0.0012749999999999999, 0.0012834] pref_ms=[0.0012918, 0.0012834, 0.0012749999999999999, 0.0012749999999999999, 0.0012749999999999999, 0.0012749999999999999, 0.0012582000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=480 min_ms=[0.0038832, 0.0054916, 0.0038666, 0.0038584, 0.003825, 0.003875, 0.0038417999999999994] pref_ms=[0.0038415999999999997, 0.0038415999999999997, 0.003875, 0.0038666, 0.0038415999999999997, 0.003825, 0.0038168]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=480 min_ms=[0.0018168, 0.0017666000000000001, 0.001775, 0.0017583999999999998, 0.0017582000000000001, 0.0017418000000000004, 0.0017499999999999998] pref_ms=[0.0017583999999999998, 0.0017666000000000001, 0.0017583999999999998, 0.0017499999999999998, 0.0017668, 0.0017334, 0.0017499999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.31415, 6.3060833999999995, 6.3134082, 6.320925, 6.3071584000000005, 6.30695, 6.3100666] pref_ms=[6.3247, 6.323516799999999, 6.374066600000001, 6.326058399999999, 6.306666599999999, 6.304983399999999, 6.367875000000001]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[6.3431584, 6.337975, 6.336450000000001, 6.3430084, 6.3372082, 6.3529584, 6.3357084] pref_ms=[6.3943332, 6.34585, 6.3861666, 6.343566600000001, 6.3507332, 6.3431166, 6.339291599999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[6.3314584, 6.3176250000000005, 6.3092168, 6.3086082, 6.3036416, 6.325450000000001, 6.3075082] pref_ms=[6.309049999999999, 6.303525, 6.3073418000000006, 6.3042668, 6.3131166, 6.3220165999999995, 6.3248834]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.8850834, 2.892175, 2.8975834, 2.8853584000000003, 2.9003749999999995, 2.9375668, 2.9478832] pref_ms=[2.8847, 2.8837333999999997, 2.9361249999999997, 2.8837832000000003, 2.9265581999999997, 2.94305, 2.9379834]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[6.3387, 6.346566600000001, 6.336225, 6.3361334000000005, 6.3363249999999995, 6.3654416000000005, 6.33885] pref_ms=[6.3452584000000005, 6.333941599999999, 6.3960166, 6.333808200000001, 6.3339584, 6.3487416, 6.3415083999999995]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[6.3055666, 6.3079416, 6.307258200000001, 6.308025000000001, 6.310141800000001, 6.3106916, 6.3414166] pref_ms=[6.3036916, 6.310225, 6.3076916, 6.31565, 6.3113582, 6.30255, 6.3236584]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.033766599999999994, 0.033733400000000004, 0.03375, 0.0349416, 0.0337084, 0.0337, 0.0337] pref_ms=[0.033775, 0.0338, 0.0342916, 0.0337, 0.0337, 0.033725, 0.03375]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=2272 min_ms=[0.0498082, 0.0497918, 0.0498, 0.04978339999999999, 0.049850000000000005, 0.04978339999999999, 0.0498] pref_ms=[0.049791600000000005, 0.04978339999999999, 0.04976680000000001, 0.0498, 0.0498918, 0.050350000000000006, 0.05035839999999999]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=2272 min_ms=[0.0340584, 0.0340584, 0.0341, 0.034075, 0.034600000000000006, 0.034, 0.034] pref_ms=[0.034, 0.0340168, 0.03405, 0.0340584, 0.034, 0.0340082, 0.0340084]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.011916600000000001, 0.0119, 0.011875, 0.0118832, 0.011883399999999999, 0.011883399999999999, 0.0119] pref_ms=[0.011875, 0.011883399999999999, 0.0124416, 0.011875, 0.011875, 0.011891599999999999, 0.0118832]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=2272 min_ms=[0.0498166, 0.049808399999999996, 0.0497918, 0.04978339999999999, 0.05037499999999999, 0.0498, 0.049808399999999996] pref_ms=[0.049791600000000005, 0.049775, 0.0498082, 0.051233400000000005, 0.05818340000000001, 0.0498, 0.04978320000000001]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=2272 min_ms=[0.034616600000000004, 0.0339916, 0.034, 0.03405, 0.0340418, 0.034033400000000005, 0.034266599999999994] pref_ms=[0.034016599999999994, 0.034016599999999994, 0.0345834, 0.0339916, 0.034, 0.034116799999999996, 0.034058200000000004]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.076425, 17.108708200000002, 17.1100834, 17.876075, 17.646875, 17.6181832, 17.5952584] pref_ms=[17.134425, 17.0451668, 17.116999999999997, 17.5967916, 17.5974666, 17.651975, 17.588524999999997]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[17.609425, 17.316458200000003, 17.3595166, 17.8500168, 17.189, 17.172116600000003, 17.4056] pref_ms=[17.4243416, 17.3492834, 17.323125, 17.333025, 17.473875, 17.522875, 17.79145]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[17.4662668, 17.3863084, 17.366, 17.4013834, 17.460125, 17.607625, 17.154858400000002] pref_ms=[17.324324999999998, 17.0989082, 17.2895082, 17.6627334, 17.745616599999998, 17.507358200000002, 17.4525918]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8896166, 5.8927, 5.8924582, 5.887691800000001, 5.901125, 5.884616599999999, 5.8911831999999995] pref_ms=[5.8868668, 5.8954, 5.8882916000000005, 5.9270584, 5.895616800000001, 5.892775, 5.9046916]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[17.1125416, 17.077366599999998, 17.0779832, 17.0934834, 17.108425, 17.3901334, 17.110725] pref_ms=[17.099925, 17.1311834, 17.088175, 17.088625, 17.607925, 17.884975, 17.124425]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[17.062949999999997, 17.065283400000002, 17.051174999999997, 17.0505916, 17.0653, 17.0668832, 17.062025] pref_ms=[17.0492666, 17.151025, 17.0971916, 17.0689916, 17.0545416, 17.064333400000002, 17.058725]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2393 filtered out; finished in 9.17s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 9.217791666975245,
+      "cpu_seconds": 9.176452000000015
+    },
+    {
+      "arm": "after",
+      "processes_before": {
+        "total_processes": 876,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 1.5,
+            "executable": "launchd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 9.7,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.0,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 442,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "cfprefsd"
+          },
+          {
+            "pid": 510,
+            "ppid": 1,
+            "cpu_percent": 1.5,
+            "executable": "airportd"
+          },
+          {
+            "pid": 518,
+            "ppid": 1,
+            "cpu_percent": 18.0,
+            "executable": "syspolicyd"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 1.1,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 1.3,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 13.1,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.6,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 98360,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "diagnosticservicesd"
+          },
+          {
+            "pid": 99193,
+            "ppid": 1,
+            "cpu_percent": 47.5,
+            "executable": "XprotectService"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.6,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 1.2,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 14.9,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0015584, 0.0015, 0.0015084, 0.0015084, 0.0017668, 0.001475, 0.0014832] pref_ms=[0.0015166000000000001, 0.0015168, 0.0015, 0.0015, 0.0015084, 0.0014916, 0.0014916]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.0039834, 0.0039834, 0.00395, 0.0039582, 0.0039666, 0.0039416, 0.0039334] pref_ms=[0.004025, 0.0040418, 0.0040333999999999995, 0.0040166, 0.00405, 0.0040082, 0.0040418]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0018918000000000001, 0.001875, 0.0018666000000000002, 0.0018915999999999998, 0.0018666000000000002, 0.0018918000000000001, 0.0019] pref_ms=[0.0018249999999999998, 0.0018000000000000002, 0.0018165999999999998, 0.0018165999999999998, 0.0018165999999999998, 0.0018084000000000004, 0.0018165999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0013, 0.0012416, 0.0012416, 0.0011916000000000001, 0.0012000000000000001, 0.0011916000000000001, 0.0012000000000000001] pref_ms=[0.001225, 0.001225, 0.001225, 0.0012166, 0.0011918, 0.0011916000000000001, 0.0011916000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0039832, 0.0039416, 0.00395, 0.0039584, 0.0039582, 0.0039584, 0.003975] pref_ms=[0.0036918, 0.0036415999999999996, 0.0036415999999999996, 0.0036249999999999998, 0.0036499999999999996, 0.0036415999999999996, 0.0036499999999999996]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0018915999999999998, 0.0018499999999999999, 0.0018332, 0.0018581999999999997, 0.0018416, 0.0018666000000000002, 0.0018499999999999999] pref_ms=[0.0014084, 0.0014, 0.0013834000000000001, 0.0013834000000000001, 0.0013834000000000001, 0.0013916, 0.0013916]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.304208399999999, 6.3234, 6.310508400000001, 6.3138166, 6.3155416, 6.3233834, 6.306633400000001] pref_ms=[6.317708399999999, 6.3084668, 6.3065, 6.318825, 6.3199166, 6.308841799999999, 6.3154918]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.3444166, 6.342608199999999, 6.3462334, 6.348366799999999, 6.3399084, 6.3635334, 6.3484334] pref_ms=[6.3912416, 6.34545, 6.3383834, 6.3408418, 6.3485667999999995, 6.380758200000001, 6.34705]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.3727666, 6.310975000000001, 6.3100000000000005, 6.308141600000001, 6.311124999999999, 6.317975000000001, 6.311124999999999] pref_ms=[6.314375, 6.316208399999999, 6.313475, 6.3051916, 6.306758199999999, 6.3069584, 6.3182916]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.50305, 2.5047084, 2.5011584, 2.5012166000000002, 2.5126, 2.5009918, 2.503125] pref_ms=[2.5005666, 2.5087582, 2.5008665999999997, 2.5022916, 2.506075, 2.5056668, 2.5091418]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.345508199999999, 6.3389334, 6.345366800000001, 6.406791800000001, 6.4774916000000005, 6.3797416, 6.338875] pref_ms=[1.9532332000000001, 1.9627499999999998, 1.9653084, 1.9546999999999997, 1.9601167999999998, 1.9528666000000001, 1.9596084]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.3169918, 6.3149581999999995, 6.3062666, 6.3170584000000005, 6.3070584, 6.3110334, 6.307699999999999] pref_ms=[1.9212166, 1.9278, 1.9231749999999999, 1.9211166, 1.9276250000000001, 1.9207166, 1.9218]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0343, 0.0337, 0.033675000000000004, 0.033675000000000004, 0.033683399999999995, 0.0342584, 0.0337] pref_ms=[0.0336916, 0.0336918, 0.033675000000000004, 0.0337, 0.033683399999999995, 0.033725, 0.0337166]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0499166, 0.049925000000000004, 0.0499, 0.0499584, 0.0499584, 0.04995000000000001, 0.050475000000000006] pref_ms=[0.050183200000000004, 0.050566599999999996, 0.0502418, 0.050275, 0.05025, 0.05030819999999999, 0.05025]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.034175, 0.0347166, 0.034125, 0.034125, 0.0341084, 0.0341584, 0.0341084] pref_ms=[0.0343916, 0.0344, 0.034325, 0.0343334, 0.034325, 0.034325, 0.034925]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.011891599999999999, 0.011883399999999999, 0.011916600000000001, 0.0124418, 0.0118668, 0.011875, 0.0118582] pref_ms=[0.0118832, 0.011875, 0.011925, 0.0118668, 0.011883399999999999, 0.011875, 0.011875]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.0499, 0.050475000000000006, 0.04995000000000001, 0.049925000000000004, 0.04995000000000001, 0.05076660000000001, 0.050275] pref_ms=[0.0282084, 0.0281916, 0.0282418, 0.0281918, 0.028283399999999997, 0.028266599999999996, 0.0282916]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.034133399999999994, 0.0347166, 0.034116600000000004, 0.034116600000000004, 0.0341082, 0.0366666, 0.0340916] pref_ms=[0.012300000000000002, 0.0123084, 0.0123082, 0.01365, 0.012300000000000002, 0.0123082, 0.0123084]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.124675, 17.0255166, 17.034474999999997, 17.1119082, 17.029474999999998, 17.0245582, 17.0387584] pref_ms=[17.0950584, 17.039958199999997, 17.15275, 17.0204168, 17.300983199999997, 17.025458399999998, 17.047908200000002]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.787824999999998, 17.6366166, 17.6475834, 17.735941599999997, 17.7214166, 17.3872084, 17.289166599999998] pref_ms=[17.746125, 17.6036, 17.737900000000003, 17.5931916, 17.685958399999997, 17.343966599999998, 17.4033834]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.2866082, 17.3827668, 17.3703918, 17.099200000000003, 17.4745834, 17.28, 17.2609] pref_ms=[17.3225834, 17.2802918, 17.123583200000002, 17.4599166, 17.4365916, 17.2146666, 17.355425]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8792168, 5.878775, 5.9171582, 6.1354834, 6.130116599999999, 6.1331918000000005, 5.991916600000001] pref_ms=[6.028474999999999, 6.067475, 5.921175, 6.210224999999999, 6.1658166, 6.0762418, 5.9062834]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.2587332, 17.085166800000003, 17.087116799999997, 17.12695, 17.0911082, 18.5468082, 17.2923334] pref_ms=[5.8930084, 5.840625, 5.848425000000001, 5.8148334, 5.8167834, 6.0218416, 5.8254918]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.0553166, 17.068816599999998, 17.09545, 17.060033400000002, 17.06915, 17.0987916, 17.0553168] pref_ms=[5.8096917999999995, 5.7987834, 5.7985084, 5.797375, 5.7942, 5.7980415999999995, 5.799508400000001]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 8.01s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 8.050374750047922,
+      "cpu_seconds": 8.010930999999989
+    },
+    {
+      "arm": "after",
+      "processes_before": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.6,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 1.2,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 14.9,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 4.5,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 28565,
+            "ppid": 28501,
+            "cpu_percent": 0.5,
+            "executable": "codex"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 11.7,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 66630,
+            "ppid": 1,
+            "cpu_percent": 2.8,
+            "executable": "ReportMemoryException"
+          },
+          {
+            "pid": 66804,
+            "ppid": 1,
+            "cpu_percent": 96.2,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 98362,
+            "ppid": 1,
+            "cpu_percent": 2.2,
+            "executable": "coresymbolicationd"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0013834000000000001, 0.00135, 0.00135, 0.0013334, 0.001325, 0.001325, 0.001325] pref_ms=[0.0013834000000000001, 0.0013666, 0.001325, 0.0013334, 0.00135, 0.0016, 0.0013332]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.0035918, 0.0035834000000000005, 0.00355, 0.0035583999999999998, 0.0035583999999999998, 0.0036000000000000003, 0.0035834000000000005] pref_ms=[0.0036415999999999996, 0.0036165999999999998, 0.0036084000000000003, 0.0036331999999999996, 0.0036499999999999996, 0.003675, 0.003675]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0017416, 0.0017000000000000001, 0.0016833999999999998, 0.0016915999999999997, 0.0016833999999999998, 0.0016832, 0.0016666] pref_ms=[0.0017332, 0.0016332, 0.0016249999999999997, 0.0016334000000000001, 0.0016249999999999997, 0.0015916000000000003, 0.0016084]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0011250000000000001, 0.001075, 0.0010834, 0.0010832, 0.001075, 0.0010832, 0.0010834] pref_ms=[0.0010999999999999998, 0.001175, 0.0010834, 0.0010834, 0.0010916, 0.0010834, 0.0010832]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0036582000000000003, 0.0035416, 0.00355, 0.00355, 0.0035416, 0.0035416, 0.0035416] pref_ms=[0.0032582, 0.0032499999999999994, 0.0032584000000000003, 0.0032499999999999994, 0.0032666, 0.0032416, 0.0032584000000000003]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0017418000000000004, 0.001675, 0.0016668, 0.0016582000000000003, 0.00165, 0.001675, 0.0016582000000000003] pref_ms=[0.00135, 0.00125, 0.00125, 0.00125, 0.00125, 0.0012582000000000001, 0.00125]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.3049666, 6.302783400000001, 6.3067, 6.3248750000000005, 6.3056166, 6.3401499999999995, 6.31065] pref_ms=[6.3163082, 6.3156666, 6.306358400000001, 6.330674999999999, 6.3139582, 6.3109918, 6.314033199999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.446025000000001, 6.3565334, 6.347825, 6.654325, 6.4435918, 6.3814084, 6.3441334000000005] pref_ms=[6.3457, 6.346775, 6.606958400000001, 6.647475, 6.4455, 6.3528, 6.3437666]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.31265, 6.3211166, 6.331716599999999, 6.31425, 6.3193, 6.3916418, 6.3082584] pref_ms=[6.308483400000001, 6.3153584, 6.310675000000001, 6.3131916, 6.3307916, 6.3123834, 6.3275582]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.512275, 2.5041084000000002, 2.5076668, 2.588275, 2.52035, 2.6705916, 2.7010416] pref_ms=[2.502025, 2.5019584000000004, 2.5032582000000003, 2.5490500000000003, 2.5079583999999997, 2.6595500000000003, 2.6873082]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.710875, 6.4317666000000004, 6.35915, 6.3683584, 6.3798416, 6.3424832, 6.36655] pref_ms=[1.9648499999999998, 2.003325, 1.9559918, 1.9569500000000002, 1.9498833999999998, 1.9518833999999998, 1.95275]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.359983399999999, 6.306, 6.306058200000001, 6.3067584, 6.321941600000001, 6.306, 6.31905] pref_ms=[1.927025, 1.9243666000000001, 1.9196166000000001, 1.9273333999999998, 1.92015, 1.9207582000000003, 1.927225]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0338168, 0.0337168, 0.033725, 0.0343084, 0.0337332, 0.033725, 0.0337332] pref_ms=[0.03375, 0.0337168, 0.033725, 0.0337, 0.033725, 0.033725, 0.033733400000000004]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0498834, 0.050491799999999996, 0.049866799999999996, 0.049891599999999994, 0.049891599999999994, 0.051175000000000005, 0.0504668] pref_ms=[0.05021679999999999, 0.050233400000000004, 0.0502418, 0.0502084, 0.05025, 0.0502584, 0.0502834]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.034233400000000004, 0.0348334, 0.0342084, 0.034249999999999996, 0.034216800000000006, 0.0342332, 0.0342084] pref_ms=[0.0351918, 0.03525, 0.0351916, 0.035750000000000004, 0.035758399999999996, 0.0351834, 0.0351334]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0118832, 0.011883399999999999, 0.0118668, 0.0118668, 0.011866600000000001, 0.011866600000000001, 0.0118582] pref_ms=[0.0119, 0.0118832, 0.01185, 0.0118584, 0.011866600000000001, 0.011866600000000001, 0.011875]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.0499, 0.0498918, 0.049874999999999996, 0.0499, 0.049858400000000004, 0.049866600000000004, 0.05046659999999999] pref_ms=[0.0282918, 0.028200000000000003, 0.0282084, 0.0281918, 0.028200000000000003, 0.0282082, 0.028233400000000002]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.034225, 0.034233400000000004, 0.0342084, 0.034249999999999996, 0.034216800000000006, 0.0342916, 0.0347916] pref_ms=[0.013158399999999997, 0.0131334, 0.0130832, 0.01315, 0.0131, 0.013125000000000001, 0.0131]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.051350000000003, 17.090425000000003, 17.0283082, 17.0992334, 17.040558400000002, 17.0366, 17.049174999999998] pref_ms=[17.038075, 17.118775, 17.04085, 17.073075, 17.0398916, 17.0571084, 17.0288416]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.0871, 17.128533400000002, 17.0877332, 17.098325, 17.0939166, 17.3334416, 17.0995916] pref_ms=[17.0975918, 17.0707668, 17.082183399999998, 17.0652668, 17.095833399999997, 17.5934832, 17.0820832]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.1405168, 17.0617, 17.0491334, 18.5691834, 18.1777082, 18.0938334, 18.2213416] pref_ms=[17.0542832, 17.143774999999998, 17.0923416, 17.7667832, 17.936725000000003, 18.276775, 18.2298582]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[6.2810416, 6.296441799999999, 6.2795668, 6.242275, 6.2921666, 6.3053418, 6.284716599999999] pref_ms=[6.292666800000001, 6.276833399999999, 6.268958400000001, 6.2684584, 6.298841600000001, 6.279475, 6.1444583999999995]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[18.021591800000003, 18.0286832, 18.2689666, 18.063499999999998, 18.026875, 17.8081082, 18.0016582] pref_ms=[6.0678082, 6.1619334, 6.1599416, 6.2613666, 6.254283200000001, 6.130091599999999, 6.0710082]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.8541332, 17.84725, 17.076566800000002, 17.322608199999998, 17.0707834, 17.3515, 17.258950000000002] pref_ms=[6.211833199999999, 6.1875666, 5.992025, 5.9224, 5.9265832, 5.9752666, 5.8437415999999995]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 8.08s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 8.129555374966003,
+      "cpu_seconds": 8.085511999999975
+    },
+    {
+      "arm": "before",
+      "processes_before": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 397,
+            "ppid": 1,
+            "cpu_percent": 1.8,
+            "executable": "mds"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 9.4,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 4.7,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 11.7,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 66630,
+            "ppid": 1,
+            "cpu_percent": 2.8,
+            "executable": "ReportMemoryException"
+          },
+          {
+            "pid": 66804,
+            "ppid": 1,
+            "cpu_percent": 96.2,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 98362,
+            "ppid": 1,
+            "cpu_percent": 2.2,
+            "executable": "coresymbolicationd"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 876,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 5.8,
+            "executable": "launchd"
+          },
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 1.0,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 4.7,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 34441,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "photolibraryd"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 13.3,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 66630,
+            "ppid": 1,
+            "cpu_percent": 25.8,
+            "executable": "ReportMemoryException"
+          },
+          {
+            "pid": 67074,
+            "ppid": 1,
+            "cpu_percent": 95.2,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 67076,
+            "ppid": 1,
+            "cpu_percent": 4.3,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 98362,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "coresymbolicationd"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014334, 0.0014, 0.0013832, 0.001375, 0.0013832, 0.0013666, 0.0013666] pref_ms=[0.0014166, 0.0014, 0.0013834000000000001, 0.001375, 0.0013834000000000001, 0.0016249999999999997, 0.001375]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=480 min_ms=[0.00375, 0.0036584, 0.0035416, 0.0035332000000000002, 0.0035334, 0.0035334, 0.0035250000000000004] pref_ms=[0.0038331999999999997, 0.0036331999999999996, 0.0035166000000000004, 0.0035166000000000004, 0.0035250000000000004, 0.0035334, 0.0035250000000000004]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=480 min_ms=[0.0017334, 0.0016249999999999997, 0.0016167999999999998, 0.0016167999999999998, 0.0016084, 0.0016416, 0.0016416] pref_ms=[0.0017167999999999999, 0.0016334000000000001, 0.0016249999999999997, 0.0016334000000000001, 0.0016166, 0.0016416, 0.0016832]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.00125, 0.0011665999999999998, 0.001175, 0.001175, 0.001175, 0.001175, 0.0011916000000000001] pref_ms=[0.0012582000000000001, 0.0012666, 0.0011832, 0.0011834, 0.0012000000000000001, 0.0011832, 0.0012166]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=480 min_ms=[0.0036582000000000003, 0.0035332000000000002, 0.0035250000000000004, 0.0035332000000000002, 0.0035083999999999996, 0.0035334, 0.0035416] pref_ms=[0.0035583999999999998, 0.0035583999999999998, 0.0035250000000000004, 0.0035334, 0.0035334, 0.0035334, 0.0035416]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=480 min_ms=[0.0017249999999999998, 0.0016334000000000001, 0.0016166, 0.0016249999999999997, 0.0016167999999999998, 0.0016334000000000001, 0.0016] pref_ms=[0.0017167999999999999, 0.0016668, 0.0016166, 0.0016166, 0.0016249999999999997, 0.0016166, 0.0016334000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.451133400000001, 6.3027584, 6.3108332, 6.3042666, 6.3116416, 6.308975, 6.312008400000001] pref_ms=[6.5390332, 6.3024, 6.3116916, 6.3095, 6.309216600000001, 6.3208, 6.3060082]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[6.3466499999999995, 6.336875, 6.3638666, 6.3379, 6.336133200000001, 6.336275, 6.343658400000001] pref_ms=[6.339433399999999, 6.362275, 6.3360666, 6.3379916, 6.336858400000001, 6.34965, 6.3454581999999995]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[6.3225831999999995, 6.3117334, 6.312875, 6.3052584, 6.314775, 6.306358400000001, 6.468000000000001] pref_ms=[6.305275, 6.311825000000001, 6.3185582, 6.3100334, 6.307, 6.3170166000000005, 6.3031749999999995]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.8942416, 2.88355, 2.8834916, 2.9374666, 2.9511334000000002, 2.9406416, 2.9565332] pref_ms=[2.8828082000000004, 2.8832666, 2.9355165999999997, 2.9380332, 2.9380334, 2.9414584, 2.9438666]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[6.357549999999999, 6.349375, 6.3373, 6.337725, 6.3357, 6.3432, 6.337366599999999] pref_ms=[6.3356332, 6.338050000000001, 6.3430916, 6.359875, 6.3428834, 6.3555668, 6.346475]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[6.3104499999999994, 6.3116332, 6.309975, 6.3116582, 6.314075, 6.4562, 6.410225] pref_ms=[6.313066600000001, 6.3173166, 6.3062832, 6.306125, 6.31365, 6.4094999999999995, 6.3178918]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0338, 0.033725, 0.0337168, 0.0337082, 0.0337, 0.0337082, 0.0337084] pref_ms=[0.0337416, 0.034275, 0.0337084, 0.0337166, 0.0337082, 0.033766599999999994, 0.0337084]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=2272 min_ms=[0.0498416, 0.0498, 0.0497666, 0.0498, 0.0497584, 0.049791600000000005, 0.049791600000000005] pref_ms=[0.0498, 0.0498, 0.050366600000000004, 0.04978339999999999, 0.0498166, 0.0508332, 0.04978339999999999]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=2272 min_ms=[0.0341, 0.034033400000000005, 0.034025, 0.034033400000000005, 0.0340416, 0.03455, 0.034033400000000005] pref_ms=[0.0340584, 0.0340168, 0.0340084, 0.0340332, 0.034016599999999994, 0.0340834, 0.0340918]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0119334, 0.011883399999999999, 0.0118832, 0.0118918, 0.0118918, 0.011891599999999999, 0.011891599999999999] pref_ms=[0.011891599999999999, 0.0119, 0.011916600000000001, 0.011941799999999999, 0.011916600000000001, 0.011916600000000001, 0.011916600000000001]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=2272 min_ms=[0.049858400000000004, 0.0497666, 0.0498, 0.04975, 0.049791600000000005, 0.0498166, 0.04978339999999999] pref_ms=[0.049775, 0.050324999999999995, 0.049791600000000005, 0.04978339999999999, 0.0497584, 0.049775, 0.049775]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=2272 min_ms=[0.034066599999999995, 0.034016599999999994, 0.034016599999999994, 0.03405, 0.034025, 0.034975, 0.0340416] pref_ms=[0.034016599999999994, 0.034016599999999994, 0.034025, 0.034016599999999994, 0.034033400000000005, 0.0340084, 0.034016599999999994]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.088500000000003, 17.052475, 17.2662418, 17.0508916, 17.0967916, 17.129475, 17.081616599999997] pref_ms=[17.0524582, 17.048708400000002, 17.0629584, 17.0581916, 17.6453834, 17.397575, 17.0782668]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[17.092175, 17.0824916, 17.087058399999997, 17.089141599999998, 17.086850000000002, 17.441825, 17.5107084] pref_ms=[17.1067, 17.0924166, 17.0927918, 17.3421, 17.1397834, 17.0862832, 17.1493416]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[17.0730084, 17.0461666, 17.059675, 17.2675168, 17.056775, 17.2388, 17.046075] pref_ms=[17.0954834, 17.0686, 17.0466418, 17.084633399999998, 17.0519084, 17.101025, 17.0939166]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8883334000000005, 5.9800916, 5.8908168, 6.003166599999999, 6.0084334, 6.017175, 5.986825] pref_ms=[5.886791799999999, 6.0261584, 5.9994668, 5.983125, 6.014966599999999, 5.9895249999999995, 5.9859082]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[17.5913332, 17.4464584, 17.46795, 18.0520666, 17.908716599999998, 17.6362, 17.6403332] pref_ms=[17.312566600000004, 17.42265, 17.988000000000003, 18.0637834, 17.5779832, 17.712175, 17.6006416]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[17.518841600000002, 17.336366599999998, 17.360300000000002, 17.526766799999997, 17.097625, 17.3220082, 17.104625000000002] pref_ms=[17.643783399999997, 17.60585, 17.2285, 17.3150834, 17.653325000000002, 17.2297, 17.3946082]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2393 filtered out; finished in 9.18s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 9.220273500075564,
+      "cpu_seconds": 9.176860999999999
+    },
+    {
+      "arm": "after",
+      "processes_before": {
+        "total_processes": 876,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 6.7,
+            "executable": "launchd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.1,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 34441,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "photolibraryd"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 13.3,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 66630,
+            "ppid": 1,
+            "cpu_percent": 25.8,
+            "executable": "ReportMemoryException"
+          },
+          {
+            "pid": 67074,
+            "ppid": 1,
+            "cpu_percent": 95.2,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 67076,
+            "ppid": 1,
+            "cpu_percent": 4.3,
+            "executable": "ReportCrashService"
+          },
+          {
+            "pid": 98362,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "coresymbolicationd"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 875,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 2.5,
+            "executable": "launchd"
+          },
+          {
+            "pid": 367,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "logd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 1.3,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.2,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 28565,
+            "ppid": 28501,
+            "cpu_percent": 1.0,
+            "executable": "codex"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 14.0,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014667999999999999, 0.0014, 0.0014168, 0.001325, 0.001575, 0.001325, 0.001325] pref_ms=[0.0014500000000000001, 0.0015168, 0.0013918, 0.0013415999999999999, 0.0013584, 0.001325, 0.001325]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.0037584, 0.0035750000000000005, 0.0035918, 0.0035666000000000005, 0.0035750000000000005, 0.0036084000000000003, 0.0035583999999999998] pref_ms=[0.0038168, 0.0036249999999999998, 0.0036249999999999998, 0.0036415999999999996, 0.0037083999999999997, 0.0036415999999999996, 0.0037332000000000003]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0018084000000000004, 0.0018000000000000002, 0.0018165999999999998, 0.0018918000000000001, 0.0017084000000000001, 0.0017418000000000004, 0.0017418000000000004] pref_ms=[0.0017915999999999997, 0.0018082, 0.0017249999999999998, 0.0018000000000000002, 0.00165, 0.00165, 0.0016668]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0012000000000000001, 0.0011416, 0.0011250000000000001, 0.0011250000000000001, 0.0011665999999999998, 0.0011168, 0.0011168] pref_ms=[0.0013, 0.0011832, 0.0011582, 0.0011584, 0.0011084, 0.0010918, 0.0010999999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0040082, 0.0036666, 0.003675, 0.0036918, 0.0036668, 0.0036915999999999997, 0.0036582000000000003] pref_ms=[0.0034583999999999995, 0.0033750000000000004, 0.0033582, 0.0033667999999999997, 0.0033584, 0.0033667999999999997, 0.0033666]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0017918, 0.0017416, 0.0017249999999999998, 0.0017418000000000004, 0.0017167999999999999, 0.0017167999999999999, 0.0017000000000000001] pref_ms=[0.0014, 0.0013334, 0.0013, 0.0012918, 0.0012916, 0.0012749999999999999, 0.0012749999999999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.3031834, 6.512483400000001, 6.307291600000001, 6.3143416, 6.3145332, 6.4126418, 6.305950000000001] pref_ms=[6.306825000000001, 6.399399999999999, 6.3993332, 6.5242168000000005, 6.366225, 6.508791799999999, 6.4916916]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.3643666, 6.360525000000001, 6.412525, 6.40675, 6.441733199999999, 6.608925000000001, 6.6847166] pref_ms=[6.438408399999998, 6.5587, 6.544241600000001, 6.3892166, 6.5518833999999995, 6.549608399999999, 6.507783399999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.584516599999999, 6.3542918, 6.4362418, 6.345225, 6.3084668, 6.439566600000001, 6.3136918] pref_ms=[6.480383400000001, 6.3454668000000005, 6.3553084, 6.358141600000001, 6.3233334, 6.470724999999999, 6.3169668]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.5774666, 2.5816749999999997, 2.5886584, 2.577325, 2.5786000000000002, 2.5775668000000005, 2.5857834] pref_ms=[2.601325, 2.578425, 2.5784333999999998, 2.5789416, 2.5778832, 2.5793918, 2.5790166]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.3382418, 6.3446666, 6.3385, 6.338833200000001, 6.3623584, 6.343275, 6.339425] pref_ms=[1.9659665999999998, 1.9675916, 1.9611250000000002, 1.9581500000000003, 1.9591250000000002, 1.9782, 1.9569334]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.307825, 6.3057582000000005, 6.3147334, 6.311558400000001, 6.318025, 6.322125000000001, 6.3047] pref_ms=[1.9190749999999999, 1.9198666, 1.9263166000000003, 1.9215581999999998, 1.9224166, 1.9273832000000002, 1.9310750000000003]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0337166, 0.0336916, 0.0337082, 0.0337082, 0.033683399999999995, 0.033725, 0.034275] pref_ms=[0.0337082, 0.0336916, 0.0337, 0.0337, 0.0350166, 0.0337082, 0.0337]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0498832, 0.049874999999999996, 0.049891599999999994, 0.049891599999999994, 0.0499166, 0.049874999999999996, 0.049975] pref_ms=[0.050225, 0.0501916, 0.0502082, 0.050233400000000004, 0.0507584, 0.0502584, 0.05079159999999999]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.0341584, 0.034133399999999994, 0.0341082, 0.034133399999999994, 0.0341084, 0.0341332, 0.034116600000000004] pref_ms=[0.0349082, 0.0343, 0.0343, 0.0343082, 0.034325, 0.0343, 0.0343]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.012483199999999998, 0.0118832, 0.011883399999999999, 0.011875, 0.01185, 0.011875, 0.0118668] pref_ms=[0.011883399999999999, 0.011875, 0.0118584, 0.0118582, 0.011875, 0.011883399999999999, 0.0118584]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.0499, 0.049874999999999996, 0.049866600000000004, 0.049866600000000004, 0.049891599999999994, 0.049874999999999996, 0.049858400000000004] pref_ms=[0.0281916, 0.0281918, 0.0282084, 0.0287584, 0.0281916, 0.028958400000000002, 0.028166600000000003]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.034125, 0.034133399999999994, 0.03415, 0.0341332, 0.03415, 0.034175, 0.0341582] pref_ms=[0.0122834, 0.012275, 0.0123168, 0.0128584, 0.0123168, 0.0122832, 0.0124]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.027158399999998, 17.047833400000002, 17.027491599999998, 17.0397166, 17.0385168, 17.141358200000003, 17.08055] pref_ms=[17.0756834, 17.042833199999997, 17.028316600000004, 17.0371832, 17.027933400000002, 17.0324334, 17.0559582]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.095633199999998, 17.0794666, 17.076025, 17.84635, 17.3774166, 17.458075, 17.206375] pref_ms=[17.0954418, 17.076958400000002, 17.098216599999997, 17.2808334, 17.0753834, 17.120974999999998, 17.1287168]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.100524999999998, 17.059949999999997, 17.1153334, 17.1357, 17.0491168, 17.0540168, 17.070733399999998] pref_ms=[17.053075, 17.0632084, 17.0478084, 17.1351666, 17.058349999999997, 17.0491918, 17.0574332]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8674166, 5.8769834, 5.8717416, 5.8756916, 5.8965584, 6.14645, 6.099425] pref_ms=[5.8847, 5.8661668, 5.870425, 5.876250000000001, 5.8680332, 6.0061666, 5.966425]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.1119418, 17.101725000000002, 17.11455, 17.0785584, 17.443025, 17.1526582, 17.0845666] pref_ms=[5.84965, 5.8207584, 5.8288834, 5.8153668, 5.8195166, 5.8520666, 5.833675]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.046016599999998, 17.0838082, 17.1353668, 17.040725000000002, 17.0432332, 17.0757582, 17.0919416] pref_ms=[5.7974666, 5.7788666, 5.79545, 5.8050416, 5.801391799999999, 5.7955834, 5.7925249999999995]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 7.97s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 8.014835166046396,
+      "cpu_seconds": 7.972462999999984
+    },
+    {
+      "arm": "before",
+      "processes_before": {
+        "total_processes": 875,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 2.5,
+            "executable": "launchd"
+          },
+          {
+            "pid": 367,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "logd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 1.3,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.2,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 28565,
+            "ppid": 28501,
+            "cpu_percent": 1.0,
+            "executable": "codex"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 14.2,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.3,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 67109,
+            "ppid": 1,
+            "cpu_percent": 6.4,
+            "executable": "ReportCrashService"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 5.3,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 2.1,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 453,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "runningboardd"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 7.5,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 587,
+            "ppid": 1,
+            "cpu_percent": 1.7,
+            "executable": "searchpartyd"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 11.7,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 98828,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "AquaAppearanceHelper"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.001425, 0.0013834000000000001, 0.0013832, 0.001375, 0.0023, 0.001375, 0.0013834000000000001] pref_ms=[0.0013916, 0.0013918, 0.0013834000000000001, 0.001375, 0.001375, 0.0013832, 0.0013668]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=480 min_ms=[0.0036666, 0.0035167999999999996, 0.0035167999999999996, 0.0035334, 0.0035416, 0.0035334, 0.0035332000000000002] pref_ms=[0.0036668, 0.0035167999999999996, 0.0035418, 0.0035250000000000004, 0.0035250000000000004, 0.0035416, 0.0035334]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=480 min_ms=[0.0017166, 0.0016334000000000001, 0.0016249999999999997, 0.0016167999999999998, 0.0016166, 0.0016166, 0.0016082] pref_ms=[0.0017166, 0.0016166, 0.0016167999999999998, 0.0016167999999999998, 0.0016, 0.0016166, 0.0016166]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.00125, 0.0012000000000000001, 0.0011918, 0.001175, 0.0011665999999999998, 0.001175, 0.001175] pref_ms=[0.0013082, 0.00125, 0.0011834, 0.0012000000000000001, 0.0011668000000000002, 0.001175, 0.0011916000000000001]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=480 min_ms=[0.0036999999999999997, 0.0035334, 0.0035332000000000002, 0.0035418, 0.0035334, 0.0035250000000000004, 0.0035334] pref_ms=[0.0035332000000000002, 0.0035334, 0.0035334, 0.0035418, 0.0035166000000000004, 0.0035334, 0.0035166000000000004]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=480 min_ms=[0.0017000000000000001, 0.0016166, 0.0016166, 0.0016249999999999997, 0.0016166, 0.0016334000000000001, 0.0016167999999999998] pref_ms=[0.0017833999999999999, 0.0016249999999999997, 0.0016166, 0.0016084, 0.0016334000000000001, 0.0016249999999999997, 0.0016332]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.5261584, 6.3016331999999995, 6.4095084, 6.4005668, 6.5541, 6.508500000000001, 6.503191599999999] pref_ms=[6.392191599999999, 6.315325, 6.4836168, 6.5438918, 6.5337834, 6.515816600000001, 6.511100000000001]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[6.5526832, 6.5916916, 6.548466599999999, 6.56695, 6.538808399999999, 6.7374833999999995, 6.742916599999999] pref_ms=[6.5466750000000005, 6.5451918, 6.530225, 6.5512416, 6.5923084, 6.7296081999999995, 6.736525]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[6.665525, 6.6446168, 6.4971000000000005, 6.471758199999999, 6.703816599999999, 6.702558399999999, 6.620049999999999] pref_ms=[6.505158399999999, 6.645824999999999, 6.675, 6.5363500000000005, 6.607075, 6.4974582, 6.5863416]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[3.0416834, 2.9998, 2.97895, 3.0945834, 3.010975, 3.0460418000000002, 2.9492667999999997] pref_ms=[2.9350166, 3.080625, 3.0669166, 3.0977832, 3.0232333999999996, 2.975075, 2.9406668]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[6.3510082, 6.523225000000001, 6.525675, 6.396866599999999, 6.34465, 6.3320916, 6.4119084] pref_ms=[6.339441599999999, 6.358075, 6.333425, 6.343066599999999, 6.5219418000000005, 6.474758199999999, 6.4056]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[6.472691599999999, 6.4956084, 6.3238166, 6.3182, 6.301950000000001, 6.3929165999999995, 6.3451332] pref_ms=[6.303816800000001, 6.4612168, 6.5135000000000005, 6.448858400000001, 6.3135584, 6.505450000000001, 6.5244166]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0351416, 0.034749999999999996, 0.0347334, 0.0351166, 0.035825, 0.0351418, 0.0352666] pref_ms=[0.0349666, 0.0347834, 0.035575, 0.0352166, 0.0350916, 0.034916800000000005, 0.0350082]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=2272 min_ms=[0.051500000000000004, 0.05134999999999999, 0.051525, 0.05134160000000001, 0.05140840000000001, 0.0513084, 0.051324999999999996] pref_ms=[0.05210819999999999, 0.05134999999999999, 0.05134999999999999, 0.0513582, 0.0513916, 0.051324999999999996, 0.051308200000000005]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=2272 min_ms=[0.0350916, 0.0350416, 0.0350416, 0.0351334, 0.035750000000000004, 0.0355416, 0.035308400000000004] pref_ms=[0.035050000000000005, 0.035050000000000005, 0.035275, 0.0357082, 0.0353582, 0.0357082, 0.035175]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.012491600000000002, 0.0125584, 0.012291599999999998, 0.0122418, 0.01225, 0.0122418, 0.0122584] pref_ms=[0.012358399999999999, 0.0124084, 0.0122666, 0.0122584, 0.0122416, 0.01225, 0.013783400000000001]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=2272 min_ms=[0.04975, 0.049975, 0.0498334, 0.0498082, 0.0498, 0.0499, 0.0499834] pref_ms=[0.04976680000000001, 0.0498, 0.0499166, 0.049975, 0.0500166, 0.049975, 0.049791600000000005]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=2272 min_ms=[0.034216800000000006, 0.0341082, 0.0341, 0.034266599999999994, 0.0341832, 0.0340416, 0.034] pref_ms=[0.0341834, 0.0341416, 0.034233400000000004, 0.0340584, 0.0340916, 0.0341832, 0.034175]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.4128, 17.33145, 17.252791600000002, 17.0883084, 17.081674999999997, 17.0608168, 17.6091668] pref_ms=[17.8947416, 17.6781418, 17.162825, 17.0605416, 17.058024999999997, 17.0456668, 17.8089918]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[17.1188084, 17.0837082, 17.1792, 17.151075, 17.072758399999998, 17.0955332, 17.1399] pref_ms=[17.089008200000002, 17.072049999999997, 17.14785, 17.2935666, 17.11525, 17.104783400000002, 17.0975916]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[17.0807168, 17.070691599999996, 17.049966599999998, 17.05815, 17.048125, 17.9466584, 17.4057] pref_ms=[17.157149999999998, 17.0994918, 17.0509166, 17.054891599999998, 17.0579584, 17.0814832, 17.084525]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[6.4258916, 5.8986832, 5.8891583999999995, 5.882225, 5.890775, 5.8829668, 5.8859084] pref_ms=[6.335300000000001, 5.9397834, 5.8829418, 5.8872168, 5.8837668, 5.8929418, 5.9369081999999995]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[17.095350000000003, 17.1058334, 17.0989, 17.0891166, 17.120941600000002, 17.738725, 17.582066599999997] pref_ms=[17.090875, 17.110916600000003, 17.0887, 17.156133200000003, 17.1363666, 17.3420834, 17.1173334]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[17.1278916, 17.0908418, 17.061225, 17.0543668, 17.0590168, 17.047725, 17.0575416] pref_ms=[17.061200000000003, 17.0963418, 17.047041800000002, 17.0536668, 17.0567832, 17.0910582, 17.0566082]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2393 filtered out; finished in 9.20s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 9.243108417023905,
+      "cpu_seconds": 9.200543999999969
+    },
+    {
+      "arm": "before",
+      "processes_before": {
+        "total_processes": 874,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 5.3,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 2.1,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 453,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "runningboardd"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 7.5,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 587,
+            "ppid": 1,
+            "cpu_percent": 1.7,
+            "executable": "searchpartyd"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 11.7,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 98828,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "AquaAppearanceHelper"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 878,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 3.9,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.2,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 1.0,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 13.6,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 67213,
+            "ppid": 67197,
+            "cpu_percent": 97.7,
+            "executable": "Python"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014334, 0.0013582, 0.0013584, 0.00135, 0.0013415999999999999, 0.0013332, 0.00135] pref_ms=[0.0013834000000000001, 0.0013668, 0.0013668, 0.00135, 0.00135, 0.0016166, 0.0013332]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=480 min_ms=[0.0036415999999999996, 0.0035167999999999996, 0.0034583999999999995, 0.003475, 0.0034583999999999995, 0.0034833999999999998, 0.003475] pref_ms=[0.0036000000000000003, 0.0036084000000000003, 0.0034916, 0.0034916, 0.003475, 0.0034666000000000002, 0.0034583999999999995]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=480 min_ms=[0.00165, 0.0030334, 0.0016166, 0.0016084, 0.0016082, 0.0015831999999999999, 0.0015916000000000003] pref_ms=[0.0017000000000000001, 0.0016167999999999998, 0.0015834, 0.0015917999999999998, 0.0016, 0.0016166, 0.0016]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0012666, 0.0011918, 0.0011918, 0.0012000000000000001, 0.0011916000000000001, 0.0011834, 0.0011665999999999998] pref_ms=[0.00125, 0.001225, 0.0011834, 0.0011916000000000001, 0.0011668000000000002, 0.0012000000000000001, 0.0011665999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=480 min_ms=[0.0035750000000000005, 0.0034334000000000005, 0.0034418000000000005, 0.0034499999999999995, 0.0034583999999999995, 0.0034833999999999998, 0.0034418000000000005] pref_ms=[0.003475, 0.0034415999999999995, 0.0034418000000000005, 0.0034415999999999995, 0.003475, 0.0034332, 0.0034418000000000005]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=480 min_ms=[0.0016915999999999997, 0.0015917999999999998, 0.0016, 0.0016, 0.0016167999999999998, 0.0016416, 0.0015834] pref_ms=[0.0016917999999999998, 0.0015917999999999998, 0.0015834, 0.0015834, 0.0016082, 0.0016, 0.0015834]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.3107916, 6.3050166, 6.305791600000001, 6.3101834, 6.312208399999999, 6.328458400000001, 6.312624999999999] pref_ms=[6.3141666, 6.448975, 6.6723584, 6.489175, 6.3067916, 6.309166800000001, 6.3120418]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[6.3428334, 6.3442416, 6.464866599999999, 6.610091799999999, 6.6453668, 6.3402418, 6.343908400000001] pref_ms=[6.3376582, 6.3463916, 6.4899334, 6.462608400000001, 6.587949999999999, 6.4005668, 6.338483200000001]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[6.45555, 6.379891799999999, 6.537741800000001, 6.506399999999999, 6.504524999999999, 6.529224999999999, 6.5203082] pref_ms=[6.3899418, 6.5617834, 6.5399666, 6.527483200000001, 6.5147666, 6.5123666, 6.516316599999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.9913666, 2.9828416, 2.9750166, 2.9812666, 3.0022832, 3.0170415999999998, 3.0481666] pref_ms=[2.9889916, 2.9737750000000003, 2.97455, 2.9738334, 2.9631916, 2.9811, 3.0136416]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[6.5358918, 6.58305, 6.5518332, 6.3396584, 6.410341799999999, 6.460849999999999, 6.3816334] pref_ms=[6.582116600000001, 6.616066600000001, 6.4256334, 6.350925, 6.5371584, 6.568225, 6.3428332]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[6.503841800000001, 6.304016799999999, 6.395425, 6.4284334, 6.5036334, 6.496516600000001, 6.3159832] pref_ms=[6.5040334, 6.5023, 6.5127918000000005, 6.3089417999999995, 6.3155418, 6.381016600000001, 6.319525]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.033875, 0.0338416, 0.0338168, 0.0338084, 0.033775, 0.034675, 0.0338334] pref_ms=[0.033975, 0.03375, 0.0338418, 0.0339168, 0.033775, 0.0338418, 0.0338334]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=2272 min_ms=[0.0499416, 0.049874999999999996, 0.049891599999999994, 0.049874999999999996, 0.0500416, 0.049841800000000006, 0.049858400000000004] pref_ms=[0.05003339999999999, 0.0499, 0.049874999999999996, 0.049858200000000005, 0.0499582, 0.0498918, 0.049858200000000005]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=2272 min_ms=[0.034066599999999995, 0.0341584, 0.0341, 0.0340584, 0.03405, 0.0340416, 0.034166600000000005] pref_ms=[0.0340834, 0.034116600000000004, 0.034166600000000005, 0.0340834, 0.0341082, 0.034175, 0.034116600000000004]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.01195, 0.0119, 0.011983400000000002, 0.0119, 0.011891599999999999, 0.0119084, 0.0119] pref_ms=[0.0120418, 0.0119416, 0.011975, 0.0119416, 0.012, 0.0121, 0.0119084]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=2272 min_ms=[0.049866600000000004, 0.0499, 0.0499916, 0.049975, 0.049824999999999994, 0.049775, 0.0498334] pref_ms=[0.049975, 0.049866600000000004, 0.05, 0.049874999999999996, 0.0498166, 0.049841800000000006, 0.050158400000000006]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=2272 min_ms=[0.034350000000000006, 0.0340332, 0.034033400000000005, 0.03405, 0.0340584, 0.0341916, 0.034166600000000005] pref_ms=[0.0341, 0.034025, 0.034025, 0.034033400000000005, 0.034066599999999995, 0.034125, 0.034116600000000004]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.3807834, 17.365425000000002, 17.2437334, 17.3523168, 17.3245, 17.346600000000002, 17.569499999999998] pref_ms=[17.4343, 17.0786834, 17.1286834, 17.2974918, 17.2286584, 17.376625, 17.698108400000002]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=32880 min_ms=[17.4595084, 17.1038916, 17.089033399999998, 17.100241599999997, 17.087225, 17.120283399999998, 17.2047832] pref_ms=[17.339575, 17.1458584, 17.112383400000002, 17.1095416, 17.098425, 17.106508400000003, 17.190549999999998]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=32880 min_ms=[17.0591916, 17.0734, 17.06275, 17.059575, 17.0456166, 17.0576334, 17.093375] pref_ms=[17.074325, 17.0626, 17.061475, 17.087574999999998, 17.0492166, 17.2088082, 17.0706334]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8846916, 5.8848834000000005, 5.8979416, 5.8845, 5.8964166, 6.1434750000000005, 6.2103832] pref_ms=[5.8854082000000005, 5.8963833999999995, 5.885608199999999, 5.894275, 5.885475, 5.98015, 6.1116334000000005]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=32880 min_ms=[18.0205916, 17.6555916, 17.6064834, 17.675075, 17.678625, 17.6507, 17.621625] pref_ms=[18.094775, 17.674325, 17.6055668, 17.6296834, 17.61925, 17.6567166, 17.605458399999996]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=32880 min_ms=[17.5762082, 17.564958400000002, 17.5708918, 17.611425, 17.5705082, 17.584466600000003, 17.599725] pref_ms=[17.640241800000002, 17.580325, 17.567775, 17.5443084, 17.5827082, 17.56995, 17.573016799999998]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2393 filtered out; finished in 9.24s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 9.288338500075042,
+      "cpu_seconds": 9.247492000000012
+    },
+    {
+      "arm": "after",
+      "processes_before": {
+        "total_processes": 878,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 416,
+            "ppid": 1,
+            "cpu_percent": 2.3,
+            "executable": "locationd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.2,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 13.6,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 67213,
+            "ppid": 67197,
+            "cpu_percent": 97.7,
+            "executable": "Python"
+          }
+        ]
+      },
+      "processes_after": {
+        "total_processes": 876,
+        "selection": "CPU >= 0.5 percent, plus Python/build/benchmark coordination processes",
+        "processes": [
+          {
+            "pid": 1,
+            "ppid": 0,
+            "cpu_percent": 1.9,
+            "executable": "launchd"
+          },
+          {
+            "pid": 367,
+            "ppid": 1,
+            "cpu_percent": 0.5,
+            "executable": "logd"
+          },
+          {
+            "pid": 409,
+            "ppid": 1,
+            "cpu_percent": 4.4,
+            "executable": "opendirectoryd"
+          },
+          {
+            "pid": 439,
+            "ppid": 1,
+            "cpu_percent": 5.5,
+            "executable": "WindowServer"
+          },
+          {
+            "pid": 510,
+            "ppid": 1,
+            "cpu_percent": 0.8,
+            "executable": "airportd"
+          },
+          {
+            "pid": 515,
+            "ppid": 1,
+            "cpu_percent": 1.2,
+            "executable": "backgroundtaskmanagementd"
+          },
+          {
+            "pid": 592,
+            "ppid": 1,
+            "cpu_percent": 1.8,
+            "executable": "com.apple.DriverKit-AppleBCMWLAN"
+          },
+          {
+            "pid": 692,
+            "ppid": 1,
+            "cpu_percent": 0.6,
+            "executable": "coreaudiod"
+          },
+          {
+            "pid": 28565,
+            "ppid": 28501,
+            "cpu_percent": 0.9,
+            "executable": "codex"
+          },
+          {
+            "pid": 48011,
+            "ppid": 1,
+            "cpu_percent": 15.0,
+            "executable": "Shop"
+          },
+          {
+            "pid": 64918,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 64927,
+            "ppid": 64918,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 65859,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "Python"
+          },
+          {
+            "pid": 65928,
+            "ppid": 28565,
+            "cpu_percent": 0.0,
+            "executable": "python"
+          },
+          {
+            "pid": 98908,
+            "ppid": 1,
+            "cpu_percent": 0.7,
+            "executable": "Discord"
+          },
+          {
+            "pid": 98929,
+            "ppid": 98908,
+            "cpu_percent": 1.0,
+            "executable": "Discord Helper (Renderer)"
+          }
+        ]
+      },
+      "output": "\nrunning 1 test\ntest kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab ... snapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0014332, 0.0013834000000000001, 0.0013918, 0.0014, 0.0016249999999999997, 0.0013666, 0.0013582] pref_ms=[0.0014082, 0.0014082, 0.0014084, 0.0013916, 0.0013916, 0.00135, 0.001375]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=2 minimum=480 preferred=2128 min_ms=[0.003825, 0.0036582000000000003, 0.0036584, 0.0036668, 0.0036333999999999997, 0.0036584, 0.0036499999999999996] pref_ms=[0.0039416, 0.0037416000000000003, 0.0037332000000000003, 0.0037416000000000003, 0.003725, 0.0037418, 0.0037332000000000003]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=false mode=4 minimum=480 preferred=2128 min_ms=[0.0018334, 0.0017249999999999998, 0.0017334, 0.0017166, 0.0017249999999999998, 0.0017166, 0.0017166] pref_ms=[0.0017668, 0.0016668, 0.0016666, 0.0016666, 0.001675, 0.0016666, 0.0016833999999999998]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0011665999999999998, 0.0011166, 0.0011166, 0.0011166, 0.0011166, 0.0011332, 0.0010999999999999998] pref_ms=[0.0011918, 0.0011916000000000001, 0.0011250000000000001, 0.0011082, 0.0011166, 0.0010834, 0.0011166]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=2 minimum=480 preferred=2128 min_ms=[0.0038166, 0.003675, 0.0036499999999999996, 0.0036331999999999996, 0.0036584, 0.0036666, 0.0036582000000000003] pref_ms=[0.0033750000000000004, 0.0033666, 0.0033418, 0.0033334000000000003, 0.00335, 0.0033416, 0.0033584]\nsnapshot_tiles format=gguf:q8_0 depth=64 columns=2 repeated=true mode=4 minimum=480 preferred=2128 min_ms=[0.0018334, 0.0017334, 0.0017166, 0.0017416, 0.0017166, 0.0017249999999999998, 0.0017334] pref_ms=[0.0013834000000000001, 0.0012834, 0.0012916, 0.0012832, 0.0013, 0.0012749999999999999, 0.0012918]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[6.498733399999999, 6.666075000000001, 6.5119418, 6.5338166, 6.503950000000001, 6.49165, 6.305674999999999] pref_ms=[6.508525000000001, 6.4983418, 6.506233399999999, 6.4997916, 6.644116599999999, 7.2163916, 6.3363084]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[6.3521833999999995, 6.598266799999999, 6.5039084, 6.340008399999999, 6.4501082, 6.3457918, 6.34905] pref_ms=[6.3393668, 6.5406166, 6.51375, 6.3701418, 6.379700000000001, 6.3394, 6.361058399999999]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[6.412583400000001, 6.51365, 6.468975, 6.3169666, 6.3115082000000005, 6.3508668, 6.3831584] pref_ms=[6.5146418, 6.4987418, 6.310341599999999, 6.3723416, 6.3059584, 6.3096918, 6.4115666000000004]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[2.6414082, 2.6597666, 2.5796084, 2.5856833999999997, 2.5015668, 2.5069668, 2.5030582] pref_ms=[2.6866084, 2.6015666, 2.5586082, 2.610525, 2.50215, 2.5032249999999996, 2.5191084]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[6.3468084, 6.3395415999999996, 6.461475, 6.5532417999999995, 6.5818666, 6.505325000000001, 6.6247584] pref_ms=[1.9591, 1.9582332, 1.9527416, 1.9491166, 1.9882832000000001, 1.9581999999999997, 2.0233666]\nsnapshot_tiles format=gguf:q8_0 depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[6.5186666, 6.5170834, 6.4708832, 6.5181584, 6.5472668, 6.5262832, 6.5142166] pref_ms=[1.9950668, 1.9975, 1.989275, 2.0097166, 1.9990668, 1.9954, 1.9886165999999998]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=0 minimum=336 preferred=336 min_ms=[0.0348916, 0.0347416, 0.0347332, 0.034749999999999996, 0.0347416, 0.0347418, 0.034749999999999996] pref_ms=[0.0347584, 0.034775, 0.0348, 0.0347582, 0.0353666, 0.0347418, 0.034749999999999996]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=2 minimum=2272 preferred=14672 min_ms=[0.0513916, 0.0514, 0.051449999999999996, 0.0520166, 0.051425, 0.0514334, 0.05275] pref_ms=[0.051816600000000004, 0.051774999999999995, 0.052375000000000005, 0.05179160000000001, 0.05182500000000001, 0.0523582, 0.052383400000000004]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=false mode=4 minimum=2272 preferred=14672 min_ms=[0.035175, 0.035175, 0.0351584, 0.0351584, 0.03515, 0.0351916, 0.0351666] pref_ms=[0.035375000000000004, 0.0353832, 0.035375000000000004, 0.035375000000000004, 0.035383399999999995, 0.0354416, 0.0353916]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=0 minimum=336 preferred=336 min_ms=[0.0122582, 0.012233400000000002, 0.012224999999999998, 0.0122168, 0.012233400000000002, 0.012233400000000002, 0.012224999999999998] pref_ms=[0.012233200000000001, 0.01225, 0.0122418, 0.012224999999999998, 0.012233400000000002, 0.0122416, 0.012233400000000002]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=2 minimum=2272 preferred=14672 min_ms=[0.0514416, 0.052033399999999994, 0.0513918, 0.0514334, 0.0513834, 0.051425, 0.0514] pref_ms=[0.029083400000000002, 0.029075, 0.029075, 0.029066600000000005, 0.029091600000000002, 0.029050000000000003, 0.0291084]\nsnapshot_tiles format=gguf:q4_k depth=512 columns=2 repeated=true mode=4 minimum=2272 preferred=14672 min_ms=[0.035225, 0.0351582, 0.0352166, 0.0351834, 0.03515, 0.0351832, 0.0351416] pref_ms=[0.012683400000000001, 0.0126916, 0.012675, 0.0126832, 0.012683400000000001, 0.012675, 0.0126666]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=0 minimum=28896 preferred=28896 min_ms=[17.602991600000003, 17.3016918, 17.2672084, 17.3617916, 17.15105, 17.3966334, 17.0315334] pref_ms=[17.590825, 17.624883399999998, 17.261566600000002, 17.2946166, 17.5540166, 17.313358200000003, 17.4365832]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=2 minimum=32880 preferred=57568 min_ms=[17.091500000000003, 17.4151832, 17.3897834, 17.437675, 17.4143584, 17.849166599999997, 17.087475] pref_ms=[17.8093332, 17.19755, 17.072049999999997, 17.3927668, 17.243866599999997, 17.827066600000002, 17.120449999999998]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=false mode=4 minimum=32880 preferred=57568 min_ms=[17.0542, 17.1006334, 17.0531832, 17.0462584, 17.06405, 17.082958400000003, 17.0597] pref_ms=[17.048925, 17.0498, 17.056258399999997, 17.0633082, 17.0628916, 17.0453416, 17.0533416]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=0 minimum=28896 preferred=28896 min_ms=[5.8660418, 5.8775416, 5.8862332, 5.8735418, 5.866158400000001, 5.8661166, 5.889799999999999] pref_ms=[5.8833832, 5.86695, 5.868425, 5.8728668, 5.8665582, 5.8683084, 5.8745668]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=2 minimum=32880 preferred=57568 min_ms=[17.1015332, 17.0787166, 17.1099, 17.1041834, 17.078133200000003, 17.1660416, 17.434133199999998] pref_ms=[5.8270333999999995, 5.8244834, 5.9286918, 5.8079168, 5.8254166000000005, 5.85575, 5.8313834]\nsnapshot_tiles format=gguf:q4_k depth=1024 columns=512 repeated=true mode=4 minimum=32880 preferred=57568 min_ms=[17.046241600000002, 17.129224999999998, 17.6429416, 17.0456666, 17.1639, 17.055699999999998, 17.0574166] pref_ms=[5.8029168, 5.8055167999999995, 6.0500918, 5.9080084, 5.780425, 5.7865168, 5.8014418]\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2398 filtered out; finished in 8.03s\n\n",
+      "exit_code": 0,
+      "wall_seconds": 8.07346016599331,
+      "cpu_seconds": 8.027105000000034
+    }
+  ]
+}
