@@ -12,10 +12,10 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { serveOfficialUi, assetRoot } from './llama_chat/standalone-host.mjs';
-import { longContextFixture, unusedPort, waitForServer } from './test_llama_chat.mjs';
+import { longContextFixture, unusedPort, waitForServer, executionSnapshot } from './test_llama_chat.mjs';
 
 const root = process.cwd();
-const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/onnx-genai-server'));
+const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/onnx-genai'));
 assert(process.argv[4], 'Pass an external receipt path: node scripts/test_llama_separate_ui.mjs PLAYWRIGHT SERVER /tmp/separate-ui.json');
 const receiptPath = resolve(process.argv[4]);
 const receiptRelative = relative(root, receiptPath);
@@ -114,7 +114,7 @@ async function runScenario() {
   proof.origins = { ui: ui.origin, api: backend };
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_ARG_NO_CORS_CREDENTIALS', 'LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE'].includes(name)) delete env[name];
-  child = spawn(binary, [fixture.directory, '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', String(fixture.outputTokens)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(binary, ['serve', fixture.directory, '--metrics', '--backend', 'native', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', String(fixture.outputTokens)], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   child.on('error', error => { diagnostics += `\nspawn: ${error.message}`; });
   assert(child.pid, 'Could not start the supplied server binary; build an executable Native server and check its permissions');
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-24000); });
@@ -164,6 +164,8 @@ async function runScenario() {
   const modelsResponse = await modelsPromise;
   const models = await modelsResponse.json();
   assert.equal(props.nxrt_capabilities.server_tools, false);
+  assert.equal(props.model_path, fixture.directory, 'official UI discovery must preserve the admitted model source path');
+  proof.assertions.admittedModelPath = true;
   assert(models.data.length > 0, 'official application must discover a real model');
   const input = page.getByRole('textbox').last();
   await input.waitFor({ state: 'visible', timeout: 30000 });
@@ -203,6 +205,9 @@ async function runScenario() {
   await page.reload({ waitUntil: 'networkidle' });
   const started = page.waitForResponse(response => response.url() === `${backend}/v1/chat/completions` && response.request().method() === 'POST', { timeout: 30000 });
   await page.getByRole('textbox').last().fill('Continue until I press Stop');
+  const metricHeaders = { Authorization: `Bearer ${key}` };
+  const baseline = await executionSnapshot(backend, metricHeaders);
+  assert.equal(baseline.processing, 0);
   await page.getByRole('textbox').last().press('Enter');
   const active = await started;
   assert.equal(active.status(), 200);
@@ -224,6 +229,9 @@ async function runScenario() {
     proof.unexpectedCompletedRequest = active.request().postDataJSON();
   }
   assert.equal(activeCount, 1, 'Stop must cancel active real Native execution, not an already completed stream; inspect unexpectedCompletedStream in the receipt');
+  const beforeStop = await executionSnapshot(backend, metricHeaders);
+  assert.equal(beforeStop.processing, 1);
+  assert(beforeStop.predicted > baseline.predicted && beforeStop.predicted - baseline.predicted < fixture.outputTokens, 'official Stop must interrupt actual token selection before the budget finishes');
   const cancelled = page.waitForResponse(response => response.url().startsWith(`${backend}/v1/stream?`) && response.request().method() === 'DELETE', { timeout: 10000 });
   await stop.click();
   assert.equal((await cancelled).status(), 204);
@@ -232,6 +240,10 @@ async function runScenario() {
   while (await activeTurns()) { assert(Date.now() < deadline, 'cancelled Native execution did not release its worker'); await delay(25); }
   const replay = await fetch(`${backend}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`, { headers: { Authorization: `Bearer ${key}` } });
   assert.equal(replay.status, 404, 'cancelled conversation replay must be discarded');
+  const afterStop = await executionSnapshot(backend, metricHeaders);
+  assert.equal(afterStop.processing, 0);
+  assert(afterStop.predicted >= beforeStop.predicted && afterStop.predicted - baseline.predicted < fixture.outputTokens, 'actual cancelled selection must end below the full output budget');
+  proof.actualSelectionAtStop = { requested: fixture.outputTokens, before: beforeStop.predicted - baseline.predicted, after: afterStop.predicted - baseline.predicted };
   assert(preflights.includes(200), 'Chrome must observe allowed independent-origin preflight');
   assert.equal(uiObservation.unknown, 0, 'static UI host must neither receive nor proxy API requests');
   assert.equal(uiObservation.dropped, 0, 'truncated observations cannot prove no-proxy behavior');

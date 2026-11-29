@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
-const binary = resolve(process.argv[3] ?? 'target/debug/onnx-genai-server');
+const binary = resolve(process.argv[3] ?? 'target/debug/onnx-genai');
 await access(binary, constants.X_OK);
 const reservation = createServer();
 await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
@@ -27,7 +27,7 @@ await writeFile(keyFile, `# Browser fixture key\n${key}\n`, { mode: 0o600 });
 const env = { ...process.env };
 delete env.LLAMA_API_KEY;
 delete env.LLAMA_ARG_API_KEY_FILE;
-const server = spawn(binary, ['tests/fixtures/tiny-llm', '--backend', 'native', '--addr', `127.0.0.1:${port}`,
+const server = spawn(binary, ['serve', 'tests/fixtures/tiny-llm', '--backend', 'native', '--addr', `127.0.0.1:${port}`,
   '--max-output-tokens', '32', '--api-key-file', keyFile], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let diagnostics = '';
 let startupError;
