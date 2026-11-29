@@ -2870,7 +2870,11 @@ mod tests {
             self.loans.fetch_add(1, Ordering::Relaxed);
             let owner = self
                 .pool
-                .checkout(bytes, alignment, role)
+                .checkout(
+                    onnx_runtime_memory_governor::CapacityRange::exact(bytes as u64),
+                    alignment,
+                    role,
+                )
                 .map_err(|source| EpError::Backend {
                     operation: "test Host workspace admission",
                     source: Box::new(source),

@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::{
-    AllocationPublication, AllocationRequest, AllocationTransactionError, ManagedAllocation,
-    MemoryAuthorityId, PressureResponder, ProcessMemoryManager, RegisteredMemoryAuthority,
-    RegisteredMemoryHolder, ScopedMemoryBinding,
+    AllocationTransactionError, CapacityRange, ManagedAllocation, MemoryAuthorityId,
+    PressureResponder, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
+    ScopedMemoryBinding,
 };
 use onnx_runtime_memory_api::{
     AllocationIdentity, AllocationReleaseOutcome, MemoryError, MemoryRole, Tier,
@@ -20,10 +20,10 @@ use onnx_runtime_memory_api::{
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspacePoolError {
     #[error(
-        "Host workspace rejects {bytes} bytes aligned to {alignment} for {role:?}; use nonzero addressable capacity, power-of-two alignment and a Workspace role"
+        "Host workspace rejects capacity {capacity:?} aligned to {alignment} for {role:?}; use nonzero addressable capacity, power-of-two alignment and a Workspace role"
     )]
     InvalidRequest {
-        bytes: usize,
+        capacity: CapacityRange,
         alignment: usize,
         role: MemoryRole,
     },
@@ -288,23 +288,27 @@ impl HostWorkspacePool {
     /// admitted warm checkout needs neither wrapper allocation nor authority callback.
     pub fn checkout(
         &self,
-        mut bytes: usize,
+        mut capacity: CapacityRange,
         mut alignment: usize,
         role: MemoryRole,
     ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
-        if bytes == 0
-            || bytes > isize::MAX as usize
-            || alignment == 0
-            || !alignment.is_power_of_two()
+        let valid_layout = |capacity: CapacityRange, alignment| {
+            usize::try_from(capacity.preferred())
+                .ok()
+                .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, alignment).ok())
+                .is_some()
+        };
+        if capacity.minimum() == 0
             || !matches!(role, MemoryRole::Workspace { .. })
-            || std::alloc::Layout::from_size_align(bytes, alignment).is_err()
+            || !valid_layout(capacity, alignment)
         {
             return Err(WorkspacePoolError::InvalidRequest {
-                bytes,
+                capacity,
                 alignment,
                 role,
             });
         }
+        let minimum = capacity.minimum() as usize;
         let _operation = self.0.context_scope.enter()?;
         let replacement = {
             let mut slots = self
@@ -318,10 +322,15 @@ impl HostWorkspacePool {
                 .enumerate()
                 .filter(|(_, slot)| {
                     slot.role == role
-                        && slot.owner.len() >= bytes
+                        && slot.owner.len() >= minimum
                         && slot.owner.alignment() >= alignment
                 })
-                .min_by_key(|(_, slot)| slot.owner.len())
+                .min_by_key(|(_, slot)| {
+                    (
+                        slot.owner.len() < capacity.preferred() as usize,
+                        slot.owner.len(),
+                    )
+                })
                 .map(|(index, _)| index)
             {
                 return Ok(slots
@@ -344,9 +353,17 @@ impl HostWorkspacePool {
                 })
         };
         if let Some(old) = replacement {
-            bytes = bytes.max(old.owner.len());
+            let peak = capacity.preferred().max(old.owner.len() as u64);
+            capacity = if capacity.minimum() == capacity.preferred() {
+                // Fixed-size lanes retain their existing high-water policy.
+                CapacityRange::exact(peak)
+            } else {
+                // Elastic demand may shrink an optional peak when books tighten.
+                CapacityRange::new(capacity.minimum(), peak)
+                    .expect("retaining a peak only raises preferred capacity")
+            };
             alignment = alignment.max(old.owner.alignment());
-            if std::alloc::Layout::from_size_align(bytes, alignment).is_err() {
+            if !valid_layout(capacity, alignment) {
                 self.0
                     .idle
                     .slots
@@ -354,47 +371,16 @@ impl HostWorkspacePool {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push_back(old);
                 return Err(WorkspacePoolError::InvalidRequest {
-                    bytes,
+                    capacity,
                     alignment,
                     role,
                 });
             }
             self.0.idle.release_slot(old)?;
         }
-        let bytes64 = bytes as u64;
-        let delegated = self.0.authority.has_process_delegation(Tier::Host);
-        let process_bytes = if delegated { 0 } else { bytes64 };
-        let (request, mut publication) = if self.authority_id().is_some() {
-            (
-                AllocationRequest::managed(
-                    bytes,
-                    alignment,
-                    Tier::Host,
-                    role,
-                    self.0.holder.clone(),
-                    bytes64,
-                )
-                .with_process_reservation(process_bytes),
-                AllocationPublication::exclusive(bytes64, bytes64, bytes64),
-            )
-        } else {
-            (
-                AllocationRequest::compatibility(
-                    bytes,
-                    alignment,
-                    Tier::Host,
-                    role,
-                    self.0.holder.clone(),
-                ),
-                AllocationPublication::compatibility(bytes64, bytes64),
-            )
-        };
-        if self.authority_id().is_some() {
-            publication.process_reserved_bytes = process_bytes;
-        }
         self.0
             .binding
-            .allocate(request, publication)
+            .allocate_host_workspace(capacity, alignment, role, self.0.holder.clone())
             .map(Box::new)
             .map_err(Into::into)
     }
@@ -498,6 +484,27 @@ mod tests {
             self.0.try_claim(tier, bytes, role)?;
             Ok(MemoryLease::new(tier, bytes, role, holder, self.0.clone()))
         }
+        fn try_reserve_range(
+            &self,
+            tier: Tier,
+            capacity: CapacityRange,
+            role: MemoryRole,
+            holder: HolderId,
+        ) -> Result<Option<MemoryLease>, MemoryError> {
+            self.0.claims.fetch_add(1, Ordering::Relaxed);
+            let bytes = self
+                .0
+                .inner
+                .ledger()
+                .try_claim_range_raw(tier, capacity, role)?;
+            Ok(Some(MemoryLease::new(
+                tier,
+                bytes,
+                role,
+                holder,
+                self.0.clone(),
+            )))
+        }
         fn pressure_registry(&self, tier: Tier) -> Option<PressureRegistry> {
             self.0.inner.pressure_registry(tier)
         }
@@ -550,19 +557,19 @@ mod tests {
     #[test]
     fn warm_runs_reuse_peak_capacity_and_its_exact_original_grant() {
         let (books, manager, _, pool) = fixture(64);
-        let owner = pool.checkout(16, 16, ROLE).unwrap();
+        let owner = pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap();
         let first = owner.identity();
         let wrapper = std::ptr::from_ref(owner.as_ref());
         assert_eq!(books.used(Tier::Host), 16);
         pool.recycle_completed(owner).unwrap();
-        let small = pool.checkout(8, 8, ROLE).unwrap();
+        let small = pool.checkout(CapacityRange::exact(8), 8, ROLE).unwrap();
         assert_eq!(small.identity(), first);
         assert_eq!(std::ptr::from_ref(small.as_ref()), wrapper);
         assert_eq!(small.len(), 16);
         pool.recycle_completed(small).unwrap();
         let before = books.callbacks();
         for _ in 0..4096 {
-            let owner = pool.checkout(16, 16, ROLE).unwrap();
+            let owner = pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap();
             assert_eq!(owner.identity(), first);
             assert_eq!(std::ptr::from_ref(owner.as_ref()), wrapper);
             pool.recycle_completed(owner).unwrap();
@@ -573,14 +580,17 @@ mod tests {
             "warm borrow/return must not call the issuer, including zero-byte accounting"
         );
         for (bytes, alignment) in [(usize::MAX, 16), (16, 1usize << (usize::BITS - 1))] {
-            assert!(pool.checkout(bytes, alignment, ROLE).is_err());
+            assert!(
+                pool.checkout(CapacityRange::exact((bytes) as u64), alignment, ROLE)
+                    .is_err()
+            );
         }
         assert_eq!(books.callbacks(), before);
-        let original = pool.checkout(16, 16, ROLE).unwrap();
+        let original = pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap();
         assert_eq!(original.identity(), first);
         pool.recycle_completed(original).unwrap();
         // Replacing a lane releases its old 16 bytes before claiming 64.
-        let grown = pool.checkout(64, 32, ROLE).unwrap();
+        let grown = pool.checkout(CapacityRange::exact(64), 32, ROLE).unwrap();
         assert_ne!(grown.identity(), first);
         assert_eq!(books.used(Tier::Host), 64);
         assert_eq!(manager.process_used(Tier::Host), 64);
@@ -597,7 +607,10 @@ mod tests {
         for (bytes, alignment, role) in
             [(0, 16, ROLE), (16, 3, ROLE), (16, 16, MemoryRole::Weights)]
         {
-            assert!(pool.checkout(bytes, alignment, role).is_err());
+            assert!(
+                pool.checkout(CapacityRange::exact((bytes) as u64), alignment, role)
+                    .is_err()
+            );
         }
         assert_eq!(books.callbacks(), before);
     }
@@ -607,7 +620,10 @@ mod tests {
         let (books, manager, _, pool) = fixture(576);
         // Hold all lanes simultaneously so each has independent physical ownership.
         let owners: Vec<_> = (1..=8)
-            .map(|n| pool.checkout(n * 16, 16, ROLE).unwrap())
+            .map(|n| {
+                pool.checkout(CapacityRange::exact((n * 16) as u64), 16, ROLE)
+                    .unwrap()
+            })
             .collect();
         let identities: Vec<_> = owners.iter().map(|owner| owner.identity()).collect();
         let wrappers: Vec<_> = owners
@@ -639,7 +655,7 @@ mod tests {
         }
         let after_pressure = books.callbacks();
         assert_eq!(after_pressure, (callbacks.0, callbacks.1 + 5));
-        let warm = pool.checkout(1, 16, ROLE).unwrap();
+        let warm = pool.checkout(CapacityRange::exact(1), 16, ROLE).unwrap();
         assert_eq!(
             warm.identity(),
             identities[5],
@@ -666,7 +682,7 @@ mod tests {
         );
         let before_warm = books.callbacks();
         for _ in 0..128 {
-            let warm = pool.checkout(1, 16, ROLE).unwrap();
+            let warm = pool.checkout(CapacityRange::exact(1), 16, ROLE).unwrap();
             assert_eq!(warm.identity(), identities[5]);
             assert_eq!(std::ptr::from_ref(warm.as_ref()), wrappers[5]);
             pool.recycle_completed(warm).unwrap();
@@ -685,7 +701,7 @@ mod tests {
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
         let mechanism = pool.0._registration.as_ref().unwrap().mechanism.clone();
-        let owner = pool.checkout(64, 16, ROLE).unwrap();
+        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
         pool.recycle_completed(owner).unwrap();
         assert!(manager.mechanism_snapshot(&mechanism).is_ok());
         drop(pool);
@@ -700,9 +716,9 @@ mod tests {
     #[test]
     fn alternating_capacity_alignment_and_owned_views_preserve_exclusive_warm_slots() {
         let (books, _, _, pool) = fixture(64);
-        let initial = pool.checkout(64, 16, ROLE).unwrap();
+        let initial = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
         pool.recycle_completed(initial).unwrap();
-        let aligned = pool.checkout(16, 128, ROLE).unwrap();
+        let aligned = pool.checkout(CapacityRange::exact(16), 128, ROLE).unwrap();
         assert_eq!(aligned.len(), 64);
         assert_eq!(aligned.alignment(), 128);
         let id = aligned.identity();
@@ -713,13 +729,15 @@ mod tests {
             panic!("owned views must keep the slot active")
         };
         assert_eq!(std::ptr::from_ref(allocation.as_ref()), wrapper);
-        assert!(pool.checkout(64, 16, ROLE).is_err());
+        assert!(pool.checkout(CapacityRange::exact(64), 16, ROLE).is_err());
         drop(view);
         pool.recycle_completed(allocation).unwrap();
         let warm = books.callbacks();
         for _ in 0..32 {
             for (bytes, alignment) in [(64, 16), (16, 128)] {
-                let owner = pool.checkout(bytes, alignment, ROLE).unwrap();
+                let owner = pool
+                    .checkout(CapacityRange::exact((bytes) as u64), alignment, ROLE)
+                    .unwrap();
                 assert_eq!(owner.identity(), id);
                 pool.recycle_completed(owner).unwrap();
             }
@@ -741,7 +759,7 @@ mod tests {
                 for _ in 0..2 {
                     let (pool, entered, leave) = (pool.clone(), entered.clone(), leave.clone());
                     handles.push(scope.spawn(move || {
-                        let owner = pool.checkout(64, 16, ROLE).unwrap();
+                        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
                         let id = owner.identity();
                         entered.wait();
                         leave.wait();
@@ -766,7 +784,7 @@ mod tests {
                 assert_ne!(a, b);
             });
         }
-        let live = pool.checkout(64, 16, ROLE).unwrap();
+        let live = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
         let kv = books
             .reserve(Tier::Host, 64, MemoryRole::KvCache, HolderId::new(99))
             .unwrap();
@@ -785,7 +803,7 @@ mod tests {
         manager
             .delegate_authority_capacity(&authority, Tier::Host, 128)
             .unwrap();
-        let owner = pool.checkout(64, 16, ROLE).unwrap();
+        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
         assert_eq!(books.used(Tier::Host), 64);
         assert_eq!(manager.process_used(Tier::Host), 128);
         let (_, _, _, foreign) = fixture(128);
@@ -859,7 +877,7 @@ mod tests {
             manager.bind_registered(&mechanism).unwrap(),
         )
         .unwrap();
-        let owner = pool.checkout(64, 16, ROLE).unwrap();
+        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
         pool.recycle_completed(owner).unwrap();
         assert!(matches!(
             pool.trim_idle(64),
@@ -868,7 +886,7 @@ mod tests {
         assert_eq!(books.used(Tier::Host), 64);
         assert_eq!(books.callbacks(), (1, 0));
         assert_eq!(manager.process_used(Tier::Host), 64);
-        assert!(pool.checkout(64, 16, ROLE).is_err());
+        assert!(pool.checkout(CapacityRange::exact(64), 16, ROLE).is_err());
         assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
         // Test-only teardown of deliberately quarantined physical memory. No
         // production settlement is fabricated and no later operation uses it.
@@ -881,5 +899,58 @@ mod tests {
                 )
             };
         }
+    }
+    #[test]
+    fn range_checkout_respects_both_books_and_warm_fit_never_chases_preferred() {
+        for (process_limit, authority_limit, granted) in [(48, 96, 48), (96, 48, 48), (16, 16, 16)]
+        {
+            let books = Counting::new(authority_limit);
+            let manager = ProcessMemoryManager::with_limits(crate::ProcessMemoryLimits {
+                host_bytes: process_limit,
+                ..crate::ProcessMemoryLimits::UNLIMITED
+            })
+            .unwrap();
+            let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
+            let range = CapacityRange::new(16, 96).unwrap();
+            let owner = pool.checkout(range, 16, ROLE).unwrap();
+            assert_eq!(owner.len(), granted as usize);
+            assert_eq!(books.used(Tier::Host), granted);
+            assert_eq!(manager.process_used(Tier::Host), granted);
+            let identity = owner.identity();
+            pool.recycle_completed(owner).unwrap();
+            let calls = books.callbacks();
+            for _ in 0..4096 {
+                let owner = pool.checkout(range, 16, ROLE).unwrap();
+                assert_eq!(owner.identity(), identity);
+                assert_eq!(owner.len(), granted as usize);
+                pool.recycle_completed(owner).unwrap();
+            }
+            assert_eq!(books.callbacks(), calls);
+            pool.trim_idle(u64::MAX).unwrap();
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+        }
+    }
+
+    #[test]
+    fn warm_range_prefers_existing_capacity_without_expanding_a_fitting_owner() {
+        let (books, _, _, pool) = fixture(128);
+        let small = pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap();
+        let large = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+        let (small_id, large_id) = (small.identity(), large.identity());
+        pool.recycle_completed(small).unwrap();
+        pool.recycle_completed(large).unwrap();
+        let calls = books.callbacks();
+        let preferred = pool
+            .checkout(CapacityRange::new(8, 48).unwrap(), 16, ROLE)
+            .unwrap();
+        assert_eq!(preferred.identity(), large_id);
+        let minimum = pool
+            .checkout(CapacityRange::new(8, 48).unwrap(), 16, ROLE)
+            .unwrap();
+        assert_eq!(minimum.identity(), small_id);
+        assert_eq!(books.callbacks(), calls);
+        pool.recycle_completed(preferred).unwrap();
+        pool.recycle_completed(minimum).unwrap();
     }
 }

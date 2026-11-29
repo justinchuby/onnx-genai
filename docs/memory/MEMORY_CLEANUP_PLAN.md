@@ -3516,4 +3516,14 @@ step-scoped Host loans from the existing pool, with an operation guard returning
 the owner after all helpers settle, including error/unwind paths. Providers
 without that capability retain ORT's exact-minimum scratch. Do not poll available
 quota, retry decreasing sizes, infer devices from provider names, or relabel
-step-scoped storage as persistent. This range-admission API is future work.
+step-scoped storage as persistent.
+
+The first part is now implemented: validated `CapacityRange`, non-reclaiming
+atomic Ledger admission, process/authority range negotiation in the existing
+allocation transaction, and range-aware Host pool checkout. A minimum-fit warm
+owner is retained without expanding it. Authority refusal/unsupported capability
+returns provisional parent surplus before minimum pressure, and successful
+smaller grants return surplus before allocation. The kernel/provider demand API
+and synchronous step-scoped plugin integration remain future work. Existing CPU
+and ABI callers now pass explicit exact ranges, so this foundation alone does
+not activate larger cold-start fused-MoE tiles.

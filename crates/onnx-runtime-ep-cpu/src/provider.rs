@@ -902,7 +902,11 @@ impl ExecutionProvider for CpuExecutionProvider {
     ) -> Result<onnx_runtime_ep_api::WorkspaceAllocation> {
         let owner = self
             .workspace_pool()?
-            .checkout(size, alignment, role)
+            .checkout(
+                onnx_runtime_memory_governor::CapacityRange::exact(size as u64),
+                alignment,
+                role,
+            )
             .map_err(|source| EpError::Backend {
                 operation: "borrow CPU execution workspace",
                 source: Box::new(source),

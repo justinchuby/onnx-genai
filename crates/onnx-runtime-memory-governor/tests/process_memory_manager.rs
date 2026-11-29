@@ -11,9 +11,9 @@ use onnx_runtime_memory_api::{
 };
 use onnx_runtime_memory_governor::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationStepError,
-    AllocationTransactionError, HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor,
-    ProcessMemoryLimits, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryContext,
-    RegisteredMemoryHolder, RegisteredMemoryMechanism,
+    AllocationTransactionError, CapacityRange, HolderId, LeaseLedger, LedgerGovernor,
+    MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager, RegisteredMemoryAuthority,
+    RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
 };
 
 #[test]
@@ -2653,6 +2653,252 @@ fn external_capacity_quota_refusal_preserves_concrete_memory_error_source() {
         "{message}"
     );
     assert!(message.contains("raise the host limit"), "{message}");
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn workspace_range_publishes_only_actual_capacity_and_refunds_allocation_failure() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        48,
+        ProcessMemoryLimits {
+            host_bytes: 96,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let range = CapacityRange::new(16, 96).unwrap();
+    let role = MemoryRole::Workspace { step_scoped: true };
+    fixture
+        .allocator
+        .fail_allocate
+        .store(true, Ordering::Release);
+    let error = binding
+        .allocate_host_workspace(range, 16, role, fixture.holder.clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("injected allocation failure"));
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert_eq!(fixture.manager.snapshot().unwrap().allocations.len(), 0);
+    fixture
+        .allocator
+        .fail_allocate
+        .store(false, Ordering::Release);
+    let owner = binding
+        .allocate_host_workspace(range, 16, role, fixture.holder.clone())
+        .unwrap();
+    assert_eq!(owner.len(), 48);
+    assert_eq!(fixture.governor.used(Tier::Host), 48);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 48);
+    assert_eq!(fixture.allocator.allocations.load(Ordering::Relaxed), 1);
+    assert!(owner.release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert_eq!(fixture.allocator.releases.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn failed_workspace_range_release_keeps_actual_capacity_charged() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        48,
+        ProcessMemoryLimits {
+            host_bytes: 96,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let owner = binding
+        .allocate_host_workspace(
+            CapacityRange::new(16, 96).unwrap(),
+            16,
+            MemoryRole::Workspace { step_scoped: true },
+            fixture.holder.clone(),
+        )
+        .unwrap();
+    fixture.allocator.quarantine();
+    assert!(!owner.release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 48);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 48);
+    assert_eq!(fixture.manager.snapshot().unwrap().allocations.len(), 1);
+    fixture.allocator.cleanup();
+}
+
+#[derive(Debug)]
+struct MinimumOnlyGovernor {
+    inner: LedgerGovernor,
+    manager: ProcessMemoryManager,
+    calls: AtomicUsize,
+}
+impl MemoryGovernor for MinimumOnlyGovernor {
+    fn authority_id(&self, tier: Tier) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+        self.inner.authority_id(tier)
+    }
+    fn pressure_registry(
+        &self,
+        tier: Tier,
+    ) -> Option<onnx_runtime_memory_governor::PressureRegistry> {
+        self.inner.pressure_registry(tier)
+    }
+    fn reserve(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Result<onnx_runtime_memory_governor::MemoryLease, MemoryError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            self.manager.process_used(tier),
+            bytes,
+            "no provisional preferred process bytes may survive into minimum-only admission"
+        );
+        self.inner.reserve(tier, bytes, role, holder)
+    }
+    fn available(&self, tier: Tier) -> u64 {
+        self.inner.available(tier)
+    }
+    fn used(&self, tier: Tier) -> u64 {
+        self.inner.used(tier)
+    }
+}
+
+#[test]
+fn unsupported_range_releases_parent_surplus_before_minimum_admission() {
+    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        host_bytes: 96,
+        ..ProcessMemoryLimits::UNLIMITED
+    })
+    .unwrap();
+    let governor = Arc::new(MinimumOnlyGovernor {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 96, 0)),
+        manager: manager.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let pool =
+        onnx_runtime_memory_governor::HostWorkspacePool::governed(&manager, governor.clone())
+            .unwrap();
+    let owner = pool
+        .checkout(
+            CapacityRange::new(16, 96).unwrap(),
+            16,
+            MemoryRole::Workspace { step_scoped: true },
+        )
+        .unwrap();
+    assert_eq!(owner.len(), 16);
+    assert_eq!(governor.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(manager.process_used(Tier::Host), 16);
+    pool.recycle_completed(owner).unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn authority_range_surplus_is_immediately_available_to_another_process_claimant() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        48,
+        ProcessMemoryLimits {
+            host_bytes: 96,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let role = MemoryRole::Workspace { step_scoped: true };
+    let first = binding
+        .allocate_host_workspace(
+            CapacityRange::new(16, 96).unwrap(),
+            16,
+            role,
+            fixture.holder.clone(),
+        )
+        .unwrap();
+    let manager = fixture.manager.clone();
+    thread::spawn(move || {
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            48,
+            0,
+        )));
+        let pool =
+            onnx_runtime_memory_governor::HostWorkspacePool::governed(&manager, governor).unwrap();
+        let second = pool.checkout(CapacityRange::exact(48), 16, role).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 96);
+        pool.recycle_completed(second).unwrap();
+        pool.trim_idle(u64::MAX).unwrap();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fixture.manager.process_used(Tier::Host), 48);
+    assert!(first.release_now().unwrap().is_complete());
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+}
+
+#[derive(Debug)]
+struct ReleaseForMinimum {
+    manager: ProcessMemoryManager,
+    reservation: Mutex<Option<onnx_runtime_memory_governor::MemoryLease>>,
+    calls: AtomicUsize,
+}
+impl onnx_runtime_memory_governor::PressureResponder for ReleaseForMinimum {
+    fn on_pressure(&self, tier: Tier, want: u64) -> Result<u64, MemoryError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(want, 16, "only the required shortfall may cause pressure");
+        assert_eq!(
+            self.manager.process_used(tier),
+            16,
+            "preferred parent surplus must be gone before pressure callbacks"
+        );
+        let lease = self.reservation.lock().unwrap().take();
+        let released = lease.as_ref().map_or(0, |lease| lease.bytes());
+        drop(lease);
+        Ok(released)
+    }
+}
+
+#[test]
+fn range_capacity_refusal_drops_surplus_before_minimum_only_pressure() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        96,
+        ProcessMemoryLimits {
+            host_bytes: 96,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let reservation = fixture
+        .governor
+        .reserve(Tier::Host, 96, MemoryRole::Weights, HolderId::new(999))
+        .unwrap();
+    let observed = Arc::new(ReleaseForMinimum {
+        manager: fixture.manager.clone(),
+        reservation: Mutex::new(Some(reservation)),
+        calls: AtomicUsize::new(0),
+    });
+    let responder: Arc<dyn onnx_runtime_memory_governor::PressureResponder> = observed.clone();
+    let _registration = fixture
+        .governor
+        .pressure_registry(Tier::Host)
+        .unwrap()
+        .register(&responder)
+        .unwrap();
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let owner = binding
+        .allocate_host_workspace(
+            CapacityRange::new(16, 96).unwrap(),
+            16,
+            MemoryRole::Workspace { step_scoped: true },
+            fixture.holder.clone(),
+        )
+        .unwrap();
+    assert_eq!(owner.len(), 16);
+    assert_eq!(observed.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    assert_eq!(fixture.governor.used(Tier::Host), 16);
+    assert!(owner.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
     assert_eq!(fixture.governor.used(Tier::Host), 0);
 }
