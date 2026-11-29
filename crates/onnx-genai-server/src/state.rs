@@ -486,6 +486,8 @@ pub struct ServerConfig {
     /// agent client that never sends the field to spend a whole token budget
     /// thinking and return no answer. An explicit request value always wins.
     pub default_reasoning_effort: Option<crate::types::ReasoningEffort>,
+    /// Protocol-aware operator defaults; chat -1 inherits, raw -1 is unlimited.
+    pub reasoning_defaults: crate::ReasoningDefaults,
     pub max_sessions: usize,
     /// Maximum generation requests admitted to the driver, including active and queued work.
     pub max_queue_depth: usize,
@@ -584,6 +586,7 @@ impl Default for ServerConfig {
             max_replay_streams: 16,
             replay_buffer_bytes: 4 * 1024 * 1024,
             default_reasoning_effort: None,
+            reasoning_defaults: crate::ReasoningDefaults::default(),
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             ort_session_workers: OrtSessionWorkerCount::default(),

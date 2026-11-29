@@ -44,6 +44,8 @@ pub mod multimodal;
 mod ping;
 pub use ping::SsePingInterval;
 mod realtime;
+mod reasoning_defaults;
+pub use reasoning_defaults::{ReasoningBudgetTokens, ReasoningDefaults};
 mod reasoning_request;
 mod registry;
 mod replay;

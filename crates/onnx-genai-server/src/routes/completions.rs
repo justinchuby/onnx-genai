@@ -47,7 +47,7 @@ pub(crate) async fn completions(
         ));
     }
     let prepare = |request: &CompletionRequest| -> Result<PreparedCompletion, ApiError> {
-        let mut prepared = prepare_completion(request, &handle, state.config.max_output_tokens)?;
+        let mut prepared = prepare_completion(request, &handle, &state.config)?;
         let prompt_tokens = prepared.prompt_tokens;
         admit_completion_output(
             &mut prepared,
@@ -704,6 +704,7 @@ async fn prepare_chat_input(
         has_session,
         &PromptContext {
             processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+            reasoning_defaults: Some(&config.reasoning_defaults),
             chat_template: handle.chat_template.as_deref(),
             response_template: handle.response_template.as_ref(),
             tool_protocol: handle.tool_protocol.as_ref(),
@@ -1550,6 +1551,12 @@ fn prepare_audio_generate_request(
             ApiError::invalid_request(format!("invalid audio generation controls: {error:#}"))
         })?;
     crate::reasoning_request::ReasoningRequest::extract(request)
+        .map(|controls| {
+            controls.with_defaults(
+                &config.reasoning_defaults,
+                crate::reasoning_request::DefaultsContext::Chat,
+            )
+        })
         .and_then(|controls| {
             controls.apply(
                 &mut options,
@@ -2127,13 +2134,13 @@ pub fn build_generate_request_with_protocol(
 pub(crate) fn prepare_completion(
     request: &CompletionRequest,
     handle: &ModelHandle,
-    output_cap: usize,
+    config: &ServerConfig,
 ) -> Result<PreparedCompletion, ApiError> {
     super::llama::validate_slot_selection(&request.sampling, handle)?;
     let mut options = build_generate_options_with_tokenizer(
         &request.sampling,
         &handle.tokenizer,
-        request.sampling.output_budget(output_cap),
+        request.sampling.output_budget(config.max_output_tokens),
     )
     .map_err(|error| {
         ApiError::invalid_request(format!("invalid completion generation controls: {error:#}"))
@@ -2147,6 +2154,12 @@ pub(crate) fn prepare_completion(
         &chat_sampling_overrides(&request.sampling),
     );
     crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
+        .map(|controls| {
+            controls.with_defaults(
+                &config.reasoning_defaults,
+                crate::reasoning_request::DefaultsContext::Raw,
+            )
+        })
         .and_then(|controls| {
             controls.apply(
                 &mut options,
@@ -2298,6 +2311,7 @@ pub(super) fn validate_request_processors(
 
 struct PromptContext<'a> {
     processor_validation: ProcessorValidation,
+    reasoning_defaults: Option<&'a crate::ReasoningDefaults>,
     chat_template: Option<&'a ChatTemplate>,
     response_template: Option<&'a Arc<response_template::ResponseTemplate>>,
     tool_protocol: Option<&'a ToolProtocol>,
@@ -2379,7 +2393,14 @@ fn prepare_generate_request(
         "reasoning continuation with constrained output requires declared response framing; provide a compatible response_template"
     );
     if request.input_audio().is_empty() {
-        crate::reasoning_request::ReasoningRequest::extract(request)?.apply(
+        let controls = crate::reasoning_request::ReasoningRequest::extract(request)?;
+        let controls = match context.reasoning_defaults {
+            Some(defaults) => {
+                controls.with_defaults(defaults, crate::reasoning_request::DefaultsContext::Chat)
+            }
+            None => controls,
+        };
+        controls.apply(
             &mut options,
             tokenizer,
             crate::reasoning_request::BudgetContext::Chat {
@@ -2808,6 +2829,7 @@ pub(super) fn render_model_prompt(
         request,
         &PromptContext {
             processor_validation: ProcessorValidation::Standalone,
+            reasoning_defaults: None,
             chat_template: handle.chat_template.as_deref(),
             response_template: handle.response_template.as_ref(),
             tool_protocol: handle.tool_protocol.as_ref(),
@@ -3541,6 +3563,7 @@ mod prompt_rendering_tests {
     ) -> PromptContext<'a> {
         PromptContext {
             processor_validation: ProcessorValidation::Standalone,
+            reasoning_defaults: None,
             chat_template: Some(template),
             response_template: None,
             tool_protocol: None,
@@ -3577,6 +3600,7 @@ mod prompt_rendering_tests {
             false,
             &PromptContext {
                 processor_validation: ProcessorValidation::Standalone,
+                reasoning_defaults: None,
                 chat_template: None,
                 response_template: None,
                 tool_protocol: Some(&protocol),
@@ -3681,6 +3705,7 @@ mod prompt_rendering_tests {
         );
         let builtin = PromptContext {
             processor_validation: ProcessorValidation::Standalone,
+            reasoning_defaults: None,
             chat_template: None,
             response_template: None,
             tool_protocol: None,

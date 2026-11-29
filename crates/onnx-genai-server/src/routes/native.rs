@@ -658,6 +658,12 @@ fn prepare(
     );
     options.max_context = handle.model_max_context;
     crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
+        .map(|controls| {
+            controls.with_defaults(
+                &state.config.reasoning_defaults,
+                crate::reasoning_request::DefaultsContext::Raw,
+            )
+        })
         .and_then(|controls| {
             controls.apply(
                 &mut options,
