@@ -269,7 +269,7 @@ struct StartedCompletion {
     return_progress: bool,
     timings_per_token: bool,
     _registration: crate::completion_control::Registration,
-    events: mpsc::Receiver<DriverEvent>,
+    events: crate::driver::DriverEventReceiver,
     prompt_tokens: usize,
 }
 fn admit_completion_output(
@@ -1204,7 +1204,7 @@ async fn stream_declared_tool_chat_completion(
     mut channel_gate: ChannelGate,
     requested_top_logprobs: Option<usize>,
     user_stop_sequences: &[String],
-    driver_rx: &mut mpsc::Receiver<DriverEvent>,
+    driver_rx: &mut crate::driver::DriverEventReceiver,
     prompt_tokens: usize,
     include_usage: bool,
     timings_per_token: bool,
@@ -1406,7 +1406,7 @@ mod stream_admission_tests {
     #[tokio::test]
     async fn accepted_stream_does_not_wait_for_first_token() {
         let (admission_tx, admission_rx) = oneshot::channel();
-        let (_events_tx, mut events_rx) = mpsc::channel::<DriverEvent>(1);
+        let (_events_tx, mut events_rx) = crate::driver::driver_event_channel(1);
         admission_tx.send(Ok(())).unwrap();
 
         tokio::time::timeout(
@@ -1455,7 +1455,7 @@ mod stream_admission_tests {
 }
 
 pub(crate) async fn collect_generation_result(
-    rx: mpsc::Receiver<DriverEvent>,
+    rx: crate::driver::DriverEventReceiver,
 ) -> Result<GenerateResult, DriverFailure> {
     collect_generation_with_publications(rx)
         .await
@@ -1468,7 +1468,7 @@ struct CollectedGeneration {
 }
 
 async fn collect_generation_with_publications(
-    mut rx: mpsc::Receiver<DriverEvent>,
+    mut rx: crate::driver::DriverEventReceiver,
 ) -> Result<CollectedGeneration, DriverFailure> {
     let mut publications = Vec::new();
     while let Some(event) = rx.recv().await {
@@ -4328,7 +4328,7 @@ mod completion_delivery_tests {
     async fn failed_or_truncated_completion_delivery_never_claims_finished_usage() {
         let controls = crate::completion_control::CompletionControls::new(1);
         for explicit_error in [false, true] {
-            let (source, events) = mpsc::channel(2);
+            let (source, events) = crate::driver::driver_event_channel(2);
             if explicit_error {
                 source
                     .send(DriverEvent::Error(DriverFailure::internal(
@@ -4385,7 +4385,7 @@ mod completion_delivery_tests {
     #[tokio::test]
     async fn disconnected_completion_delivery_releases_its_source_without_finishing() {
         let controls = crate::completion_control::CompletionControls::new(1);
-        let (source, events) = mpsc::channel(2);
+        let (source, events) = crate::driver::driver_event_channel(2);
         let (tx, rx) = mpsc::channel(2);
         drop(rx);
         let delivery = deliver_completion(

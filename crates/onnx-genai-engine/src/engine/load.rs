@@ -141,6 +141,8 @@ impl OrtEngineWorkerFactory {
             fim_config: self.fim_config.clone(),
             num_speculative_tokens: self.num_speculative_tokens,
             speculative_mode: SpeculativeMode::None,
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: None,
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
@@ -818,7 +820,8 @@ impl Engine {
             )
         });
         let mtp_requested = matches!(&config.speculative_mode, SpeculativeMode::Mtp(_));
-        let mtp_auto_enabled = matches!(&config.speculative_mode, SpeculativeMode::None)
+        let mtp_auto_enabled = config.auto_enable_mtp
+            && matches!(&config.speculative_mode, SpeculativeMode::None)
             && metadata
                 .speculative
                 .as_ref()
@@ -924,6 +927,8 @@ impl Engine {
             fim_config,
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: config.native_stream_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
@@ -941,9 +946,9 @@ impl Engine {
         authority_domain: &DeviceCompatibilityDomain,
     ) -> anyhow::Result<Self> {
         if config.draft_model.is_some()
-            || !matches!(
+            || matches!(
                 config.speculative_mode,
-                SpeculativeMode::None | SpeculativeMode::Mtp(_)
+                SpeculativeMode::DraftModel | SpeculativeMode::Eagle3(_)
             )
         {
             // The MTP flag controls enablement/width; its head and weight
@@ -1567,7 +1572,12 @@ impl Engine {
         }
         // MTP is the one native proposer kind; the effective mode is decided
         // below once the MTP loader has reported.
-        let shared_kv_mode = SpeculativeMode::None;
+        let shared_kv_mode = match &config.speculative_mode {
+            SpeculativeMode::PromptLookup { .. } | SpeculativeMode::NgramSimple(_) => {
+                config.speculative_mode.clone()
+            }
+            _ => SpeculativeMode::None,
+        };
         if matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
             && !metadata.speculative.as_ref().is_some_and(|contract| {
                 matches!(
@@ -1609,7 +1619,8 @@ impl Engine {
             },
             config.num_speculative_tokens,
             matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
-                || (matches!(&config.speculative_mode, SpeculativeMode::None)
+                || (config.auto_enable_mtp
+                    && matches!(&config.speculative_mode, SpeculativeMode::None)
                     && metadata
                         .speculative
                         .as_ref()
@@ -1674,6 +1685,8 @@ impl Engine {
             fim_config,
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: config.native_stream_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,

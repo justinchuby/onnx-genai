@@ -306,8 +306,93 @@ impl DecoderTurnParticipant {
     }
 }
 
+/// Unique physical-turn output authority. Only the Native participant mints
+/// these keys and its successful commit creates the matching receipt.
 #[cfg(feature = "native-backend")]
-struct NativeDecoderTurnParticipant {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeOutputPhase {
+    Open,
+    Staged,
+    Committed,
+    Aborted,
+}
+#[cfg(feature = "native-backend")]
+#[derive(Clone)]
+pub(crate) struct NativeTurnOutputAuthority {
+    turn: std::rc::Rc<std::cell::Cell<NativeOutputPhase>>,
+    physical_origin: std::sync::Arc<()>,
+}
+#[cfg(feature = "native-backend")]
+pub(crate) struct NativeCommittedTurn {
+    authority: NativeTurnOutputAuthority,
+    _outcome: crate::pipeline::TurnTransactionOutcome,
+}
+#[cfg(feature = "native-backend")]
+impl NativeTurnOutputAuthority {
+    pub(crate) fn ensure_native(
+        &self,
+        native: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::sync::Arc::ptr_eq(&self.physical_origin, native.physical_output_origin()),
+            "Native output authority belongs to another physical decoder; advance only the session covered by the admitted Native participant"
+        );
+        anyhow::ensure!(
+            self.turn.get() == NativeOutputPhase::Open,
+            "Native output turn is {:?}; stage output exactly once while its physical participant remains uncommitted",
+            self.turn.get()
+        );
+        Ok(())
+    }
+    pub(crate) fn begin_staging(
+        &self,
+        native: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        self.ensure_native(native)?;
+        self.turn.set(NativeOutputPhase::Staged);
+        Ok(())
+    }
+    pub(crate) fn matches(&self, committed: &NativeCommittedTurn) -> bool {
+        std::rc::Rc::ptr_eq(&self.turn, &committed.authority.turn)
+            && self.turn.get() == NativeOutputPhase::Committed
+    }
+}
+#[cfg(feature = "native-backend")]
+enum NativeBufferedExecution {
+    Direct(Box<GenerateResult>),
+    Prepared(Box<crate::native_speculative::PreparedNativeBufferedGeneration>),
+}
+#[cfg(feature = "native-backend")]
+impl std::ops::Deref for NativeBufferedExecution {
+    type Target = GenerateResult;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Direct(result) => result,
+            Self::Prepared(prepared) => prepared.result(),
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+impl std::ops::DerefMut for NativeBufferedExecution {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Direct(result) => result,
+            Self::Prepared(prepared) => prepared.result_mut(),
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+impl NativeBufferedExecution {
+    fn complete(self, committed: NativeCommittedTurn) -> anyhow::Result<GenerateResult> {
+        match self {
+            Self::Direct(result) => Ok(*result),
+            Self::Prepared(prepared) => (*prepared).complete(committed),
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+pub(crate) struct NativeDecoderTurnParticipant {
+    output_authority: NativeTurnOutputAuthority,
     turn: crate::pipeline::TurnTransaction,
     session_id: SessionId,
     identity: crate::native_decode::NativeLogicalStateIdentity,
@@ -372,6 +457,10 @@ enum NativeTurnPreparation {
 
 #[cfg(feature = "native-backend")]
 impl NativeDecoderTurnParticipant {
+    pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
+        &self.output_authority
+    }
+
     fn admit(
         engine: &mut Engine,
         target: NativeSessionTarget,
@@ -461,6 +550,10 @@ impl NativeDecoderTurnParticipant {
             turn: crate::pipeline::TurnTransaction::admit_runtime_participant(
                 engine.workflow.next_turn_transaction_id(),
             ),
+            output_authority: NativeTurnOutputAuthority {
+                turn: std::rc::Rc::new(std::cell::Cell::new(NativeOutputPhase::Open)),
+                physical_origin: native.physical_output_origin().clone(),
+            },
             session_id,
             identity,
             baseline,
@@ -469,20 +562,29 @@ impl NativeDecoderTurnParticipant {
         })
     }
 
-    fn commit(
-        mut self,
-    ) -> Result<
-        crate::pipeline::TurnTransactionOutcome,
-        crate::pipeline::TurnTransactionResolutionError,
-    > {
-        self.turn.commit_runtime_participant()
+    pub(crate) fn commit(mut self) -> anyhow::Result<NativeCommittedTurn> {
+        anyhow::ensure!(
+            matches!(
+                self.output_authority.turn.get(),
+                NativeOutputPhase::Open | NativeOutputPhase::Staged
+            ),
+            "Native physical output authority is {:?}; admit a fresh turn instead of committing aborted or already committed state",
+            self.output_authority.turn.get()
+        );
+        let outcome = self.turn.commit_runtime_participant()?;
+        self.output_authority.turn.set(NativeOutputPhase::Committed);
+        Ok(NativeCommittedTurn {
+            authority: self.output_authority,
+            _outcome: outcome,
+        })
     }
 
-    fn abort(
+    pub(crate) fn abort(
         mut self,
         engine: &mut Engine,
         reason: crate::pipeline::TurnAbortReason,
     ) -> anyhow::Result<crate::pipeline::TurnTransactionOutcome> {
+        self.output_authority.turn.set(NativeOutputPhase::Aborted);
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
         let materialized_len = self.baseline.len();
@@ -1134,7 +1236,8 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        if request.options.speculative_mode.is_none() && self.mtp.is_some() {
+        self.workflow.discard_committed_output_publications();
+        if request.options.speculative_mode.is_none() {
             request.options.speculative_mode = Some(self.speculative_mode.clone());
         }
         reject_native_request_speculation(&request.options)?;
@@ -1278,6 +1381,13 @@ impl Engine {
                                 plan.width,
                             )?
                         }
+                        NativeSpeculationKind::NgramSimple(config) => {
+                            crate::native_speculative::NativeSpeculativeDriver::new_ngram_simple(
+                                native_session,
+                                config,
+                                plan.width,
+                            )
+                        }
                         NativeSpeculationKind::Mtp => {
                             let mtp = self.mtp.as_ref().context(
                                 "native MTP speculation requested without a loaded MTP head",
@@ -1302,29 +1412,33 @@ impl Engine {
                         &options,
                         &chain,
                         tokenizer,
-                        &block_runtime,
+                        block_runtime.clone(),
+                        &self.workflow,
+                        &turn.output_authority,
                         &mut stats,
                         control,
                         Some(&mut stage_token),
                     )
                 })();
                 self.last_speculative_stats = stats;
-                result
+                result.map(|prepared| NativeBufferedExecution::Prepared(Box::new(prepared)))
             } else {
                 let native_session = self
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                native_session.generate_with_callback_and_staged_observer(
-                    &prompt_tokens,
-                    &options,
-                    &chain,
-                    tokenizer,
-                    runtime,
-                    control,
-                    tool_observer.as_mut(),
-                    Some(&mut stage_token),
-                )
+                native_session
+                    .generate_with_callback_and_staged_observer(
+                        &prompt_tokens,
+                        &options,
+                        &chain,
+                        tokenizer,
+                        runtime,
+                        control,
+                        tool_observer.as_mut(),
+                        Some(&mut stage_token),
+                    )
+                    .map(|result| NativeBufferedExecution::Direct(Box::new(result)))
             }
         };
         let result = augment_backend_error(
@@ -1340,7 +1454,7 @@ impl Engine {
             EngineDecodeBackend::Native,
         );
         let result = match result {
-            Ok((mut result, history)) => {
+            Ok((result, history)) => {
                 let stamp = self.touch_native_session();
                 let state = self
                     .native_sessions
@@ -1348,7 +1462,8 @@ impl Engine {
                     .expect("admitted default cache remains until commit");
                 state.tokens = history;
                 state.last_access = stamp;
-                let _outcome = turn.commit()?;
+                let committed = turn.commit()?;
+                let mut result = result.complete(committed)?;
                 self.native_active_session = Some(retained);
                 self.evict_native_sessions(retained);
                 result.retained_cache_tokens = self
@@ -1923,6 +2038,21 @@ impl Engine {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),
         }
+    }
+
+    /// The proposer configuration resolved from explicit runtime policy and
+    /// canonical metadata. Per-request eligibility and actual execution are
+    /// reported separately by generation timings and verification statistics.
+    pub fn resolved_speculative_mode(&self) -> &SpeculativeMode {
+        &self.speculative_mode
+    }
+
+    #[cfg(all(test, feature = "native-backend"))]
+    pub(crate) fn admit_native_cursor_test_turn(
+        &mut self,
+    ) -> anyhow::Result<NativeDecoderTurnParticipant> {
+        let id = self.default_native_session()?;
+        NativeDecoderTurnParticipant::admit(self, NativeSessionTarget::CachedRequest(id), &[])
     }
 
     /// Speculative verification diagnostics from the most recent generation.
@@ -4681,9 +4811,18 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        self.workflow.discard_committed_output_publications();
         let session_id = target.id();
         request.options.validate()?;
         let mut options = request.options;
+        if options.speculative_mode.is_none()
+            && matches!(
+                self.speculative_mode,
+                SpeculativeMode::NgramSimple(_) | SpeculativeMode::PromptLookup { .. }
+            )
+        {
+            options.speculative_mode = Some(self.speculative_mode.clone());
+        }
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         let prompt_tokens = self.tokenize_prompt(&request.prompt)?;
@@ -4693,11 +4832,18 @@ impl Engine {
         options.max_context = self.max_context_for_request(&options);
         let chain = self.build_governed_processor_chain(&options, false)?;
         let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
-        if native_speculation_plan(&options, &chain).is_some() {
-            anyhow::bail!(
-                "native session generation does not support speculative decoding; use stateless generate() for native prompt-lookup/shared-KV speculation"
-            );
-        }
+        let speculation = tool_observer
+            .is_none()
+            .then(|| native_speculation_plan(&options, &chain))
+            .flatten();
+        let block_runtime = speculation
+            .as_ref()
+            .map(|_| {
+                self.workflow.iteration_runtime(
+                    onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+                )
+            })
+            .transpose()?;
         if !self.native_sessions.contains_key(&session_id) {
             anyhow::bail!("session {session_id} not found");
         }
@@ -4741,7 +4887,7 @@ impl Engine {
         }
 
         let mut pending_semantic_snapshot = None;
-        let result = (|| -> anyhow::Result<GenerateResult> {
+        let result = (|| -> anyhow::Result<NativeBufferedExecution> {
             let prepared = self.prepare_native_session_prompt(
                 target,
                 identity,
@@ -4769,17 +4915,57 @@ impl Engine {
                     .as_mut()
                     .context("native decoder session is unavailable")?;
 
-                native.generate_incremental_with_callback_and_staged_observer(
-                    &prompt_tokens,
-                    prepared.prefix,
-                    &options,
-                    &chain,
-                    tokenizer,
-                    runtime,
-                    control,
-                    tool_observer.as_mut(),
-                    Some(&mut stage_token),
-                )?
+                if let Some(plan) = speculation {
+                    let mut driver = match plan.kind {
+                        NativeSpeculationKind::NgramSimple(config) => {
+                            crate::native_speculative::NativeSpeculativeDriver::new_ngram_simple(
+                                native, config, plan.width,
+                            )
+                        }
+                        NativeSpeculationKind::PromptLookup { ngram, max_tokens } => {
+                            crate::native_speculative::NativeSpeculativeDriver::new_prompt_lookup(
+                                native, ngram, max_tokens, plan.width,
+                            )?
+                        }
+                        NativeSpeculationKind::Mtp => anyhow::bail!(
+                            "named Native MTP generation lacks an admitted persistent proposer participant; select ngram-simple or ordinary decoding"
+                        ),
+                    };
+                    driver
+                        .generate_prepared(
+                            &prompt_tokens,
+                            prepared.prefix,
+                            &options,
+                            &chain,
+                            tokenizer,
+                            block_runtime
+                                .as_ref()
+                                .context(
+                                    "named speculative request lost its authored block runtime",
+                                )?
+                                .clone(),
+                            &self.workflow,
+                            &turn.output_authority,
+                            &mut self.last_speculative_stats,
+                            control,
+                            Some(&mut stage_token),
+                        )
+                        .map(|prepared| NativeBufferedExecution::Prepared(Box::new(prepared)))?
+                } else {
+                    native
+                        .generate_incremental_with_callback_and_staged_observer(
+                            &prompt_tokens,
+                            prepared.prefix,
+                            &options,
+                            &chain,
+                            tokenizer,
+                            runtime,
+                            control,
+                            tool_observer.as_mut(),
+                            Some(&mut stage_token),
+                        )
+                        .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
+                }
             };
             result.budget_cap = budget_cap;
             Ok(result)
@@ -4793,7 +4979,7 @@ impl Engine {
             Ok((result, history))
         });
         let result = match result {
-            Ok((mut result, history)) => {
+            Ok((result, history)) => {
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive
                 // engine borrow keeps this admitted session present until here.
@@ -4804,7 +4990,8 @@ impl Engine {
                     .expect("admitted native session remains until turn resolution");
                 state.tokens = history;
                 state.last_access = last_access;
-                let _outcome = turn.commit()?;
+                let committed = turn.commit()?;
+                let mut result = result.complete(committed)?;
                 if let Some((boundary, snapshot)) = pending_semantic_snapshot.take() {
                     self.prefix_cache
                         .insert_snapshot(&prompt_tokens[..boundary], snapshot);
@@ -7695,6 +7882,8 @@ mod tests {
             0,
         )?;
         Ok(Engine {
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(match shape {
                 crate::pipeline::generation::TestSessionShape::Stateless => {
@@ -8308,6 +8497,8 @@ mod tests {
         // model. This is the honesty guarantee -- capability is not read off the
         // decode_path alone.
         let mut engine = Engine {
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(crate::pipeline::generation::test_decoder_runtime()?),
             workflow_sessions: HashMap::new(),

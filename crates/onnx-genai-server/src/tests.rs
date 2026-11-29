@@ -18,7 +18,7 @@ use onnx_genai::engine::EngineDecodeBackend;
 use onnx_genai::{Engine, EngineConfig};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Cursor, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::time::timeout;
 use tower::ServiceExt;
 
 fn tiny_state() -> AppState {
@@ -4346,7 +4346,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
         "max_tokens": 2
     }))
     .unwrap();
-    let (slow_tx, _slow_rx) = mpsc::channel(1);
+    let (slow_tx, _slow_rx) = crate::driver::driver_event_channel(1);
     let (slow_admission, _slow_admission_rx) = tokio::sync::oneshot::channel();
     let slow_permit = driver
         .generation_capacity

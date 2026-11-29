@@ -615,6 +615,47 @@ is an object; multiple buffered results form an array. The default limit is 128
 prompts (`--max-completion-prompts`). Disconnects and stream failures prevent
 submission of later prompts. Native streams decode incrementally and verify the
 published prefix against the final model text.
+Server-side `--spec-type ngram-simple` selects pinned llama.cpp self-speculation
+without a new HTTP request field. `--spec-ngram-simple-size-n` and
+`--spec-ngram-simple-size-m` accept 1..=1024 (defaults 12 and 48).
+`--spec-ngram-simple-min-hits` accepts positive signed-32-bit values (default 1).
+The pinned simple proposer uses only N/M: min-hits is retained in the resolved
+configuration and announced at startup as having no effect on proposals. The
+compiled upstream oracle covers its minimum-history, reverse-search,
+position-zero sentinel and copied-length boundaries. Unknown strategies and
+strategy combinations are rejected. Parameters for an unselected strategy are
+rejected. `--spec-type none` also disables automatic canonical MTP loading;
+omitting the option preserves the model's existing metadata policy.
+
+Eligible greedy Native requests use the same target verification/acceptance
+algorithm for buffered cold/named generation and streaming. Supported greedy
+pipelines contain committed-output observers and explicitly proved stateless
+raw-greedy-equivalent stages. A static zero-temperature point mass qualifies,
+including a declared dynamic interval of zero; merely preserving argmax does not.
+This allows the normal frontend `temperature: 0` request without changing its
+ordered sampler inputs. Active dynamic temperature, history penalties, biases,
+grammar, selection feedback and unproved transforms (including TopK) keep ordinary
+M=1 execution, as do probability requests, tool observers and the original
+per-token Engine callback API. This does not admit arbitrary ordered samplers. Actual proposal/acceptance counts appear
+in timings only when verification ran; `Engine::resolved_speculative_mode` exposes
+the loaded configuration separately. Ordinary streaming of a model with an
+automatically loaded MTP head remains M=1; this does not implement MTP block
+streaming, draft-model/EAGLE streaming or generic whole-pass workflow participants.
+
+A streaming ngram block is provisional until its physical/logical Native state
+commits and the server accepts its complete typed batch into one pre-reserved
+bounded queue slot. Text, probabilities, output owners and history are prepared
+before commit. SSE subsequently frames the individual records using the existing
+wire format. The durable prefix is the entire accepted batch: disconnecting after
+its first SSE frame does not roll back its remaining records. Queue refusal,
+quota denial, execution errors and cancellation before commit restore only the
+current unpublished quantum; earlier admitted batches remain durable. A staged
+batch requires both its matching streaming receipt and its actual Native
+participant's unique physical commit receipt; precommitted or other-decoder
+authorities cannot stage it. Final
+commit-only workflow publications require successful response completion and
+retain their actual worker/variant and physical-turn authority.
+
 Token event text comes from one engine incremental decoder across ordinary,
 scheduled and speculative generation. Text-based stop checks see decoded
 sequence text, including tokenizer-inserted separators, and can actually stop

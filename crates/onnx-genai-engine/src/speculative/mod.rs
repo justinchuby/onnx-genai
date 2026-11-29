@@ -1061,6 +1061,56 @@ impl SpeculativeProposer for NgramProposer {
     }
 }
 
+/// Pinned llama.cpp common_ngram_simple_draft. The shared context includes
+/// the freshly sampled target token; upstream receives history and sampled
+/// separately. Position zero is deliberately excluded by its sentinel rule.
+pub struct NgramSimpleProposer(crate::config::NgramSimpleConfig);
+impl NgramSimpleProposer {
+    pub fn new(config: crate::config::NgramSimpleConfig) -> Self {
+        Self(config)
+    }
+    pub(crate) fn proposal_tokens<'a>(
+        &self,
+        context: &SpeculativeProposerContext<'a>,
+    ) -> &'a [TokenId] {
+        let Some((&sampled, history)) = context.context_tokens.split_last() else {
+            return &[];
+        };
+        let n = self.0.size_n();
+        let m = self.0.size_m();
+        let len = history.len();
+        if len <= n + m + 1 {
+            return &[];
+        }
+        let key_prefix = &history[len - n + 1..];
+        let found = (1..len - n).rev().find(|&offset| {
+            history[offset..offset + n - 1] == *key_prefix && history[offset + n - 1] == sampled
+        });
+        let Some(offset) = found else {
+            return &[];
+        };
+        let count = m.min(len - (offset + n));
+        if count < n {
+            return &[];
+        }
+        let count = count.min(context.width);
+        &history[offset + n..offset + n + count]
+    }
+}
+impl SpeculativeProposer for NgramSimpleProposer {
+    fn propose(
+        &mut self,
+        context: &SpeculativeProposerContext<'_>,
+    ) -> anyhow::Result<SpeculativeProposal> {
+        Ok(SpeculativeProposal::linear(
+            self.proposal_tokens(context).to_vec(),
+        ))
+    }
+    fn name(&self) -> &str {
+        "ngram-simple"
+    }
+}
+
 /// Multi-token-prediction proposer over the selected head executor.
 pub struct MtpProposer<'a, E = LinearEmbedder, L = LinearLmHead> {
     session: MtpDecodeSession<'a>,
@@ -1718,6 +1768,7 @@ impl Engine {
             SpeculativeMode::None => false,
             SpeculativeMode::DraftModel => self.draft.is_some(),
             SpeculativeMode::PromptLookup { ngram, max_tokens } => ngram > 0 && max_tokens > 0,
+            SpeculativeMode::NgramSimple(_) => true,
             SpeculativeMode::Mtp(config) => {
                 self.mtp.as_ref().is_some_and(|mtp| mtp.config == config)
             }
@@ -2047,6 +2098,7 @@ impl Engine {
     ) -> anyhow::Result<usize> {
         let draft_width = match speculative_mode {
             SpeculativeMode::PromptLookup { max_tokens, .. } => *max_tokens,
+            SpeculativeMode::NgramSimple(config) => config.size_m() + 1,
             SpeculativeMode::Mtp(_) => {
                 self.mtp
                     .as_ref()
@@ -2229,6 +2281,25 @@ impl Engine {
                 NgramProposer::new(*ngram, *max_tokens)?
                     .propose(&proposer_context)?
                     .tokens
+            }
+            SpeculativeMode::NgramSimple(config) => {
+                let guaranteed = TokenId::try_from(argmax(&inputs.prediction.base_logits).context("ngram-simple target returned empty logits; export a nonempty target vocabulary")?).context("ngram-simple target ID exceeds u32")?;
+                let mut seeded = state.tokens.clone();
+                seeded.push(guaranteed);
+                let context = SpeculativeProposerContext {
+                    width: inputs.width.saturating_sub(1),
+                    context_tokens: &seeded,
+                    ..proposer_context
+                };
+                let proposal = NgramSimpleProposer::new(*config).propose(&context)?.tokens;
+                if proposal.is_empty() {
+                    Vec::new()
+                } else {
+                    std::iter::once(guaranteed)
+                        .chain(proposal)
+                        .take(inputs.width)
+                        .collect()
+                }
             }
             SpeculativeMode::Mtp(_) => {
                 mtp_proposer
@@ -3340,6 +3411,81 @@ mod tests {
     }
 
     #[test]
+    fn ngram_simple_matches_compiled_pinned_upstream_boundaries_and_ignores_min_hits_explicitly()
+    -> anyhow::Result<()> {
+        type OracleCase = (u16, u16, Vec<TokenId>, TokenId, Vec<TokenId>);
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            upstream_commit: String,
+            source_sha256: String,
+            cases: Vec<OracleCase>,
+        }
+        let oracle: Oracle = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/ngram-simple-oracle.json"
+        )))?;
+        assert_eq!(
+            oracle.upstream_commit,
+            "918fe468dbaae80bcdaf975c1b368023f2578ead"
+        );
+        assert_eq!(
+            oracle.source_sha256,
+            "21105a5428a959ceea83bfa691f8c78b9bd0ca3d6d83b2f38441efb408b7fcce"
+        );
+        assert_eq!(
+            oracle.cases.len(),
+            6228,
+            "must exercise the full independently compiled source domain"
+        );
+        let options = GenerateOptions::default();
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(1024 * 1024));
+        let mut positive = 0;
+        for (n, m, history, sampled, expected) in oracle.cases {
+            positive += usize::from(!expected.is_empty());
+            let mut context = history.clone();
+            context.push(sampled);
+            for min_hits in [1, 7, i32::MAX as u32] {
+                let config = crate::NgramSimpleConfig::new(n, m, min_hits)?;
+                assert_eq!(
+                    config.min_hits(),
+                    min_hits,
+                    "retain the caller's requested value"
+                );
+                assert!(
+                    config
+                        .compatibility_diagnostic()
+                        .contains("does not change proposals")
+                );
+                let mut proposer = NgramSimpleProposer::new(config);
+                for width in [0, 1, usize::from(m), usize::from(m) + 1] {
+                    let proposal = proposer.propose(&SpeculativeProposerContext {
+                        width,
+                        context_tokens: &context,
+                        generated_tokens: &[],
+                        generated_text: "",
+                        first_step: 0,
+                        options: &options,
+                        chain: &chain,
+                        target_hidden: None,
+                        target_hidden_layers: None,
+                        guaranteed_token: Some(sampled),
+                    })?;
+                    assert_eq!(
+                        proposal.tokens.as_slice(),
+                        &expected[..expected.len().min(width)],
+                        "N={n} M={m} min-hits={min_hits} history={history:?} sampled={sampled} width={width}"
+                    );
+                }
+            }
+        }
+        assert!(
+            positive > 100,
+            "oracle must include real copied continuations, not just no-hit cases"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ngram_proposer_copies_most_recent_matching_continuation() -> anyhow::Result<()> {
         let options = GenerateOptions::default();
         let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
@@ -3939,6 +4085,7 @@ mod tests {
             SpeculativeMode::Eagle3(_) => "eagle3",
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
+            SpeculativeMode::NgramSimple(_) => "ngram-simple",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "mtp");
@@ -3961,6 +4108,7 @@ mod tests {
             SpeculativeMode::Mtp(_) => "mtp",
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
+            SpeculativeMode::NgramSimple(_) => "ngram-simple",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "eagle3");

@@ -52,7 +52,7 @@ pub use crate::config::{
     GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
     LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
     MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, PrefillRequest, PrefillResult,
+    MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramSimpleConfig, PrefillRequest, PrefillResult,
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
     SessionCheckpoint, SessionId, SessionPosition, SpeculativeMode, TokenLogprob, ToolCallPolicy,
@@ -217,6 +217,8 @@ mod tests {
         )?;
 
         Ok(Engine {
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(crate::pipeline::generation::test_decoder_runtime()?),
             decode_backend: EngineDecodeBackend::Ort,
@@ -2809,3 +2811,9 @@ mod tests {
 
 #[cfg(all(test, feature = "native-backend"))]
 mod owned_logits_tests;
+
+#[cfg(feature = "native-backend")]
+pub(crate) use runtime::{NativeCommittedTurn, NativeTurnOutputAuthority};
+
+#[cfg(all(test, feature = "native-backend"))]
+pub(crate) use runtime::NativeDecoderTurnParticipant;

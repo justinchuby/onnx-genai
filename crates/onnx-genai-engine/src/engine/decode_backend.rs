@@ -182,7 +182,10 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
     // Prompt-lookup is now implemented on the native path (WP2); only the
     // not-yet-ported proposer families are rejected.
     let unsupported = match options.speculative_mode.as_ref() {
-        None | Some(SpeculativeMode::None) | Some(SpeculativeMode::PromptLookup { .. }) => None,
+        None
+        | Some(SpeculativeMode::None)
+        | Some(SpeculativeMode::PromptLookup { .. })
+        | Some(SpeculativeMode::NgramSimple(_)) => None,
         Some(SpeculativeMode::DraftModel) => Some("draft-model"),
         Some(SpeculativeMode::Mtp(_)) => None,
         Some(SpeculativeMode::Eagle3(_)) => Some("EAGLE-3"),
@@ -197,7 +200,11 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
     if options.num_speculative_tokens.is_some()
         && !matches!(
             options.speculative_mode.as_ref(),
-            Some(SpeculativeMode::PromptLookup { .. } | SpeculativeMode::Mtp(_))
+            Some(
+                SpeculativeMode::PromptLookup { .. }
+                    | SpeculativeMode::NgramSimple(_)
+                    | SpeculativeMode::Mtp(_)
+            )
         )
     {
         anyhow::bail!(
@@ -218,6 +225,7 @@ pub(crate) struct NativeSpeculationPlan {
 #[derive(Clone, Copy)]
 pub(crate) enum NativeSpeculationKind {
     PromptLookup { ngram: usize, max_tokens: usize },
+    NgramSimple(crate::config::NgramSimpleConfig),
     Mtp,
 }
 
@@ -242,6 +250,10 @@ pub(crate) fn native_speculation_plan(
             },
             *max_tokens,
         ),
+        SpeculativeMode::NgramSimple(config) => (
+            NativeSpeculationKind::NgramSimple(*config),
+            config.size_m() + 1,
+        ),
         SpeculativeMode::Mtp(config) => (
             NativeSpeculationKind::Mtp,
             config.num_speculative_tokens.saturating_add(1),
@@ -249,7 +261,7 @@ pub(crate) fn native_speculation_plan(
         _ => return None,
     };
     let greedy = options.selects_greedily();
-    if !greedy || !chain.only_observes_committed_output() || options.top_logprobs.is_some() {
+    if !greedy || !chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some() {
         return None;
     }
     let width = options
@@ -292,6 +304,167 @@ mod prediction_limit_tests {
             native_speculation_plan(&options, &chain).is_none(),
             "rank preservation alone must not admit speculative logit transforms"
         );
+        Ok(())
+    }
+    #[test]
+    fn native_speculation_accepts_only_explicit_static_greedy_processor_proofs()
+    -> anyhow::Result<()> {
+        use crate::logits::{LogitProcessor, ProcessorContext, TemperatureProcessor};
+        let options = GenerateOptions {
+            greedy: false,
+            temperature: 0.0,
+            speculative_mode: Some(SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(
+                1, 2, 1,
+            )?)),
+            ..Default::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
+        let chain =
+            crate::processors::build_processor_chain(&options, None, false, None, scope.clone())?;
+        assert!(
+            !chain.is_empty(),
+            "must test the actual HTTP-style zero-temperature stage, not greedy's omitted stages"
+        );
+        assert!(native_speculation_plan(&options, &chain).is_some());
+        // Exhaust exact first-ID ties, exclusions, infinities, signed zero,
+        // NaNs and all-excluded rows against the real processor.
+        let processor = TemperatureProcessor {
+            temperature: 0.0,
+            dynamic: None,
+        };
+        assert!(processor.stateless_raw_greedy_equivalent());
+        let values = [
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for a in values {
+            for b in values {
+                for c in values {
+                    let raw = [a, b, c];
+                    let mut actual = raw;
+                    let mut workspace =
+                        processor.prepare(raw.len(), &ProcessorContext::default(), &scope)?;
+                    processor.process(&mut actual, &ProcessorContext::default(), &mut workspace)?;
+                    assert_eq!(
+                        crate::sampling::sample_greedy(&raw),
+                        crate::sampling::sample_greedy(&actual)
+                    );
+                }
+            }
+        }
+        assert!(
+            TemperatureProcessor {
+                temperature: 0.0,
+                dynamic: Some(crate::DynamicTemperatureConfig {
+                    range: 0.0,
+                    exponent: 1.0
+                })
+            }
+            .stateless_raw_greedy_equivalent()
+        );
+        assert!(
+            !TemperatureProcessor {
+                temperature: 0.0,
+                dynamic: Some(crate::DynamicTemperatureConfig {
+                    range: 0.1,
+                    exponent: 1.0
+                })
+            }
+            .stateless_raw_greedy_equivalent()
+        );
+        assert!(
+            !TemperatureProcessor {
+                temperature: 1.0,
+                dynamic: None
+            }
+            .stateless_raw_greedy_equivalent()
+        );
+        struct StatefulArgmax(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl LogitProcessor for StatefulArgmax {
+            fn process(
+                &self,
+                _: &mut [f32],
+                _: &ProcessorContext,
+                _: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn name(&self) -> &str {
+                "custom-stateful-argmax"
+            }
+            fn preserves_argmax(&self) -> bool {
+                true
+            }
+        }
+        struct FeedbackObserver;
+        impl LogitProcessor for FeedbackObserver {
+            fn process(
+                &self,
+                _: &mut [f32],
+                _: &ProcessorContext,
+                _: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn name(&self) -> &str {
+                "custom-feedback-observer"
+            }
+            fn preserves_argmax(&self) -> bool {
+                true
+            }
+            fn only_observes_committed_output(&self) -> bool {
+                true
+            }
+            fn needs_selection_feedback(&self) -> bool {
+                true
+            }
+        }
+        let process_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for processor in [
+            Box::new(StatefulArgmax(process_calls.clone())) as Box<dyn LogitProcessor>,
+            Box::new(FeedbackObserver),
+        ] {
+            let mut chain = crate::logits::ProcessorChain::new(scope.clone());
+            chain.add(processor);
+            chain.process(&mut [0.0, 1.0], &ProcessorContext::default())?;
+            assert!(
+                native_speculation_plan(&options, &chain).is_none(),
+                "argmax preservation or an observer claim cannot suppress real process/feedback semantics"
+            );
+        }
+        assert_eq!(
+            process_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the custom processor has actual per-call state that raw selection must not suppress"
+        );
+        for changed in [
+            GenerateOptions {
+                dynamic_temperature: Some(crate::DynamicTemperatureConfig {
+                    range: 0.1,
+                    exponent: 1.0,
+                }),
+                ..options.clone()
+            },
+            GenerateOptions {
+                repetition_penalty: 1.1,
+                ..options.clone()
+            },
+        ] {
+            let chain = crate::processors::build_processor_chain(
+                &changed,
+                None,
+                false,
+                None,
+                scope.clone(),
+            )?;
+            assert!(native_speculation_plan(&changed, &chain).is_none());
+        }
         Ok(())
     }
 }

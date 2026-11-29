@@ -298,6 +298,16 @@ pub trait LogitProcessor: Send + Sync {
         false
     }
 
+    /// Explicit proof that raw greedy selection can omit this processor's
+    /// process/prepare calls at speculative candidate positions. The processor
+    /// must be stateless, preserve the first winning token, have no selection
+    /// feedback or fallible per-token validation, and require no processed
+    /// distribution for later signal/selection. This is stronger than merely
+    /// preserving argmax; unknown and custom processors do not qualify.
+    fn stateless_raw_greedy_equivalent(&self) -> bool {
+        false
+    }
+
     /// Whether this processor is guaranteed to leave the position of the maximum
     /// logit unchanged, for every possible input.
     ///
@@ -458,10 +468,12 @@ impl ProcessorChain {
         self.processors.is_empty()
     }
     #[cfg(feature = "native-backend")]
-    pub(crate) fn only_observes_committed_output(&self) -> bool {
-        self.processors
-            .iter()
-            .all(|processor| processor.only_observes_committed_output())
+    pub(crate) fn supports_raw_greedy_speculation(&self) -> bool {
+        !self.selection_feedback
+            && self.processors.iter().all(|processor| {
+                processor.only_observes_committed_output()
+                    || processor.stateless_raw_greedy_equivalent()
+            })
     }
 
     /// Whether greedy selection over the raw logits gives the same token as
@@ -1633,6 +1645,12 @@ impl LogitProcessor for TemperatureProcessor {
             &[],
             &[],
         )
+    }
+
+    fn stateless_raw_greedy_equivalent(&self) -> bool {
+        // Only a static point mass. Dynamic entropy temperature and nonzero
+        // scaling retain their full per-position processing path.
+        self.temperature == 0.0 && self.dynamic.is_none_or(|config| config.range == 0.0)
     }
 
     fn preserves_argmax(&self) -> bool {

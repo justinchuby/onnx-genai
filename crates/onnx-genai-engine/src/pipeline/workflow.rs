@@ -9575,6 +9575,42 @@ pub(crate) struct WorkflowGenerationCursor {
     index: usize,
 }
 
+/// Precommit capability binding a source worker to its own queue, or to the
+/// Engine worker that authored this iteration variant. No arbitrary worker can
+/// receive another response's finality.
+#[cfg(feature = "native-backend")]
+struct NativePublicationDestination {
+    queue: Rc<std::cell::RefCell<Vec<WorkflowOutputPublication>>>,
+}
+#[cfg(feature = "native-backend")]
+impl NativePublicationDestination {
+    fn prepare(source: &WorkflowRuntime, destination: &WorkflowRuntime) -> anyhow::Result<Self> {
+        let same_worker = Rc::ptr_eq(
+            &source.worker.publication_origin,
+            &destination.worker.publication_origin,
+        );
+        let authored_variant =
+            destination
+                .worker
+                .iteration_runtimes
+                .borrow()
+                .values()
+                .any(|variant| {
+                    Rc::ptr_eq(
+                        &source.worker.publication_origin,
+                        &variant.worker.publication_origin,
+                    )
+                });
+        anyhow::ensure!(
+            same_worker || authored_variant,
+            "Native publication destination did not author this workflow variant; retain the Engine worker and its declared iteration runtime together before admission"
+        );
+        Ok(Self {
+            queue: Rc::clone(&destination.worker.last_output_publications),
+        })
+    }
+}
+
 /// The actual canonical output transaction for one stateless Native response.
 /// It is separate from token quanta: CommitOnly output finality belongs to the
 /// completed response. Dropping an unpublished response resolves this private
@@ -9583,6 +9619,7 @@ pub(crate) struct WorkflowGenerationCursor {
 struct NativeResponsePublicationTurn {
     transaction: TurnTransaction,
     origin: Rc<()>,
+    destination: NativePublicationDestination,
     resolved: bool,
 }
 #[cfg(feature = "native-backend")]
@@ -9617,7 +9654,7 @@ impl PreparedNativePublications {
         )?;
         self.turn.resolved = true;
         self.journal.record_commit(&outcome)?;
-        *runtime.worker.last_output_publications.borrow_mut() = self.journal.take();
+        *self.turn.destination.queue.borrow_mut() = self.journal.take();
         Ok(())
     }
 }
@@ -9629,6 +9666,9 @@ impl WorkflowRuntime {
     /// be mistaken for publications of this response.
     pub(crate) fn discard_committed_output_publications(&self) {
         self.worker.last_output_publications.borrow_mut().clear();
+        for variant in self.worker.iteration_runtimes.borrow().values() {
+            variant.worker.last_output_publications.borrow_mut().clear();
+        }
     }
 }
 
@@ -9760,8 +9800,11 @@ impl WorkflowGenerationCursor {
         request: PipelineGenerateRequest,
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
+        publication_destination: &WorkflowRuntime,
     ) -> anyhow::Result<Self> {
+        let destination = NativePublicationDestination::prepare(runtime, publication_destination)?;
         runtime.discard_committed_output_publications();
+        publication_destination.discard_committed_output_publications();
         Self::validate_native_publications(runtime)?;
         anyhow::ensure!(
             request.session_id.is_none(),
@@ -9792,6 +9835,7 @@ impl WorkflowGenerationCursor {
         let turn = NativeResponsePublicationTurn {
             transaction,
             origin: Rc::clone(&runtime.worker.publication_origin),
+            destination,
             resolved: false,
         };
         let mut cursor = Self::start_with_journal(runtime, request, hosted, host, Some(journal))?;
@@ -10259,4 +10303,53 @@ fn loop_plan(node: &WorkflowNode) -> anyhow::Result<WorkflowLoopPlan<'_>> {
         iteration,
         carried,
     })
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_publication_destination_tests {
+    use super::*;
+    #[test]
+    fn native_publication_destination_accepts_only_the_same_worker_or_its_authored_variant()
+    -> anyhow::Result<()> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let config = crate::EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        };
+        let engine = crate::Engine::from_dir(&path, config.clone())?;
+        let foreign = crate::Engine::from_dir(&path, config)?;
+        let same = NativePublicationDestination::prepare(&engine.workflow, &engine.workflow)?;
+        assert!(Rc::ptr_eq(
+            &same.queue,
+            &engine.workflow.worker.last_output_publications
+        ));
+        let variant = engine.workflow.iteration_runtime(
+            onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+        )?;
+        let authorized = NativePublicationDestination::prepare(&variant, &engine.workflow)?;
+        assert!(Rc::ptr_eq(
+            &authorized.queue,
+            &engine.workflow.worker.last_output_publications
+        ));
+        assert!(!Rc::ptr_eq(
+            &authorized.queue,
+            &variant.worker.last_output_publications
+        ));
+        let error = NativePublicationDestination::prepare(&variant, &foreign.workflow)
+            .err()
+            .expect(
+                "identical metadata on another worker does not establish publication authority",
+            );
+        assert!(format!("{error:#}").contains("did not author this workflow variant"));
+        assert!(
+            foreign
+                .workflow
+                .worker
+                .last_output_publications
+                .borrow()
+                .is_empty()
+        );
+        Ok(())
+    }
 }

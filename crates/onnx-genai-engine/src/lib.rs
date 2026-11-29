@@ -105,14 +105,14 @@ pub use engine::{
     GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
     LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
     MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, OrtEngineWorkerFactory, OrtSessionWorkerLoadError,
-    PackageExecutionError, PrefillRequest, PrefillResult, PrioritizedGenerateRequest,
-    PrioritizedGenerateResult, RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides,
-    ScheduledGenerateArrival, SessionCheckpoint, SessionForkError, SessionForkParticipant,
-    SessionForkParticipantKind, SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry,
-    SpeculativeMode, TokenLogprob, ToolCallPolicy, WeightAccessPattern, WeightPlacementReport,
-    XtcConfig, package_execution_error, parse_device_policy, parse_resource_limit,
-    resolve_device_vram_limit_bytes,
+    MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramSimpleConfig, OrtEngineWorkerFactory,
+    OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest, PrefillResult,
+    PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount, SamplerSequence,
+    SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionCheckpoint, SessionForkError,
+    SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan, SessionId,
+    SessionPosition, SessionPrefillCarry, SpeculativeMode, TokenLogprob, ToolCallPolicy,
+    WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
+    parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{
@@ -267,3 +267,12 @@ mod realtime_mask;
 
 pub mod constraint_workspace;
 pub use constraint_workspace::PreparedConstraint;
+
+mod token_batch;
+pub use token_batch::{
+    CommittedTokenBatch, CommittedTokenEvents, TokenBatchPermit, TokenBatchSink,
+};
+
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[doc(hidden)]
+pub use config::{NativeStreamTestCancellation, NativeStreamTestGate};
