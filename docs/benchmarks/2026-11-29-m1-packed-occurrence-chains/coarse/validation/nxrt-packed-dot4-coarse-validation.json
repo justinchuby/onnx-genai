@@ -1,0 +1,197 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-0.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::ordered_dot::tests::",
+      "--",
+      "--list"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-1.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::ordered_dot::tests::",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-2.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::grouped_matmul::packed::",
+      "--",
+      "--list"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-3.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::grouped_matmul::packed::",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-4.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::routed_moe::",
+      "--",
+      "--list"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-5.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::routed_moe::",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-6.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-packed-dot4-coarse-7.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": "74435b3f2fd9fc1279a2b5ccc62cf68fbe933d0154824c4699ecd90f82074650",
+      "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f",
+      "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7",
+      "crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa",
+      "crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "399422e213327b5f29fe384126f4d050851ec04a953dbea7cc07e139173008e9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+    }
+  }
+]

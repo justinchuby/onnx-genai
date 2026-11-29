@@ -1,0 +1,23 @@
+    Finished `test` profile [unoptimized] target(s) in 0.13s
+     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_cpu-d7c0f567211e4c44)
+kernels::routed_moe::packed_tests::declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution: test
+kernels::routed_moe::packed_tests::packed_and_mixed_output_staging_protects_every_present_source_and_padding: test
+kernels::routed_moe::packed_tests::packed_and_mixed_rows_use_exact_arena_and_refuse_before_all_source_reads: test
+kernels::routed_moe::packed_tests::packed_banks_reject_conflicting_slots_and_strides_with_projection_context: test
+kernels::routed_moe::packed_tests::packed_occurrence_whole_process: test
+kernels::routed_moe::packed_tests::profile_routed_tile_capacity_ab: test
+kernels::routed_moe::packed_tests::repeated_packed_rank_uses_four_chains_and_scalar_tail_for_every_format: test
+kernels::routed_moe::packed_tests::retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly: test
+kernels::routed_moe::packed_tests::tile_capacity_uses_only_existing_loan_and_caps_extra_bytes: test
+kernels::routed_moe::packed_tests::tiled_rank_waves_match_baseline_bits_across_formats_layouts_and_partial_tiles: test
+kernels::routed_moe::tests::malformed_scale_reports_the_actual_projection_before_output_writes: test
+kernels::routed_moe::workspace_tests::affine_moe_odd_intermediate_ignores_packed_padding: test
+kernels::routed_moe::workspace_tests::affine_moe_publishes_only_logical_output_elements_for_reversed_padded_y: test
+kernels::routed_moe::workspace_tests::affine_moe_refuses_before_data_reads_or_partial_workspace_initialization: test
+kernels::routed_moe::workspace_tests::affine_moe_stages_output_until_all_aliased_sources_are_read: test
+kernels::routed_moe::workspace_tests::affine_moe_whole_workspace_preserves_routing_bits_and_strided_rows: test
+kernels::routed_moe::workspace_tests::missing_actuals_keep_complete_conservative_budget_and_stale_metadata_fails: test
+kernels::routed_moe::workspace_tests::one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly: test
+kernels::routed_moe::workspace_tests::row_borrowing_depends_on_inner_axis_not_whole_tensor_contiguity: test
+
+19 tests, 0 benchmarks

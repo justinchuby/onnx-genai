@@ -1964,3 +1964,12 @@ format/layout, minimum-workspace, MLAS parity, family graduation or model
 throughput conclusion. The standalone compiler probe has vector multiplies
 and scalar additions; it does not establish complete SIMD accumulation or
 register-only execution in the operator endpoints.
+
+The [independent coarse-dispatch cohort](../benchmarks/2026-11-29-m1-packed-occurrence-chains/coarse/README.md)
+retains another 576 formal processes and 32 smokes. Two four-occurrence cells
+resolve reductions, eight cells are unresolved, and six fail repetition
+controls. The critical routed two-occurrence cell is unqualified, with a
+positive median paired contrast; it does not demonstrate the original
+regression fixed. Neither production candidate is adopted. No timing cohort
+was rerun for sign/noise; broader timing and a full CPU matrix are not run for
+this unadopted implementation. Existing production loops remain in place.

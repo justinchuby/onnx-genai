@@ -1,0 +1,5 @@
+   Compiling onnx-runtime-memory-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-api)
+   Compiling onnx-runtime-memory-governor v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-governor)
+   Compiling onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)
+   Compiling onnx-runtime-ep-cpu v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu)
+    Finished `release` profile [optimized] target(s) in 3m 32s

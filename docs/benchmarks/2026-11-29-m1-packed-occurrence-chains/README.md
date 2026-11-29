@@ -1,5 +1,10 @@
 # Packed occurrence chains: candidate evidence
 
-The [initial portable candidate](initial/README.md) is not adopted. All 576 formal processes and 32 smokes retain exact output/resource guards, but routed two-occurrence execution has a qualified complete-process CPU increase. Four/eight-occurrence cells improve; five cells fail repeat controls. No observations are dropped or timing cohorts rerun for sign/noise.
+Neither candidate is adopted. Both preserve exact output and resource guards on all measured processes, but the available performance evidence does not support landing either production implementation.
 
-A follow-up static specialization is being evaluated to remove the four-item check from small groups' decoded-block loops. It keeps the private Dot trait and affine path, resolving packed routed mode once per projection and grouped mode once per expert group. This is an unmeasured candidate fix, not an attribution of the original regression or an adoption decision. No new resource interface, workspace layout or quota boundary is introduced.
+- The [initial portable candidate](initial/README.md) has a qualified routed two-occurrence complete-process CPU increase. Four/eight-occurrence cells improve; five cells fail repetition controls.
+- The [coarse static specialization](coarse/README.md) selects scalar/four-chain mode before decoded-block traversal. Two four-occurrence cells resolve reductions, eight cells are unresolved, and six are unqualified. Routed two-occurrence execution fails repetition controls, so this cohort does not demonstrate the initial regression fixed.
+
+Each independent cohort retains 576 formal processes and 32 smokes, both source snapshots, executable provenance and all controls. No observations are dropped or timing cohorts rerun for sign/noise. The coarse source change tests a hypothesis about the original regression; it does not establish its cause.
+
+Neither candidate adds a resource interface, workspace region or quota boundary. The current production loops remain in place. These small resident Q8_0/preferred-workspace studies establish no general model throughput, MLAS parity or family graduation.
