@@ -15627,7 +15627,9 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
     graph.add_output(out);
 
     let counting = Arc::new(CountingAllocator::default());
-    let mut ep = CpuExecutionProvider::new().with_memory(counting.clone());
+    let mut ep = CpuExecutionProvider::new()
+        .with_memory(counting.clone())
+        .unwrap();
     ep.initialize(&Default::default()).unwrap();
 
     let mut executor =
@@ -18719,7 +18721,9 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
     }
     for stage in 1..=4 {
         let allocations = Arc::new(Allocations::default());
-        let mut cpu = CpuExecutionProvider::new().with_memory(allocations.clone());
+        let mut cpu = CpuExecutionProvider::new()
+            .with_memory(allocations.clone())
+            .unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         let ep = Arc::new(OutputWorkspaceProbeEp {
             deferred: true,
@@ -19666,4 +19670,67 @@ fn input_loan_cleanup_drains_all_aliases_even_after_provider_deallocation_error(
         assert!(!executor.buffers[&vid].is_borrowed());
     }
     executor.unbind_borrowed_inputs().unwrap();
+}
+
+#[test]
+fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_and_panic() {
+    for stage in [1, 2, 3, 4] {
+        let mut cpu = CpuExecutionProvider::new();
+        cpu.initialize(&EpConfig::default()).unwrap();
+        let failure = Arc::new(AtomicU8::new(stage));
+        let ep = Arc::new(OutputWorkspaceProbeEp {
+            deferred: true,
+            failure: failure.clone(),
+            cpu,
+            plans: Default::default(),
+        });
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("borrowed", DataType::Float32, static_shape([3]));
+        graph.add_input(input);
+        let output = graph.create_named_value("result", DataType::Float32, static_shape([3]));
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "OutputWorkspaceProbe",
+            vec![Some(input)],
+            vec![output],
+        ));
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let tensor = Tensor::from_f32(&[3], &[1., 2., 3.]).unwrap();
+        let inputs = [(
+            "borrowed",
+            crate::HostTensorRef::new(DataType::Float32, &[3], tensor.as_bytes()).unwrap(),
+        )];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.run_scoped_host_inputs(&inputs)
+        }));
+        if stage == 3 {
+            assert!(result.is_err(), "panic control must run");
+        } else {
+            let error = result.unwrap().unwrap_err().to_string();
+            assert!(error.contains("forced output"), "stage {stage}: {error}");
+        }
+        assert!(
+            executor
+                .scratch_external_bindings
+                .inputs
+                .values()
+                .all(|value| value.ptr == 0)
+        );
+        assert!(
+            executor
+                .scratch_input_infos
+                .iter()
+                .all(|value| value.base_ptr == 0 && !value.present)
+        );
+        assert!(executor.decode_view_plan.is_none());
+        assert!(executor.cap().capture_warm_signature.is_none());
+        assert!(executor.parked_input_buffers.is_empty());
+        drop(tensor);
+        failure.store(0, Ordering::SeqCst);
+        let fresh = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
+        // A subsequent ordinary run must rebuild valid bindings after cleanup.
+        executor.run(&[("borrowed", &fresh)]).unwrap();
+    }
 }

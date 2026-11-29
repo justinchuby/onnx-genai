@@ -272,7 +272,14 @@ fn child_workspace_scope_returns_owners_on_planner_kernel_error_and_unwind() {
                 .unwrap()
                 .to_string();
             assert!(capture.contains("parent executor"), "{capture}");
-            loan.run(&inputs, &HashMap::new())
+            loan.run(
+                &inputs,
+                &ChildCaptureScope {
+                    owned: &HashMap::new(),
+                    scoped: &HashMap::new(),
+                    source: &ExternalBindings::default(),
+                },
+            )
         }));
         if stage == 3 {
             assert!(result.is_err());

@@ -880,6 +880,7 @@ fn l1_required_symbols_resolve() {
     // served, so their absence has to fail here instead.
     for symbol in [
         &b"nxrt_ep_compiled_node_count"[..],
+        &b"nxrt_ep_compiled_graph_node_count"[..],
         &b"nxrt_ep_reset_compiled_node_count"[..],
         &b"nxrt_ep_get_capability_call_count"[..],
         &b"nxrt_ep_reset_get_capability_call_count"[..],
@@ -981,6 +982,7 @@ fn l1_no_symbol_leakage() {
             *name != "CreateEpFactories"
                 && *name != "ReleaseEpFactory"
                 && *name != "nxrt_ep_compiled_node_count"
+                && *name != "nxrt_ep_compiled_graph_node_count"
                 && *name != "nxrt_ep_reset_compiled_node_count"
                 && *name != "nxrt_ep_get_capability_call_count"
                 && *name != "nxrt_ep_reset_get_capability_call_count"

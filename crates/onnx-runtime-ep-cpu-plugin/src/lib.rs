@@ -223,7 +223,11 @@ pub unsafe extern "C" fn CreateEpFactories(
                 out_factories_raw,
                 max_factories,
                 out_num_raw,
-                || Box::new(CpuExecutionProvider::for_ort_plugin()),
+                || {
+                    Box::new(CpuExecutionProvider::for_ort_plugin().with_graph_compiler(
+                        std::sync::Arc::new(onnx_runtime_session::NativeGraphCompiler::default()),
+                    ))
+                },
                 entries,
             )
         };
@@ -315,6 +319,13 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_compiled_node_count() -> usize {
     onnx_runtime_ep_plugin::ep::compiled_node_count()
+}
+
+/// Number of graph kernels compiled since the compiled-node counter reset.
+/// This distinguishes native control flow from ORT executing claimed leaves.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_ep_compiled_graph_node_count() -> usize {
+    onnx_runtime_ep_plugin::ep::compiled_graph_node_count()
 }
 
 /// Number of node inputs this EP reported to its kernels as session-lifetime

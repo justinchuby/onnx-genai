@@ -41,6 +41,13 @@ pub struct CpuExecutionProvider {
     standalone: bool,
     device: DeviceId,
     initialized: bool,
+    context: std::sync::Arc<CpuExecutionContext>,
+    graph_compiler: Option<std::sync::Arc<dyn onnx_runtime_ep_api::GraphKernelCompiler>>,
+}
+
+/// One immutable resource family shared by the facade and every native leaf.
+/// In particular the lazy local workspace belongs here, not to each fork.
+struct CpuExecutionContext {
     registry: OpRegistry,
     resources: CpuMemoryResources,
     local_workspace: std::sync::OnceLock<
@@ -63,7 +70,7 @@ impl std::fmt::Debug for CpuExecutionProvider {
         f.debug_struct("CpuExecutionProvider")
             .field("device", &self.device)
             .field("initialized", &self.initialized)
-            .field("registered_ops", &self.registry.len())
+            .field("registered_ops", &self.context.registry.len())
             .finish()
     }
 }
@@ -127,10 +134,13 @@ impl CpuExecutionProvider {
             standalone,
             device: DeviceId::cpu(),
             initialized: false,
-            registry: build_cpu_registry_with_resources(resources.clone(), standalone),
-            resources,
-            local_workspace: std::sync::OnceLock::new(),
-            memory: default_cpu_memory(),
+            context: std::sync::Arc::new(CpuExecutionContext {
+                registry: build_cpu_registry_with_resources(resources.clone(), standalone),
+                resources,
+                local_workspace: std::sync::OnceLock::new(),
+                memory: default_cpu_memory(),
+            }),
+            graph_compiler: None,
         }
     }
 
@@ -144,9 +154,38 @@ impl CpuExecutionProvider {
     pub fn with_memory(
         mut self,
         memory: std::sync::Arc<dyn onnx_runtime_memory_api::DeviceAllocator>,
+    ) -> Result<Self> {
+        self.context_mut()?.memory = memory;
+        Ok(self)
+    }
+
+    fn context_mut(&mut self) -> Result<&mut CpuExecutionContext> {
+        std::sync::Arc::get_mut(&mut self.context).ok_or_else(|| EpError::KernelFailed(
+            "CPU execution context is already shared with a native graph; configure its allocator before publishing or forking the provider, rather than splitting its workspace and memory authorities".into()
+        ))
+    }
+
+    /// Install the host runtime's graph compiler. Native leaf forks omit this
+    /// hook so compiling a control-flow graph cannot recursively compile itself.
+    pub fn with_graph_compiler(
+        mut self,
+        compiler: std::sync::Arc<dyn onnx_runtime_ep_api::GraphKernelCompiler>,
     ) -> Self {
-        self.memory = memory;
+        self.graph_compiler = Some(compiler);
         self
+    }
+
+    pub fn fork_for_native_execution(&self) -> Result<std::sync::Arc<Self>> {
+        if !self.initialized {
+            return Err(EpError::KernelFailed("cannot fork an uninitialized CPU execution context; initialize the provider before compiling native graphs".into()));
+        }
+        Ok(std::sync::Arc::new(Self {
+            standalone: self.standalone,
+            device: self.device,
+            initialized: true,
+            context: std::sync::Arc::clone(&self.context),
+            graph_compiler: None,
+        }))
     }
 
     /// Construct and initialize a CPU EP with explicit session memory resources.
@@ -157,13 +196,14 @@ impl CpuExecutionProvider {
     }
 
     fn workspace_pool(&self) -> Result<&onnx_runtime_memory_governor::HostWorkspacePool> {
-        if let Some(pool) = self.resources.workspace_pool() {
+        if let Some(pool) = self.context.resources.workspace_pool() {
             return Ok(pool);
         }
-        if self.resources.is_governed() {
+        if self.context.resources.is_governed() {
             return Err(EpError::KernelFailed("CPU workspace has governed weights but no Host workspace resource domain; supply CpuMemoryResources::with_workspace_pool from the same model governor before constructing the provider".into()));
         }
-        self.local_workspace
+        self.context
+            .local_workspace
             .get_or_init(|| {
                 onnx_runtime_memory_governor::HostWorkspacePool::ungoverned()
                     .map_err(std::sync::Arc::new)
@@ -177,7 +217,7 @@ impl CpuExecutionProvider {
 
     /// Borrow the CPU op registry (shared with the session layer).
     pub fn registry(&self) -> &OpRegistry {
-        &self.registry
+        &self.context.registry
     }
 }
 
@@ -363,6 +403,43 @@ fn current_workspace_context() -> onnx_runtime_ep_api::WorkspaceContextKey {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn nested_graph_policy(&self) -> onnx_runtime_ep_api::NestedGraphPolicy {
+        self.graph_compiler.as_ref().map_or(
+            onnx_runtime_ep_api::NestedGraphPolicy::PartitionIndependently,
+            |compiler| compiler.nested_graph_policy(),
+        )
+    }
+
+    fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
+        match &self.graph_compiler {
+            Some(compiler) => {
+                // Borrow a hook-free facade during discovery: no executor or
+                // workspace is built, and recursive capability queries terminate.
+                let leaf = Self {
+                    standalone: self.standalone,
+                    device: self.device,
+                    initialized: self.initialized,
+                    context: std::sync::Arc::clone(&self.context),
+                    graph_compiler: None,
+                };
+                compiler.claim_graph(graph, &leaf)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
+            "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id.0
+        )))?;
+        compiler.compile(request, self.fork_for_native_execution()?, shapes, opset)
+    }
+
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         onnx_runtime_ep_api::WorkspaceContextReader::new(current_workspace_context)
     }
@@ -374,11 +451,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.resources.cache_retention().is_admitted()
+        if self.context.resources.cache_retention().is_admitted()
             && ((node.is_default_domain() && node.op_type == "MatMul")
                 || (node.domain == "com.microsoft" && node.op_type == "FusedMatMulBias"))
         {
-            let mut prepack = crate::kernels::matmul::MatMulPrepack::new(self.resources.clone());
+            let mut prepack =
+                crate::kernels::matmul::MatMulPrepack::new(self.context.resources.clone());
             prepack.set_constant_inputs(constant_inputs);
             if prepack.prepare_constants(constants)? {
                 return Ok(prepack.shareable_constant_state());
@@ -386,7 +464,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (
-            self.resources.cache_retention().is_admitted(),
+            self.context.resources.cache_retention().is_admitted(),
             node,
             constant_inputs,
             constants,
@@ -466,8 +544,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         } else {
             &op.domain
         };
-        let Some(factory) = self.registry.lookup(&op.op_type, &op.domain, opset) else {
+        let Some(factory) = self.context.registry.lookup(&op.op_type, &op.domain, opset) else {
             if let Some(since) = self
+                .context
                 .registry
                 .earliest_since_version(&op.op_type, &op.domain)
             {
@@ -723,6 +802,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let cost = Cost::ZERO.with_bytes_moved(bytes_moved);
         KernelMatch::Supported {
             workspace_planning: self
+                .context
                 .registry
                 .workspace_planning(&op.op_type, &op.domain, opset)
                 .expect("supported kernel has a versioned registration"),
@@ -738,6 +818,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         // (since_version 1) always match; opset-specialized ops (e.g. Softmax,
         // registered at both 1 and 13) get the version-correct kernel.
         let factory = self
+            .context
             .registry
             .lookup(&op.op_type, &op.domain, opset)
             .ok_or_else(|| EpError::NoEpForOp {
@@ -758,7 +839,7 @@ impl ExecutionProvider for CpuExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
         let mut passes = cpu_optimization_passes();
-        if self.registry.supports(
+        if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
@@ -772,13 +853,14 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn host_payload_funding(&self) -> Option<onnx_runtime_ep_api::HostPayloadFunding> {
-        self.resources
+        self.context
+            .resources
             .buffer_memory()
             .map(crate::CpuBufferMemory::host_payload_funding)
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
-        if let Some(memory) = self.resources.buffer_memory() {
+        if let Some(memory) = self.context.resources.buffer_memory() {
             return memory.allocate(size, alignment, self.device);
         }
 
@@ -790,15 +872,19 @@ impl ExecutionProvider for CpuExecutionProvider {
         // allocator is written once rather than once per backend. The default
         // is `HostAllocator`, which is the `std::alloc` code this used to
         // inline.
-        let ptr = self.memory.allocate(size, alignment).map_err(|error| {
-            // Keep what the allocator said. Reporting every failure as "out of
-            // memory" describes an alignment rejection, or a substituted
-            // allocator refusing for its own reason, as exhausted RAM and sends
-            // the reader looking in the wrong place.
-            EpError::KernelFailed(format!(
-                "cpu_ep: could not allocate {size} bytes aligned to {alignment}: {error}"
-            ))
-        })?;
+        let ptr = self
+            .context
+            .memory
+            .allocate(size, alignment)
+            .map_err(|error| {
+                // Keep what the allocator said. Reporting every failure as "out of
+                // memory" describes an alignment rejection, or a substituted
+                // allocator refusing for its own reason, as exhausted RAM and sends
+                // the reader looking in the wrong place.
+                EpError::KernelFailed(format!(
+                    "cpu_ep: could not allocate {size} bytes aligned to {alignment}: {error}"
+                ))
+            })?;
         // SAFETY: `ptr` is a fresh, unique, non-null allocation of at least
         // `size` bytes aligned to `alignment`, owned by this EP and freed
         // exactly once in `deallocate` (invariant #2). No other handle aliases
@@ -884,10 +970,10 @@ impl ExecutionProvider for CpuExecutionProvider {
             return Ok(());
         };
         // SAFETY: `ptr`, `size` and `align` are the triple this EP obtained
-        // from `self.memory` in `allocate` (invariant #2); `into_raw` consumed
+        // from `self.context.memory` in `allocate` (invariant #2); `into_raw` consumed
         // the owning handle so no alias remains, and this is the single free of
         // that allocation.
-        unsafe { self.memory.deallocate(ptr, size, align) };
+        unsafe { self.context.memory.deallocate(ptr, size, align) };
         Ok(())
     }
 
@@ -1676,6 +1762,7 @@ mod tests {
                 _ => {}
             }
             let since = ep
+                .context
                 .registry
                 .earliest_since_version(op, "")
                 .unwrap_or_else(|| panic!("no standard-domain registration for {op}"));
@@ -1938,7 +2025,7 @@ mod tests {
         let created = Arc::new(AtomicUsize::new(0));
         let queried = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         for (revision, since) in [(0, 1), (1, 13)] {
-            ep.registry.register(
+            ep.context_mut().unwrap().registry.register(
                 onnx_runtime_ep_api::OpKey::new("FactoryMetadataProbe", "pkg.claim", since),
                 onnx_runtime_ep_api::WorkspacePlanning::None,
                 Box::new(Gate {
@@ -1969,7 +2056,7 @@ mod tests {
         assert_eq!(created.load(Ordering::Relaxed), 0);
         assert_eq!(queried[0].load(Ordering::Relaxed), 2);
         assert_eq!(queried[1].load(Ordering::Relaxed), 2);
-        ep.registry.register(
+        ep.context_mut().unwrap().registry.register(
             onnx_runtime_ep_api::OpKey::new("NoExtraGate", "pkg.claim", 1),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(NoGate),
@@ -2665,5 +2752,110 @@ mod tests {
             ep.deallocate(dst).unwrap();
             assert_eq!(backing, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod graph_execution_context_tests {
+    use super::*;
+    use onnx_runtime_ep_api::{GraphKernelCompiler, GraphKernelRequest};
+    use onnx_runtime_ir::{Graph, NodeId};
+    use std::sync::Arc;
+
+    struct ProbeCompiler;
+    impl GraphKernelCompiler for ProbeCompiler {
+        fn claim_graph(&self, graph: &Graph, leaf: &dyn ExecutionProvider) -> Result<Vec<NodeId>> {
+            assert!(
+                leaf.claim_graph(graph)?.is_empty(),
+                "leaf query cannot recurse into this compiler"
+            );
+            Ok(graph.nodes.keys().collect())
+        }
+        fn compile(
+            &self,
+            _: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            _: &[Vec<usize>],
+            _: u64,
+        ) -> Result<Box<dyn Kernel>> {
+            assert!(leaf.claim_graph(&Graph::new())?.is_empty());
+            Err(EpError::KernelFailed(
+                "probe compiler deliberately stops before executing".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn graph_leaf_forks_share_the_registry_allocator_and_single_lazy_workspace() {
+        let root = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+        assert!(root.context.local_workspace.get().is_none());
+        let first = root.fork_for_native_execution().unwrap();
+        let second = root.fork_for_native_execution().unwrap();
+        assert!(Arc::ptr_eq(&root.context, &first.context));
+        assert!(Arc::ptr_eq(&root.context, &second.context));
+        assert!(Arc::ptr_eq(&root.context.memory, &first.context.memory));
+        assert!(std::ptr::eq(root.registry(), second.registry()));
+        assert!(first.context.local_workspace.get().is_none());
+        assert!(std::ptr::eq(
+            first.workspace_pool().unwrap(),
+            second.workspace_pool().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            root.workspace_pool().unwrap(),
+            first.workspace_pool().unwrap()
+        ));
+        let weak = Arc::downgrade(&root.context);
+        drop(root);
+        let buffer = first.allocate(32, 64).unwrap();
+        second.deallocate(buffer).unwrap();
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none(), "last leaf releases the context");
+    }
+
+    #[test]
+    fn fork_requires_initialization_and_rejects_allocator_splitting() {
+        let root = CpuExecutionProvider::new();
+        let error = root.fork_for_native_execution().unwrap_err().to_string();
+        assert!(error.contains("initialize the provider"), "{error}");
+        let mut root = root;
+        root.initialize(&Default::default()).unwrap();
+        let leaf = root.fork_for_native_execution().unwrap();
+        let error = root
+            .with_memory(default_cpu_memory())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("already shared") && error.contains("before publishing"),
+            "{error}"
+        );
+        let buffer = leaf.allocate(8, 64).unwrap();
+        leaf.deallocate(buffer).unwrap();
+    }
+
+    #[test]
+    fn discovery_and_compilation_receive_hook_free_leaf_contexts() {
+        let mut root = CpuExecutionProvider::new().with_graph_compiler(Arc::new(ProbeCompiler));
+        root.initialize(&Default::default()).unwrap();
+        let mut graph = Graph::new();
+        let id = graph.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
+        assert_eq!(root.claim_graph(&graph).unwrap(), [id]);
+        let leaf = root.fork_for_native_execution().unwrap();
+        assert!(leaf.claim_graph(&graph).unwrap().is_empty());
+        let error = match root.get_graph_kernel(
+            GraphKernelRequest {
+                scope: onnx_runtime_ep_api::GraphKernelScope::Unscoped,
+                graph: &graph,
+                node: graph.node(id),
+                inputs: &[],
+            },
+            &[],
+            24,
+        ) {
+            Ok(_) => panic!("probe must reach its deliberate error"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("probe compiler deliberately"), "{error}");
     }
 }

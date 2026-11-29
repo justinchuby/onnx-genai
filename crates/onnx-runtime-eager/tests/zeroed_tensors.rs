@@ -67,8 +67,11 @@ impl DeviceAllocator for DirtyAllocator {
 
 #[test]
 fn a_zeroed_tensor_is_zero_even_when_the_allocator_returns_dirty_memory() {
-    let provider: Arc<dyn ExecutionProvider> =
-        Arc::new(CpuExecutionProvider::new().with_memory(Arc::new(DirtyAllocator)));
+    let provider: Arc<dyn ExecutionProvider> = Arc::new(
+        CpuExecutionProvider::new()
+            .with_memory(Arc::new(DirtyAllocator))
+            .unwrap(),
+    );
 
     // Rank 3 with a static middle axis, the shape a hybrid decoder's
     // `conv_state` has.
@@ -85,8 +88,11 @@ fn a_zeroed_tensor_is_zero_even_when_the_allocator_returns_dirty_memory() {
 
 #[test]
 fn a_zeroed_tensor_of_no_elements_is_still_a_valid_tensor() {
-    let provider: Arc<dyn ExecutionProvider> =
-        Arc::new(CpuExecutionProvider::new().with_memory(Arc::new(DirtyAllocator)));
+    let provider: Arc<dyn ExecutionProvider> = Arc::new(
+        CpuExecutionProvider::new()
+            .with_memory(Arc::new(DirtyAllocator))
+            .unwrap(),
+    );
 
     // A growable KV input starts with an empty sequence axis, so this shape is
     // reached on every hybrid decoder's first step.
