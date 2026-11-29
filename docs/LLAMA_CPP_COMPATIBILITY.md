@@ -717,7 +717,10 @@ parity. These upstream capabilities remain incomplete:
 - Video decision inputs, broader audio codecs and additional DSP operations/conventions,
   joint/packed decision heads and shared generation/decision entry points.
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
-- Bare GGUF graph import, filename-based GGUF quantization selection and selective sidecar management.
+- Bare GGUF executable graph import remains incomplete. Cache-only filename quant/shard
+  selection and selective sidecar management are implemented separately; see
+  [managed models](MODEL_MANAGEMENT.md#gguf-filename-selection-and-sidecars) for
+  their execution boundary, quotas and durable transaction scope.
   Native nxrt packages can explicitly bind GGUF or SafeTensors weights to their
   ONNX graphs through schema `v1.17` `graph_weights`; decoder, workflow and MTP
   loading share the bindings. Exact tensor dtype/shape matching is required.

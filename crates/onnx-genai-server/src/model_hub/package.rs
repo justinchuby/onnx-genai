@@ -67,6 +67,12 @@ impl IndexProbe {
     }
 }
 
+pub(super) struct PreparedPackageManifest {
+    bytes: Vec<u8>,
+    admitted_bytes: u64,
+    pub(super) declared: bool,
+}
+
 impl HubClient {
     async fn read_package_index<T: DeserializeOwned>(
         &self,
@@ -152,11 +158,51 @@ impl HubClient {
         Ok(IndexProbe::Bytes(bytes))
     }
 
+    /// Bounded, integrity-checked classification bytes are consumed by package
+    /// selection too, so a recognized manifest is fetched/admitted only once.
+    pub(super) async fn probe_package_manifest(
+        &self,
+        model: &HubModel,
+        info: &RepositoryInfo,
+        limits: HubLimits,
+    ) -> anyhow::Result<Option<PreparedPackageManifest>> {
+        let Some(file) = info
+            .siblings
+            .iter()
+            .find(|file| file.rfilename == "manifest.json")
+        else {
+            return Ok(None);
+        };
+        validate_commit(&info.sha, model.id())?;
+        let mut names = BTreeSet::new();
+        for file in &info.siblings {
+            ensure!(
+                valid_file(&file.rfilename) && names.insert(&file.rfilename),
+                "Hub file {:?} has an unsafe or duplicate path; repair repository metadata",
+                file.rfilename
+            );
+        }
+        let mut admitted_bytes = 0;
+        admit_planning_index(file, 1, &mut admitted_bytes, limits)?;
+        let bytes=self.read_package_index_bytes(model,&info.sha,file).await?.bounded(file).context("classify repository manifest before deciding executable package versus cache-only GGUF; publish a bounded explicit nxrt manifest or remove unrelated oversized manifest metadata")?;
+        // Canonical recognition returns false for both malformed JSON and a
+        // valid unrelated application document. Purpose classification must
+        // retain the syntax error instead of treating it as artifact authority.
+        serde_json::from_slice::<serde_json::Value>(&bytes).with_context(||format!("parse package index {:?} for model {}; invalid JSON cannot classify executable package versus cache-only GGUF purpose; repair the JSON document before retrying",file.rfilename,model.id()))?;
+        let declared = onnx_model_package::is_model_package_manifest(&bytes);
+        Ok(Some(PreparedPackageManifest {
+            bytes,
+            admitted_bytes,
+            declared,
+        }))
+    }
+
     pub(super) async fn select_package_files(
         &self,
         model: &HubModel,
         info: &mut RepositoryInfo,
         limits: HubLimits,
+        prepared: Option<PreparedPackageManifest>,
     ) -> anyhow::Result<()> {
         // Default downloads preserve all declared runtime candidates; only an
         // explicit variant resolves a name. Unindexed repositories retain the
@@ -180,18 +226,32 @@ impl HubClient {
         }
         let file = info.siblings.iter().find(|file| file.rfilename == "manifest.json")
             .with_context(|| format!("model {} requires a model-package manifest.json for its explicit variant; publish the executable graph and variant index", model.id()))?;
-        let mut planning_bytes = 0;
-        admit_planning_index(file, 1, &mut planning_bytes, limits)?;
-        let probe = self
-            .read_package_index_bytes(model, &info.sha, file)
-            .await?;
+        let (probe, mut planning_bytes, recognized) = match prepared {
+            Some(prepared) => (
+                IndexProbe::Bytes(prepared.bytes),
+                prepared.admitted_bytes,
+                Some(prepared.declared),
+            ),
+            None => {
+                let mut bytes = 0;
+                admit_planning_index(file, 1, &mut bytes, limits)?;
+                (
+                    self.read_package_index_bytes(model, &info.sha, file)
+                        .await?,
+                    bytes,
+                    None,
+                )
+            }
+        };
         if model.variant().is_none() && matches!(&probe, IndexProbe::Oversized) {
             // Do not classify/prune an index beyond the bounded probe. Its full
             // transfer still obeys the ordinary file quota, length and hash checks.
             return Ok(());
         }
         let bytes = probe.bounded(file)?;
-        if model.variant().is_none() && !onnx_model_package::is_model_package_manifest(&bytes) {
+        if model.variant().is_none()
+            && !recognized.unwrap_or_else(|| onnx_model_package::is_model_package_manifest(&bytes))
+        {
             // Share local loading's canonical content recognition. A flat ONNX
             // repository may carry an unrelated application manifest.
             return Ok(());
@@ -328,7 +388,9 @@ pub(crate) mod tests {
                 );
             }
         }
-        if default_selection && fixture_name == "tiny-native-engine" {
+        if (default_selection || fault == Some("distinct_named_roots"))
+            && fixture_name == "tiny-native-engine"
+        {
             // The declared GPU candidate has a different ONNX result (token 0).
             // CPU execution must still select the CPU graph producing token 1,
             // regardless of author order; no GPU execution is claimed here.
@@ -375,7 +437,7 @@ pub(crate) mod tests {
                 "model_file":"model.onnx.textproto","inference_metadata":"inference_metadata.yaml","tokenizer":tokenizer_reference
             }}})
         };
-        let mut component = serde_json::json!({"component_name":"model","variants":{"large":entry("large"),"other":entry("large"),"small":entry("small")}});
+        let mut component = serde_json::json!({"component_name":"model","variants":{"large":entry("large"),"other":entry("small"),"small":entry("small")}});
         if default_selection {
             let cpu_first = fault == Some("cpu_first");
             for (key, cpu) in [("large", cpu_first), ("other", !cpu_first)] {
@@ -495,6 +557,25 @@ pub(crate) mod tests {
                 b"ordinary repository documentation".to_vec(),
             );
         }
+        if matches!(
+            fault,
+            Some("classification_unrelated" | "classification_invalid")
+        ) {
+            files = BTreeMap::from([
+                (
+                    "manifest.json".into(),
+                    if fault == Some("classification_invalid") {
+                        b"{".to_vec()
+                    } else {
+                        br#"{"application":"unrelated"}"#.to_vec()
+                    },
+                ),
+                (
+                    "model-Q4_K_M.gguf".into(),
+                    b"opaque cache-only GGUF artifact".to_vec(),
+                ),
+            ]);
+        }
         let mut siblings = files
             .iter()
             .map(|(name, bytes)| {
@@ -507,7 +588,7 @@ pub(crate) mod tests {
         // available for this unselected weight, so any accidental fetch fails.
         if !flat {
             siblings.push(
-                serde_json::json!({"rfilename":if default_selection && fault != Some("declared_huge") { "unrelated/unselected.gguf" } else { "large/unselected.gguf" },"size":1_000_000_000_u64}),
+                serde_json::json!({"rfilename":if (default_selection && fault != Some("declared_huge")) || fault==Some("distinct_named_roots") { "unrelated/unselected.gguf" } else { "large/unselected.gguf" },"size":1_000_000_000_u64}),
             );
         }
         let index = siblings
@@ -626,7 +707,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut transfer = cache.begin(plan).unwrap();
+        let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         assert_eq!(
             client
@@ -708,7 +789,7 @@ pub(crate) mod tests {
                 .unwrap();
                 let planned_bytes = plan.bytes();
                 assert!(plan.files.iter().all(|file| file.sha256.is_some()));
-                let mut transfer = cache.begin(plan).unwrap();
+                let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
                 let (control, mut pause) = tokio::sync::watch::channel(false);
                 if default_selection {
                     let paused = client
@@ -812,7 +893,9 @@ pub(crate) mod tests {
                     panic!("completed selected transfer must resume and publish");
                 };
                 let published = completed.publish().unwrap();
-                let spec = published.spec();
+                let spec = published
+                    .executable_spec()
+                    .expect("executable package fixture");
                 assert_eq!(spec.package_variant.as_deref(), variant);
                 assert_eq!(spec.id, id);
                 let control = if default_selection {
@@ -909,7 +992,14 @@ pub(crate) mod tests {
                 .unwrap();
                 assert!(pending.is_empty());
                 assert_eq!(packages.len(), 1);
-                assert_eq!(packages[0].spec().package_variant.as_deref(), variant);
+                assert_eq!(
+                    packages[0]
+                        .executable_spec()
+                        .expect("executable package fixture")
+                        .package_variant
+                        .as_deref(),
+                    variant
+                );
                 assert_eq!(packages[0].id(), id);
                 task.abort();
             }
@@ -963,7 +1053,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            let transfer = cache.begin(plan).unwrap();
+            let transfer = cache.begin_seeded(plan, &[]).unwrap();
             let (_control, mut pause) = tokio::sync::watch::channel(false);
             let crate::model_cache::TransferOutcome::Complete(completed) =
                 transfer.run(&client, &mut pause, |_| {}).await
@@ -972,7 +1062,12 @@ pub(crate) mod tests {
             };
             let published = completed.publish().unwrap();
             assert_eq!(
-                published.spec().path.join("large").exists(),
+                published
+                    .executable_spec()
+                    .expect("executable package fixture")
+                    .path
+                    .join("large")
+                    .exists(),
                 default_selection
             );
             let control = if default_selection {
@@ -984,13 +1079,21 @@ pub(crate) mod tests {
                 onnx_genai_engine::EngineDecodeBackend::Native,
                 onnx_genai_engine::EngineDecodeBackend::Ort,
             ] {
-                let paths = std::iter::once(published.spec().path).chain(
+                let paths = std::iter::once(
+                    published
+                        .executable_spec()
+                        .expect("executable package fixture")
+                        .path,
+                )
+                .chain(
                     control
                         .as_ref()
                         .map(|(_, _, transfer)| transfer.path().to_path_buf()),
                 );
                 for path in paths {
-                    let mut spec = published.spec();
+                    let mut spec = published
+                        .executable_spec()
+                        .expect("executable package fixture");
                     spec.path = path;
                     spec.eager = true;
                     let mut config = crate::ServerConfig::default();
@@ -1135,7 +1238,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut transfer = cache.begin(plan).unwrap();
+        let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         let error = client
             .download(&mut transfer, &mut pause, |_| {})
@@ -1155,7 +1258,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let transfer = cache.begin(plan).unwrap();
+        let transfer = cache.begin_seeded(plan, &[]).unwrap();
         let crate::model_cache::TransferOutcome::Complete(completed) =
             transfer.run(&client, &mut pause, |_| {}).await
         else {
@@ -1165,7 +1268,10 @@ pub(crate) mod tests {
         assert_eq!(published.id(), "owner/package");
         assert!(
             onnx_genai_ort::ModelDirectory::load_with_package_selection(
-                &published.spec().path,
+                &published
+                    .executable_spec()
+                    .expect("executable package fixture")
+                    .path,
                 &HubModel::new("owner/package".into(), "main".into())
                     .unwrap()
                     .package_selection()
@@ -1206,7 +1312,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut transfer = cache.begin(plan).unwrap();
+        let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         assert_eq!(
             client
@@ -1267,7 +1373,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            let mut transfer = cache.begin(plan).unwrap();
+            let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
             let (_control, mut pause) = tokio::sync::watch::channel(false);
             assert_eq!(
                 client
@@ -1361,7 +1467,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut transfer = cache.begin(plan).unwrap();
+        let mut transfer = cache.begin_seeded(plan, &[]).unwrap();
         let (_control, mut pause) = tokio::sync::watch::channel(false);
         let error = client
             .download(&mut transfer, &mut pause, |_| {})
@@ -1529,5 +1635,151 @@ pub(crate) mod tests {
         );
         assert_eq!(trace.lock().unwrap().len(), 2);
         task.abort();
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn explicit_named_variant_roots_transfer_and_execute_distinct_native_graphs() {
+        let (client, trace, server) = variant_hub(
+            "tiny-native-engine",
+            false,
+            false,
+            Some("distinct_named_roots"),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = crate::model_cache::ModelCache::open(
+            root.path(),
+            crate::model_cache::CacheLimits {
+                bytes: 1024 * 1024,
+                files: 32,
+                models: 2,
+            },
+        )
+        .unwrap();
+        for (variant, expected) in [("small", 1), ("large", 0)] {
+            let id = format!("owner/package:{variant}");
+            let plan = client
+                .plan(
+                    HubModel::new(id.clone(), "main".into()).unwrap(),
+                    cache.hub_limits(),
+                )
+                .await
+                .unwrap();
+            let paths = plan
+                .files()
+                .map(|(name, _)| name.to_owned())
+                .collect::<BTreeSet<_>>();
+            assert!(
+                paths.contains(&format!("{variant}/model.onnx.textproto")),
+                "{paths:?}"
+            );
+            let other = if variant == "small" { "large" } else { "small" };
+            assert!(!paths.iter().any(|p| p.starts_with(&format!("{other}/"))));
+            let published = crate::model_cache::tests::complete(&cache, &client, plan).await;
+            let spec = published
+                .executable_spec()
+                .expect("authored executable variant");
+            let selected = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                &spec.path,
+                &onnx_genai_ort::ModelPackageSelection {
+                    variant: Some(variant.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                selected
+                    .model_path
+                    .ends_with(format!("{variant}/model.onnx.textproto"))
+            );
+            let mut engine = onnx_genai_engine::Engine::from_dir(
+                &spec.path,
+                onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    package_variant: Some(variant.into()),
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut request = onnx_genai_engine::GenerateRequest::new(
+                onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]),
+            );
+            request.options.greedy = true;
+            request.options.max_new_tokens = 2;
+            request.options.stop_on_eos = false;
+            assert_eq!(
+                engine.generate(request).unwrap().token_ids,
+                vec![expected, expected],
+                "explicit {variant} must execute its distinct graph, not merely relabel a default root"
+            );
+        }
+        let paths = trace.lock().unwrap();
+        assert!(paths.iter().any(|p| p.contains("/small/")));
+        assert!(paths.iter().any(|p| p.contains("/large/")));
+        assert!(!paths.iter().any(|p| p.contains("/unrelated/")));
+        drop(paths);
+        drop(cache);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn purpose_probe_distinguishes_invalid_json_from_unrelated_valid_manifest_without_refetch()
+     {
+        for (fault, valid) in [
+            ("classification_invalid", false),
+            ("classification_unrelated", true),
+        ] {
+            let (client, trace, server) =
+                variant_hub("tiny-native-engine", false, false, Some(fault)).await;
+            let result = client
+                .plan(
+                    HubModel::new("owner/package:Q4_K_M".into(), "main".into()).unwrap(),
+                    HubLimits {
+                        bytes: 64 * 1024,
+                        files: 16,
+                    },
+                )
+                .await;
+            if valid {
+                let plan = result.unwrap();
+                assert_eq!(plan.artifacts().unwrap().primary, ["model-Q4_K_M.gguf"]);
+                assert_eq!(
+                    plan.files().map(|(name, _)| name).collect::<Vec<_>>(),
+                    ["model-Q4_K_M.gguf"]
+                );
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains("parse package index")
+                        && error.contains("manifest.json")
+                        && error.contains("owner/package:Q4_K_M")
+                        && error.contains("repair the JSON"),
+                    "{error}"
+                );
+                assert!(
+                    !error.contains("no primary GGUF"),
+                    "syntax errors must not become a filename-selection fallback: {error}"
+                );
+            }
+            let paths = trace.lock().unwrap();
+            assert_eq!(
+                paths.len(),
+                2,
+                "purpose classification fetches metadata and one bounded manifest only: {paths:?}"
+            );
+            assert_eq!(
+                paths
+                    .iter()
+                    .filter(|path| path.ends_with("/manifest.json"))
+                    .count(),
+                1
+            );
+            assert!(
+                !paths.iter().any(|path| path.ends_with(".gguf")),
+                "no payload is needed to distinguish invalid from unrelated JSON: {paths:?}"
+            );
+            drop(paths);
+            server.abort();
+        }
     }
 }

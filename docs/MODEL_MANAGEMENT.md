@@ -11,17 +11,19 @@ The cache can also accompany a positional model, `--models-dir`, or
 `--model-cache-dir`. This option enables the llama-server `/models` management
 protocol; it does not enable the separate `/v1/admin/*` API.
 
-The current managed source is a Hugging Face **nxrt package** containing its
-inference metadata, tokenizer and declared model artifacts. The package may use
-`inference_metadata.yaml`, `.yml`, `.json`, or the supported GenAI package
-configuration, or the supported ORT model-package `manifest.json`. Loading still
-uses the configured backend and the package's explicit workflow. Native packages
-can bind GGUF/SafeTensors containers through `graph_weights`; containers alone
-do not declare an executable graph. Named quantization/variant selectors require
-an authored manifest entry. Selective GGUF sidecars remain unsupported;
-nonempty `sidecars` or `sidecar` selectors fail explicitly rather than deleting
-or downloading a different selection. `/props` advertises
-`nxrt_capabilities.model_management` and `managed_model_formats`.
+Managed downloads distinguish **executable nxrt packages** from **cache-only
+GGUF artifact sets**. Packages declare an ONNX graph, metadata, tokenizer and
+workflow through supported inference metadata, GenAI configuration or a recognized
+model-package manifest. Their colon suffix remains an exact authored variant key.
+Native packages may explicitly bind GGUF/SafeTensors weights with `graph_weights`.
+
+Repositories without an executable package declaration can instead cache GGUF
+files, select filename quants and manage sidecars as described below. A GGUF
+artifact download never constructs a runtime `ModelSpec`: `GET /models` reports
+`executable:false`, no invented architecture, and `POST /models/load` (including
+lazy inference) returns an actionable 501 explaining the missing explicit ONNX
+graph/tensor bindings. Bare GGUF graph import remains unimplemented. `/props`
+advertises `gguf_artifact_set` separately from executable package formats.
 
 ## Download, pause and resume
 
@@ -44,7 +46,9 @@ publication.
 transfers as `incomplete`. An incomplete model is not available for inference;
 requests for it receive an actionable unavailable response. After publication,
 `in_cache` and `can_remove` are true and `source` is `cache`. It can be loaded
-with `POST /models/load` or through ordinary lazy inference.
+with `POST /models/load` or through ordinary lazy inference when it is an
+executable package. Cache-only GGUF entries remain downloadable/removable but
+cannot become the default executable model.
 
 Pause a running download with:
 
@@ -87,7 +91,7 @@ LFS SHA-256 before planning. All remote file names are validated before index
 requests, including unselected names.
 
 The full selector is the model ID for progress, load, inference, resume and
-deletion. Its separate variant field persists in cache-manifest **version 2**;
+deletion. Its separate variant field persists in cache-manifest **version 3**;
 older cache versions are explicitly refused. Use a separate cache directory or a
 compatible build to access an older cache; the server does not rewrite or delete
 operator files to migrate it. Variants are independent cache entries, including
@@ -152,3 +156,154 @@ capacity, so concurrent downloads cannot overcommit the cache. One server owns
 a cache directory at a time. Failed physical cleanup keeps its capacity charged;
 repairing permissions and restarting retries the committed cleanup before
 admitting new transfers.
+
+## GGUF filename selection and sidecars
+
+```http
+POST /models
+Content-Type: application/json
+
+{"model":"organization/gguf-repository:Q4_K_M"}
+```
+
+For a cache-only GGUF repository, the suffix selects a case-insensitive whole
+filename quant token. `F16` does not match `BF16`. Without a suffix the order is
+`Q4_K_M`, `Q8_0`, then the first primary GGUF in the repository listing. An
+explicit unmatched quant does not fall back to another primary quant. A requested
+draft can resolve independently when no matching primary exists, as described
+below. Primary selection excludes imatrix and sidecar basenames. Declared `00001-of-NNNNN`
+shards must form a complete, unique, bounded sequence and are downloaded together.
+These are file-selection rules from llama-server, not architecture inference or
+weight conversion. Explicit package manifests take precedence over filename
+selection, even if a variant key resembles a quant.
+
+Omitting `sidecars` defaults to `["mmproj"]`; explicit `[]` selects none. Supported
+names are `mmproj`, `mtp`, `dflash`, `eagle3`, and `dspark`; an unknown name is a
+400 with the accepted names. Missing optional sidecars do not invalidate an
+otherwise valid primary. Selection considers only the primary directory and its
+ancestors, preferring the deepest directory, exact requested draft quant, then
+closest quant bit count, then original listing order. Projectors follow the
+primary quant; drafts follow the explicit requested quant. This does not enable
+projector/draft execution for cache-only artifacts.
+
+Draft-only requests follow the pinned [upstream planning contract](https://github.com/ggml-org/llama.cpp/blob/918fe468dbaae80bcdaf975c1b368023f2578ead/common/download.cpp#L861):
+`{"model":"organization/draft-repo:Q8_0","sidecars":["mtp"]}` can cache a
+repository containing only `mtp-Q8_0.gguf`, or one whose primary has a different
+quant. The same rule covers `dflash`, `eagle3`, and `dspark`. With no primary,
+only root-directory drafts participate in sibling selection; projectors are
+skipped. A request that resolves neither a primary nor a requested draft rejects.
+Draft-only roles remain non-executable and never construct a `ModelSpec`.
+
+Reposting a cached GGUF ID augments its requested sidecars at the original
+immutable commit and retains earlier sidecars. If the same repository/selector/revision
+already covers every requested kind, POST succeeds immediately without acquiring
+a download permit, reserving a second stage, copying payloads, contacting the Hub
+or replacing a retained cache owner. This includes omitted/default `mmproj`,
+explicit `[]`, and subsets of an already resolved selection. The typed manifest
+persists covered kinds at that exact commit: cached requested files plus optional
+kinds proven absent by the same bounded listing (including unrequested absent
+kinds). Present but unrequested sidecar files are not covered. Absence is resolved
+for the five protocol kinds against real repository paths, never guessed.
+Deleting an existing sidecar invalidates that kind's coverage so requesting it
+again can fetch it. New unresolved kinds still resolve normally and genuine new
+payloads obey full staging peak quotas; Hub/source/hash failures are not converted
+to idempotent success. The old publication stays on disk
+until the replacement commits. Existing same-commit files are copied into a
+fully admitted stage and verified by the normal transfer path, so augmentation
+and a second quant do not fetch those payloads again. This implementation stores
+independent copies and charges their actual bytes/files; it does **not** claim
+physical disk deduplication. Temporary copies and transfer records also count
+against peak cache limits, so augmentation can require spare byte/file/model
+capacity. Repository metadata and safe-name work have independent bounded limits;
+unselected GGUF payload bytes are excluded from the selected transfer quota.
+
+`GET /models` exposes completed `sidecars` and transfer `incomplete_sidecars`.
+Pause/restart retains the original full selection and partial prefixes. To change
+revision, delete the cached ID first. Downloading a declared executable package
+with explicit nonempty GGUF sidecars rejects; its authored assets remain governed
+by the package manifest.
+
+```http
+DELETE /models?model=organization%2Fgguf-repository%3AQ4_K_M&sidecar=mmproj
+```
+
+Sidecar deletion removes that resolved immutable file selection from every
+cached GGUF quant sharing the same repository/commit/path, while retaining all
+primary files and unrelated sidecars. If a draft-only entry loses its last
+remaining sidecar, the same durable transaction removes its catalog record and
+owned directory instead of publishing an empty ready model. It disappears from
+`GET /models`, subsequent load returns 404, and restart preserves that removal.
+Removing one of several drafts retains the other roles; before removal any
+nonempty draft-only entry still returns the cache-only 501 load diagnostic. A
+model deletion removes only that model's independent copy; other cached quants keep their files. Sidecar deletion rejects
+while an incomplete transfer references an affected repository/commit/file, or
+while an affected cache owner is retained; finish/cancel/release those owners and
+retry. Unrelated repository/commit/file transfers continue normally, including
+HTTP payload/Range writes, pause/restart/resume and later publication. Operator-configured paths
+and executable package assets cannot be selectively deleted.
+
+Augmentation retains its fully admitted payload stage and directory replacement.
+Sidecar deletion instead holds the affected registry owners exclusively and the
+cache mutation lock, commits bounded old/new manifest metadata, then unlinks only
+removed sidecars and atomically exchanges each retained model's manifest. It
+copies no retained payload, keeps primary paths/bytes and Unix inodes, and reserves
+no second model slot. Final draft-only removal still unpublishes and purges its
+owned directory. Relevant active owners and same-source file transfers conflict;
+unrelated transfer HTTP/Range writes continue and publication serializes with the
+short cache mutation. Cleanup validates retained file names, sizes and immutable
+hash metadata against the owned original plan without rereading large primaries.
+
+Transaction journal version 3 records stage publications, final draft-only
+removals and in-place manifest shrinks. The journal is the durable commit point;
+startup finishes every recorded unlink/manifest exchange before advertising the
+catalog. Missing already-unlinked sidecars, a partial replacement manifest, and an
+already-exchanged manifest are recoverable states. Post-commit cleanup failure
+requires repair/restart; the catalog and idempotent POST cannot claim completion
+from stale pre-commit roles, even if the final directory-sync failure followed
+journal removal.
+
+Cleanup has an independent metadata policy: the aggregate raw old/new record
+bytes and encoded journal each have an 8 MiB hard bound, and at most one additional
+replacement manifest of at most 8 MiB exists while applying it. This metadata
+scratch is separate from payload/model admission. These encoded/raw metadata
+bounds do not describe process heap or inference workspace; those use separate
+resource policies.
+The committed manifest's actual bytes remain counted in cache usage. An oversized
+shared transaction rejects before mutation; remove cached model entries to reduce
+participants, or delete the model itself. Retained payload is never staged merely
+to release disk space.
+
+Tightening `--model-cache-max-models`, `--model-cache-max-files` or
+`--model-cache-max-bytes` below existing owned usage does not prevent startup,
+listing, zero-growth cache hits or cleanup. Existing records still obey the
+independent bounded manifest/path/integrity rules. Cleanup participants are the
+actual owned affected entries, not the new model-admission ceiling. New model or
+sidecar payloads and actual pending-download resume remain refused until current
+reservations fit the configured limits; ordinary augmentation still reserves its
+true temporary peak. Recovery and cleanup occur before new admission, so a smaller
+quota cannot strand committed deletion work.
+
+If transfer registration rejects a retained cache owner after staging, the server
+cancels that unregistered stage and refunds its credit before returning 409;
+releasing the owner then permits same-process retry. A cleanup failure preserves
+the durable stage/quota and explicitly directs repair and restart recovery. Managed names and regular files are checked before recovery removes
+anything. Cache schema 3 persists purpose, roles, sidecar policy, immutable commit
+and integrity metadata; older schemas reject explicitly without rewriting user
+files. No migration shim or automatic graph import is provided.
+
+Package classification and selection consume the same bounded, hash-checked
+manifest probe and its admitted index-byte credit; they do not fetch or charge a
+second copy just to recognize an executable package. When no explicit legacy
+Native entry determines purpose, malformed manifest JSON is an actionable
+`parse package index` error; it cannot silently become a GGUF filename fallback.
+A valid unrelated application manifest still permits cache-only GGUF selection.
+Legacy flat Native entry points retain their existing invalid/oversized unrelated
+manifest behavior. Explicit variant-root tests
+retain distinct selected roots and distinct synthetic Native graph outputs; an
+independent-ID shared-root fixture does not stand in for that behavior.
+
+Source-linked tests cover actual local Hub HTTP payload/progress, selection,
+augmentation/restart, interrupted multi-directory commit, capacity and active
+owner rejection, cache-only load errors, and retained Native executable package
+controls. These definitions require fresh revision-bound execution; adding them
+does not establish a passing receipt or broad model/browser/device acceptance.

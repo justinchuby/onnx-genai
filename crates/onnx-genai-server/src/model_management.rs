@@ -20,11 +20,14 @@ struct Inner {
     hub: HubClient,
     permits: Arc<Semaphore>,
 
+    cache_operations: tokio::sync::Mutex<()>,
     operations: tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     events: broadcast::Sender<ManagementEvent>,
 }
 pub(crate) struct TransferJob {
     request: HubModel,
+    plan: Arc<crate::model_hub::DownloadPlan>,
+    existing_sidecars: Vec<crate::model_hub::SidecarKind>,
     state: Mutex<JobState>,
     progress: Mutex<ProgressState>,
 }
@@ -91,6 +94,8 @@ pub(crate) struct TransferSnapshot {
     pub(crate) id: String,
     pub(crate) running: bool,
     pub(crate) error: Option<String>,
+    pub(crate) sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
+    pub(crate) incomplete_sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
 }
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -127,11 +132,20 @@ impl ModelManager {
             registry,
             hub,
             permits: Arc::new(Semaphore::new(downloads)),
+            cache_operations: tokio::sync::Mutex::new(()),
             operations: tokio::sync::Mutex::new(HashMap::new()),
             events,
         }));
         for transfer in pending {
             let job = Arc::new(TransferJob {
+                plan: Arc::clone(transfer.plan()),
+                existing_sidecars: manager
+                    .0
+                    .cache
+                    .published(transfer.id())?
+                    .and_then(|p| p.artifacts().cloned())
+                    .map(|a| a.sidecars.into_iter().map(|s| s.kind).collect())
+                    .unwrap_or_default(),
                 request: transfer.plan().model().clone(),
                 state: Mutex::new(JobState::Incomplete {
                     transfer,
@@ -164,6 +178,11 @@ impl ModelManager {
     pub(crate) fn has_transfer(&self, id: &str) -> Result<bool, ApiError> {
         Ok(self.0.registry.transfer(id).map_err(internal)?.is_some())
     }
+    pub(crate) fn ensure_catalog_ready(&self) -> Result<(), ApiError> {
+        self.0.cache.ensure_ready().map_err(|error| {
+            ApiError::unavailable(format!("model cache catalog requires recovery: {error:#}"))
+        })
+    }
     pub(crate) fn initial_events(&self) -> Result<Vec<Value>, ApiError> {
         let mut events = Vec::new();
         for job in self.0.registry.transfers().map_err(internal)? {
@@ -184,12 +203,14 @@ impl ModelManager {
         let manager = self.clone();
         tokio::spawn(async move {
             let _held = held;
+            let _cache_operation = manager.0.cache_operations.lock().await;
             manager.start_inner(request).await
         })
         .await
         .map_err(|error| internal(format!("model download admission task stopped: {error}")))?
     }
     async fn start_inner(&self, request: HubModel) -> Result<(), ApiError> {
+        self.ensure_catalog_ready()?;
         if let Some(job) = self.0.registry.transfer(request.id()).map_err(internal)? {
             if job.request != request {
                 return Err(ApiError::conflict(
@@ -206,6 +227,9 @@ impl ModelManager {
                 return Ok(());
             }
             drop(state);
+            self.0.cache.ensure_can_grow().map_err(|error| {
+                ApiError::too_many_requests(format!("resume model download: {error:#}"))
+            })?;
             let permit = self.permit()?;
             let mut state = lock(&job.state);
             let previous = std::mem::replace(&mut *state, JobState::Transition);
@@ -226,6 +250,11 @@ impl ModelManager {
             self.launch(Arc::clone(&job), transfer, permit, &mut state);
             return Ok(());
         }
+        let sources = self.0.registry.cached_packages().map_err(internal)?;
+        let cached = sources
+            .iter()
+            .find(|package| package.id() == request.id())
+            .cloned();
         if self
             .0
             .registry
@@ -238,40 +267,77 @@ impl ModelManager {
                 .cached_request(request.id())
                 .map_err(internal)?
             {
-                if cached != request {
+                if cached.revision_identity() != request.revision_identity() {
                     return Err(ApiError::conflict(
                         "this cached model uses another revision; delete it before changing revisions",
                     ));
                 }
-                return Ok(());
-            }
-            return Err(ApiError::conflict(
-                "model id belongs to an operator-configured source; choose another id or remove that configuration first",
-            ));
-        }
-        let permit = self.permit()?;
-        let plan = self
-            .0
-            .hub
-            .plan(request.clone(), self.0.cache.hub_limits())
-            .await
-            .map_err(|error| {
-                if error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                    error.status().is_none_or(|status| status.is_server_error())
-                }) {
-                    ApiError::unavailable(format!(
-                        "resolve Hub model '{}': {error:#}",
-                        request.id()
-                    ))
-                } else {
-                    ApiError::invalid_request(format!(
-                        "resolve Hub model '{}': {error:#}",
-                        request.id()
-                    ))
+                if sources
+                    .iter()
+                    .find(|package| package.id() == request.id())
+                    .is_some_and(|p| p.artifacts().is_none())
+                {
+                    return Ok(());
                 }
-            })?;
+            } else {
+                return Err(ApiError::conflict(
+                    "model id belongs to an operator-configured source; choose another id or remove that configuration first",
+                ));
+            }
+        }
+        if cached
+            .as_ref()
+            .is_some_and(|package| package.plan().covers_request(&request))
+        {
+            return Ok(());
+        }
+        self.0.cache.ensure_can_grow().map_err(|error| {
+            ApiError::too_many_requests(format!("admit new model data: {error:#}"))
+        })?;
+        let permit = self.permit()?;
+        let resolved = if let Some(old) = cached.as_ref() {
+            self.0
+                .hub
+                .plan_at_commit(
+                    request.clone(),
+                    self.0.cache.hub_limits(),
+                    Some(old.plan().commit()),
+                )
+                .await
+        } else {
+            self.0
+                .hub
+                .plan(request.clone(), self.0.cache.hub_limits())
+                .await
+        };
+        let plan = resolved.map_err(|error| {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.status().is_none_or(|status| status.is_server_error()))
+            {
+                ApiError::unavailable(format!("resolve Hub model '{}': {error:#}", request.id()))
+            } else {
+                ApiError::invalid_request(format!(
+                    "resolve Hub model '{}': {error:#}",
+                    request.id()
+                ))
+            }
+        })?;
+        let existing_sidecars = cached
+            .as_ref()
+            .and_then(|p| p.artifacts())
+            .map(|a| a.sidecars.iter().map(|s| s.kind).collect())
+            .unwrap_or_default();
+        let plan = if let Some(old) = cached {
+            plan.augment(old.plan(), self.0.cache.hub_limits())
+                .map_err(|error| {
+                    ApiError::invalid_request(format!("augment cached GGUF artifacts: {error:#}"))
+                })?
+        } else {
+            plan
+        };
         let cache = self.0.cache.clone();
-        let transfer = tokio::task::spawn_blocking(move || cache.begin(plan))
+        let transfer = tokio::task::spawn_blocking(move || cache.begin_seeded(plan, &sources))
             .await
             .map_err(|error| internal(format!("create durable model transfer task: {error}")))?
             .map_err(|error| {
@@ -282,14 +348,32 @@ impl ModelManager {
                 }
             })?;
         let job = Arc::new(TransferJob {
+            plan: Arc::clone(transfer.plan()),
+            existing_sidecars,
             request,
             state: Mutex::new(JobState::Transition),
             progress: Mutex::new(ProgressState::default()),
         });
-        self.0
-            .registry
-            .register_transfer(Arc::clone(&job))
-            .map_err(internal)?;
+        if let Err(rejected) = self.0.registry.register_transfer(Arc::clone(&job)) {
+            match tokio::task::spawn_blocking(move || transfer.cancel()).await {
+                Ok(Ok(())) => {
+                    return Err(ApiError::conflict(format!(
+                        "model download registration rejected: {rejected:#}; the unregistered stage was cancelled and its quota refunded; release active cache owners and retry"
+                    )));
+                }
+                Ok(Err(failure)) => {
+                    return Err(ApiError::conflict(format!(
+                        "model download registration rejected: {rejected:#}; stage cleanup failed: {:#}; the durable stage and quota are retained for recovery; repair cache permissions and restart before retrying",
+                        failure.cause
+                    )));
+                }
+                Err(error) => {
+                    return Err(ApiError::conflict(format!(
+                        "model download registration rejected: {rejected:#}; stage cleanup task stopped: {error}; restart to recover the durable stage before retrying"
+                    )));
+                }
+            }
+        }
         {
             let mut state = lock(&job.state);
             self.launch(Arc::clone(&job), transfer, permit, &mut state);
@@ -366,6 +450,22 @@ impl ModelManager {
                                     return;
                                 }
                             }
+                        }
+                        Ok(Err(failure))
+                            if failure
+                                .cause
+                                .is::<crate::model_cache::ArtifactCommitPending>() =>
+                        {
+                            let message = format!("{:#}", failure.cause);
+                            *lock(&job.state) = JobState::RecoveryRequired(message.clone());
+                            manager.event(
+                                "download_failed",
+                                job.request.id(),
+                                json!({"message":message}),
+                            );
+                            drop(_permit);
+                            let _ = done.send(true);
+                            return;
                         }
                         Ok(Err(failure)) => TransferOutcome::Failed(failure),
                         Err(error) => {
@@ -471,6 +571,29 @@ impl ModelManager {
         }
         self.has_transfer(id)
     }
+    pub(crate) async fn delete_sidecar(
+        &self,
+        id: &str,
+        kind: crate::model_hub::SidecarKind,
+    ) -> Result<(), ApiError> {
+        let manager = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let _cache_operation = manager.0.cache_operations.lock().await;
+            manager
+                .0
+                .registry
+                .remove_sidecar(manager.0.cache.clone(), id, kind)
+                .await
+                .map_err(|error| {
+                    ApiError::conflict(format!("delete shared GGUF sidecar: {error:#}"))
+                })?;
+            manager.event("models_reload", "*", json!({}));
+            Ok(())
+        })
+        .await
+        .map_err(|e| internal(format!("sidecar deletion task stopped: {e}")))?
+    }
     pub(crate) async fn delete(&self, id: &str) -> Result<(), ApiError> {
         let guard = self.operation(id).await;
         let held = guard.lock_owned().await;
@@ -479,12 +602,14 @@ impl ModelManager {
         let id = id.to_owned();
         tokio::spawn(async move {
             let _held = held;
+            let _cache_operation = manager.0.cache_operations.lock().await;
             manager.delete_inner(&id).await
         })
         .await
         .map_err(|error| internal(format!("model deletion task stopped: {error}")))?
     }
     async fn delete_inner(&self, id: &str) -> Result<(), ApiError> {
+        self.ensure_catalog_ready()?;
         self.pause_inner(id).await?;
         let job = self.0.registry.transfer(id).map_err(internal)?;
         if let Some(job) = job {
@@ -507,6 +632,13 @@ impl ModelManager {
                                 .registry
                                 .unregister_transfer(&job)
                                 .map_err(internal)?;
+                            if let Some(old) = self.0.cache.published(id).map_err(internal)? {
+                                self.0
+                                    .registry
+                                    .register_cached(old, None)
+                                    .await
+                                    .map_err(internal)?;
+                            }
                         }
                         Err(failure) => {
                             *lock(&job.state) = JobState::Incomplete {
@@ -550,6 +682,16 @@ impl ModelManager {
 }
 
 impl TransferJob {
+    pub(crate) fn artifacts(&self) -> Option<&crate::model_hub::GgufArtifacts> {
+        self.plan.artifacts()
+    }
+    pub(crate) fn conflicts_with_files(
+        &self,
+        plan: &crate::model_hub::DownloadPlan,
+        names: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        self.plan.same_source(plan) && self.plan.files().any(|(name, _)| names.contains(name))
+    }
     pub(crate) fn id(&self) -> &str {
         self.request.id()
     }
@@ -564,6 +706,14 @@ impl TransferJob {
             JobState::Transition | JobState::Removed => (false, None),
         };
         TransferSnapshot {
+            sidecars: self.artifacts().map(|_| self.existing_sidecars.clone()),
+            incomplete_sidecars: self.artifacts().map(|a| {
+                a.sidecars
+                    .iter()
+                    .map(|s| s.kind)
+                    .filter(|kind| !self.existing_sidecars.contains(kind))
+                    .collect()
+            }),
             id: self.id().into(),
             running,
             error,
@@ -585,10 +735,36 @@ mod tests {
     use tokio_stream::StreamExt;
     use tower::ServiceExt;
     fn state(root: &std::path::Path, hub: HubClient) -> crate::AppState {
+        state_with_model_limit(root, hub, 128)
+    }
+    fn state_with_model_limit(
+        root: &std::path::Path,
+        hub: HubClient,
+        models: usize,
+    ) -> crate::AppState {
+        let defaults = crate::ServerConfig::default();
+        state_with_cache_limits(
+            root,
+            hub,
+            crate::model_cache::CacheLimits {
+                bytes: defaults.model_cache_max_bytes.get(),
+                files: defaults.model_cache_max_files.get(),
+                models,
+            },
+        )
+    }
+    fn state_with_cache_limits(
+        root: &std::path::Path,
+        hub: HubClient,
+        limits: crate::model_cache::CacheLimits,
+    ) -> crate::AppState {
         let mut state = crate::AppState::load_from_specs(
             Vec::new(),
             crate::ServerConfig {
                 model_cache_dir: Some(root.into()),
+                model_cache_max_models: std::num::NonZeroUsize::new(limits.models).unwrap(),
+                model_cache_max_bytes: std::num::NonZeroU64::new(limits.bytes).unwrap(),
+                model_cache_max_files: std::num::NonZeroUsize::new(limits.files).unwrap(),
                 model_downloads: std::num::NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
             },
@@ -603,6 +779,78 @@ mod tests {
             hub,
         ));
         state
+    }
+    async fn reopen_with_cache_limits(
+        root: &std::path::Path,
+        hub: HubClient,
+        limits: crate::model_cache::CacheLimits,
+    ) -> crate::AppState {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::AppState::load_from_specs(
+                    Vec::new(),
+                    crate::ServerConfig {
+                        model_cache_dir: Some(root.into()),
+                        model_cache_max_bytes: std::num::NonZeroU64::new(limits.bytes).unwrap(),
+                        model_cache_max_files: std::num::NonZeroUsize::new(limits.files).unwrap(),
+                        model_cache_max_models: std::num::NonZeroUsize::new(limits.models).unwrap(),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(mut state) => {
+                        let old = state.model_manager.take().unwrap();
+                        state.model_manager = Some(ModelManager::with_test_hub(
+                            old.0.cache.clone(),
+                            state.registry.clone(),
+                            Vec::new(),
+                            1,
+                            hub.clone(),
+                        ));
+                        break state;
+                    }
+                    Err(error) => {
+                        assert!(format!("{error:#}").contains("another server"), "{error:#}");
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("old HTTP owners release their cache lock before cleanup-only startup")
+    }
+    fn primary_snapshots(
+        root: &std::path::Path,
+    ) -> BTreeMap<std::path::PathBuf, (Vec<u8>, Option<u64>)> {
+        let mut result = BTreeMap::new();
+        for directory in std::fs::read_dir(root).unwrap() {
+            let directory = directory.unwrap();
+            if !directory
+                .file_name()
+                .to_string_lossy()
+                .starts_with("package-")
+            {
+                continue;
+            }
+            for name in [
+                "model-Q4_K_M-00001-of-00002.gguf",
+                "model-Q4_K_M-00002-of-00002.gguf",
+                "model-Q8_0.gguf",
+            ] {
+                let path = directory.path().join(name);
+                if !path.exists() {
+                    continue;
+                }
+                #[cfg(unix)]
+                let inode = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some(std::fs::metadata(&path).unwrap().ino())
+                };
+                #[cfg(not(unix))]
+                let inode = None;
+                result.insert(path.clone(), (std::fs::read(path).unwrap(), inode));
+            }
+        }
+        result
     }
     async fn call(router: Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let response = router
@@ -644,8 +892,8 @@ mod tests {
             }
         }
         async fn until(&mut self, predicate: impl Fn(&Value) -> bool) -> Vec<Value> {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let mut values = Vec::new();
+            let mut values = Vec::new();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     if let Some(index) = self.buffer.windows(2).position(|part| part == b"\n\n") {
                         let frame = self.buffer.drain(..index + 2).collect::<Vec<_>>();
@@ -657,7 +905,7 @@ mod tests {
                             let done = predicate(&value);
                             values.push(value);
                             if done {
-                                return values;
+                                return std::mem::take(&mut values);
                             }
                         }
                     } else {
@@ -675,8 +923,12 @@ mod tests {
                     }
                 }
             })
-            .await
-            .expect("expected management event before timeout")
+            .await;
+            result.unwrap_or_else(|error| {
+                panic!(
+                    "expected management event before timeout: {error}; observed events: {values:?}"
+                )
+            })
         }
     }
     fn request() -> Value {
@@ -701,8 +953,16 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{id}: {value}");
             let events = feed
-                .until(|event| event["event"] == "download_finished" && event["model"] == id)
+                .until(|event| {
+                    (event["event"] == "download_finished" || event["event"] == "download_failed")
+                        && event["model"] == id
+                })
                 .await;
+            assert_eq!(
+                events.last().unwrap()["event"],
+                "download_finished",
+                "{id} actual transfer events: {events:?}"
+            );
             let progress = events
                 .iter()
                 .filter(|event| event["event"] == "download_progress" && event["model"] == id)
@@ -753,7 +1013,7 @@ mod tests {
             );
             assert_eq!(
                 props["nxrt_capabilities"]["managed_model_formats"],
-                json!(["nxrt_package", "ort_model_package"])
+                json!(["nxrt_package", "ort_model_package", "gguf_artifact_set"])
             );
             let (status,answer) = call(router.clone(),"POST","/v1/systemone",json!({"model":id,"state":text,"questions":{
                 "select":{"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}
@@ -806,7 +1066,7 @@ mod tests {
         assert_eq!(props["nxrt_capabilities"]["model_management"], true);
         assert_eq!(
             props["nxrt_capabilities"]["managed_model_formats"],
-            json!(["nxrt_package", "ort_model_package"])
+            json!(["nxrt_package", "ort_model_package", "gguf_artifact_set"])
         );
         assert_eq!(props["nxrt_capabilities"]["server_tools"], false);
         let mut feed = Feed::open(router.clone()).await;
@@ -1073,7 +1333,7 @@ mod tests {
             )
             .await
             .0,
-            StatusCode::NOT_IMPLEMENTED
+            StatusCode::BAD_REQUEST
         );
         assert_eq!(
             call(
@@ -1084,7 +1344,7 @@ mod tests {
             )
             .await
             .0,
-            StatusCode::NOT_IMPLEMENTED
+            StatusCode::CONFLICT
         );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
         server.abort();
@@ -1171,5 +1431,961 @@ mod tests {
             std::fs::read_to_string(external.path().join("operator-data")).unwrap(),
             "keep"
         );
+    }
+    #[tokio::test]
+    async fn http_gguf_default_explicit_sidecars_augmentation_shared_delete_and_cache_only_load() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, trace, server) = crate::model_hub::gguf::fixture().await;
+        let router = crate::app(state(root.path(), hub));
+        let mut feed = Feed::open(router.clone()).await;
+        for body in [
+            json!({"model":"owner/gguf:Q4_K_M","sidecars":[]}),
+            json!({"model":"owner/gguf:Q8_0"}),
+        ] {
+            let id = body["model"].as_str().unwrap().to_owned();
+            let (status, value) = call(router.clone(), "POST", "/models", body).await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            let events = feed
+                .until(|event| event["event"] == "download_finished" && event["model"] == id)
+                .await;
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["event"] == "download_progress"),
+                "{events:?}"
+            );
+        }
+        let (_, value) = call(router.clone(), "GET", "/models", Value::Null).await;
+        let models = value["data"].as_array().unwrap();
+        let q4 = models
+            .iter()
+            .find(|m| m["id"] == "owner/gguf:Q4_K_M")
+            .unwrap();
+        let q8 = models
+            .iter()
+            .find(|m| m["id"] == "owner/gguf:Q8_0")
+            .unwrap();
+        assert_eq!(q4["sidecars"], json!([]));
+        assert_eq!(q8["sidecars"], json!(["mmproj"]));
+        assert_eq!(q4["executable"], false);
+        assert_eq!(q4["in_cache"], true);
+        assert!(q4.get("architecture").is_none());
+        let (status, value) = call(
+            router.clone(),
+            "POST",
+            "/models/load",
+            json!({"model":"owner/gguf:Q4_K_M"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{value}");
+        assert!(
+            value.to_string().contains("explicitly imported ONNX graph"),
+            "{value}"
+        );
+        let before = trace.lock().unwrap().clone();
+        let (status, value) = call(
+            router.clone(),
+            "POST",
+            "/models",
+            json!({"model":"owner/gguf:Q4_K_M","sidecars":["mmproj","mtp"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        feed.until(|event| {
+            event["event"] == "download_finished" && event["model"] == "owner/gguf:Q4_K_M"
+        })
+        .await;
+        let after = trace.lock().unwrap().clone();
+        let added = &after[before.len()..];
+        assert!(
+            added.iter().any(|p| p.ends_with("mtp-Q4_K_M.gguf")),
+            "{added:?}"
+        );
+        assert!(
+            added
+                .iter()
+                .any(|p| p.ends_with(&format!("revision/{}", "a".repeat(40)))),
+            "{added:?}"
+        );
+        assert!(
+            !added.iter().any(
+                |p| p.contains("/resolve/") && (p.contains("model-Q4") || p.contains("mmproj"))
+            ),
+            "base and shared projector must be copied without network: {added:?}"
+        );
+        let (status, value) = call(
+            router.clone(),
+            "DELETE",
+            "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (_, value) = call(router.clone(), "GET", "/models", Value::Null).await;
+        for model in value["data"].as_array().unwrap() {
+            assert!(
+                !model["sidecars"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("mmproj")),
+                "{value}"
+            );
+        }
+        let (status, value) = call(
+            router.clone(),
+            "DELETE",
+            "/models?model=owner%2Fgguf%3AQ4_K_M",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (_, value) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(value["data"].as_array().unwrap().len(), 1);
+        assert_eq!(value["data"][0]["id"], "owner/gguf:Q8_0");
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf","sidecars":["unknown"]})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        drop(feed);
+        drop(router);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn http_gguf_unrelated_transfer_allows_sidecar_delete_and_both_survive_restart_resume() {
+        async fn reopen(root: &std::path::Path, hub: HubClient) -> crate::AppState {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match crate::AppState::load_from_specs(
+                        Vec::new(),
+                        crate::ServerConfig {
+                            model_cache_dir: Some(root.into()),
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(mut state) => {
+                            let old = state.model_manager.take().unwrap();
+                            state.model_manager = Some(ModelManager::with_test_hub(
+                                old.0.cache.clone(),
+                                state.registry.clone(),
+                                Vec::new(),
+                                1,
+                                hub.clone(),
+                            ));
+                            break state;
+                        }
+                        Err(error) => {
+                            assert!(format!("{error:#}").contains("another server"), "{error:#}");
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("closed HTTP/SSE owners release the old cache lock")
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (hub, trace, gate, server) =
+            crate::model_hub::gguf::fixture_with_unrelated_transfer().await;
+        let router = crate::app(state(root.path(), hub.clone()));
+        let mut feed = Feed::open(router.clone()).await;
+        let stable = json!({"model":"owner/gguf:Q4_K_M"});
+        assert_eq!(
+            call(router.clone(), "POST", "/models", stable).await.0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        let other = json!({"model":"owner/other:Q8_0","sidecars":[]});
+        assert_eq!(
+            call(router.clone(), "POST", "/models", other.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if trace.lock().unwrap().iter().any(|p| {
+                    p.starts_with("/owner/other/resolve/") && p.ends_with("model-Q8_0.gguf")
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unrelated actual HTTP payload request reaches its barrier");
+        feed.until(|e| {
+            e["event"] == "download_progress"
+                && e["model"] == "owner/other:Q8_0"
+                && e["data"]["done"].as_u64().is_some_and(|done| done > 0)
+        })
+        .await;
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "owner/other:Q8_0")
+                .unwrap()["status"]["value"],
+            "downloading"
+        );
+        let (status, value) = call(
+            router.clone(),
+            "DELETE",
+            "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "unrelated immutable source must not block stable sidecar deletion: {value}"
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models/unload",
+                json!({"model":"owner/other:Q8_0"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_failed" && e["model"] == "owner/other:Q8_0")
+            .await;
+        drop(feed);
+        drop(router);
+        let router = crate::app(reopen(root.path(), hub.clone()).await);
+        let mut feed = Feed::open(router.clone()).await;
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        let entries = catalog["data"].as_array().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|m| m["id"] == "owner/gguf:Q4_K_M")
+                .unwrap()["sidecars"],
+            json!([])
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|m| m["id"] == "owner/other:Q8_0")
+                .unwrap()["status"]["value"],
+            "incomplete"
+        );
+        gate.add_permits(1);
+        assert_eq!(
+            call(router.clone(), "POST", "/models", other).await.0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished" && e["model"] == "owner/other:Q8_0")
+            .await;
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("range:bytes=")),
+            "persisted unrelated prefix must resume using actual HTTP Range"
+        );
+        drop(feed);
+        drop(router);
+        let router = crate::app(reopen(root.path(), hub).await);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        for model in catalog["data"].as_array().unwrap() {
+            assert_eq!(model["in_cache"], true);
+            assert_eq!(model["sidecars"], json!([]));
+            assert_eq!(model["executable"], false);
+        }
+        drop(router);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn http_gguf_same_source_sidecar_transfer_conflicts_without_mutating_cached_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, trace, gate, server) =
+            crate::model_hub::gguf::fixture_with_related_transfer().await;
+        gate.add_permits(1);
+        let router = crate::app(state(root.path(), hub));
+        let mut feed = Feed::open(router.clone()).await;
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q4_K_M"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        assert_eq!(gate.forget_permits(1), 1);
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q8_0"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.contains("/resolve/") && p.ends_with("model-Q8_0.gguf"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("related transfer reaches actual HTTP payload barrier");
+        let (status, value) = call(
+            router.clone(),
+            "DELETE",
+            "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert!(
+            value.to_string().contains("same repository/commit/file"),
+            "{value}"
+        );
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "owner/gguf:Q4_K_M")
+                .unwrap()["sidecars"],
+            json!(["mmproj"])
+        );
+        gate.add_permits(1);
+        feed.until(|e| e["event"] == "download_finished" && e["model"] == "owner/gguf:Q8_0")
+            .await;
+        assert_eq!(
+            call(
+                router.clone(),
+                "DELETE",
+                "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        drop(feed);
+        drop(router);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn http_gguf_registration_owner_rejection_refunds_stage_and_same_process_retry_succeeds()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, _, server) = crate::model_hub::gguf::fixture().await;
+        let state = state_with_model_limit(root.path(), hub, 2);
+        let registry = state.registry.clone();
+        let router = crate::app(state);
+        let mut feed = Feed::open(router.clone()).await;
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q4_K_M"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        let owner = registry.cached_packages().unwrap().pop().unwrap();
+        let request = json!({"model":"owner/gguf:Q4_K_M","sidecars":["mtp"]});
+        let (status, value) = call(router.clone(), "POST", "/models", request.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert!(value.to_string().contains("quota refunded"), "{value}");
+        assert!(
+            !std::fs::read_dir(root.path()).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nxrt-stage-")),
+            "rejected registration must remove its unregistered durable stage"
+        );
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"][0]["sidecars"], json!(["mmproj"]));
+        drop(owner);
+        let (status, value) = call(router.clone(), "POST", "/models", request).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "with model limit2, retry requires both the old stage name and quota to have been released: {value}"
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q8_0"})
+            )
+            .await
+            .0,
+            StatusCode::OK,
+            "a second model proves completed augmentation released its old model credit"
+        );
+        feed.until(|e| e["event"] == "download_finished" && e["model"] == "owner/gguf:Q8_0")
+            .await;
+        drop(feed);
+        drop(router);
+        drop(registry);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_gguf_draft_only_restart_load_refusal_and_last_sidecar_delete_remove_catalog_entry()
+     {
+        async fn reopen(root: &std::path::Path, hub: HubClient) -> crate::AppState {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match crate::AppState::load_from_specs(
+                        Vec::new(),
+                        crate::ServerConfig {
+                            model_cache_dir: Some(root.into()),
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(mut state) => {
+                            let old = state.model_manager.take().unwrap();
+                            state.model_manager = Some(ModelManager::with_test_hub(
+                                old.0.cache.clone(),
+                                state.registry.clone(),
+                                Vec::new(),
+                                1,
+                                hub.clone(),
+                            ));
+                            break state;
+                        }
+                        Err(error) => {
+                            assert!(format!("{error:#}").contains("another server"), "{error:#}");
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("old HTTP/SSE owners release the cache before restart")
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (hub, _, server) = crate::model_hub::gguf::fixture().await;
+        let router = crate::app(state(root.path(), hub.clone()));
+        let mut feed = Feed::open(router.clone()).await;
+        for (repo, sidecars) in [
+            ("draft", json!(["mtp"])),
+            ("drafts", json!(["mtp", "dflash"])),
+        ] {
+            let id = format!("owner/{repo}:Q8_0");
+            let (status, value) = call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":id,"sidecars":sidecars}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "draft-only {id}: {value}");
+            feed.until(|e| e["event"] == "download_finished" && e["model"] == id)
+                .await;
+        }
+        drop(feed);
+        drop(router);
+        let state = reopen(root.path(), hub.clone()).await;
+        for package in state.registry.cached_packages().unwrap() {
+            assert!(package.artifacts().unwrap().primary.is_empty());
+            assert!(!package.artifacts().unwrap().sidecars.is_empty());
+        }
+        let router = crate::app(state);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        for model in catalog["data"].as_array().unwrap() {
+            assert_eq!(model["executable"], false);
+            assert!(model.get("architecture").is_none());
+        }
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models/load",
+                json!({"model":"owner/draft:Q8_0"})
+            )
+            .await
+            .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "DELETE",
+                "/models?model=owner%2Fdraft%3AQ8_0&sidecar=mtp",
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models/load",
+                json!({"model":"owner/draft:Q8_0"})
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "DELETE",
+                "/models?model=owner%2Fdrafts%3AQ8_0&sidecar=mtp",
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["data"][0]["sidecars"], json!(["dflash"]));
+        drop(router);
+        let router = crate::app(reopen(root.path(), hub.clone()).await);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"][0]["sidecars"], json!(["dflash"]));
+        assert_eq!(
+            call(
+                router.clone(),
+                "DELETE",
+                "/models?model=owner%2Fdrafts%3AQ8_0&sidecar=dflash",
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        drop(router);
+        let router = crate::app(reopen(root.path(), hub).await);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"], json!([]));
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| {
+            let name = e.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("package-")
+                || name.starts_with(".nxrt-stage-")
+                || name.starts_with(".nxrt-trash-")
+        }));
+        drop(router);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn http_gguf_cached_post_is_idempotent_under_one_model_quota_and_retained_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, trace, server) = crate::model_hub::gguf::fixture().await;
+        let state = state_with_model_limit(root.path(), hub, 1);
+        let registry = state.registry.clone();
+        let router = crate::app(state);
+        let mut feed = Feed::open(router.clone()).await;
+        let initial = json!({"model":"owner/gguf:Q4_K_M"});
+        assert_eq!(
+            call(router.clone(), "POST", "/models", initial.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        let owner = registry.cached_packages().unwrap().pop().unwrap();
+        let before = trace.lock().unwrap().clone();
+        for body in [
+            initial.clone(),
+            initial,
+            json!({"model":"owner/gguf:Q4_K_M","sidecars":[]}),
+            json!({"model":"owner/gguf:Q4_K_M","sidecars":["mmproj"]}),
+        ] {
+            let (status, value) = call(router.clone(), "POST", "/models", body).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "a satisfied request must not replace its retained owner or reserve a second model: {value}"
+            );
+        }
+        let current = registry.cached_packages().unwrap().pop().unwrap();
+        assert!(Arc::ptr_eq(&owner, &current));
+        drop(current);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            before,
+            "idempotent POST must not resolve metadata or re-fetch payload"
+        );
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nxrt-stage-")
+        }));
+        let (status, value) = call(
+            router.clone(),
+            "POST",
+            "/models",
+            json!({"model":"owner/gguf:Q4_K_M","sidecars":["mtp"]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "a real new sidecar still requires staging peak capacity: {value}"
+        );
+        assert!(
+            !trace.lock().unwrap()[before.len()..]
+                .iter()
+                .any(|p| p.contains("/resolve/") && p.ends_with(".gguf"))
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q4_K_M","revision":"another"})
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"][0]["sidecars"], json!(["mmproj"]));
+        drop(owner);
+        drop(feed);
+        drop(router);
+        drop(registry);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_gguf_known_missing_optional_coverage_is_persisted_and_idempotent_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, trace, server) = crate::model_hub::gguf::fixture().await;
+        let router = crate::app(state_with_model_limit(root.path(), hub.clone(), 1));
+        let mut feed = Feed::open(router.clone()).await;
+        let body = json!({"model":"owner/noprojector:Q4_K_M","sidecars":["mmproj","eagle3"]});
+        assert_eq!(
+            call(router.clone(), "POST", "/models", body.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        feed.until(|e| e["event"] == "download_finished").await;
+        drop(feed);
+        drop(router);
+        let state = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::AppState::load_from_specs(
+                    Vec::new(),
+                    crate::ServerConfig {
+                        model_cache_dir: Some(root.path().into()),
+                        model_cache_max_models: std::num::NonZeroUsize::new(1).unwrap(),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(mut state) => {
+                        let old = state.model_manager.take().unwrap();
+                        state.model_manager = Some(ModelManager::with_test_hub(
+                            old.0.cache.clone(),
+                            state.registry.clone(),
+                            Vec::new(),
+                            1,
+                            hub.clone(),
+                        ));
+                        break state;
+                    }
+                    Err(error) => {
+                        assert!(format!("{error:#}").contains("another server"), "{error:#}");
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("initial HTTP/SSE owners release their cache lock");
+        let owner = state.registry.cached_packages().unwrap().pop().unwrap();
+        let artifacts = owner.artifacts().unwrap();
+        assert!(artifacts.sidecars.is_empty());
+        assert_eq!(
+            artifacts.resolved_sidecars,
+            [
+                crate::model_hub::SidecarKind::Mmproj,
+                crate::model_hub::SidecarKind::Dflash,
+                crate::model_hub::SidecarKind::Eagle3,
+                crate::model_hub::SidecarKind::Dspark,
+            ]
+            .into_iter()
+            .collect()
+        );
+        let router = crate::app(state);
+        let before = trace.lock().unwrap().clone();
+        for request in [
+            body,
+            json!({"model":"owner/noprojector:Q4_K_M"}),
+            json!({"model":"owner/noprojector:Q4_K_M","sidecars":[]}),
+            json!({"model":"owner/noprojector:Q4_K_M","sidecars":["eagle3"]}),
+            json!({"model":"owner/noprojector:Q4_K_M","sidecars":["dspark"]}),
+        ] {
+            let (status, value) = call(router.clone(), "POST", "/models", request).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "known absence at this immutable commit is resolved coverage, not missing cache data: {value}"
+            );
+        }
+        assert_eq!(
+            *trace.lock().unwrap(),
+            before,
+            "persisted missing-kind proof must avoid a new Hub request"
+        );
+        let (status, value) = call(
+            router.clone(),
+            "POST",
+            "/models",
+            json!({"model":"owner/noprojector:Q4_K_M","sidecars":["mtp"]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "a previously unresolved actual draft is not covered: {value}"
+        );
+        assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nxrt-stage-")
+        }));
+        drop(owner);
+        drop(router);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn http_gguf_sidecar_cleanup_preserves_primary_inodes_at_one_model_and_near_byte_quota() {
+        for models in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let (hub, trace, server) = crate::model_hub::gguf::fixture_for_cleanup_capacity().await;
+            let plan = hub
+                .plan(
+                    HubModel::new("owner/gguf:Q4_K_M".into(), "main".into()).unwrap(),
+                    crate::model_hub::HubLimits {
+                        bytes: u64::MAX,
+                        files: 100,
+                    },
+                )
+                .await
+                .unwrap();
+            let limits = crate::model_cache::CacheLimits {
+                bytes: plan.bytes() + plan.encode().unwrap().len() as u64 + 64,
+                files: 100,
+                models,
+            };
+            let router = crate::app(state_with_cache_limits(root.path(), hub, limits));
+            let mut feed = Feed::open(router.clone()).await;
+            assert_eq!(
+                call(
+                    router.clone(),
+                    "POST",
+                    "/models",
+                    json!({"model":"owner/gguf:Q4_K_M"})
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            feed.until(|e| e["event"] == "download_finished").await;
+            let before = primary_snapshots(root.path());
+            assert_eq!(before.len(), 2);
+            assert!(before.values().all(|(bytes, _)| bytes.len() == 1024 * 1024));
+            let draft = json!({"model":"owner/draft:Q8_0","sidecars":["mtp"]});
+            assert_eq!(
+                call(router.clone(), "POST", "/models", draft.clone())
+                    .await
+                    .0,
+                StatusCode::TOO_MANY_REQUESTS,
+                "the live byte/model quota is full before cleanup"
+            );
+            let requests = trace.lock().unwrap().clone();
+            let (status, value) = call(
+                router.clone(),
+                "DELETE",
+                "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+                Value::Null,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "cleanup must not reserve another model or duplicate the 2 MiB primary: {value}"
+            );
+            assert_eq!(
+                primary_snapshots(root.path()),
+                before,
+                "primary bytes, paths and Unix inodes must be unchanged"
+            );
+            assert_eq!(
+                *trace.lock().unwrap(),
+                requests,
+                "cleanup must not fetch retained data"
+            );
+            assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".nxrt-stage-")
+            }));
+            let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+            assert_eq!(catalog["data"][0]["sidecars"], json!([]));
+            let (status, value) = call(router.clone(), "POST", "/models", draft).await;
+            if models == 1 {
+                assert_eq!(
+                    call(
+                        router.clone(),
+                        "POST",
+                        "/models",
+                        json!({"model":"owner/gguf:Q4_K_M","sidecars":["mtp"]})
+                    )
+                    .await
+                    .0,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "real sidecar augmentation still requires its full temporary model credit"
+                );
+                assert_eq!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "new data still requires a second model slot: {value}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "released sidecar byte credit must admit new data: {value}"
+                );
+                feed.until(|e| {
+                    e["event"] == "download_finished" && e["model"] == "owner/draft:Q8_0"
+                })
+                .await;
+            }
+            assert_eq!(primary_snapshots(root.path()), before);
+            drop(feed);
+            drop(router);
+            server.abort();
+        }
+    }
+    #[tokio::test]
+    async fn http_gguf_cleanup_after_tighter_model_file_and_byte_quotas_keeps_both_cached_quants() {
+        let root = tempfile::tempdir().unwrap();
+        let (hub, _, server) = crate::model_hub::gguf::fixture().await;
+        let router = crate::app(state(root.path(), hub.clone()));
+        let mut feed = Feed::open(router.clone()).await;
+        for id in ["owner/gguf:Q4_K_M", "owner/gguf:Q8_0"] {
+            assert_eq!(
+                call(router.clone(), "POST", "/models", json!({"model":id}))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+            feed.until(|e| e["event"] == "download_finished" && e["model"] == id)
+                .await;
+        }
+        let before = primary_snapshots(root.path());
+        assert_eq!(before.len(), 3);
+        drop(feed);
+        drop(router);
+        let tight = crate::model_cache::CacheLimits {
+            bytes: 1,
+            files: 1,
+            models: 1,
+        };
+        let router = crate::app(reopen_with_cache_limits(root.path(), hub.clone(), tight).await);
+        let (status, value) = call(
+            router.clone(),
+            "DELETE",
+            "/models?model=owner%2Fgguf%3AQ4_K_M&sidecar=mmproj",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "owned cleanup participants must not be limited to the tightened model quota: {value}"
+        );
+        assert_eq!(primary_snapshots(root.path()), before);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        assert!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["sidecars"] == json!([]))
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/gguf:Q4_K_M","sidecars":[]})
+            )
+            .await
+            .0,
+            StatusCode::OK,
+            "zero-growth cache hit remains available above admission quotas"
+        );
+        assert_eq!(
+            call(
+                router.clone(),
+                "POST",
+                "/models",
+                json!({"model":"owner/draft:Q8_0","sidecars":["mtp"]})
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "new payloads remain blocked until usage is within current quotas"
+        );
+        drop(router);
+        let router = crate::app(reopen_with_cache_limits(root.path(), hub, tight).await);
+        let (_, catalog) = call(router.clone(), "GET", "/models", Value::Null).await;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        assert!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["sidecars"] == json!([]))
+        );
+        assert_eq!(primary_snapshots(root.path()), before);
+        drop(router);
+        server.abort();
     }
 }

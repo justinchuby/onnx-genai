@@ -2135,16 +2135,13 @@ async fn streaming_chat_and_completion_chunks_include_logprobs() {
     assert_eq!(content_events.len(), 2);
     for event in content_events {
         let record = &event["choices"][0]["logprobs"]["content"][0];
-        // Decoder context can add a boundary space that isolated token spelling lacks.
-        assert_eq!(
-            event["choices"][0]["delta"]["content"]
-                .as_str()
-                .unwrap()
-                .trim_start(),
-            record["token"].as_str().unwrap()
-        );
+        // Probability text follows the live decoder, including boundary spaces.
+        let text = event["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert_eq!(text, record["token"].as_str().unwrap());
+        assert_eq!(record["bytes"], json!(text.as_bytes()));
         assert_eq!(record["top_logprobs"].as_array().unwrap().len(), 1);
-        assert!(record["bytes"].is_array());
+        assert_eq!(record["top_logprobs"][0]["token"], record["token"]);
+        assert_eq!(record["top_logprobs"][0]["logprob"], record["logprob"]);
     }
 
     let completion = app(tiny_state())
@@ -2179,12 +2176,21 @@ async fn streaming_chat_and_completion_chunks_include_logprobs() {
         })
         .collect::<Vec<_>>();
     assert_eq!(token_events.len(), 2);
+    let mut offset = 0;
     for event in token_events {
         let logprobs = &event["choices"][0]["logprobs"];
+        let text = event["choices"][0]["text"].as_str().unwrap();
         assert_eq!(logprobs["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(logprobs["tokens"][0].as_str().unwrap(), text);
         assert_eq!(logprobs["token_logprobs"].as_array().unwrap().len(), 1);
         assert_eq!(logprobs["top_logprobs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            logprobs["top_logprobs"][0][text],
+            logprobs["token_logprobs"][0]
+        );
         assert_eq!(logprobs["text_offset"].as_array().unwrap().len(), 1);
+        assert_eq!(logprobs["text_offset"][0], json!(offset));
+        offset += text.len();
     }
 }
 

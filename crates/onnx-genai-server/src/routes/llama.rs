@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 fn managed_model_formats(state: &AppState) -> &'static [&'static str] {
     if state.model_manager.is_some() {
-        &["nxrt_package", "ort_model_package"]
+        &["nxrt_package", "ort_model_package", "gguf_artifact_set"]
     } else {
         &[]
     }
