@@ -194,9 +194,20 @@ mapped-growth or physical-release rules.
 CPU routed-MoE derives an optional tile preference from actual row layout, capped
 at 256 KiB above its original minimum. Cold native admission can now fund a tile;
 minimum-only budgets remain valid and warm minimum-fit lanes never grow just to
-chase that preference. This does not activate CPU plugin step-scoped ORT scratch:
-synchronous provider-owned step loans require a separate completion capability
-and an operation guard, still pending here.
+chase that preference. CPU plugin factories explicitly register
+`WorkspaceExecution::SynchronousHost`: one Compute guard lends a separate
+StepScoped provider owner to serial nodes and returns it to the CPU pool after
+all kernel/helper work, including early errors and unwind. Cold plugin step
+admission therefore carries the same bounded preference. Minimum-fit warm
+checkout/return stays inside the funded pool without issuer calls. Persistent
+owners remain separate and retained by compute state.
+
+`WorkspaceExecution::OrderedDevice` proves ordering only, so device providers
+continue to use ORT minimum scratch for StepScoped requests; returning from
+Compute does not imply device completion. Unregistered or non-host compute
+placement also stays on ORT scratch. No capability is inferred from EP names,
+stream pointers or host submission locks. Return failures retire the lane and
+preserve provider settlement/quarantine diagnostics without assuming refunds.
 
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the

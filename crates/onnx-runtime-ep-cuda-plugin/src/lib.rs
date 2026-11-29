@@ -561,8 +561,9 @@ pub unsafe extern "C" fn CreateEpFactories(
                 // graph capture any workspace pin or bypass capture validation.
                 // The live factory has its registry and has not been returned to ORT.
                 return unsafe {
-                    onnx_runtime_ep_plugin::factory::register_ordered_workspace_execution(
+                    onnx_runtime_ep_plugin::factory::register_workspace_execution(
                         factory,
+                        onnx_runtime_ep_plugin::factory::WorkspaceExecution::OrderedDevice,
                         Some(preflight),
                     )
                 };
