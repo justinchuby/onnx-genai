@@ -2068,6 +2068,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-genai-cache-fs"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "onnx-genai-capi"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2354,6 +2363,7 @@ dependencies = [
  "image",
  "libc",
  "onnx-genai",
+ "onnx-genai-cache-fs",
  "onnx-genai-engine",
  "onnx-genai-metadata",
  "onnx-genai-ort",
