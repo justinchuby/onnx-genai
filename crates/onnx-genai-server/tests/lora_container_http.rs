@@ -563,6 +563,113 @@ async fn native_http_hf_peft_only_catalogue_defaults_and_request_scales_use_actu
         exercise("hf_peft", storage, None, None).await;
     }
 }
+
+#[tokio::test]
+async fn native_http_peft_patterns_drive_actual_rank_two_generation_and_raw_embeddings() {
+    for embedding in [false, true] {
+        let root = package_with_original("hf_peft", "F32", embedding, None, 4.0).0;
+        let metadata_path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        // Artifact defaults remain rank1; explicit binding/target policy is rank2.
+        metadata["adapters"]["artifacts"]["red"]["bindings"][0]["rank"] =
+            serde_yaml::to_value(2).unwrap();
+        metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+            serde_yaml::to_value(2).unwrap();
+        std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+        let prefix = "base_model.model.explicit.projection";
+        let path = root.path().join("adapters/red/adapter_model.safetensors");
+        let bytes = std::fs::read(&path).unwrap();
+        let length = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&bytes[8..8 + length]).unwrap();
+        let input = header[format!("{prefix}.lora_A.weight")]["shape"][1]
+            .as_u64()
+            .unwrap() as usize;
+        let width = header[format!("{prefix}.lora_B.weight")]["shape"][0]
+            .as_u64()
+            .unwrap() as usize;
+        let payload = &bytes[8 + length..];
+        let a_bytes = input * 4;
+        let mut expanded = Vec::new();
+        expanded.extend_from_slice(&payload[..a_bytes]);
+        expanded.resize(a_bytes * 2, 0); // A second row is independently zero.
+        for factor in payload[a_bytes..].chunks_exact(4) {
+            expanded.extend_from_slice(factor);
+            expanded.extend_from_slice(&0_f32.to_le_bytes());
+        }
+        let header = serde_json::to_vec(&json!({
+            format!("{prefix}.lora_A.weight"):{"dtype":"F32","shape":[2,input],"data_offsets":[0,a_bytes*2]},
+            format!("{prefix}.lora_B.weight"):{"dtype":"F32","shape":[width,2],"data_offsets":[a_bytes*2,expanded.len()]}
+        })).unwrap();
+        let mut factors = (header.len() as u64).to_le_bytes().to_vec();
+        factors.extend(header);
+        factors.extend(expanded);
+        std::fs::write(path, factors).unwrap();
+        // Independent rank/alpha matches; globals deliberately disagree.
+        std::fs::write(
+            root.path().join("adapters/red/adapter_config.json"),
+            serde_json::to_vec(&json!({"peft_type":"LORA","r":1,"lora_alpha":1,
+                "target_modules":["projection"],"bias":"none",
+                "rank_pattern":{"projection":2},"alpha_pattern":{"^explicit\\.projection":4}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let router = app(AppState::load_with_config(
+            root.path(),
+            Some("patterns".into()),
+            ServerConfig {
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        let (status, catalog) = call(router.clone(), "GET", "/lora-adapters", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        assert_eq!(catalog[0]["scale"], 1.0);
+        for scale in [0.5, -0.5, 0.0] {
+            let (status, result) = if embedding {
+                call(
+                    router.clone(),
+                    "POST",
+                    "/embedding",
+                    json!({"content":[2,4],"embd_normalize":-1,
+                    "lora":[{"id":0,"scale":scale}]}),
+                )
+                .await
+            } else {
+                let mut request = generation();
+                request["lora"] = json!([{"id":0,"scale":scale}]);
+                call(router.clone(), "POST", "/completion", request).await
+            };
+            assert_eq!(status, StatusCode::OK, "{result}");
+            if embedding {
+                // Ax=1, B=+/-8192, resolved alpha/r=4/2. Independent
+                // exact coordinates distinguish the effective source values.
+                assert_eq!(result[0]["embedding"][0][4], json!(scale * 16384.0));
+                assert_eq!(result[0]["embedding"][0][6], json!(-scale * 16384.0));
+                assert_eq!(result[0]["embedding"][0][7], json!(3.0));
+            } else {
+                assert_eq!(
+                    result["tokens"],
+                    if scale > 0.0 {
+                        json!([4, 4])
+                    } else if scale < 0.0 {
+                        json!([6, 6])
+                    } else {
+                        json!([7, 7])
+                    }
+                );
+            }
+        }
+        let (status, catalog) = call(router, "GET", "/lora-adapters", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        assert_eq!(catalog[0]["scale"], 1.0, "request scales preserve defaults");
+    }
+}
 #[tokio::test]
 async fn native_http_gguf_only_catalogue_defaults_and_request_scales_use_actual_factors() {
     for storage in ["F32", "F16", "BF16"] {
