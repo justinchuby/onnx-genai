@@ -51,6 +51,15 @@ impl Default for FusedMatMulBiasFactory {
 }
 
 impl KernelFactory for FusedMatMulBiasFactory {
+    fn prepare_static_constants(
+        &self,
+        _node: &Node,
+        constant_inputs: &[bool],
+        constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
+    ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        MatMulPrepack::prepare_static_state(&self.resources, constant_inputs, constants)
+    }
+
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(FusedMatMulBiasKernel {
             prepack: MatMulPrepack::new(self.resources.clone()),

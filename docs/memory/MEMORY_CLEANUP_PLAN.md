@@ -2563,6 +2563,41 @@ are claim-time changes; they introduce no inference-path quota operations or
 performance, RSS or CUDA execution claim.
 
 
+### Static initializer preparation follows the selected kernel factory
+
+CPU load-time constant preparation no longer maintains a MatMul/FusedMatMulBias
+operator-name list alongside the kernel registry. The executor passes the
+node's effective opset through the EP boundary; CPU resolves its normal
+versioned factory, and that factory may prepare immutable constant state
+without constructing a runtime kernel. The default factory hook returns no
+state and obtains no grants. The plugin CPU facade forwards the same opset.
+
+MatMul and FusedMatMulBias own the existing shared MatMul prepack helper. Apple
+transpose warming keeps the same retention verdict, immutable-input flags,
+source dtype/shape/byte/alignment checks, actual Host grant source and shared
+owner lifetime. Other targets still decline this preparation. Missing host
+bytes remain distinct from mutable operands. No new inference-path resource
+request, quota unit, pool, public compatibility alias or vendor-name policy is
+introduced. The Rust EP preparation signature changes cleanly; the ORT C ABI
+is unchanged. This is loading-policy convergence, not a latency, throughput
+or MLAS-family graduation claim.
+
+Version/domain controls use a custom registered factory with a non-built-in
+operator name, test default-domain normalization, bounded revision gaps and a
+private domain, propagate factory errors, and refuse to construct a runtime
+kernel or initialize a workspace pool. Existing retention-off/warm/adopt
+checks now cover MatMul, its ai.onnx alias and FusedMatMulBias. Session tests
+assert the delivered effective opset while preserving first-kernel adoption,
+unrecognized-owner lifetime and producer-backed-initializer safeguards.
+
+Validation on macOS arm64: API library 143 passed; complete CPU library
+2,428 passed with 26 inherited ignored; complete Session library 461 passed;
+control-flow integration 29 passed. All three named preparation witnesses
+were positively discovered before execution. Dispatch/fallback source guards
+and strict API, CPU and Session all-target lint passed. These are CPU/local
+correctness checks; they do not establish CUDA or Windows execution.
+
+
 ### STFT frames borrow one execution workspace
 
 STFT's four frame-length f32 buffers now occupy disjoint checked regions in the
