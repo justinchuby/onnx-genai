@@ -1,0 +1,58 @@
+diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md
+index 2d029a926..210c91745 100644
+--- a/crates/onnx-runtime-session/benches/README.md
++++ b/crates/onnx-runtime-session/benches/README.md
+@@ -112,3 +112,23 @@ implementation. Each case uses five samples and two run repetitions. Apply the
+ same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
+ rules. Preserve every observation, source identity and before/after host snapshot.
+ No allocator/retention/worker/cache policy changes belong in this cohort.
++
++`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE
++Session from the checked-in four-token/four-expert fixture. They require
++`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the
++process environment. The first case selects one expert (unchanged-path control);
++the second selects four. TSV k/n mean selected experts/tokens in this protocol.
++Each invocation includes Session run, decoding, computation and output drop.
++Mapping, immutable inputs, authority creation and warmup are outside timing.
++A separate inline-weight resident run verifies the arithmetic; the emitted
++output bits must also agree across implementation builds.
++
++The timed governor is the production LedgerGovernor, without observer atomics.
++The pool's discovered retained physical workspace is funded alongside exactly
++one complete 2,048-byte expert payload. Constant source/shape and stable pool
++owners/charges are checked outside timing, as are route counts, source traffic,
++zero retained cache and the single-payload residency bound. Teardown must return
++all observed charges. These fixture measurements do not establish model
++throughput or removal of decoded Vec allocation. Use distinct verified parent
++and candidate executables, two repetitions per sample, scalar brackets and the
++same eight-position paired protocol; retain all samples and unresolved results.
+diff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs
+index 5dbd7f956..25e915c56 100644
+--- a/crates/onnx-runtime-session/benches/workspace_loan.rs
++++ b/crates/onnx-runtime-session/benches/workspace_loan.rs
+@@ -2,6 +2,8 @@
+ //! Build AND execute through the shared host-lock wrapper. No product API changes.
+ #[path = "../../onnx-runtime-ep-cpu/benches/common/mod.rs"]
+ mod common;
++#[path = "workspace_loan/qmoe_transient.rs"]
++mod qmoe_transient;
+ 
+ use common::{FloatDType, Tensor};
+ use onnx_runtime_ep_api::{
+@@ -849,6 +851,16 @@ fn main() {
+         .unwrap_or(0);
+     onnx_runtime_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();
+     println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
++    if let Some(selected) =
++        std::env::args().find_map(|arg| arg.strip_prefix("--qmoe-transient=").map(str::to_owned))
++    {
++        qmoe_transient::run(
++            selected.parse().expect("--qmoe-transient must be 1 or 4"),
++            samples,
++            smoke,
++        );
++        return;
++    }
+     if std::env::args().any(|arg| arg == "--input-presence") {
+         for (required, defaults, overrides, permuted) in [
+             (1, 0, 0, false),

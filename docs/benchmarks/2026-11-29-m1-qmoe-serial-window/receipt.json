@@ -1,0 +1,256 @@
+{
+  "refs": {
+    "baseline": "547f461248b77d2f392138483938b483b8cb0efa",
+    "candidate": "9f9e6342dd2fbe2e4bfab8ce39a37af5c84c9cae"
+  },
+  "protocol": "QMoE serial transient window / M1 Max CPU / predeclared paired protocol\nBaseline 547f461248b77d2f392138483938b483b8cb0efa, candidate 9f9e6342dd2fbe2e4bfab8ce39a37af5c84c9cae. Only runtime difference: serial QMoE change in #2914; its architecture doc also differs. Common frozen benchmark driver/module/README applied to both.\nReal checked-in mmap QMoE fixture: four tokens, hidden/intermediate 16, four experts, k=1, int4 block16, identity activation. Cases select one expert (unchanged-path control) or four experts (window path). Same actual fixture bytes and shape, fixed deterministic inputs/routes. Selected experts/tokens occupy TSV k/n columns.\nProduction LedgerGovernor only in timing. No Counting/RecordingGovernor or observer counters. Each private governor shares workspace and derived weights in one Host domain, limit=1320 observed workspace bytes+2048 complete expert payload (actual values validated/recorded by harness, not forced observations). Cache retention=0, prefetch=0, offload=1. One decode/Rayon/BLAS thread requested. Physical workspace is the discovered maximum retained pool allocation with constant warmed shape; IDs/charges remain stable. Authority anchor, file mapping, Session/inputs/inline arithmetic oracle and warmup outside timing. Window includes Session::run, real workspace checkout/return, route/load/dequantize/compute, grant lifetime and output drop.\nInline-weight arithmetic oracle and actual output bits are checked outside clocks. All arms/processes for each case must emit identical output bits, same workspace/payload/headroom and satisfy route/traffic/cache/residency/teardown guards. Source and binary identity must pass before formal interpretation.\nEach process warms >=200ms. Five samples, two same-arm run+output-drop repetitions per sample, scalar controls before/after. Batch64 calls until >=20ms, one clock check per batch. Smoke is not performance evidence.\nEight positions: B C C B C B B C, case order 1/4,1/4,4/1,4/1,1/4,1/4,4/1,4/1; each case separate fresh process. Sixteen formal processes, 20 formal TSV rows each, total320. No process/sample may be selected away. Preserve all raw/control/host-boundary data. No rerun based on sign/noise.\nEach CPU/wall interval separately: per-process scalar before/after medians within10%, all process scalar medians range within10%, per-process repetition medians within5%. Process target median is median of five two-repeat means. Pair adjacent positions (B,C),(C,B),(C,B),(B,C); candidate-baseline contrast per pair. Attribute a resolved increase/reduction only if controls pass, all four contrasts have same sign, and absolute median contrast exceeds maximum per-process median absolute same-arm repetition difference. Otherwise unresolved/unqualified. Report raw arm ranges, repeat spread and pair range.\nOne-expert control is a separate unchanged-path control; its result cannot be discarded. Any resolved one-expert change limits attribution to overall implementation, not exclusively removed quota callbacks. Counts from behavior tests are independent evidence; this comparison does not isolate allocator/Mutex cost or prove model throughput.\nHold stable host flock across builds/warmup/runs. Snapshot PID/PPID/process CPU/name classification at every process boundary; preserve CPU values while redacting unrelated command names. Detect known foreign build/model work at boundaries and report observed foreign CPU. Boundaries cannot exclude transient foreign work; do not claim isolation. Record hardware/toolchain/env/SDK and source/runner/protocol/analyzer/wrapper digests.\nInvalidate selected workspace library AND benchmark fingerprint checksum files under host lock, never shared target/cache. Require actual compiler-artifact fresh=false for benchmark and key libraries, source/manifest origins and exact baseline/candidate Git runtime bytes. Copy from returned executable, preserve mode, hash before every run. Different binary bytes alone do not prove source provenance. comparison_valid remains false until every formal guard succeeds; retain all failed cohorts without interpreting them.\n",
+  "configuration_sha256": {
+    "/tmp/nxrt-qmoe-window-study.py": "263df1c728a81a00be04f5253cd11acf865877b7e0c04c2bb63a5d98ec55710f",
+    "/tmp/nxrt-qmoe-window-protocol.txt": "ca93670c91310013040dda4bb6bbabb38d70f27a18b9004440fa0b4f5bfa8ac4",
+    "/tmp/nxrt-analyze-qmoe-window.py": "4dd5f32ba3587d9007929505ca424b10e780eaf658ee03ac690ea782e15fccbf",
+    "/tmp/nxrt-serial-runner.py": "39133ee79f6777c020340f02fe297e23bd49c15f55efafbfb56f1d1fe47c038e"
+  },
+  "sources": {
+    "baseline": {
+      "patch": "diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md\nindex 2d029a926..210c91745 100644\n--- a/crates/onnx-runtime-session/benches/README.md\n+++ b/crates/onnx-runtime-session/benches/README.md\n@@ -112,3 +112,23 @@ implementation. Each case uses five samples and two run repetitions. Apply the\n same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution\n rules. Preserve every observation, source identity and before/after host snapshot.\n No allocator/retention/worker/cache policy changes belong in this cohort.\n+\n+`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE\n+Session from the checked-in four-token/four-expert fixture. They require\n+`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the\n+process environment. The first case selects one expert (unchanged-path control);\n+the second selects four. TSV k/n mean selected experts/tokens in this protocol.\n+Each invocation includes Session run, decoding, computation and output drop.\n+Mapping, immutable inputs, authority creation and warmup are outside timing.\n+A separate inline-weight resident run verifies the arithmetic; the emitted\n+output bits must also agree across implementation builds.\n+\n+The timed governor is the production LedgerGovernor, without observer atomics.\n+The pool's discovered retained physical workspace is funded alongside exactly\n+one complete 2,048-byte expert payload. Constant source/shape and stable pool\n+owners/charges are checked outside timing, as are route counts, source traffic,\n+zero retained cache and the single-payload residency bound. Teardown must return\n+all observed charges. These fixture measurements do not establish model\n+throughput or removal of decoded Vec allocation. Use distinct verified parent\n+and candidate executables, two repetitions per sample, scalar brackets and the\n+same eight-position paired protocol; retain all samples and unresolved results.\ndiff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs\nindex 5dbd7f956..25e915c56 100644\n--- a/crates/onnx-runtime-session/benches/workspace_loan.rs\n+++ b/crates/onnx-runtime-session/benches/workspace_loan.rs\n@@ -2,6 +2,8 @@\n //! Build AND execute through the shared host-lock wrapper. No product API changes.\n #[path = \"../../onnx-runtime-ep-cpu/benches/common/mod.rs\"]\n mod common;\n+#[path = \"workspace_loan/qmoe_transient.rs\"]\n+mod qmoe_transient;\n \n use common::{FloatDType, Tensor};\n use onnx_runtime_ep_api::{\n@@ -849,6 +851,16 @@ fn main() {\n         .unwrap_or(0);\n     onnx_runtime_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();\n     println!(\"kind\\tcase\\tk\\tn\\tsample\\tcalls\\twall_ns\\tcpu_ns\");\n+    if let Some(selected) =\n+        std::env::args().find_map(|arg| arg.strip_prefix(\"--qmoe-transient=\").map(str::to_owned))\n+    {\n+        qmoe_transient::run(\n+            selected.parse().expect(\"--qmoe-transient must be 1 or 4\"),\n+            samples,\n+            smoke,\n+        );\n+        return;\n+    }\n     if std::env::args().any(|arg| arg == \"--input-presence\") {\n         for (required, defaults, overrides, permuted) in [\n             (1, 0, 0, false),\n",
+      "source_sha256": {
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "dc9347c44e45d29cea11ef5aa34f6473dfcc3458f7ef18ce5cdcaba4b1168151",
+        "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "0a63fe903ec4a6c78b38a42f3f8507a42fd2519638a6a9d6b6620aad8f550bc0",
+        "crates/onnx-runtime-session/benches/README.md": "92aeb94149d30481c8cc8e6816c54996e4196ddc6ba0af6602629caaa0bcdec7",
+        "crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs": "efda7bdca65adcbb314d3a8357c90be8ccb9941ed20c2c89548dbce0e80eb2ca",
+        "Cargo.lock": "ef44a30b4bdbb9807f4c8c05a1f3fa9f0ecb2af991e3e3e9edffcc5b843bff8d",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d"
+      }
+    },
+    "candidate": {
+      "patch": "diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md\nindex 2d029a926..210c91745 100644\n--- a/crates/onnx-runtime-session/benches/README.md\n+++ b/crates/onnx-runtime-session/benches/README.md\n@@ -112,3 +112,23 @@ implementation. Each case uses five samples and two run repetitions. Apply the\n same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution\n rules. Preserve every observation, source identity and before/after host snapshot.\n No allocator/retention/worker/cache policy changes belong in this cohort.\n+\n+`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE\n+Session from the checked-in four-token/four-expert fixture. They require\n+`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the\n+process environment. The first case selects one expert (unchanged-path control);\n+the second selects four. TSV k/n mean selected experts/tokens in this protocol.\n+Each invocation includes Session run, decoding, computation and output drop.\n+Mapping, immutable inputs, authority creation and warmup are outside timing.\n+A separate inline-weight resident run verifies the arithmetic; the emitted\n+output bits must also agree across implementation builds.\n+\n+The timed governor is the production LedgerGovernor, without observer atomics.\n+The pool's discovered retained physical workspace is funded alongside exactly\n+one complete 2,048-byte expert payload. Constant source/shape and stable pool\n+owners/charges are checked outside timing, as are route counts, source traffic,\n+zero retained cache and the single-payload residency bound. Teardown must return\n+all observed charges. These fixture measurements do not establish model\n+throughput or removal of decoded Vec allocation. Use distinct verified parent\n+and candidate executables, two repetitions per sample, scalar brackets and the\n+same eight-position paired protocol; retain all samples and unresolved results.\ndiff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs\nindex 5dbd7f956..25e915c56 100644\n--- a/crates/onnx-runtime-session/benches/workspace_loan.rs\n+++ b/crates/onnx-runtime-session/benches/workspace_loan.rs\n@@ -2,6 +2,8 @@\n //! Build AND execute through the shared host-lock wrapper. No product API changes.\n #[path = \"../../onnx-runtime-ep-cpu/benches/common/mod.rs\"]\n mod common;\n+#[path = \"workspace_loan/qmoe_transient.rs\"]\n+mod qmoe_transient;\n \n use common::{FloatDType, Tensor};\n use onnx_runtime_ep_api::{\n@@ -849,6 +851,16 @@ fn main() {\n         .unwrap_or(0);\n     onnx_runtime_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();\n     println!(\"kind\\tcase\\tk\\tn\\tsample\\tcalls\\twall_ns\\tcpu_ns\");\n+    if let Some(selected) =\n+        std::env::args().find_map(|arg| arg.strip_prefix(\"--qmoe-transient=\").map(str::to_owned))\n+    {\n+        qmoe_transient::run(\n+            selected.parse().expect(\"--qmoe-transient must be 1 or 4\"),\n+            samples,\n+            smoke,\n+        );\n+        return;\n+    }\n     if std::env::args().any(|arg| arg == \"--input-presence\") {\n         for (required, defaults, overrides, permuted) in [\n             (1, 0, 0, false),\n",
+      "source_sha256": {
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "dc9347c44e45d29cea11ef5aa34f6473dfcc3458f7ef18ce5cdcaba4b1168151",
+        "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "0a63fe903ec4a6c78b38a42f3f8507a42fd2519638a6a9d6b6620aad8f550bc0",
+        "crates/onnx-runtime-session/benches/README.md": "92aeb94149d30481c8cc8e6816c54996e4196ddc6ba0af6602629caaa0bcdec7",
+        "crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs": "f8d40ca1dfe95896654db499bcfb6740736da7d01e5ae6d607c6ce6a2ee542ac",
+        "Cargo.lock": "ef44a30b4bdbb9807f4c8c05a1f3fa9f0ecb2af991e3e3e9edffcc5b843bff8d",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d"
+      }
+    }
+  },
+  "builds": {
+    "baseline": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-9af56f82649c1917/test-bench-workspace_loan"
+      ],
+      "binary_sha256": "159f56f7610cab4d7f3ef981d3ddd00eeae4b5f9daee38d1a376ada3489b28e3",
+      "smoke_e1_exit_code": 0,
+      "smoke_e4_exit_code": 0
+    },
+    "candidate": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-9af56f82649c1917/test-bench-workspace_loan"
+      ],
+      "binary_sha256": "9f56e30fb935e1433ca26538abda9fbc1bb6076ade25437dc3b6471f12ab03c4",
+      "smoke_e1_exit_code": 0,
+      "smoke_e4_exit_code": 0
+    }
+  },
+  "runs": [
+    {
+      "index": 0,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "0-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 0,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "0-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "1-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "1-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "2-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "2-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "3-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "3-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "4-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "4-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "5-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "5-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "6-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "6-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "7-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "7-candidate-e1",
+      "exit_code": 0
+    }
+  ],
+  "comparison_valid": true,
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+  "host": "Darwin JustindeMacBook-Pro.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000 arm64\n",
+  "sdk_sha256": "97f264b3b9894f1d2a8d06380b247af3ec4d7d5682e93b9efc64fc68572f3b75",
+  "environment": {
+    "CARGO_TARGET_DIR": "/tmp/nxrt-ci-triage-target",
+    "CARGO_PROFILE_RELEASE_DEBUG": "0",
+    "CARGO_PROFILE_BENCH_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_NET_OFFLINE": "true",
+    "NXRT_ORT_LIB_DIR": "/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib",
+    "ONNX_GENAI_ORT_LIB": "/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib/libonnxruntime.1.32.0.dylib",
+    "RAYON_NUM_THREADS": "1",
+    "ONNX_GENAI_CPU_DECODE_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "ONNX_GENAI_WEIGHT_OFFLOAD": "1",
+    "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH": "0",
+    "ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES": "0"
+  },
+  "completed": true
+}

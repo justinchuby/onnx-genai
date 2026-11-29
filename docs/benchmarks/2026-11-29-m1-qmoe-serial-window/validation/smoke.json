@@ -1,0 +1,56 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-qmoe-bench-smoke-0.log",
+    "source_sha256": {
+      "crates/onnx-runtime-session/benches/workspace_loan.rs": "dc9347c44e45d29cea11ef5aa34f6473dfcc3458f7ef18ce5cdcaba4b1168151",
+      "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "0a63fe903ec4a6c78b38a42f3f8507a42fd2519638a6a9d6b6620aad8f550bc0"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-session",
+      "--benches",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-qmoe-bench-smoke-1.log",
+    "source_sha256": {
+      "crates/onnx-runtime-session/benches/workspace_loan.rs": "dc9347c44e45d29cea11ef5aa34f6473dfcc3458f7ef18ce5cdcaba4b1168151",
+      "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "0a63fe903ec4a6c78b38a42f3f8507a42fd2519638a6a9d6b6620aad8f550bc0"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "build",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-session",
+      "--bench",
+      "workspace_loan",
+      "--message-format=json"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-qmoe-bench-smoke-2.log",
+    "source_sha256": {
+      "crates/onnx-runtime-session/benches/workspace_loan.rs": "dc9347c44e45d29cea11ef5aa34f6473dfcc3458f7ef18ce5cdcaba4b1168151",
+      "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "0a63fe903ec4a6c78b38a42f3f8507a42fd2519638a6a9d6b6620aad8f550bc0"
+    }
+  }
+]
