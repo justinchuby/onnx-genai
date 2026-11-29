@@ -105,12 +105,12 @@ pub use engine::{
     GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
     LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
     MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramSimpleConfig, OrtEngineWorkerFactory,
-    OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest, PrefillResult,
-    PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount, SamplerSequence,
-    SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionCheckpoint, SessionForkError,
-    SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan, SessionId,
-    SessionPosition, SessionPrefillCarry, SpeculativeMode, TokenLogprob, ToolCallPolicy,
+    MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory, NgramSimpleConfig,
+    OrtEngineWorkerFactory, OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest,
+    PrefillResult, PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
+    SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionCheckpoint,
+    SessionForkError, SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan,
+    SessionId, SessionPosition, SessionPrefillCarry, SpeculativeMode, TokenLogprob, ToolCallPolicy,
     TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
     parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
 };
@@ -121,7 +121,7 @@ pub use logits::{
     validate_json_prefix,
 };
 pub use memory_authority::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineMemoryAccounting,
+    DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineMemoryAccounting, HostMemoryAuthority,
     MemoryAuthorityProvider,
 };
 #[cfg(feature = "native-backend")]

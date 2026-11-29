@@ -35,6 +35,41 @@ impl fmt::Display for DeviceCompatibilityDomain {
     }
 }
 
+/// One canonical pair of Host/Disk books. A serving provider retains and
+/// returns this authority for every model/worker; standalone policies can
+/// explicitly retain separate authorities. Cloning never creates a budget.
+#[derive(Debug, Clone)]
+pub struct HostMemoryAuthority {
+    local: LedgerGovernor,
+}
+impl HostMemoryAuthority {
+    pub fn new(host_bytes: u64, disk_bytes: u64) -> Self {
+        Self {
+            local: LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                host_bytes,
+                disk_bytes,
+            )),
+        }
+    }
+    pub fn host_limit(&self) -> u64 {
+        self.local.ledger().limit(Tier::Host)
+    }
+    pub fn disk_limit(&self) -> u64 {
+        self.local.ledger().limit(Tier::Disk)
+    }
+    pub fn host_authority_id(&self) -> MemoryAuthorityId {
+        self.local.authority_id(Tier::Host)
+    }
+    pub fn disk_authority_id(&self) -> MemoryAuthorityId {
+        self.local.authority_id(Tier::Disk)
+    }
+    pub(crate) fn governor(&self) -> LedgerGovernor {
+        self.local.clone()
+    }
+}
+
 /// One device-tier ledger and its stable authority identity.
 #[derive(Debug, Clone)]
 pub struct DeviceMemoryAuthority {
@@ -244,6 +279,15 @@ pub trait MemoryAuthorityProvider: Send + Sync {
     /// remain the budget-policy owners.
     fn process_memory_manager(&self) -> ProcessMemoryManager;
 
+    /// Resolve the actual Host/Disk budget owner before planning/loading any
+    /// payload. Shared serving policies must retain this authority, not merely
+    /// return the same process-manager identity with fresh per-worker budgets.
+    fn host_authority(
+        &self,
+        host_bytes: u64,
+        disk_bytes: u64,
+    ) -> anyhow::Result<HostMemoryAuthority>;
+
     fn validate_limit(
         &self,
         domain: &DeviceCompatibilityDomain,
@@ -259,8 +303,7 @@ pub trait MemoryAuthorityProvider: Send + Sync {
 
 pub(crate) type SharedMemoryAuthorityProvider = Arc<dyn MemoryAuthorityProvider>;
 
-/// Engine view that shares only the device tier while retaining private host
-/// and disk ledgers.
+/// Engine view of the device and Host/Disk authorities selected by its provider.
 #[derive(Debug, Clone)]
 pub(crate) struct EngineMemoryGovernor {
     device: DeviceMemoryAuthority,
@@ -344,6 +387,14 @@ impl EngineMemoryAccounting {
     }
 
     /// Stable identity of the shared device authority.
+    pub fn host_authority_id(&self) -> MemoryAuthorityId {
+        self.memory.authority_id(Tier::Host)
+    }
+
+    pub fn disk_authority_id(&self) -> MemoryAuthorityId {
+        self.memory.authority_id(Tier::Disk)
+    }
+
     pub fn device_authority_id(&self) -> MemoryAuthorityId {
         self.memory.device_authority().authority_id()
     }

@@ -66,6 +66,7 @@ mod tool_protocol;
 mod types;
 mod webui;
 mod worker;
+mod worker_backing;
 
 pub use cli::{ServeArgs, ServeInvocation, run_serve};
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
@@ -79,7 +80,7 @@ pub use runtime_args::{
 #[cfg(feature = "native-backend")]
 pub use state::parse_native_device;
 pub use state::{
-    AppState, OrtSessionWorkerCount, ServerConfig, default_node_id, parse_kv_cache_dtype,
+    AppState, ParallelWorkerCount, ServerConfig, default_node_id, parse_kv_cache_dtype,
 };
 pub use tool_protocol::{ToolProtocol, ToolProtocolError};
 pub use types::{

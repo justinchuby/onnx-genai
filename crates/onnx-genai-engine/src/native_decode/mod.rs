@@ -125,6 +125,7 @@ pub struct NativeDecodeCudaOptions {
 /// Stateful decoder-with-past adapter over the pure-Rust native runtime.
 pub struct NativeDecodeSession {
     physical_output_origin: Arc<()>,
+    cpu_owner_isolation: bool,
     session: InferenceSession,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
@@ -518,6 +519,10 @@ impl NativeDecodeSession {
 }
 
 impl NativeDecodeSession {
+    pub(crate) fn is_cpu_executor(&self) -> bool {
+        self.cpu_owner_isolation && self.session.device_id().device_type == DeviceType::Cpu
+    }
+
     pub(crate) fn physical_output_origin(&self) -> &Arc<()> {
         &self.physical_output_origin
     }

@@ -1,6 +1,6 @@
 use crate::{
     AppState, ChatCompletionRequest, CompletionRequest, EmbeddingEncodingFormat, EmbeddingInput,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, OrtSessionWorkerCount,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, ParallelWorkerCount,
     ServerConfig, app, build_generate_request,
     driver::{DriverCommand, EngineDriver},
     models_config::ModelSpec,
@@ -23,7 +23,15 @@ use tower::ServiceExt;
 
 fn tiny_state() -> AppState {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    AppState::load(&model_dir, Some("tiny-llm".to_string())).expect("load fixture")
+    AppState::load_with_config(
+        &model_dir,
+        Some("tiny-llm".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load fixture")
 }
 
 /// A real tokenizer registration, rather than nonexistent FIM role spellings.
@@ -64,9 +72,16 @@ fn tiny_fim_state() -> (tempfile::TempDir, AppState) {
             .unwrap(),
         vec![29, 4, 31, 5, 30]
     );
-    let state = AppState::load(scratch.path(), Some("tiny-llm".into()))
-        .expect("load registered FIM fixture")
-        .with_default_fim_config(Some(config));
+    let state = AppState::load_with_config(
+        scratch.path(),
+        Some("tiny-llm".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load registered FIM fixture")
+    .with_default_fim_config(Some(config));
     (scratch, state)
 }
 
@@ -112,6 +127,7 @@ async fn raw_grammar_strip_wire_matches_native_and_ort_publication() {
             scratch.path(),
             Some("strip".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 engine_config: onnx_genai_engine::EngineConfig {
                     decode_backend: backend,
                     ..Default::default()
@@ -253,6 +269,7 @@ async fn json_object_domain_wire_matches_schema_wrappers_in_native_and_ort() {
             scratch.path(),
             Some("json-domain".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 engine_config: onnx_genai_engine::EngineConfig {
                     decode_backend: backend,
                     ..Default::default()
@@ -559,6 +576,7 @@ async fn lazy_json_wire_validates_raw_triggers_before_final_token_publication() 
             scratch.path(),
             Some("lazy-json".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 engine_config: onnx_genai_engine::EngineConfig {
                     decode_backend: backend,
                     ..Default::default()
@@ -792,7 +810,15 @@ async fn fused_trailing_strip_constrains_real_native_output_before_buffered_and_
         r#"{"chat_template":"."}"#,
     )
     .unwrap();
-    let router = app(AppState::load(scratch.path(), Some("tail-strip".into())).unwrap());
+    let router = app(AppState::load_with_config(
+        scratch.path(),
+        Some("tail-strip".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap());
     for stream in [false, true] {
         for logprobs in [false, true] {
             let response=request(router.clone(),"/v1/chat/completions",json!({
@@ -989,6 +1015,7 @@ mod gbnf_wire {
             scratch.path(),
             Some("gbnf-wire".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 engine_config: onnx_genai_engine::EngineConfig {
                     decode_backend: backend,
                     ..Default::default()
@@ -1517,6 +1544,7 @@ fn tiny_state_with_debug() -> AppState {
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             enable_debug_endpoints: true,
             ..ServerConfig::default()
         },
@@ -1535,6 +1563,7 @@ fn resource_state(allow_runtime_override: bool) -> AppState {
         &model_dir,
         Some("tiny-mtp-full".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             enable_admin_endpoints: true,
             engine_config,
             ..ServerConfig::default()
@@ -2476,8 +2505,15 @@ async fn embeddings_valid_inputs_fail_on_logits_only_model() {
 async fn embeddings_success_path_returns_openai_compatible_response() {
     let model_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-    let state = AppState::load(&model_dir, Some("tiny-mtp-full".to_string()))
-        .expect("load tiny-mtp-full fixture");
+    let state = AppState::load_with_config(
+        &model_dir,
+        Some("tiny-mtp-full".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load tiny-mtp-full fixture");
     let router = app(state);
 
     // Single string input → one embedding entry
@@ -2696,7 +2732,15 @@ async fn non_speech_registry_entry_does_not_expose_speech_route() {
 fn speech_state() -> AppState {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
-    AppState::load(&model_dir, Some("speech-wav".to_string())).expect("load speech fixture")
+    AppState::load_with_config(
+        &model_dir,
+        Some("speech-wav".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load speech fixture")
 }
 
 /// Raw `/v1/audio/speech` conformance against an ONNX-owned, self-contained
@@ -2912,14 +2956,29 @@ fn speech_state_from(fixture: &str, id: &str) -> AppState {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows")
         .join(fixture);
-    AppState::load(&model_dir, Some(id.to_string())).expect("load speech fixture")
+    AppState::load_with_config(
+        &model_dir,
+        Some(id.to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load speech fixture")
 }
 
 fn try_load_speech_fixture(fixture: &str, id: &str) -> anyhow::Result<AppState> {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows")
         .join(fixture);
-    AppState::load(&model_dir, Some(id.to_string()))
+    AppState::load_with_config(
+        &model_dir,
+        Some(id.to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
 }
 
 /// Admission and execution must bind the *exact* compatible output resolved at
@@ -3020,9 +3079,15 @@ fn speech_load_rejects_multiple_text_assembly_adapters() {
 async fn audio_endpoints_route_through_tiny_whisper_pipeline() {
     let model_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-whisper");
-    let router =
-        app(AppState::load(&model_dir, Some("tiny-whisper".to_string()))
-            .expect("load Whisper fixture"));
+    let router = app(AppState::load_with_config(
+        &model_dir,
+        Some("tiny-whisper".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load Whisper fixture"));
 
     let chat_response = router
         .clone()
@@ -3162,7 +3227,7 @@ async fn status_reports_each_configured_ort_worker() {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
-            ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+            parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
@@ -3197,7 +3262,7 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
-            ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+            parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
@@ -3211,7 +3276,17 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
         .clone()
         .unwrap()
         .host_ram
-        .used;
+        .used
+        .checked_sub(
+            handle
+                .engine
+                .parallel_policy
+                .backing
+                .as_ref()
+                .unwrap()
+                .startup_readiness_payload_bytes,
+        )
+        .unwrap();
     let router = app(state.clone());
 
     let before = router
@@ -3299,7 +3374,7 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
-            ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+            parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
@@ -3327,7 +3402,11 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
         &model_dir,
         Some("composite".to_string()),
         ServerConfig {
-            ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
             ..ServerConfig::default()
         },
     ) {
@@ -3336,34 +3415,310 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
     };
     let message = format!("{error:#}");
     assert!(message.contains("composite pipeline"), "{message}");
-    assert!(message.contains("--ort-session-workers 1"), "{message}");
+    assert!(message.contains("--parallel 1"), "{message}");
 }
 
 #[cfg(feature = "native-backend")]
 #[test]
-fn multiple_ort_workers_fail_closed_for_native_decode() {
+fn multiple_native_cpu_workers_have_distinct_physical_slots() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/tiny-native-scalar-gqa");
-    let error = match AppState::load_with_config(
+    let state = AppState::load_with_config(
         &model_dir,
         Some("native".to_string()),
         ServerConfig {
-            ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+            parallel: ParallelWorkerCount::new(2).unwrap(),
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
                 ..EngineConfig::default()
             },
             ..ServerConfig::default()
         },
-    ) {
-        Ok(_) => panic!("native decode must not silently fall back to one worker"),
-        Err(error) => error,
-    };
-    let message = format!("{error:#}");
+    )
+    .expect("independent Native CPU engines must load without ORT fallback");
+    let handle = state
+        .registry
+        .resolve("native")
+        .expect("resolve Native model")
+        .expect("loaded Native model");
+    assert_eq!(handle.engine.worker_statuses().len(), 2);
+    assert_eq!(handle.engine.native_slots.len(), 2);
+    let first = handle.engine.native_slots[0].as_ref().unwrap();
+    let second = handle.engine.native_slots[1].as_ref().unwrap();
     assert!(
-        message.contains("require the ORT decode backend"),
-        "{message}"
+        !Arc::ptr_eq(first, second),
+        "physical status is per owner, not one shared logical slot"
     );
+    handle.engine.shutdown();
+}
+
+#[cfg(feature = "native-backend")]
+pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
+    use onnx_runtime_loader::proto::onnx;
+    use prost::Message;
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("mtp")).unwrap();
+    for file in [
+        "tokenizer.json",
+        "embedding.f32",
+        "lm_head.f32",
+        "mtp/model.onnx.textproto",
+    ] {
+        std::fs::copy(source.join(file), root.path().join(file)).unwrap();
+    }
+    let metadata = std::fs::read_to_string(source.join("inference_metadata.yaml")).unwrap();
+    std::fs::write(
+        root.path().join("inference_metadata.yaml"),
+        metadata.replace("artifact: model.onnx.textproto", "artifact: model.onnx"),
+    )
+    .unwrap();
+    let bytes =
+        onnx_runtime_loader::read_model_binary(source.join("model.onnx.textproto")).unwrap();
+    let mut model = onnx::ModelProto::decode(bytes.as_slice()).unwrap();
+    let tensor = model
+        .graph
+        .as_mut()
+        .unwrap()
+        .initializer
+        .iter_mut()
+        .find(|tensor| tensor.name == "transformer.wte.weight")
+        .unwrap();
+    let payload = std::mem::take(&mut tensor.raw_data);
+    assert!(!payload.is_empty());
+    // The exact original tensor payload is unchanged. Padding is real mapped
+    // backing whose full capacity must be preadmitted, not a guessed model bill.
+    let referenced = payload.len();
+    let mut backing = payload;
+    backing.resize(backing.len().max(64 * 1024), 0);
+    std::fs::write(root.path().join("weights.bin"), backing).unwrap();
+    tensor.data_location = onnx::tensor_proto::DataLocation::External as i32;
+    tensor.external_data = [
+        ("location", "weights.bin".to_owned()),
+        ("offset", "0".to_owned()),
+        ("length", referenced.to_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| onnx::StringStringEntryProto {
+        key: key.into(),
+        value,
+    })
+    .collect();
+    std::fs::write(root.path().join("model.onnx"), model.encode_to_vec()).unwrap();
+    root
+}
+
+#[cfg(feature = "native-backend")]
+pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> EngineConfig {
+    // Opt into the existing canonical MTP loader without altering the fixture's
+    // false distribution-preserving declaration or the production defaults.
+    let metadata: serde_yaml::Value =
+        serde_yaml::from_slice(&std::fs::read(path.join("inference_metadata.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        metadata["speculative"]["distribution_preserving"].as_bool(),
+        Some(false)
+    );
+    let proposer = metadata["speculative"]["proposer"].as_str().unwrap();
+    let execution = &metadata["speculative"]["proposal_execution"];
+    let head =
+        metadata["pipeline"]["workflow"]["components"][proposer]["implementation"]["artifact"]
+            .as_str()
+            .unwrap();
+    EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        speculative_mode: onnx_genai_engine::SpeculativeMode::Mtp(onnx_genai_engine::MtpConfig {
+            head_model: path.join(head),
+            target_hidden_output: execution["target_hidden"]["output"]
+                .as_str()
+                .unwrap()
+                .into(),
+            embedding_weights: path.join("embedding.f32"),
+            lm_head_weights: path.join("lm_head.f32"),
+            vocab_size: usize::try_from(metadata["model"]["vocab_size"].as_u64().unwrap()).unwrap(),
+            hidden_size: usize::try_from(execution["hidden_size"].as_u64().unwrap()).unwrap(),
+            kv_mode: onnx_genai_ort::MtpDraftKvMode::HiddenThreaded,
+            num_speculative_tokens: EngineConfig::default().num_speculative_tokens,
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load_retries() {
+    use onnx_genai_engine::MemoryAuthorityProvider;
+    use onnx_runtime_memory_api::Tier;
+    let package = external_weight_mtp_worker_fixture();
+    let path = package.path().to_path_buf();
+    let spec = |id: &str, eager| ModelSpec {
+        preset: None,
+        id: id.into(),
+        path: path.clone().into(),
+        package_variant: None,
+        eager,
+        warmup: false,
+    };
+    let mut config = ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
+        engine_config: explicit_native_mtp_worker_config(&path),
+        enable_admin_endpoints: true,
+        ..Default::default()
+    };
+    // Measure the fixture's real governed allocation, rather than guessing a
+    // model-shaped byte constant or treating duplicated weights as shared.
+    let authorities = Arc::new(crate::state::ServerMemoryAuthorities::new(
+        config.engine_config.limits.vram_limit,
+    ));
+    let manager = authorities.process_memory_manager();
+    let measured = crate::state::build_handle_with_authorities(
+        &spec("measure", true),
+        &config,
+        authorities.clone(),
+    )
+    .unwrap();
+    let one = manager.process_used(Tier::Host);
+    let allocations = manager.snapshot().unwrap();
+    assert!(
+        allocations
+            .external_capacities
+            .iter()
+            .any(
+                |allocation| allocation.role == onnx_runtime_memory_api::MemoryRole::Weights
+                    && allocation.bytes > 0
+            ),
+        "the explicit canonical MTP loader must own real governed CPU Weights, not merely pool metadata"
+    );
+    assert!(
+        one > 0,
+        "the Native fixture must actually allocate governed CPU weights"
+    );
+    let readiness = measured
+        .engine
+        .parallel_policy
+        .backing
+        .as_ref()
+        .unwrap()
+        .startup_readiness_payload_bytes;
+    measured.engine.shutdown();
+    drop(measured);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        0,
+        "shutdown must release independent CPU owner allocations"
+    );
+    let budget = one
+        .checked_mul(3)
+        .and_then(|bytes| {
+            readiness
+                .checked_mul(2)
+                .and_then(|staging| bytes.checked_add(staging))
+        })
+        .unwrap();
+    // Three steady owner payloads plus real two-owner startup readiness staging.
+    // Auto's four-owner candidate is capability-based, not quota-adaptive.
+    // Three copies' real governed budget must reject instead of shrinking.
+    let mut automatic = config.clone();
+    automatic.parallel = ParallelWorkerCount::Auto;
+    automatic.engine_config.limits.host_ram_limit = onnx_genai_engine::ResourceLimit::Bytes(budget);
+    let automatic_authorities = Arc::new(crate::state::ServerMemoryAuthorities::new(
+        automatic.engine_config.limits.vram_limit,
+    ));
+    let automatic_manager = automatic_authorities.process_memory_manager();
+    let rejected = crate::state::build_handle_with_authorities(
+        &spec("automatic", true),
+        &automatic,
+        automatic_authorities,
+    );
+    let error = match rejected {
+        Ok(handle) => {
+            handle.engine.shutdown();
+            panic!("Auto must not reduce its four-owner policy to fit three copies")
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("--parallel"),
+        "quota refusal must give a smaller-worker remedy: {error}"
+    );
+    assert_eq!(
+        automatic_manager.process_used(Tier::Host),
+        0,
+        "failed Auto startup must release every ready owner"
+    );
+    config.parallel = ParallelWorkerCount::new(2).unwrap();
+    config.engine_config.limits.host_ram_limit = onnx_genai_engine::ResourceLimit::Bytes(budget);
+    let state =
+        AppState::load_from_specs(vec![spec("alpha", true), spec("beta", false)], config).unwrap();
+    let alpha = state.registry.lookup_loaded("alpha").unwrap().unwrap();
+    let before = alpha
+        .engine
+        .resource_snapshot()
+        .await
+        .unwrap()
+        .host_ram
+        .used;
+    assert!(
+        before >= one * 2,
+        "each CPU owner must charge its actual independent allocation: {before} vs one {one}"
+    );
+    let router = app(state.clone());
+    let load = || {
+        Request::post("/v1/admin/models/beta/load")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let rejected = router.clone().oneshot(load()).await.unwrap();
+    assert!(
+        !rejected.status().is_success(),
+        "a second two-owner model must not bypass the shared host quota"
+    );
+    let error = json_body(rejected).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("host")
+                || message.contains("Host")
+                || message.contains("memory")),
+        "{error}"
+    );
+    assert!(
+        state.registry.lookup_loaded("beta").unwrap().is_none(),
+        "partial startup must never publish a model"
+    );
+    assert_eq!(
+        alpha
+            .engine
+            .resource_snapshot()
+            .await
+            .unwrap()
+            .host_ram
+            .used,
+        before,
+        "failed additional workers must release their allocations without touching alpha"
+    );
+    drop(alpha);
+    let removed = router
+        .clone()
+        .oneshot(
+            Request::delete("/v1/admin/models/alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    // Same model, same config, same HTTP load request: removing another owner
+    // frees the canonical quota rather than requiring a special retry path.
+    let retry = router.oneshot(load()).await.unwrap();
+    assert!(retry.status().is_success(), "{}", json_body(retry).await);
+    let beta = state.registry.lookup_loaded("beta").unwrap().unwrap();
+    assert_eq!(beta.engine.native_slots.len(), 2);
+    assert!(beta.engine.native_slots.iter().all(Option::is_some));
+    beta.engine.shutdown();
 }
 
 #[tokio::test]
@@ -3373,6 +3728,7 @@ async fn status_node_id_reflects_configured_value() {
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             node_id: "gpu-7".to_string(),
             ..ServerConfig::default()
         },
@@ -3551,6 +3907,7 @@ async fn debug_endpoints_expose_config_sessions_cache_and_trace_state() {
 #[tokio::test]
 async fn debug_endpoints_report_no_loaded_model_without_panicking() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_debug_endpoints: true,
         ..ServerConfig::default()
     });
@@ -3943,6 +4300,7 @@ async fn explicit_max_batch_above_one_is_refused_on_non_batching_backend() {
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             max_batch: Some(4),
             ..ServerConfig::default()
         },
@@ -4035,7 +4393,15 @@ async fn vision_request_routes_through_tiny_vlm_pipeline() {
         eprintln!("skipping tiny VLM server test: fixture is absent");
         return;
     }
-    let state = AppState::load(&model_dir, Some("tiny-vlm".to_string())).expect("load fixture");
+    let state = AppState::load_with_config(
+        &model_dir,
+        Some("tiny-vlm".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load fixture");
     let response = app(state)
         .oneshot(
             Request::builder()
@@ -4278,6 +4644,7 @@ async fn queue_depth_admission_limit_returns_429_with_retry_after() {
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             max_output_tokens: 16,
             max_sessions: 8,
             max_queue_depth: 1,
@@ -4372,12 +4739,13 @@ async fn stalled_output_route_does_not_block_another_completion() {
         .await
         .unwrap();
     let fast_rx = driver
-        .generate(
+        .generate_on(
             None,
             build_generate_request(&fast_request, &fixture_tokenizer()).unwrap(),
             onnx_genai_engine::ToolCallPolicy::Disabled,
             None,
             crate::driver::GenerationDelivery::Buffered,
+            None,
         )
         .await
         .unwrap();
@@ -4424,7 +4792,7 @@ async fn native_driver_sessions_generate_through_server_path() {
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;
     let generation = driver
-        .generate(
+        .generate_on(
             Some(
                 leases
                     .acquire(driver.binding(session_id), "native-session")
@@ -4434,6 +4802,7 @@ async fn native_driver_sessions_generate_through_server_path() {
             onnx_genai_engine::ToolCallPolicy::Disabled,
             None,
             crate::driver::GenerationDelivery::Buffered,
+            None,
         )
         .await
         .unwrap();
@@ -4558,6 +4927,7 @@ fn server_config_engine_config_kv_cache_dtype_defaults_to_f32() {
 fn server_config_engine_config_kv_cache_dtype_can_be_set() {
     use onnx_genai_engine::KvDType;
     let config = ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         engine_config: EngineConfig {
             kv_cache_dtype: KvDType::Fp8E4M3Fn,
             ..EngineConfig::default()
@@ -4838,6 +5208,7 @@ async fn metrics_keep_shared_vram_after_default_model_unload() {
 #[tokio::test]
 async fn admin_vram_update_with_no_loaded_models_sets_future_policy() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         engine_config: EngineConfig {
             allow_runtime_override: true,
@@ -4913,6 +5284,7 @@ async fn lazy_model_is_loaded_on_first_request() {
 #[tokio::test]
 async fn admin_load_then_route_to_lazy_model() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -4942,6 +5314,7 @@ async fn admin_load_then_route_to_lazy_model() {
 #[tokio::test]
 async fn admin_warmup_loaded_model_returns_success_and_is_idempotent() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -4980,6 +5353,7 @@ async fn admin_warmup_loaded_model_returns_success_and_is_idempotent() {
 #[tokio::test]
 async fn admin_warmup_unknown_model_returns_404() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -4999,6 +5373,7 @@ async fn admin_warmup_unknown_model_returns_404() {
 #[tokio::test]
 async fn admin_warmup_loaded_model_generation_failure_returns_500() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         max_queue_depth: 1,
         ..ServerConfig::default()
@@ -5046,6 +5421,7 @@ async fn configured_warmup_runs_when_an_eager_model_loads() {
 #[tokio::test]
 async fn admin_unload_then_lazy_reload() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5074,6 +5450,7 @@ async fn admin_unload_then_lazy_reload() {
 #[tokio::test]
 async fn admin_unload_unknown_model_returns_404() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5094,6 +5471,7 @@ async fn admin_unload_unknown_model_returns_404() {
 #[tokio::test]
 async fn admin_unload_distinguishes_poisoned_registry_from_absent_model() {
     let absent_model_state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5118,6 +5496,7 @@ async fn admin_unload_distinguishes_poisoned_registry_from_absent_model() {
     assert_eq!(error_message(&body), "model 'model-b' is not loaded");
 
     let poisoned_registry_state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5149,6 +5528,7 @@ async fn admin_unload_distinguishes_poisoned_registry_from_absent_model() {
 #[tokio::test]
 async fn admin_load_unknown_model_returns_404() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5168,6 +5548,7 @@ async fn admin_load_unknown_model_returns_404() {
 #[tokio::test]
 async fn max_loaded_models_evicts_least_recently_used() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         max_loaded_models: Some(1),
         ..ServerConfig::default()
@@ -5198,6 +5579,7 @@ async fn max_loaded_models_evicts_least_recently_used() {
 #[tokio::test]
 async fn admin_list_reports_loaded_and_available() {
     let state = lazy_state(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         enable_admin_endpoints: true,
         ..ServerConfig::default()
     });
@@ -5260,8 +5642,15 @@ async fn empty_model_field_falls_back_to_default_on_embeddings() {
     // default model and return 200, not 400.
     let model_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-    let state = AppState::load(&model_dir, Some("tiny-mtp-full".to_string()))
-        .expect("load tiny-mtp-full fixture");
+    let state = AppState::load_with_config(
+        &model_dir,
+        Some("tiny-mtp-full".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load tiny-mtp-full fixture");
     let resp = app(state)
         .oneshot(
             Request::builder()
@@ -5286,8 +5675,15 @@ async fn empty_model_field_falls_back_to_default_on_embeddings() {
 async fn unknown_model_returns_404_on_embeddings_endpoint() {
     let model_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-    let state = AppState::load(&model_dir, Some("tiny-mtp-full".to_string()))
-        .expect("load tiny-mtp-full fixture");
+    let state = AppState::load_with_config(
+        &model_dir,
+        Some("tiny-mtp-full".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load tiny-mtp-full fixture");
     let resp = app(state)
         .oneshot(
             Request::builder()
@@ -5859,8 +6255,15 @@ fn session_tokens(body: &Value) -> u64 {
 async fn chat_completions_continue_a_conversation_across_requests() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
 
     let session = "sess-multi-turn";
@@ -5957,8 +6360,15 @@ async fn chat_completions_continue_a_conversation_across_requests() {
 async fn chat_completions_without_a_session_stay_stateless() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
 
     let (first_status, first) = chat_turn(router.clone(), None, "hello world").await;
@@ -5986,8 +6396,15 @@ async fn chat_completions_without_a_session_stay_stateless() {
 async fn sessions_are_refused_with_a_conflict_for_a_package_that_cannot_continue_one() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_package_without_conversation(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
 
     // The direct session endpoint.
@@ -6078,8 +6495,15 @@ async fn sessions_still_open_for_a_package_that_publishes_no_tokens() {
 async fn concurrent_turns_on_one_session_do_not_lose_a_conversation() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
     let session = "sess-concurrent";
 
@@ -6182,8 +6606,15 @@ fn binding_of(state: &AppState, client_id: &str) -> crate::lease::ModelSessionPl
 async fn a_second_turn_on_a_busy_session_is_refused_rather_than_queued() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
     let session = "sess-busy";
 
@@ -6270,8 +6701,15 @@ async fn a_second_turn_on_a_busy_session_is_refused_rather_than_queued() {
 async fn turns_on_distinct_sessions_are_all_admitted() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
 
     const SESSIONS: [&str; 4] = ["sess-a", "sess-b", "sess-c", "sess-d"];
@@ -6310,8 +6748,15 @@ async fn turns_on_distinct_sessions_are_all_admitted() {
 async fn stateless_requests_take_no_lease_and_are_never_refused() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
 
     let (status, first) =
@@ -6359,8 +6804,15 @@ async fn stateless_requests_take_no_lease_and_are_never_refused() {
 async fn deleting_a_session_during_a_turn_is_refused_and_the_session_survives() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
     let session = "sess-delete-race";
 
@@ -6435,14 +6887,19 @@ fn handle_for(state: &AppState, model: &str) -> Arc<crate::registry::ModelHandle
 ///
 /// The fixture exists to reproduce the collision that makes a model-blind lease
 /// key wrong. Every engine numbers its sessions from its own counter and every
-/// worker pool starts at worker 0, so `model-a`'s first session and
-/// `model-b`'s first session have the *identical* placement while naming two
-/// entirely unrelated conversations. The returned placement is that shared
-/// value: a key that is not model-qualified cannot tell these two apart, and
-/// every test below is a way of asking what that costs.
+/// worker pool starts at worker 0. The first sessions therefore have identical
+/// worker/local numbers, but distinct model-instance authorities. Return both
+/// actual placements so every operation uses its owner's provenance while
+/// still reproducing the collision a model-blind key would get wrong.
 async fn colliding_two_model_sessions(
     config: ServerConfig,
-) -> (AppState, crate::worker::SessionPlacement) {
+) -> (
+    AppState,
+    (
+        crate::worker::SessionPlacement,
+        crate::worker::SessionPlacement,
+    ),
+) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let specs = vec![
         ModelSpec {
@@ -6468,9 +6925,17 @@ async fn colliding_two_model_sessions(
     let placement_a = a.engine.create_session().await.expect("model-a session");
     let placement_b = b.engine.create_session().await.expect("model-b session");
     assert_eq!(
-        placement_a, placement_b,
-        "the fixture is only interesting if the two engines collide, and they do: \
-         each numbers its own sessions and each pool starts at worker 0",
+        placement_a.worker, placement_b.worker,
+        "both real pools start at worker zero"
+    );
+    assert_eq!(
+        placement_a.engine_session_id, placement_b.engine_session_id,
+        "the fixture must reproduce actual worker-local session ID collisions"
+    );
+    assert_ne!(
+        placement_a.instance(),
+        placement_b.instance(),
+        "distinct model incarnations must remain separate authorities even when worker/local IDs collide"
     );
     state
         .sessions
@@ -6480,7 +6945,7 @@ async fn colliding_two_model_sessions(
         .sessions
         .insert("sess-on-b".to_string(), b.engine.binding(placement_b))
         .expect("bind model-b's session");
-    (state, placement_a)
+    (state, (placement_a, placement_b))
 }
 
 /// `DELETE` closes the conversation on the model that owns it.
@@ -6492,7 +6957,8 @@ async fn colliding_two_model_sessions(
 /// running, and orphaned.
 #[tokio::test]
 async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
-    let (state, placement) = colliding_two_model_sessions(ServerConfig::default()).await;
+    let (state, (placement_a, placement_b)) =
+        colliding_two_model_sessions(ServerConfig::default()).await;
     let router = app(state.clone());
     let a = handle_for(&state, "model-a");
     let b = handle_for(&state, "model-b");
@@ -6515,7 +6981,7 @@ async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
     // was closed.
     let lease = state
         .sessions
-        .acquire(b.engine.binding(placement), "sess-on-b")
+        .acquire(b.engine.binding(placement_b), "sess-on-b")
         .expect("nothing holds it");
     let error = b
         .engine
@@ -6527,7 +6993,7 @@ async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
     // model-a's identically placed conversation was never touched.
     let lease = state
         .sessions
-        .acquire(a.engine.binding(placement), "sess-on-a")
+        .acquire(a.engine.binding(placement_a), "sess-on-a")
         .expect("idle");
     a.engine
         .close_session(lease)
@@ -6543,13 +7009,14 @@ async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
 /// rather than performed on the wrong conversation.
 #[tokio::test]
 async fn a_lease_from_one_model_cannot_close_another_models_session() {
-    let (state, placement) = colliding_two_model_sessions(ServerConfig::default()).await;
+    let (state, (placement_a, _placement_b)) =
+        colliding_two_model_sessions(ServerConfig::default()).await;
     let a = handle_for(&state, "model-a");
     let b = handle_for(&state, "model-b");
 
     let lease = state
         .sessions
-        .acquire(a.engine.binding(placement), "sess-on-a")
+        .acquire(a.engine.binding(placement_a), "sess-on-a")
         .expect("idle");
     let error = b
         .engine
@@ -6566,7 +7033,7 @@ async fn a_lease_from_one_model_cannot_close_another_models_session() {
     // And the conversation the refused close named is still there.
     let lease = state
         .sessions
-        .acquire(a.engine.binding(placement), "sess-on-a")
+        .acquire(a.engine.binding(placement_a), "sess-on-a")
         .expect("the refused close released its lease");
     a.engine
         .close_session(lease)
@@ -6583,7 +7050,8 @@ async fn a_lease_from_one_model_cannot_close_another_models_session() {
 /// the answer is a refusal rather than a quiet overshoot of `max_sessions`.
 #[tokio::test]
 async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_are_busy() {
-    let (state, placement) = colliding_two_model_sessions(ServerConfig {
+    let (state, (placement_a, placement_b)) = colliding_two_model_sessions(ServerConfig {
+        parallel: ParallelWorkerCount::ONE,
         max_sessions: 2,
         ..ServerConfig::default()
     })
@@ -6595,7 +7063,7 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
     // least recently accessed one: the obvious victim, and the wrong one.
     let turn_on_b = state
         .sessions
-        .acquire(b.engine.binding(placement), "sess-on-b")
+        .acquire(b.engine.binding(placement_b), "sess-on-b")
         .expect("a turn on model-b");
     state
         .sessions
@@ -6618,7 +7086,7 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
         "model-a",
         "the live model-b conversation is skipped, however old it is",
     );
-    assert_eq!(evicted.placement(), placement);
+    assert_eq!(evicted.placement(), placement_a);
     // Closed on the model the guard names — which for a collided placement is
     // the only thing that distinguishes it from destroying model-b's.
     a.engine
@@ -6660,7 +7128,7 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
         .expect("room can be made again")
         .expect("something had to go");
     assert_eq!(evicted.model().as_str(), "model-b");
-    assert_eq!(evicted.placement(), placement);
+    assert_eq!(evicted.placement(), placement_b);
     b.engine
         .close_session(evicted)
         .await
@@ -6706,6 +7174,7 @@ async fn creating_a_session_when_every_conversation_is_busy_is_refused_not_overs
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             max_sessions: 1,
             ..ServerConfig::default()
         },
@@ -6788,8 +7257,15 @@ async fn create_http_session(router: &axum::Router) -> String {
 async fn a_rejected_request_neither_opens_nor_evicts_a_session() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
 
     // A live conversation.
@@ -6918,6 +7394,7 @@ async fn an_ort_decode_core_session_is_charged_for_what_it_attends() {
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
@@ -6964,6 +7441,7 @@ async fn a_decode_core_conversation_past_the_window_is_refused_not_answered_empt
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
@@ -7026,8 +7504,15 @@ async fn a_graph_carried_lease_is_not_charged_against_the_prompt() {
     )
     .expect("write metadata");
 
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
     let session = "sess-graph-carried";
 
@@ -7058,8 +7543,15 @@ async fn a_graph_carried_lease_is_not_charged_against_the_prompt() {
 async fn a_prompt_continuation_turn_is_charged_for_what_is_prepended() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
     let session = "sess-prepended";
 
@@ -7100,8 +7592,15 @@ async fn a_prompt_continuation_turn_is_charged_for_what_is_prepended() {
 async fn a_capability_refusal_body_names_the_disagreement_not_a_fault() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_package_without_conversation(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
 
     let created = app(state)
         .oneshot(
@@ -7158,8 +7657,15 @@ async fn a_conversation_past_its_bound_is_a_typed_client_error() {
     )
     .expect("write metadata");
 
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
     let session = "sess-over-bound";
 
@@ -7215,8 +7721,15 @@ async fn a_failed_turn_releases_its_lease() {
     )
     .expect("write metadata");
 
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
     let session = "sess-failing";
 
@@ -7255,8 +7768,15 @@ async fn a_failed_turn_releases_its_lease() {
 async fn a_cancelled_client_does_not_leak_its_session_lease() {
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_session_package(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
     let session = "sess-cancelled";
 
@@ -7457,8 +7977,15 @@ async fn every_session_refusal_reports_a_status_and_a_type_a_client_can_branch_o
     // 1. NoSessionState — the package declares no conversation at all.
     let scratch = tempfile::tempdir().expect("scratch directory");
     let package = workflow_package_without_conversation(&scratch);
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state);
 
     for (path, response) in [
@@ -7562,8 +8089,15 @@ async fn every_session_refusal_reports_a_status_and_a_type_a_client_can_branch_o
         serde_yaml::to_string(&document).expect("serialize metadata"),
     )
     .expect("write metadata");
-    let state = AppState::load(&package, Some("workflow-multi-turn".to_string()))
-        .expect("load interpreted package");
+    let state = AppState::load_with_config(
+        &package,
+        Some("workflow-multi-turn".to_string()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .expect("load interpreted package");
     let router = app(state.clone());
 
     let (status, first) = chat_turn(router.clone(), Some("sess-bound"), "hello").await;
@@ -7665,7 +8199,10 @@ mod llama_compat {
         assert_eq!(props["model_alias"], "tiny-llm");
         assert_eq!(props["modalities"]["vision"], false);
         assert!(props["chat_template"].is_string());
-        assert_eq!(props["endpoint_slots"], handle.engine.native_slot.is_some());
+        assert_eq!(
+            props["endpoint_slots"],
+            handle.engine.native_slots.iter().any(Option::is_some)
+        );
         assert_eq!(
             handle
                 .last_request_at
@@ -7765,7 +8302,15 @@ mod llama_compat {
                 config.to_string(),
             )
             .unwrap();
-            let router = app(AppState::load(scratch.path(), Some("named-tools".into())).unwrap());
+            let router = app(AppState::load_with_config(
+                scratch.path(),
+                Some("named-tools".into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap());
             let (status, props) = call(router.clone(), "GET", "/props", Value::Null).await;
             assert_eq!(status, StatusCode::OK, "{props}");
             assert_eq!(props["chat_template"], base);
@@ -8062,7 +8607,15 @@ mod llama_compat {
                 "reasoning_content":{"open":"[r]","close":"[/r]","content":"text"},"content":{"content":"text"}
             }}
         }).to_string()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("reasoning-prefill".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("reasoning-prefill".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for format in [
             serde_json::Value::Null,
             json!({"type":"json_object"}),
@@ -8179,8 +8732,15 @@ mod llama_compat {
         config["response_template"]["fields"]["reasoning_content"]["close_pattern"] =
             json!(r"\[/r\]\s*");
         std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let regex_router =
-            app(AppState::load(scratch.path(), Some("regex-reasoning".into())).unwrap());
+        let regex_router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("regex-reasoning".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             let body = json!({"messages":[{"role":"assistant","reasoning_content":"old ","content":"discarded"}],
                 "continue_final_message":"reasoning_content","response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object","properties":{"n":{"const":1}},"required":["n"],"additionalProperties":false}}},
@@ -8233,7 +8793,15 @@ mod llama_compat {
         config["response_template"]["fields"]["reasoning_content"]["close_pattern"] =
             json!(r"\[/r\]\b");
         std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("reasoning-prefill".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("reasoning-prefill".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             let body = json!({"messages":[{"role":"assistant","reasoning_content":"old "}],"continue_final_message":"reasoning_content","response_format":{"type":"json_object"},"stream":stream,"max_tokens":1});
             let (status, error) = call(router.clone(), "POST", "/v1/chat/completions", body).await;
@@ -8295,8 +8863,15 @@ mod llama_compat {
                 config.to_string(),
             )
             .unwrap();
-            let router =
-                app(AppState::load(scratch.path(), Some("unicode-prefill".into())).unwrap());
+            let router = app(AppState::load_with_config(
+                scratch.path(),
+                Some("unicode-prefill".into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap());
             for (prefix, schema, valid, invalid, suffix) in [
                 (r#""\u004"#, json!({"const":"A"}), 22, 23, "1\""),
                 (
@@ -8381,7 +8956,15 @@ mod llama_compat {
         vocab.remove("world");
         vocab.insert("}".into(), json!(5));
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("json-prefix".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("json-prefix".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let mut body = json!({"messages":[{"role":"assistant","content":"{"}],"continue_final_message":true,
             "add_generation_prompt":false,"response_format":{"type":"json_object"},"max_tokens":1,"temperature":0,"logit_bias":{"5":1000,"3":10000}});
         let (status, result) =
@@ -8536,7 +9119,15 @@ mod llama_compat {
             vocab.insert(text.into(), json!(id));
         }
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("partial-json".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("partial-json".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for format in [
             json!({"type":"json_object"}),
             json!({"type":"json_schema","json_schema":{"name":"key","schema":{
@@ -8901,6 +9492,7 @@ mod llama_router_compat {
     async fn props_acknowledgement_matches_upstream_without_loading_or_mutation() {
         for enabled in [false, true] {
             let state = lazy_state(ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 endpoint_props: enabled,
                 ..Default::default()
             });
@@ -9012,6 +9604,7 @@ mod llama_router_compat {
     #[tokio::test]
     async fn router_discovery_lifecycle_and_events_follow_registry_state() {
         let state = lazy_state(ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             enable_admin_endpoints: true,
             ..ServerConfig::default()
         });
@@ -9167,7 +9760,15 @@ mod native_compat {
         vocab.remove("tok22");
         vocab.insert("head\n bad".into(), json!(22));
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("indent".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("indent".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             for budget in [1, 8] {
                 let response=request(router.clone(),"/completion",json!({"prompt":[2,4,3],"n_predict":budget,
@@ -9220,7 +9821,15 @@ mod native_compat {
             r#"{"chat_template":"."}"#,
         )
         .unwrap();
-        let router = app(AppState::load(scratch.path(), Some("indent".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("indent".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for chat in [false, true] {
             for stream in [false, true] {
                 for (budget, word, expected) in [
@@ -9422,7 +10031,15 @@ mod native_compat {
         vocab.remove("tok22");
         vocab.insert("line\nENDtail".into(), json!(22));
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("metadata".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("metadata".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             for (stop, budget, visible_newline) in [
                 ("END", 4, true),
@@ -9615,7 +10232,15 @@ mod native_compat {
         }}))
         .unwrap();
         std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("stop-eos".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("stop-eos".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             let response = request(
                 router.clone(),
@@ -9856,7 +10481,15 @@ mod native_compat {
         }
         metadata["package"]=serde_yaml::to_value(json!({"tokenizer":{"algorithm":"wordlevel","vocab_size":32,"byte_level":false,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[3,2],"eot_token_id":2}}})).unwrap();
         std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("prefix-fixture".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("prefix-fixture".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let bias: serde_json::Map<String, Value> = (0..32)
             .map(|id| {
                 (
@@ -10429,6 +11062,7 @@ mod native_compat {
                 &model_dir,
                 Some("tiny-llm".into()),
                 ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
                     engine_config: EngineConfig {
                         decode_backend: backend,
                         ..Default::default()
@@ -10513,7 +11147,15 @@ mod native_compat {
     async fn native_prompt_only_rejects_unavailable_execution_before_sse_admission() {
         let scratch = tempfile::tempdir().unwrap();
         let package = workflow_session_package(&scratch);
-        let router = app(AppState::load(&package, Some("workflow".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            &package,
+            Some("workflow".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for stream in [false, true] {
             let response = request(
                 router.clone(),
@@ -11455,7 +12097,15 @@ mod native_compat {
         tokenizer["model"] = json!({"type":"BPE","unk_token":"<unk>","byte_fallback":true,"vocab":vocab,"merges":[]});
         tokenizer["decoder"] = json!({"type":"ByteFallback"});
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("byte-pieces".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("byte-pieces".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let response = request(
             router.clone(),
             "/tokenize",
@@ -11511,7 +12161,15 @@ mod native_compat {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         tokenizer["added_tokens"] = json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
         std::fs::write(path, serde_json::to_string(&tokenizer).unwrap()).unwrap();
-        let router = app(AppState::load(scratch.path(), Some("special-policy".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("special-policy".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for (parse, add, expected) in [
             (true, false, json!([4, 31, 5])),
             (false, false, json!([1])),
@@ -11551,7 +12209,15 @@ mod native_compat {
             serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
         metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
         std::fs::write(&metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        let state = AppState::load(&package, Some("vlm-counter".into())).unwrap();
+        let state = AppState::load_with_config(
+            &package,
+            Some("vlm-counter".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let router = app(state);
         let image = png_data_uri(1, 1);
         let messages = json!([{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":image}}]}]);
@@ -11619,8 +12285,15 @@ mod native_compat {
     }
     #[tokio::test]
     async fn reranking_multimodal_aliases_execute_real_ordered_images() {
-        let router =
-            app(AppState::load(&multimodal_ranking_root(), Some("vision-ranker".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            &multimodal_ranking_root(),
+            Some("vision-ranker".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let props = router
             .clone()
             .oneshot(
@@ -11705,6 +12378,7 @@ mod native_compat {
             &root,
             Some("limited-vision-ranker".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_rerank_media_bytes: std::num::NonZeroUsize::new(limit).unwrap(),
                 ..Default::default()
             },
@@ -11775,9 +12449,13 @@ mod native_compat {
             axum::serve(listener, upstream).await.unwrap();
         });
         let url = format!("http://{address}/image.png");
-        let router = app(AppState::load(
+        let router = app(AppState::load_with_config(
             &multimodal_ranking_root(),
             Some("http-vision-ranker".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
         )
         .unwrap());
         let response = request(
@@ -11806,10 +12484,15 @@ mod native_compat {
         );
         let truncated = base64::engine::general_purpose::STANDARD.encode(bytes);
         let white = ranking_image("white.png");
-        let router =
-            app(
-                AppState::load(&multimodal_ranking_root(), Some("truncated-media".into())).unwrap(),
-            );
+        let router = app(AppState::load_with_config(
+            &multimodal_ranking_root(),
+            Some("truncated-media".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let response = request(
             router,
             "/rerank",
@@ -11831,7 +12514,15 @@ mod native_compat {
     fn ranking_state() -> AppState {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/reranking");
-        AppState::load(&root, Some("pair-ranker".into())).unwrap()
+        AppState::load_with_config(
+            &root,
+            Some("pair-ranker".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
     #[tokio::test]
     async fn reranking_aliases_execute_real_pairs_and_return_native_jina_and_tei_shapes() {
@@ -11930,6 +12621,7 @@ mod native_compat {
             &root,
             Some("pair-ranker".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_rerank_input_tokens: std::num::NonZeroUsize::new(4).unwrap(),
                 max_rerank_documents: std::num::NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
@@ -12123,7 +12815,15 @@ async fn assert_declared_output_projection(
         .to_string(),
     )
     .unwrap();
-    let router = app(AppState::load(scratch.path(), Some("declared-output".into())).unwrap());
+    let router = app(AppState::load_with_config(
+        scratch.path(),
+        Some("declared-output".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap());
     for &(stop, expected_content, expected_reasoning) in cases {
         for stream in [false, true] {
             for logprobs in [false, true] {
@@ -12257,6 +12957,7 @@ mod native_slots_http {
             &fixture,
             Some("native".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 slot_save_path: path,
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
@@ -12462,6 +13163,7 @@ mod native_slots_http {
                 &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
                 None,
                 ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
                     engine_config: EngineConfig {
                         decode_backend: EngineDecodeBackend::Ort,
                         ..Default::default()
@@ -12487,6 +13189,72 @@ mod native_slots_http {
 
 #[cfg(feature = "native-backend")]
 mod lora_http {
+    #[tokio::test]
+    async fn automatic_composite_adapter_profile_preserves_defaults_and_refuses_unproved_owners() {
+        let root = tempfile::tempdir().unwrap();
+        fixture::build(
+            root.path(),
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )
+        .unwrap();
+        let config = |parallel| ServerConfig {
+            parallel,
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = AppState::load_with_config(
+            root.path(),
+            Some("adapted".into()),
+            config(ParallelWorkerCount::Auto),
+        )
+        .unwrap();
+        let handle = state.registry.lookup_loaded("adapted").unwrap().unwrap();
+        assert_eq!(handle.engine.parallel_policy.resolved, 1);
+        assert!(!handle.engine.parallel_policy.reason.is_empty());
+        assert_eq!(handle.engine.worker_statuses().len(), 1);
+        let router = app(state);
+        let (status, result) = call(
+            router.clone(),
+            "POST",
+            "/lora-adapters",
+            json!([{"id":1,"scale":1.0}]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let (status, red) = call(router.clone(), "POST", "/completion", generation()).await;
+        assert_eq!(status, StatusCode::OK, "{red}");
+        assert_eq!(red["tokens"], json!([4, 4]));
+        let mut blue = generation();
+        blue["lora"] = json!([{"id":0,"scale":1.0}]);
+        let (status, blue) = call(router.clone(), "POST", "/completion", blue).await;
+        assert_eq!(status, StatusCode::OK, "{blue}");
+        assert_eq!(blue["tokens"], json!([5, 5]));
+        let (status, red) = call(router, "POST", "/completion", generation()).await;
+        assert_eq!(status, StatusCode::OK, "{red}");
+        assert_eq!(red["tokens"], json!([4, 4]));
+        handle.engine.shutdown();
+        drop(handle);
+        let error = match AppState::load_with_config(
+            root.path(),
+            Some("adapted".into()),
+            config(ParallelWorkerCount::new(2).unwrap()),
+        ) {
+            Ok(_) => panic!(
+                "a composite workflow without independent owner capability must not pretend to create two Native workers"
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("--parallel 2")
+                && error.contains("--parallel 1")
+                && error.contains("capability"),
+            "{error}"
+        );
+    }
     use super::*;
     mod fixture {
         include!(concat!(
@@ -12504,6 +13272,7 @@ mod lora_http {
             root,
             Some("adapted".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 lora_init_without_apply: disabled,
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
@@ -12548,6 +13317,7 @@ mod lora_http {
             root,
             Some("adapted".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 lora_init_without_apply: true,
                 ..Default::default()
             },
@@ -12703,6 +13473,7 @@ mod lora_http {
             root.path(),
             Some("adapted".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 lora_init_without_apply: true,
                 ..Default::default()
             },
@@ -12995,6 +13766,7 @@ mod lora_http {
                 })
                 .collect(),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 lora_init_without_apply: true,
                 ..Default::default()
             },
@@ -13133,7 +13905,15 @@ mod systemone_decisions {
     fn fixture() -> AppState {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/decision");
-        AppState::load(&root, Some("decision-fixture".into())).unwrap()
+        AppState::load_with_config(
+            &root,
+            Some("decision-fixture".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
     fn policy_fixture() -> (tempfile::TempDir, AppState) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -13160,7 +13940,15 @@ mod systemone_decisions {
             serde_yaml::to_string(&metadata).unwrap(),
         )
         .unwrap();
-        let state = AppState::load(dir.path(), Some("policy-fixture".into())).unwrap();
+        let state = AppState::load_with_config(
+            dir.path(),
+            Some("policy-fixture".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         (dir, state)
     }
     #[tokio::test]
@@ -13333,6 +14121,7 @@ mod systemone_images {
     }
     fn router(limit: usize) -> axum::Router {
         let config = ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             max_decision_media_bytes: std::num::NonZeroUsize::new(limit).unwrap(),
             ..Default::default()
         };
@@ -13473,6 +14262,7 @@ mod systemone_images {
             .filter(|x| **x != 0)
             .count();
         let config = ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             max_decision_input_tokens: std::num::NonZeroUsize::new(count).unwrap(),
             ..Default::default()
         };
@@ -13526,6 +14316,7 @@ mod systemone_audio {
             &root(),
             Some("audio-decisions".into()),
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_decision_media_bytes: std::num::NonZeroUsize::new(limit).unwrap(),
                 ..Default::default()
             },
@@ -13848,7 +14639,15 @@ mod ctc_transcription {
     async fn authored_generative_transcription_conditions_native_inference_and_projects_sse() {
         let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/transcription_projected");
-        let router = app(AppState::load(&model, Some("speech".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            &model,
+            Some("speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let bytes = onnx_genai_preprocess::audio::encode_wav_f32(&[0.0; 256], 8000, 1).unwrap();
         for (extra, expected, tokens) in [
             (None, "world", 2),
@@ -13910,7 +14709,15 @@ mod ctc_transcription {
         ] {
             std::fs::copy(source.join(name), scratch.path().join(name)).unwrap();
         }
-        let absent = app(AppState::load(scratch.path(), Some("speech".into())).unwrap());
+        let absent = app(AppState::load_with_config(
+            scratch.path(),
+            Some("speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let (status, body) = send(
             absent,
             "/v1/audio/transcriptions",
@@ -13922,14 +14729,17 @@ mod ctc_transcription {
         assert!(body.contains("transcription_config.json"), "{body}");
         for config in [
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_transcription_input_tokens: std::num::NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
             },
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_transcription_prompt_bytes: std::num::NonZeroUsize::new(2).unwrap(),
                 ..Default::default()
             },
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_transcription_template_operations: std::num::NonZeroU64::new(1).unwrap(),
                 ..Default::default()
             },
@@ -13972,7 +14782,15 @@ mod ctc_transcription {
         let audio = STANDARD
             .encode(onnx_genai_preprocess::audio::encode_wav_f32(&[0.0; 256], 8000, 1).unwrap());
         for (directory, normal) in [(scratch.path(), true), (source.as_path(), false)] {
-            let router = app(AppState::load(directory, Some("speech".into())).unwrap());
+            let router = app(AppState::load_with_config(
+                directory,
+                Some("speech".into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap());
             let mut messages = vec![
                 json!({"role":"user","content":[{"type":"text","text":"tok31"},{"type":"input_audio","input_audio":{"format":"wav","data":audio}}]}),
             ];
@@ -14022,14 +14840,22 @@ mod ctc_transcription {
     async fn authored_feature_transcription_matches_encoded_native_workflow() {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows");
-        let encoded = app(AppState::load(
+        let encoded = app(AppState::load_with_config(
             &fixtures.join("transcription_tokens"),
             Some("speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
         )
         .unwrap());
-        let features = app(AppState::load(
+        let features = app(AppState::load_with_config(
             &fixtures.join("transcription_features"),
             Some("speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
         )
         .unwrap());
         for (amplitude, expected_text) in [(0.0, "world"), (0.5, "hello")] {
@@ -14120,7 +14946,15 @@ mod ctc_transcription {
             )
             .replace("float_data: -9", "float_data: 0.1");
         std::fs::write(package.path().join("model.onnx.textproto"), head).unwrap();
-        let router = app(AppState::load(package.path(), Some("wave-speech".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            package.path(),
+            Some("wave-speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         for (sample, expected) in [(0.0, "world"), (0.5, "hello")] {
             let recording =
                 onnx_genai_preprocess::audio::encode_wav_pcm16(&[sample; 256], 8000, 1).unwrap();
@@ -14151,7 +14985,15 @@ mod ctc_transcription {
             let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/onnx_genai_workflows")
                 .join(directory);
-            let router = app(AppState::load(&model, Some(name.into())).unwrap());
+            let router = app(AppState::load_with_config(
+                &model,
+                Some(name.into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap());
             let mut unsupported =
                 onnx_genai_preprocess::audio::encode_wav_pcm16(&[0.5; 8], 8000, 1).unwrap();
             unsupported[20..22].copy_from_slice(&0xffff_u16.to_le_bytes());
@@ -14315,7 +15157,15 @@ mod ctc_transcription {
             let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/onnx_genai_workflows")
                 .join(directory);
-            let router = app(AppState::load(&model, Some(name.into())).unwrap());
+            let router = app(AppState::load_with_config(
+                &model,
+                Some(name.into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap());
             let (status, error) = send(
                 router.clone(),
                 "/audio/transcriptions",
@@ -14440,10 +15290,12 @@ mod ctc_transcription {
         assert_eq!(status, StatusCode::OK, "{body}");
         for config in [
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_transcription_frames: std::num::NonZeroUsize::new(8).unwrap(),
                 ..Default::default()
             },
             ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_transcription_text_bytes: std::num::NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
             },
@@ -14498,6 +15350,7 @@ mod ctc_transcription {
         }
         let (status, body) = post(
             self::router(ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
                 max_output_tokens: 1,
                 ..Default::default()
             }),
@@ -14542,7 +15395,15 @@ mod ctc_transcription {
     async fn generative_transcription_uses_typed_buffered_and_live_stream_responses() {
         let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/transcription_tokens");
-        let router = app(AppState::load(&model, Some("speech".into())).unwrap());
+        let router = app(AppState::load_with_config(
+            &model,
+            Some("speech".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
         let (status, buffered) = send(
             router.clone(),
             "/v1/audio/transcriptions",
@@ -14609,6 +15470,7 @@ mod metrics_batch_contract {
         let root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-batched");
         let config = ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
@@ -14746,4 +15608,1038 @@ mod metrics_batch_contract {
         assert_eq!(values["llamacpp:n_busy_slots_per_decode"], 2.0);
         assert_eq!(values["llamacpp:tokens_predicted_total"], 8.0);
     }
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_owners() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    // This is the actual public default, rather than a serial test helper.
+    let speech = AppState::load(
+        &fixtures.join("onnx_genai_workflows/speech_wav"),
+        Some("speech-auto".into()),
+    )
+    .unwrap();
+    let handle = speech
+        .registry
+        .lookup_loaded("speech-auto")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handle.engine.parallel_policy.requested,
+        ParallelWorkerCount::Auto
+    );
+    assert_eq!(handle.engine.parallel_policy.resolved, 1);
+    assert!(handle.engine.parallel_policy.reason.contains("capability"));
+    let response=app(speech.clone()).oneshot(Request::post("/v1/audio/speech").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"model":"speech-auto","input":"hello world","instructions":"the quick brown fox","response_format":"wav","stream":false}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+    let wav = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert!(wav.len() > 44);
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    let rejected = AppState::load_with_config(
+        &fixtures.join("onnx_genai_workflows/speech_wav"),
+        Some("speech-fixed".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+    let error = match rejected {
+        Ok(_) => panic!("explicit Fixed2 must refuse an unproven composite owner plan"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("--parallel 1") && error.contains("capability"),
+        "{error}"
+    );
+    let native = AppState::load_with_config(
+        &fixtures.join("tiny-native-scalar-gqa"),
+        Some("native-auto".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::Auto,
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = native
+        .registry
+        .lookup_loaded("native-auto")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.engine.parallel_policy.resolved, 4);
+    assert_eq!(handle.engine.native_slots.len(), 4);
+    assert!(handle.engine.native_slots.iter().all(Option::is_some));
+    let response=app(native.clone()).oneshot(Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"id_slot":3,"return_tokens":true}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = json_body(response).await;
+    assert_eq!(value["id_slot"], 3);
+    assert_eq!(value["tokens_predicted"], 1);
+    assert_eq!(value["tokens"].as_array().unwrap().len(), 1);
+    let props = app(native)
+        .oneshot(Request::get("/props").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let props = json_body(props).await;
+    assert_eq!(
+        props["nxrt_capabilities"]["parallel_policy"]["requested"],
+        "auto"
+    );
+    assert_eq!(props["nxrt_capabilities"]["parallel_policy"]["resolved"], 4);
+    handle.engine.shutdown();
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_parallel_session_slot_conflict_and_failed_selection_roll_back_only_the_owner() {
+    #[allow(dead_code)]
+    mod decoder {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_ngram_decoder.rs"
+        ));
+    }
+    let root = tempfile::tempdir().unwrap();
+    decoder::build_cycle(
+        root.path(),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+    )
+    .unwrap();
+    // This test's temporary package explicitly declares a lossless decoder;
+    // the shared cycle fixture alone deliberately makes no raw-grammar claim.
+    let tokenizer_path = root.path().join("tokenizer.json");
+    let mut tokenizer: Value =
+        serde_json::from_slice(&std::fs::read(&tokenizer_path).unwrap()).unwrap();
+    tokenizer["decoder"] = json!({"type":"ByteFallback"});
+    std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let state = AppState::load_with_config(
+        root.path(),
+        Some("cycle".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state.clone());
+    let handle = state.registry.lookup_loaded("cycle").unwrap().unwrap();
+    async fn turn(
+        router: axum::Router,
+        session: &str,
+        slot: usize,
+        extra: Value,
+    ) -> (StatusCode, Value) {
+        let mut body = json!({"model":"cycle","prompt":[22,23,24,22,23,24],"max_tokens":2,"temperature":0,"ignore_eos":true,"id_slot":slot});
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let response = router
+            .oneshot(
+                Request::post("/v1/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", session)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, json_body(response).await)
+    }
+    for (session, slot) in [("owner-zero", 0), ("owner-one", 1)] {
+        let (status, value) = turn(router.clone(), session, slot, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let zero = binding_of(&state, "owner-zero");
+    let one = binding_of(&state, "owner-one");
+    assert_eq!(zero.placement().worker.index(), 0);
+    assert_eq!(one.placement().worker.index(), 1);
+    let count0 = handle
+        .engine
+        .session_token_count(zero.placement())
+        .await
+        .unwrap();
+    let count1 = handle
+        .engine
+        .session_token_count(one.placement())
+        .await
+        .unwrap();
+    let past0 = handle
+        .engine
+        .slot_status(zero.placement().worker)
+        .unwrap()
+        .n_past;
+    let past1 = handle
+        .engine
+        .slot_status(one.placement().worker)
+        .unwrap()
+        .n_past;
+    let (status, error) = turn(router.clone(), "owner-zero", 1, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("conflicts with session owner slot"),
+        "{error}"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .session_token_count(zero.placement())
+            .await
+            .unwrap(),
+        count0
+    );
+    assert_eq!(
+        handle
+            .engine
+            .session_token_count(one.placement())
+            .await
+            .unwrap(),
+        count1
+    );
+    // The valid grammar compiles, then the actual provider prefills before the
+    // sampler discovers every grammar-permitted token is banned. Token 23
+    // stays globally available, outside this grammar, so validation cannot
+    // reject this as an all-vocabulary ban before actual execution. This exercises the
+    // real Native turn transaction rather than an HTTP schema rejection.
+    let bans = (0..handle.tokenizer.inner().get_vocab_size(true))
+        .filter(|id| *id != 23)
+        .map(|id| (id.to_string(), Value::Bool(false)))
+        .collect::<serde_json::Map<_, _>>();
+    let (status, error) = turn(
+        router.clone(),
+        "owner-zero",
+        0,
+        json!({"grammar":"root ::= \"tok22\"","logit_bias":bans,"ignore_eos":false}),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "the real all-banned sampler must fail: {error}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("finite selectable token")),
+        "{error}"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .session_token_count(zero.placement())
+            .await
+            .unwrap(),
+        count0
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(zero.placement().worker)
+            .unwrap()
+            .n_past,
+        past0,
+        "failed owner must restore physical KV as well as history"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .session_token_count(one.placement())
+            .await
+            .unwrap(),
+        count1
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(one.placement().worker)
+            .unwrap()
+            .n_past,
+        past1,
+        "the other owner must remain untouched"
+    );
+    let lease = state
+        .sessions
+        .acquire(zero.clone(), "owner-zero")
+        .expect("error and conflict paths must release the session lease");
+    drop(lease);
+    let (status, zero_result) = turn(router.clone(), "owner-zero", 0, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{zero_result}");
+    let (status, one_result) = turn(router, "owner-one", 1, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{one_result}");
+    assert_eq!(
+        zero_result["choices"][0]["text"],
+        one_result["choices"][0]["text"]
+    );
+    handle.engine.shutdown();
+    assert!(
+        handle
+            .engine
+            .worker_statuses()
+            .iter()
+            .all(|worker| worker.worker.health == crate::worker::WorkerHealth::Stopped),
+        "shutdown must stop both actual owners"
+    );
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_parallel_slot_actions_mutate_only_the_selected_owner_and_report_its_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-native-scalar-gqa");
+    let state = AppState::load_with_config(
+        &path,
+        Some("native-slots".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            slot_save_path: Some(directory.path().into()),
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = state
+        .registry
+        .lookup_loaded("native-slots")
+        .unwrap()
+        .unwrap();
+    let router = app(state);
+    async fn post(router: axum::Router, path: &str, body: Value) -> Value {
+        let response = router
+            .oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let value = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        value
+    }
+    for slot in 0..2 {
+        let value = post(
+            router.clone(),
+            "/completion",
+            json!({"prompt":[slot],"n_predict":1,"temperature":0,"ignore_eos":true,"id_slot":slot}),
+        )
+        .await;
+        assert_eq!(value["id_slot"], slot);
+    }
+    let before0 = handle
+        .engine
+        .slot_status(crate::worker::WorkerId::new(0))
+        .unwrap()
+        .n_past;
+    let before1 = handle
+        .engine
+        .slot_status(crate::worker::WorkerId::new(1))
+        .unwrap()
+        .n_past;
+    assert!(before0 > 0 && before1 > 0);
+    let saved = post(
+        router.clone(),
+        "/slots/1?action=save",
+        json!({"filename":"owner-one.bin"}),
+    )
+    .await;
+    assert_eq!(saved["id_slot"], 1);
+    assert_eq!(
+        before1, 1,
+        "one prompt token is materialized while the sampled continuation remains pending"
+    );
+    assert_eq!(
+        saved["n_saved"], 1,
+        "pinned upstream slot save reports materialized prompt tokens, excluding the pending sample"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(crate::worker::WorkerId::new(1))
+            .unwrap()
+            .n_past,
+        1,
+        "save preserves the physical cursor and pending sampled token separately"
+    );
+    let erased = post(router.clone(), "/slots/1?action=erase", json!({})).await;
+    assert_eq!(erased["id_slot"], 1);
+    assert_eq!(
+        erased["n_erased"], 1,
+        "erase reports the actual materialized prefix, not the logical saved history"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(crate::worker::WorkerId::new(1))
+            .unwrap()
+            .n_past,
+        0
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(crate::worker::WorkerId::new(0))
+            .unwrap()
+            .n_past,
+        before0
+    );
+    let restored = post(
+        router,
+        "/slots/1?action=restore",
+        json!({"filename":"owner-one.bin"}),
+    )
+    .await;
+    assert_eq!(restored["id_slot"], 1);
+    assert_eq!(restored["n_restored"], saved["n_saved"]);
+    assert_eq!(
+        erased["n_erased"], saved["n_saved"],
+        "pinned upstream save/restore/erase use one prompt-token tracker"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(crate::worker::WorkerId::new(1))
+            .unwrap()
+            .n_past,
+        1,
+        "restore preserves the saved physical cursor rather than executing the pending token"
+    );
+    assert_eq!(
+        handle
+            .engine
+            .slot_status(crate::worker::WorkerId::new(0))
+            .unwrap()
+            .n_past,
+        before0
+    );
+    handle.engine.shutdown();
+    assert!(
+        handle
+            .engine
+            .worker_statuses()
+            .iter()
+            .all(|worker| worker.worker.health == crate::worker::WorkerHealth::Stopped)
+    );
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_same_name_reload_local_id_collisions_cannot_resolve_close_or_evict_new_sessions() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-native-scalar-gqa");
+    let state = AppState::load_with_config(
+        &path,
+        Some("epochs".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            max_sessions: 4,
+            enable_admin_endpoints: true,
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state.clone());
+    async fn turn(router: axum::Router, client: &str, slot: usize) -> (StatusCode, Value) {
+        let response=router.oneshot(Request::post("/v1/completions").header(header::CONTENT_TYPE,"application/json").header("x-session-id",client).body(Body::from(json!({"model":"epochs","prompt":[0],"max_tokens":1,"temperature":0,"ignore_eos":true,"id_slot":slot}).to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        (status, json_body(response).await)
+    }
+    for (client, slot) in [("old-zero", 0), ("old-one", 1)] {
+        let (status, value) = turn(router.clone(), client, slot).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let old = state.registry.lookup_loaded("epochs").unwrap().unwrap();
+    let old_zero = binding_of(&state, "old-zero");
+    let old_one = binding_of(&state, "old-one");
+    let unloaded = router
+        .clone()
+        .oneshot(
+            Request::delete("/v1/admin/models/epochs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unloaded.status(), StatusCode::NO_CONTENT);
+    assert!(
+        old.engine
+            .worker_statuses()
+            .iter()
+            .all(|status| status.worker.health == crate::worker::WorkerHealth::Healthy),
+        "unload preserves an already held in-flight model handle"
+    );
+    for (client, slot) in [("new-beta", 1), ("new-gamma", 0)] {
+        let (status, value) = turn(router.clone(), client, slot).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let current = state.registry.lookup_loaded("epochs").unwrap().unwrap();
+    let beta = binding_of(&state, "new-beta");
+    let gamma = binding_of(&state, "new-gamma");
+    for (before, after) in [(&old_zero, &gamma), (&old_one, &beta)] {
+        assert_eq!(before.placement().worker, after.placement().worker);
+        assert_eq!(
+            before.placement().engine_session_id,
+            after.placement().engine_session_id,
+            "this regression must reproduce actual local-id reuse"
+        );
+        assert_ne!(before.placement().instance(), after.placement().instance());
+        assert_ne!(
+            before, after,
+            "lease/binding authority must include the model incarnation"
+        );
+    }
+    let beta_tokens = current
+        .engine
+        .session_token_count(beta.placement())
+        .await
+        .unwrap();
+    let gamma_tokens = current
+        .engine
+        .session_token_count(gamma.placement())
+        .await
+        .unwrap();
+    let (status, error) = turn(router.clone(), "old-zero", 0).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("retired model instance"),
+        "{error}"
+    );
+    assert!(
+        current
+            .engine
+            .session_token_count(old_zero.placement())
+            .await
+            .is_err(),
+        "raw placement reads must also reject retired provenance"
+    );
+    let foreign = state
+        .sessions
+        .acquire(old_zero.clone(), "old-zero")
+        .unwrap();
+    let request = onnx_genai::GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
+    assert!(
+        current
+            .engine
+            .generate_on(
+                Some(foreign),
+                request.clone(),
+                onnx_genai_engine::ToolCallPolicy::Disabled,
+                None,
+                crate::driver::GenerationDelivery::Buffered,
+                None,
+            )
+            .await
+            .is_err(),
+        "deep dispatch cannot trust a model-name-only guard"
+    );
+    let retained = state
+        .sessions
+        .acquire(old_zero.clone(), "old-zero")
+        .unwrap();
+    let mut request = request;
+    request.options.max_new_tokens = 1;
+    request.options.stop_on_eos = false;
+    let generation = old
+        .engine
+        .generate_on(
+            Some(retained),
+            request,
+            onnx_genai_engine::ToolCallPolicy::Disabled,
+            None,
+            crate::driver::GenerationDelivery::Buffered,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_generation_result(generation.events)
+            .await
+            .unwrap()
+            .token_ids
+            .len(),
+        1,
+        "the retained old handle must still execute its own authorized session"
+    );
+    let old_busy = state.sessions.acquire(old_one.clone(), "old-one").unwrap();
+    let (status, value) = turn(router.clone(), "new-beta", 1).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "different incarnations' identical local ids must not share leases: {value}"
+    );
+    let beta_after_replay = current
+        .engine
+        .session_token_count(beta.placement())
+        .await
+        .unwrap();
+    assert_eq!(
+        beta_after_replay, beta_tokens,
+        "replaying the same full prompt replaces the continuation rather than appending another prompt/token pair"
+    );
+    drop(old_busy);
+    let gamma_busy = state.sessions.acquire(gamma.clone(), "new-gamma").unwrap();
+    let deleted = router
+        .clone()
+        .oneshot(
+            Request::delete("/v1/sessions/old-zero")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        current
+            .engine
+            .session_token_count(gamma.placement())
+            .await
+            .unwrap(),
+        gamma_tokens,
+        "closing a retired same-numbered session cannot close the current engine's session"
+    );
+    drop(gamma_busy);
+    let beta_busy = state.sessions.acquire(beta.clone(), "new-beta").unwrap();
+    for client in ["new-delta", "new-epsilon"] {
+        for current_client in ["new-beta", "new-gamma"] {
+            state.sessions.get(current_client).unwrap();
+        }
+        let (status, value) = turn(router.clone(), client, 0).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "retired LRU cleanup must not close a current same-numbered session: {value}"
+        );
+    }
+    assert!(
+        state.sessions.get("old-one").unwrap().is_none(),
+        "the actual retired row must have been selected for eviction"
+    );
+    assert_eq!(
+        current
+            .engine
+            .session_token_count(beta.placement())
+            .await
+            .unwrap(),
+        beta_after_replay,
+        "retired-row LRU cleanup must preserve the current session's actual replayed state"
+    );
+    drop(beta_busy);
+    let (status, value) = turn(router, "new-beta", 1).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the current session must remain executable after retired delete/eviction: {value}"
+    );
+    old.engine.shutdown();
+    current.engine.shutdown();
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_real_turns() {
+    #[allow(dead_code)]
+    mod decoder {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_ngram_decoder.rs"
+        ));
+    }
+    let package = tempfile::tempdir().unwrap();
+    decoder::build_cycle(
+        package.path(),
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+    )
+    .unwrap();
+    #[derive(Default)]
+    struct Gate {
+        seen: std::collections::HashSet<std::thread::ThreadId>,
+        release: bool,
+        expired: bool,
+    }
+    let gate = Arc::new((
+        std::sync::Mutex::new(Gate::default()),
+        std::sync::Condvar::new(),
+    ));
+    let callback = gate.clone();
+    let mut engine_config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        ..Default::default()
+    };
+    engine_config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
+        move |count, _| {
+            assert!(count > 0);
+            let (lock, wake) = &*callback;
+            let mut state = lock.lock().unwrap();
+            if !state.seen.insert(std::thread::current().id()) {
+                return;
+            }
+            wake.notify_all();
+            let (mut state, timed) = wake
+                .wait_timeout_while(state, Duration::from_secs(20), |state| !state.release)
+                .unwrap();
+            state.expired |= timed.timed_out() && !state.release;
+        },
+    ));
+    let state = AppState::load_with_config(
+        package.path(),
+        Some("drain".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            enable_admin_endpoints: true,
+            engine_config,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state.clone());
+    let handle = state.registry.lookup_loaded("drain").unwrap().unwrap();
+    let accounting = handle.engine.memory_accounting.as_ref().unwrap().clone();
+    struct Release(Arc<(std::sync::Mutex<Gate>, std::sync::Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let mut state = self.0.0.lock().unwrap();
+            state.release = true;
+            self.0.1.notify_all();
+        }
+    }
+    let _release = Release(gate.clone());
+    let request = |slot| {
+        Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[22,23,24],"n_predict":4,"temperature":0,"return_tokens":true,"stream":true,"id_slot":slot}).to_string())).unwrap()
+    };
+    let zero = router.clone().oneshot(request(0)).await.unwrap();
+    let one = router.clone().oneshot(request(1)).await.unwrap();
+    assert_eq!(zero.status(), StatusCode::OK);
+    assert_eq!(one.status(), StatusCode::OK);
+    let waiting = gate.clone();
+    tokio::task::spawn_blocking(move || {
+        let (lock, wake) = &*waiting;
+        let state = lock.lock().unwrap();
+        let (state, timed) = wake
+            .wait_timeout_while(state, Duration::from_secs(10), |state| {
+                state.seen.len() != 2
+            })
+            .unwrap();
+        assert!(
+            !timed.timed_out() && state.seen.len() == 2,
+            "two actual Native turns must execute before shutdown"
+        );
+    })
+    .await
+    .unwrap();
+    let stopping = handle.engine.clone();
+    let join = tokio::task::spawn_blocking(move || stopping.shutdown());
+    let stopped_admission = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if handle
+                .engine
+                .worker_statuses()
+                .iter()
+                .all(|status| status.worker.health == crate::worker::WorkerHealth::Stopping)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    if stopped_admission.is_err() {
+        let mut state = gate.0.lock().unwrap();
+        state.release = true;
+        gate.1.notify_all();
+        panic!("every owner must withdraw admission before joining the blocked first owner");
+    }
+    assert!(
+        !join.is_finished(),
+        "shutdown cannot report complete while real turns are still held"
+    );
+    assert!(
+        handle
+            .engine
+            .worker_statuses()
+            .iter()
+            .all(|status| status.worker.active_turns == 1)
+    );
+    for slot in 0..2 {
+        assert!(
+            handle
+                .engine
+                .workers
+                .reserve_turn(crate::worker::WorkerId::new(slot))
+                .is_err()
+        );
+        assert!(
+            handle
+                .engine
+                .workers
+                .sender_for(crate::worker::WorkerId::new(slot))
+                .is_err()
+        );
+    }
+    {
+        let mut state = gate.0.lock().unwrap();
+        state.release = true;
+        gate.1.notify_all();
+    }
+    for (slot, response) in [(0, zero), (1, one)] {
+        let wire = String::from_utf8(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                to_bytes(response.into_body(), 1024 * 1024),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        let values = wire
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            values.iter().all(|value| value["error"].is_null()),
+            "{wire}"
+        );
+        let terminal = values.iter().find(|value| value["stop"] == true).unwrap();
+        assert_eq!(terminal["id_slot"], slot);
+        assert_eq!(terminal["tokens_predicted"], 4);
+    }
+    tokio::time::timeout(Duration::from_secs(10), join)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        handle
+            .engine
+            .worker_statuses()
+            .iter()
+            .all(
+                |status| status.worker.health == crate::worker::WorkerHealth::Stopped
+                    && status.worker.active_turns == 0
+            )
+    );
+    assert!(!gate.0.lock().unwrap().expired);
+    assert_eq!(
+        accounting.host_snapshot().used,
+        handle
+            .engine
+            .parallel_policy
+            .backing
+            .as_ref()
+            .unwrap()
+            .retained_payload_bytes,
+        "only actual still-owned pool metadata remains after Engine destruction"
+    );
+    drop(handle);
+    let response = router
+        .oneshot(
+            Request::delete("/v1/admin/models/drain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        accounting.host_snapshot().used,
+        0,
+        "unload must release the last actual pool backing owner"
+    );
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_plain_oracle() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
+    let expected = {
+        let mut plain = Engine::from_dir(
+            &path,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                auto_enable_mtp: false,
+                speculative_mode: onnx_genai_engine::SpeculativeMode::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut request =
+            onnx_genai::GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0, 1]));
+        request.options.max_new_tokens = 5;
+        request.options.temperature = 0.;
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        plain.generate(request).unwrap().token_ids
+    };
+    assert_eq!(expected.len(), 5);
+    let state = AppState::load_with_config(
+        &path,
+        Some("mtp-owners".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            engine_config: explicit_native_mtp_worker_config(&path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state.clone());
+    let handle = state.registry.lookup_loaded("mtp-owners").unwrap().unwrap();
+    assert_eq!(handle.engine.native_slots.len(), 2);
+    let request = |slot| {
+        Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0,1],"n_predict":5,"temperature":0,"ignore_eos":true,"return_tokens":true,"id_slot":slot}).to_string())).unwrap()
+    };
+    let (zero, one) = tokio::join!(
+        router.clone().oneshot(request(0)),
+        router.oneshot(request(1))
+    );
+    for (slot, response) in [(0, zero.unwrap()), (1, one.unwrap())] {
+        let status = response.status();
+        let value = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["id_slot"], slot);
+        assert_eq!(value["tokens"], json!(&expected));
+        assert!(
+            value["timings"]["draft_n"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "the actual MTP head must execute on each independently loaded Native owner, not silently ordinary-decode: {value}"
+        );
+    }
+    handle.engine.shutdown();
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capability() {
+    async fn check(state: AppState, expected: usize, native: bool) {
+        let handle = state.registry.lookup_loaded("props-pool").unwrap().unwrap();
+        assert_eq!(handle.engine.workers.len(), expected);
+        assert_eq!(handle.engine.parallel_policy.resolved, expected);
+        let router = app(state);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/props?model=props-pool")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let props = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{props}");
+        assert_eq!(props["total_slots"], json!(expected));
+        assert_eq!(
+            props["nxrt_capabilities"]["parallel_policy"]["resolved"],
+            json!(expected)
+        );
+        assert_eq!(props["endpoint_slots"], native);
+        let response = router
+            .oneshot(
+                Request::get("/slots?model=props-pool")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let slots = json_body(response).await;
+        if native {
+            assert_eq!(status, StatusCode::OK, "{slots}");
+            let rows = slots.as_array().unwrap();
+            assert_eq!(rows.len(), expected);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row["id"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                (0..expected as u64).collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{slots}");
+            assert_eq!(slots["error"]["type"], "not_supported_error");
+            assert!(
+                slots["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no admitted serial Native slot"),
+                "{slots}"
+            );
+        }
+        handle.engine.shutdown();
+    }
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (parallel, expected) in [
+        (ParallelWorkerCount::Auto, 4),
+        (ParallelWorkerCount::new(2).unwrap(), 2),
+        (ParallelWorkerCount::ONE, 1),
+    ] {
+        let state = AppState::load_with_config(
+            &fixtures.join("tiny-native-scalar-gqa"),
+            Some("props-pool".into()),
+            ServerConfig {
+                parallel,
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        check(state, expected, true).await;
+    }
+    let state = AppState::load_with_config(
+        &fixtures.join("onnx_genai_workflows/speech_wav"),
+        Some("props-pool".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check(state, 1, false).await;
+    let state = AppState::load_with_config(
+        &fixtures.join("tiny-llm"),
+        Some("props-pool".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(2).unwrap(),
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check(state, 2, false).await;
 }

@@ -46,6 +46,7 @@ fn router_with_config(root: &Path, engine_config: onnx_genai_engine::EngineConfi
         root,
         Some("ngram".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config,
             ..Default::default()
         },

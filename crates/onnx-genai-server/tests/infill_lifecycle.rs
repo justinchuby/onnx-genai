@@ -276,6 +276,7 @@ fn router(root: &Path) -> axum::Router {
         root,
         Some("infill-lifecycle".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),

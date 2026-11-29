@@ -247,6 +247,7 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
         root.path(),
         Some("alternate-native".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),

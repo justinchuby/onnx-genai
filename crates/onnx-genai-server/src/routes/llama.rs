@@ -111,12 +111,16 @@ pub(crate) async fn props(
         },
         "chat_template": handle.chat_template.as_ref().map_or("", |t| t.source()),
         "chat_template_caps": {},
-        "endpoint_slots": handle.engine.native_slot.is_some(), "endpoint_props": state.config.endpoint_props,
+        // Upstream total_slots counts request-processing owners. Native cache
+        // state APIs have their own explicit endpoint_slots capability.
+        "total_slots": handle.engine.workers.len(),
+        "endpoint_slots": handle.engine.native_slots.iter().any(Option::is_some), "endpoint_props": state.config.endpoint_props,
         "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
         "ui": true, "ui_settings": {}, "is_sleeping": false,
         "cors_proxy_enabled": false,
         "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION")),
         "nxrt_capabilities": {
+            "parallel_policy": handle.engine.parallel_policy,
             "grammar_trigger_collations": [onnx_genai_engine::GrammarCollation::Libcxx,onnx_genai_engine::GrammarCollation::Libstdcxx],
             "server_tools": false,
             "model_management": state.model_manager.is_some(), "managed_model_formats": managed_model_formats(&state),
@@ -288,7 +292,7 @@ pub(super) fn validate_extensions(request: &ChatCompletionRequest) -> Result<(),
                 .is_some_and(|n| n == -1 || usize::try_from(n).is_ok()),
             "backend_sampling" => value == false,
             "lora" => value.is_array(),
-            "id_slot" => matches!(value.as_i64(), Some(-1 | 0)),
+            "id_slot" => value.as_i64().is_some_and(|id| id >= -1),
             "n" => value == 1,
             "user" => value.is_string(),
             _ => false,
@@ -496,13 +500,28 @@ pub(super) fn validate_slot_selection(
     request: &ChatCompletionRequest,
     handle: &ModelHandle,
 ) -> Result<(), ApiError> {
-    if request.extensions.get("id_slot").is_some_and(|v| v == 0)
-        && handle.engine.native_slot.is_none()
-    {
-        return Err(ApiError::invalid_request(format!(
-            "id_slot=0 is unavailable for model '{}'; select a serial Native executor, use id_slot=-1 for automatic selection, or omit id_slot",
-            handle.id
-        )));
+    if let Some(worker) = selected_slot(request)? {
+        handle.engine.slot_status(worker).map_err(|error| ApiError::invalid_request(format!("id_slot={} is unavailable for model '{}': {error:#}; list GET /slots or use id_slot=-1",worker.index(),handle.id)))?;
     }
     Ok(())
+}
+
+pub(super) fn selected_slot(
+    request: &ChatCompletionRequest,
+) -> Result<Option<crate::worker::WorkerId>, ApiError> {
+    match request
+        .extensions
+        .get("id_slot")
+        .and_then(serde_json::Value::as_i64)
+    {
+        None | Some(-1) => Ok(None),
+        Some(value) => usize::try_from(value)
+            .map(crate::worker::WorkerId::new)
+            .map(Some)
+            .map_err(|_| {
+                ApiError::invalid_request(
+                    "id_slot must be -1 or a nonnegative physical slot ID; list GET /slots",
+                )
+            }),
+    }
 }

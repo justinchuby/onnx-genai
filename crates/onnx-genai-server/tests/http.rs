@@ -7,7 +7,7 @@ use onnx_genai::GeneratePrompt;
 use onnx_genai_engine::GenerateConstraint;
 use onnx_genai_metadata::ToolProtocolDeclaration;
 use onnx_genai_server::{
-    AppState, ChatCompletionRequest, OrtSessionWorkerCount, ServerConfig, ToolProtocol, app,
+    AppState, ChatCompletionRequest, ParallelWorkerCount, ServerConfig, ToolProtocol, app,
     build_generate_request, build_generate_request_with_protocol,
 };
 use serde_json::{Value, json};
@@ -19,7 +19,15 @@ fn fixture_dir() -> PathBuf {
 }
 
 async fn test_app() -> axum::Router {
-    let state = AppState::load(&fixture_dir(), Some("tiny-llm".to_string())).unwrap();
+    let state = AppState::load_with_config(
+        &fixture_dir(),
+        Some("tiny-llm".to_string()),
+        onnx_genai_server::ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     app(state)
 }
 
@@ -33,7 +41,15 @@ async fn json_test_app() -> (tempfile::TempDir, axum::Router) {
     vocab.insert("{}".into(), json!(22));
     tokenizer["added_tokens"] = json!([{"id":3,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
     std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let router = app(AppState::load(package.path(), Some("tiny-llm".into())).unwrap());
+    let router = app(AppState::load_with_config(
+        package.path(),
+        Some("tiny-llm".into()),
+        onnx_genai_server::ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap());
     (package, router)
 }
 
@@ -41,7 +57,15 @@ async fn fixture_app(name: &str) -> axum::Router {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(name);
-    app(AppState::load(&directory, Some(name.to_string())).unwrap())
+    app(AppState::load_with_config(
+        &directory,
+        Some(name.to_string()),
+        onnx_genai_server::ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap())
 }
 
 async fn test_app_with_config(config: ServerConfig) -> axum::Router {
@@ -56,8 +80,15 @@ fn diffusion_fixture_dir() -> PathBuf {
 }
 
 async fn image_app() -> axum::Router {
-    let state =
-        AppState::load(&diffusion_fixture_dir(), Some("tiny-diffusion".to_string())).unwrap();
+    let state = AppState::load_with_config(
+        &diffusion_fixture_dir(),
+        Some("tiny-diffusion".to_string()),
+        onnx_genai_server::ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     app(state)
 }
 
@@ -97,6 +128,7 @@ async fn image_admin_app() -> axum::Router {
         &diffusion_fixture_dir(),
         Some("tiny-diffusion".to_string()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             enable_admin_endpoints: true,
             ..ServerConfig::default()
         },
@@ -533,7 +565,15 @@ async fn txt2img_accepts_realistic_application_inputs_and_rejects_oversized_json
 #[tokio::test]
 async fn a1111_application_inputs_do_not_bypass_legacy_control_roles() {
     let package = image_package_without_guidance_role();
-    let state = AppState::load(package.path(), Some("application-image".to_string())).unwrap();
+    let state = AppState::load_with_config(
+        package.path(),
+        Some("application-image".to_string()),
+        onnx_genai_server::ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let app = app(state);
     let scalar = STANDARD.encode(7.5_f32.to_le_bytes());
     let (status, body) = response_json(
@@ -645,6 +685,7 @@ async fn create_http_session(app: axum::Router) -> String {
 #[tokio::test]
 async fn chat_completions_rejects_max_tokens_over_server_cap() {
     let app = test_app_with_config(ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         max_output_tokens: 2,
         max_sessions: 8,
         max_queue_depth: 8,
@@ -709,6 +750,7 @@ async fn session_ids_are_random_csprng_tokens() {
 #[tokio::test]
 async fn session_fork_endpoint_returns_an_independent_child() {
     let app = test_app_with_config(ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
@@ -758,7 +800,7 @@ async fn session_fork_routes_worker_local_id_collisions_without_leaking_failed_c
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
-        ort_session_workers: OrtSessionWorkerCount::new(2).unwrap(),
+        parallel: ParallelWorkerCount::new(2).unwrap(),
         ..ServerConfig::default()
     })
     .await;
@@ -857,6 +899,7 @@ async fn session_fork_routes_worker_local_id_collisions_without_leaking_failed_c
 #[tokio::test]
 async fn session_fork_endpoint_reports_the_unsupported_participant_before_child() {
     let app = test_app_with_config(ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
@@ -926,6 +969,7 @@ async fn session_fork_endpoint_reports_the_unsupported_participant_before_child(
 #[tokio::test]
 async fn sessions_are_lru_evicted_at_configured_cap() {
     let app = test_app_with_config(ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         max_output_tokens: 16,
         max_sessions: 2,
         max_queue_depth: 8,
@@ -1265,6 +1309,7 @@ async fn native_required_tool_choice_skips_an_impossible_alternative() {
     )
     .unwrap();
     let config = ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
             ..Default::default()
@@ -1855,6 +1900,46 @@ async fn tool_result_history_rejections_are_actionable_before_generation() {
         assert!(message.contains("before inference"), "{message}");
         assert!(message.contains(expected), "{message}");
     }
+    // Text-part arrays are valid tool results. Malformed content is rejected by
+    // the earlier JSON/schema boundary, not relabelled as tool-history failure.
+    for (content, expected) in [
+        (
+            json!([{"type":"unknown_tool_payload","text":"Paris"}]),
+            "unknown_tool_payload",
+        ),
+        (json!([{"type":"text","text":17}]), "expected a string"),
+    ] {
+        let mut body = base.clone();
+        body["messages"] = json!([
+            {"role":"assistant","content":null,"tool_calls":calls.clone()},
+            {"role":"tool","tool_call_id":"call_weather","content":content},
+            {"role":"tool","tool_call_id":"call_time","content":"UTC"}
+        ]);
+        let (status, error) = response_json(
+            post_json(
+                fixture_app("tiny-tool-call").await,
+                "/v1/chat/completions",
+                body,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("content part 0") && message.contains(expected),
+            "{message}"
+        );
+        assert!(
+            message.contains("What:") && message.contains("Why:") && message.contains("How:"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("context limit"),
+            "malformed schema must fail before model context admission: {message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2128,6 +2213,7 @@ async fn streaming_chat_completions_stop_sequence_finishes_before_max_tokens() {
 #[tokio::test]
 async fn ort_chat_completions_reuses_persistent_session() {
     let app = test_app_with_config(ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
@@ -2363,6 +2449,7 @@ mod infill_extra_context {
     }
     fn config() -> ServerConfig {
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: onnx_genai_engine::EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
@@ -2445,6 +2532,7 @@ mod infill_extra_context {
         let router = router(
             package.path(),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 max_infill_files: std::num::NonZeroUsize::new(2).unwrap(),
                 max_infill_filename_bytes: std::num::NonZeroUsize::new(8).unwrap(),
                 max_infill_context_bytes: std::num::NonZeroUsize::new(64).unwrap(),
@@ -2577,6 +2665,7 @@ mod infill_extra_context {
         let limited_router = router(
             limited.path(),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 max_infill_template_operations: std::num::NonZeroU64::new(100).unwrap(),
                 ..config()
             },
@@ -2603,6 +2692,7 @@ mod infill_extra_context {
         let bounded_router = router(
             package.path(),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 max_infill_context_bytes: std::num::NonZeroUsize::new(16).unwrap(),
                 ..config()
             },

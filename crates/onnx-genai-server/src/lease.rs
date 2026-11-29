@@ -292,7 +292,11 @@ mod tests {
     ) -> ModelSessionPlacement {
         ModelSessionPlacement::new(
             ModelKey::new(model),
-            SessionPlacement::new(WorkerId::PRIMARY, engine_session_id),
+            SessionPlacement::new(
+                WorkerId::PRIMARY,
+                engine_session_id,
+                crate::worker::ModelInstanceId::for_test(),
+            ),
         )
     }
 
@@ -330,7 +334,11 @@ mod tests {
             .acquire(
                 ModelSessionPlacement::new(
                     ModelKey::new("model-a"),
-                    SessionPlacement::new(WorkerId::PRIMARY, 3),
+                    SessionPlacement::new(
+                        WorkerId::PRIMARY,
+                        3,
+                        crate::worker::ModelInstanceId::for_test(),
+                    ),
                 ),
                 "sess-a",
             )
@@ -339,7 +347,11 @@ mod tests {
             .acquire(
                 ModelSessionPlacement::new(
                     ModelKey::new("model-a"),
-                    SessionPlacement::new(WorkerId::new(1), 3),
+                    SessionPlacement::new(
+                        WorkerId::new(1),
+                        3,
+                        crate::worker::ModelInstanceId::for_test(),
+                    ),
                 ),
                 "sess-b",
             )

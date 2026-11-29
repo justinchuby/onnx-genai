@@ -20,6 +20,7 @@ fn load_router(root: &Path) -> axum::Router {
         root,
         Some("literal".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
@@ -79,6 +80,7 @@ fn fixture(split: bool) -> (tempfile::TempDir, axum::Router) {
         root.path(),
         Some("literal".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
@@ -166,6 +168,7 @@ async fn native_literal_byte_runs_match_canonical_replacement_at_eof_in_buffered
             root.path(),
             Some("literal".into()),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
@@ -236,6 +239,7 @@ async fn workspace_denial_case(empty: bool) {
             root.path(),
             Some("literal".into()),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
@@ -349,6 +353,7 @@ async fn native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_rem
         bad.path(),
         Some("literal".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
@@ -455,6 +460,7 @@ async fn tool_lark_case(empty: bool) {
         root.path(),
         Some("literal".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),

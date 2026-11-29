@@ -267,6 +267,7 @@ impl NativeDecodeSession {
         if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
@@ -373,6 +374,10 @@ impl NativeDecodeSession {
             },
             options.io,
         )
+        .map(|mut session| {
+            session.cpu_owner_isolation = cpu_owner_isolation;
+            session
+        })
     }
 
     fn validate_key_sequence_lengths_contract(
@@ -546,6 +551,7 @@ impl NativeDecodeSession {
         if requested_cuda {
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
@@ -630,7 +636,10 @@ impl NativeDecodeSession {
                 "native CUDA decoder fell back to CPU"
             );
         }
-        Self::from_session_with_cuda_options_and_io(session, options, io)
+        Self::from_session_with_cuda_options_and_io(session, options, io).map(|mut session| {
+            session.cpu_owner_isolation = cpu_owner_isolation;
+            session
+        })
     }
 
     /// Wrap an already-built native session, validating its decoder-with-past I/O.
@@ -1216,6 +1225,7 @@ impl NativeDecodeSession {
         Ok(Self {
             state_identity: None,
             physical_output_origin: Arc::new(()),
+            cpu_owner_isolation: false,
             session,
             step_inputs,
             logits,

@@ -10,6 +10,14 @@ use std::sync::Arc;
 struct NeverCalledAuthorityProvider;
 
 impl MemoryAuthorityProvider for NeverCalledAuthorityProvider {
+    fn host_authority(
+        &self,
+        _host_bytes: u64,
+        _disk_bytes: u64,
+    ) -> anyhow::Result<onnx_genai_engine::HostMemoryAuthority> {
+        panic!("candidate-tree admission must precede Host memory-authority construction")
+    }
+
     fn process_memory_manager(&self) -> ProcessMemoryManager {
         panic!("candidate-tree admission must precede memory-authority construction")
     }

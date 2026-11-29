@@ -12,6 +12,7 @@ async fn metrics_without_build_feature_returns_actionable_501() {
     let router = app(AppState::load_from_specs(
         Vec::new(),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             model_cache_dir: Some(cache.path().to_path_buf()),
             ..Default::default()
         },

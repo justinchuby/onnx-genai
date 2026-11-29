@@ -2287,6 +2287,14 @@ opset_import { domain: "" version: 13 }
         }
 
         impl MemoryAuthorityProvider for FixedAuthorityProvider {
+            fn host_authority(
+                &self,
+                host_bytes: u64,
+                disk_bytes: u64,
+            ) -> anyhow::Result<crate::HostMemoryAuthority> {
+                Ok(crate::HostMemoryAuthority::new(host_bytes, disk_bytes))
+            }
+
             fn process_memory_manager(&self) -> ProcessMemoryManager {
                 self.manager.clone()
             }
@@ -2715,6 +2723,14 @@ mod speculative_admission_tests {
     struct NeverCalledAuthorityProvider;
 
     impl MemoryAuthorityProvider for NeverCalledAuthorityProvider {
+        fn host_authority(
+            &self,
+            _host_bytes: u64,
+            _disk_bytes: u64,
+        ) -> anyhow::Result<crate::HostMemoryAuthority> {
+            panic!("candidate-tree admission must precede Host memory-authority construction")
+        }
+
         fn process_memory_manager(&self) -> ProcessMemoryManager {
             panic!("candidate-tree admission must precede memory-authority construction")
         }

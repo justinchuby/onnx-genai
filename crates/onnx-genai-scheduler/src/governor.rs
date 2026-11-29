@@ -320,6 +320,25 @@ pub enum ResourceError {
     MemoryGrant(MemoryGrantFailure),
 
     #[error(
+        "cannot initialize {operation}: {source}; inspect the cause and configure compatible memory authorities before loading the model"
+    )]
+    Initialization {
+        operation: &'static str,
+        #[source]
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
+
+    #[error(
+        "Host/Disk authority limits changed after planning: planned Host {planned_host} B / Disk {planned_disk:?} B, resolved Host {resolved_host} B / Disk {resolved_disk:?} B; construct the model with one immutable resource-limit configuration"
+    )]
+    AuthorityConfigurationConflict {
+        planned_host: u64,
+        planned_disk: Option<u64>,
+        resolved_host: u64,
+        resolved_disk: Option<u64>,
+    },
+
+    #[error(
         "cannot satisfy lowered resource limit: requested {requested_bytes} B, but at least \
          {minimum_bytes} B is required; {reason}; raise the limit to at least \
          {minimum_bytes} B or reduce the model's fixed memory/KV page requirements"
@@ -416,6 +435,16 @@ pub enum ResourceError {
 }
 
 impl ResourceError {
+    pub fn initialization(
+        operation: &'static str,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Self {
+        Self::Initialization {
+            operation,
+            source: Arc::from(source),
+        }
+    }
+
     pub fn memory_grant(
         operation: &'static str,
         source: onnx_runtime_memory_api::MemoryError,

@@ -155,7 +155,8 @@ pub(crate) async fn debug_config(
         max_output_tokens: state.config.max_output_tokens,
         max_sessions: state.config.max_sessions,
         max_queue_depth: state.config.max_queue_depth,
-        ort_session_workers: state.config.ort_session_workers.get(),
+        parallel: handle.engine.parallel_policy.resolved,
+        parallel_policy: handle.engine.parallel_policy.clone(),
         model_max_context: handle.model_max_context,
         workers,
     }))
@@ -165,6 +166,7 @@ fn worker_status_info(
     (model_id, status): (String, crate::driver::WorkerRuntimeStatus),
 ) -> WorkerStatusInfo {
     WorkerStatusInfo {
+        parallel_policy: status.parallel_policy,
         model_id,
         worker_id: status.worker.id.index(),
         active_turns: status.worker.active_turns,

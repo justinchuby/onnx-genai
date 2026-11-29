@@ -11,7 +11,7 @@ use onnx_genai_engine::KvDType;
 
 use crate::types::ReasoningEffort;
 use crate::{
-    AppState, ModelSpec, ModelsConfig, OrtSessionWorkerCount, ServerConfig, default_node_id,
+    AppState, ModelSpec, ModelsConfig, ParallelWorkerCount, ServerConfig, default_node_id,
     from_models_dir, parse_kv_cache_dtype,
     runtime_args::{CpuArgs, EngineArgs},
     serve,
@@ -327,12 +327,19 @@ pub struct ServeArgs {
     #[arg(long, env = "ONNX_GENAI_MAX_QUEUE_DEPTH", default_value_t = 256)]
     pub max_queue_depth: usize,
 
-    /// Number of owner-thread ORT engines used to run distinct sessions in
-    /// parallel. This is not an ORT intra-op/inter-op thread count. Values above
-    /// 1 are accepted only for supported ORT sessions and fail closed otherwise.
-    /// Falls back to ONNX_GENAI_ORT_SESSION_WORKERS.
-    #[arg(long, env = "ONNX_GENAI_ORT_SESSION_WORKERS", default_value = "1")]
-    pub ort_session_workers: OrtSessionWorkerCount,
+    /// Physical owner-thread slots. Negative values select up to four owners by the
+    /// loaded profile capability; unsupported multi-owner profiles resolve one.
+    /// Native CPU loads independent engines and charges each allocation to the
+    /// server quota; ORT reference workers share only admitted immutable sessions.
+    /// This does not enable physical batching or shared KV. Reduce this value
+    /// when the model copies exceed memory quota. Falls back to LLAMA_ARG_N_PARALLEL.
+    #[arg(
+        long,
+        env = "LLAMA_ARG_N_PARALLEL",
+        default_value = "-1",
+        allow_hyphen_values = true
+    )]
+    pub parallel: ParallelWorkerCount,
 
     /// Maximum number of sequences decoded concurrently in one continuous batch.
     /// Omit to let the server pick a default and clamp it to what the model's
@@ -472,7 +479,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         },
         max_sessions: args.max_sessions,
         max_queue_depth: args.max_queue_depth,
-        ort_session_workers: args.ort_session_workers,
+        parallel: args.parallel,
         max_batch: args.max_batch,
         enable_debug_endpoints: args.enable_debug_endpoints,
         enable_admin_endpoints: args.enable_admin_endpoints,
@@ -1060,16 +1067,47 @@ mod tests {
     }
 
     #[test]
-    fn ort_session_worker_count_is_explicit_bounded_and_defaults_to_one() {
+    fn parallel_policy_is_auto_by_default_and_explicit_counts_are_bounded() {
+        use clap::CommandFactory;
+        let normalized = crate::normalize_server_args(
+            &TestCli::command(),
+            ["test", "model-dir", "-np", "2"].map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        assert_eq!(
+            TestCli::parse_from(normalized).serve.parallel.get(),
+            2,
+            "the shared HF/server normalizer must lower the actual -np alias"
+        );
+        assert_eq!(
+            TestCli::command()
+                .get_arguments()
+                .find(|argument| argument.get_id() == "parallel")
+                .unwrap()
+                .get_env(),
+            Some(std::ffi::OsStr::new("LLAMA_ARG_N_PARALLEL"))
+        );
         let default = TestCli::parse_from(["test", "model-dir"]);
-        assert_eq!(default.serve.ort_session_workers.get(), 1);
+        assert_eq!(default.serve.parallel, ParallelWorkerCount::Auto);
+        assert_eq!(default.serve.parallel.get(), 4);
+        for automatic in ["-1", "-2", "-2147483648"] {
+            let flags = TestCli::parse_from(["test", "model-dir", "--parallel", automatic]);
+            assert_eq!(flags.serve.parallel, ParallelWorkerCount::Auto);
+        }
 
-        let parallel = TestCli::parse_from(["test", "model-dir", "--ort-session-workers", "2"]);
-        assert_eq!(parallel.serve.ort_session_workers.get(), 2);
+        let parallel = TestCli::parse_from(["test", "model-dir", "--parallel", "2"]);
+        assert_eq!(parallel.serve.parallel.get(), 2);
 
-        for invalid in ["0", "65"] {
-            TestCli::try_parse_from(["test", "model-dir", "--ort-session-workers", invalid])
-                .expect_err("worker count outside 1..=64 must be refused");
+        for positive in ["65", "2147483647"] {
+            let parsed = TestCli::parse_from(["test", "model-dir", "--parallel", positive]);
+            assert_eq!(
+                parsed.serve.parallel.get(),
+                positive.parse::<usize>().unwrap()
+            );
+        }
+        for invalid in ["0", "2147483648", "-2147483649", "2.0", "two"] {
+            TestCli::try_parse_from(["test", "model-dir", "--parallel", invalid])
+                .expect_err("invalid or out-of-i32-domain slot policy must be refused");
         }
     }
 

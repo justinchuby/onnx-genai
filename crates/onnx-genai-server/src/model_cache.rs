@@ -1188,7 +1188,10 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let pool = crate::worker::WorkerPool::new(vec![worker]);
+        let pool = crate::worker::WorkerPool::new(
+            crate::worker_backing::WorkerBacking::for_test(vec![worker]),
+            crate::worker::ModelInstanceId::for_test(),
+        );
         pool.bind_cached_package(&package).unwrap();
         drop(pool); // the thread remains live even after its last handle is detached
         let failure = cache.remove(package).unwrap_err();

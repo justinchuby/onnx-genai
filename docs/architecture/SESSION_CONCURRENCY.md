@@ -3,13 +3,14 @@
 **Authoritative for:** what the public session API promises about threads, how
 sessions are owned and executed concurrently, and what may never be shared.
 
-This document records both the design and its implementation status. Sections
-marked ✅ describe shipped code; unmarked decisions remain normative future
-work. The current server implementation supports opt-in distinct-session
-parallelism only for the contracted single-decoder ORT path described in Phase
-3. It makes no concurrency claim for native, composite, speculative,
-graph-capture, or provider configurations that do not report concurrent `Run`
-support.
+This document records design history and implementation status. The current
+serving policy and its explicit limits are described in
+[`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md). The server admits independent
+Native CPU decoder owners and the contracted ORT reference path. Native owners
+construct, execute and destroy independent engines on their own threads. A
+profile without a proven multi-owner factory remains serial under Auto and
+refuses an explicit count greater than one. Historical phase descriptions below
+do not expand the admitted device, composite or persistence capabilities.
 
 **Two prerequisites have already merged, and the text reflects that rather than
 proposing them again.**
@@ -22,8 +23,9 @@ ownership edge and shipped `crates/onnx-genai-ort/src/thread_affinity.rs`. The
 remaining engine primary/draft/EAGLE-3 holders and their persistent runners now
 use that shared ownership too, so §3.4 Rule A's holder conversion is complete.
 The explicit `Value`→allocator and environment ordering caveats remain, and the
-native-affinity half of §13 Phase 1 is still pending. Phase 3 therefore enables
-multiple workers only for the narrower ORT configuration stated above.
+broader native-affinity analysis in §13 remains relevant to device/plugin
+expansion. Independent Native CPU owner factories now provide the narrower
+serving contract described above.
 
 Related: [`DESIGN.md`](DESIGN.md) for the execution architecture,
 [`../genai/SCHEDULING.md`](../genai/SCHEDULING.md) for inter-session scheduling
@@ -46,27 +48,29 @@ handshake containing no engine/backend state, runs the command loop, and drops
 the engine before the thread exits. Explicit pool shutdown closes and joins
 every worker.
 
-`WorkerPool` now holds one or more `WorkerHandle`s. The default
-`--ort-session-workers 1` follows the historical path and keeps its batching
-heuristic unchanged. Values greater than one are opt-in and are accepted only
-when the loaded package is a contracted single-decoder ORT engine whose
-`Session::supports_concurrent_run()` capability is true. Unsupported requests
-fail model load with an actionable typed error; they never silently fall back
-to one worker.
+`WorkerPool` holds one or more real owner handles. `--parallel`/`-np` and
+`LLAMA_ARG_N_PARALLEL` accept signed i32 values: negative selects Auto, zero
+is rejected and positive values request an exact count. Auto selects up to the
+upstream candidate four within the profile's declared owner capability. Quota
+failure never reduces the selected count. All count-derived queue/layout
+arithmetic and real pool vector backing are admitted before uncontrolled
+allocation; opaque runtime/stack bytes are not presented as measured RSS.
 
-The worker factory shares only immutable/lifetime resources: `Arc<Session>`,
-`Arc<Environment>`, `Arc<Tokenizer>`, and `Arc<WorkflowPlan>`, plus the
-model-wide device/host/disk memory authorities needed for exact aggregate
-accounting. Every
-worker constructs fresh KV caches, scheduler/governor policy, workflow mutable
-state, bindings, values, allocators, samplers, graph-capture ids, diagnostics,
-session maps, and local id allocators on its owner thread.
+The ORT factory shares admitted immutable session resources. The Native CPU
+factory loads independent model copies, mutable KV and runtime state on each
+owner; it does not claim shared weights or unified KV. Both use the same
+server-owned Host/Disk/device authorities and metrics collector. Each owner
+keeps its own scheduler, bindings, samplers and session map. Admission to a
+Native pool requires the actual CPU executor proof, rather than backend labels
+or model identities.
 
 Session creation reserves the healthy worker with the fewest live plus pending
 sessions, breaking ties by lowest `WorkerId`. The returned
-`SessionPlacement { worker, engine_session_id }` is the routing identity for all
+`SessionPlacement { worker, engine_session_id, instance }` is the routing identity for all
 later operations. Worker-local engine session ids intentionally may collide;
-the placement keeps them distinct. Stateless work uses the fewest active turns
+the placement keeps them distinct, including across same-name unload/reload. A
+non-reused model-instance authority prevents an old binding from resolving,
+closing or evicting a new instance. Stateless work uses the fewest active turns
 with the same tie break. Continuous batches are created and advanced only
 inside one worker and never span workers.
 
@@ -83,8 +87,8 @@ while waiting. An atomic single-flight gate preserves the existing immediate
 them behind the active operation.
 
 So today's server answer is: one session remains single-flight, while distinct
-sessions may execute in parallel only across explicitly configured, supported
-ORT workers. This is a serving guarantee, not a claim that the low-level
+sessions may execute in parallel across the admitted Native CPU or ORT owner
+pool. This is a serving guarantee, not a claim that the low-level
 `Engine` itself is a concurrent shared object.
 
 ### 1.2 Historical inner interpreter lease analysis
@@ -916,7 +920,7 @@ and shares the category-3.1 plan.
 ✅ **Ownership is explicit in `SessionPlacement`.** Every engine keeps its
 existing worker-local `SessionId`; those numbers may collide across workers.
 The server stores and routes the pair
-`SessionPlacement { worker, engine_session_id }`, then qualifies it by model
+`SessionPlacement { worker, engine_session_id, instance }`, then qualifies it by model
 where a process-global identity is required. No bare local id is accepted by a
 session-bearing driver operation.
 
@@ -2307,18 +2311,12 @@ already has one is refused instead of queued.
 
 **Phase 3 — `W > 1`.**
 
-✅ **Done for opt-in contracted single-decoder ORT execution.** The typed
-`OrtSessionWorkerCount` is exposed as `--ort-session-workers` and
-`ONNX_GENAI_ORT_SESSION_WORKERS`, defaults to one, and is bounded to `1..=64`.
-`WorkerPool` owns N handles; every `Engine` is constructed and destroyed on its
-worker thread, and the former `unsafe impl Send for Engine` is gone.
-
-The primary worker freezes an `OrtEngineWorkerFactory`. Additional workers
-share the immutable ORT session/environment/tokenizer/workflow plan and global
-device/host/disk memory authorities, while constructing fresh worker-local
-mutable state.
-Startup is transactional: any initialization failure shuts down and joins
-already-ready workers.
+✅ **Implemented for admitted independent Native CPU and ORT reference owners.**
+The current signed policy, capability selection, quota behavior and physical
+slot contract are documented in [`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md).
+`WorkerPool` owns N handles; each engine is constructed and destroyed on its
+actual owner thread. Startup is transactional and retains resource authority
+until all already-started owners have joined on failure.
 
 Session placement is least live-plus-pending sessions with lowest-id ties;
 stateless placement is least active turns with the same tie rule. RAII
@@ -2334,11 +2332,11 @@ All session operations currently exposed by the server route through the saved
 placement. Local ids may collide, no cross-worker migration occurs, and
 continuous batching remains per worker.
 
-The capability gate fails closed unless the backend is ORT, the workflow is one
-contracted decoder, speculative/external-KV paths are absent, and the selected
-ORT session reports concurrent `Run` support. Graph capture and single-flight
-providers withdraw that capability in the ORT session layer. Native and
-composite configurations are refused rather than reduced to `W = 1`.
+The ORT reference gate still requires its contracted decoder and concurrent
+`Run` proof. Native admission requires the actual isolated CPU executor proof.
+Other profiles resolve Auto to their proven single-owner capability and
+explicitly refuse larger counts; no Native request switches backend. More
+parallel owners do not create a multi-sequence or GPU persistence capability.
 
 Per-worker id, health, active turns, live sessions, and KV usage are additive
 fields in status/debug responses. A worker failure invalidates only its
@@ -2383,7 +2381,7 @@ rows in flight.
 
 ## 14. Resolved and open questions
 
-1. ✅ **Default `W`: one.** Parallel workers are explicit opt-in; no device
+1. ✅ **Default `W`: Auto.** Candidate four is resolved against declared owner capability; no device
    heuristic changes the default.
 2. ✅ **Sessionless request placement:** fewest active/in-flight turns, lowest
    worker id on ties.

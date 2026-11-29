@@ -416,6 +416,7 @@ async fn exercise(
         root.path(),
         Some("containers".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
@@ -508,6 +509,7 @@ async fn exercise(
         embeddings.path(),
         Some("containers".into()),
         ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
@@ -618,6 +620,7 @@ async fn native_http_peft_patterns_drive_actual_rank_two_generation_and_raw_embe
             root.path(),
             Some("patterns".into()),
             ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
@@ -741,6 +744,7 @@ async fn native_http_signed_source_alpha_preserves_catalogue_selection_generatio
                         root.path(),
                         Some("containers".into()),
                         ServerConfig {
+                            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
                             engine_config: EngineConfig {
                                 decode_backend: EngineDecodeBackend::Native,
                                 native_device: Some(NativeDecodeDevice::Cpu),

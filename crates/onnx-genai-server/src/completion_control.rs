@@ -393,6 +393,7 @@ mod tests {
                     ToolCallPolicy::Disabled,
                     None,
                     crate::driver::GenerationDelivery::Buffered,
+                    None,
                 )
                 .await
                 .unwrap();

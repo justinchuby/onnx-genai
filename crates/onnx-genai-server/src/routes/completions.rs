@@ -333,12 +333,20 @@ async fn start_completion(
         &request.sampling,
         prepared.generation.options_mut(),
     )?;
-    let session = open_session_after_admission(state, handle, conversational, lease).await?;
+    let session = open_session_after_admission(
+        state,
+        handle,
+        conversational,
+        lease,
+        super::llama::selected_slot(&request.sampling)?,
+    )
+    .await?;
     let generation = submit_completion(
         handle,
         prepared.generation,
         session,
         crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
+        super::llama::selected_slot(&request.sampling)?,
     )
     .await?;
     await_driver_admission(generation.admission).await?;
@@ -823,8 +831,14 @@ async fn run_chat_completion(
     generation_request.options.max_new_tokens = output_budget;
     generation_request.options.max_context = handle.model_max_context;
     let tool_call_policy = tool_protocol::request_policy(&request);
-    let session_lookup =
-        open_session_after_admission(&state, &handle, client_session_id.as_deref(), lease).await?;
+    let session_lookup = open_session_after_admission(
+        &state,
+        &handle,
+        client_session_id.as_deref(),
+        lease,
+        super::llama::selected_slot(&request)?,
+    )
+    .await?;
 
     // The placement outlives the guard on purpose: the guard is moved into the
     // command that carries the turn, and the token count is read after that turn
@@ -840,6 +854,7 @@ async fn run_chat_completion(
             tool_call_policy,
             pipeline_input,
             crate::driver::GenerationDelivery::from_stream(request.stream),
+            super::llama::selected_slot(&request)?,
         )
         .await
         .map_err(map_generate_submit_error)?;
@@ -981,8 +996,14 @@ async fn stream_chat_completion(
     generation_request.options.max_context = handle.model_max_context;
     let tool_call_policy = tool_protocol::request_policy(&request);
     let (tx, rx) = mpsc::channel(16);
-    let session_lookup =
-        open_session_after_admission(&state, &handle, client_session_id.as_deref(), lease).await?;
+    let session_lookup = open_session_after_admission(
+        &state,
+        &handle,
+        client_session_id.as_deref(),
+        lease,
+        super::llama::selected_slot(&request)?,
+    )
+    .await?;
     // One submission. The driver resolves how to execute it from the runtime it
     // owns, so this route no longer branches on which package shape was loaded.
     let generation = handle
@@ -993,6 +1014,7 @@ async fn stream_chat_completion(
             tool_call_policy,
             pipeline_input,
             crate::driver::GenerationDelivery::from_stream(request.stream),
+            super::llama::selected_slot(&request)?,
         )
         .await
         .map_err(map_generate_submit_error)?;
@@ -1958,14 +1980,10 @@ fn ensure_session_belongs_to_model(
     binding: &ModelSessionPlacement,
     client_id: &str,
 ) -> Result<(), ApiError> {
-    if binding.model() == handle.engine.model_key() {
-        return Ok(());
-    }
-    Err(ApiError::conflict(format!(
-        "session {client_id} belongs to model '{}' and cannot be continued on model '{}'",
-        binding.model(),
-        handle.id,
-    )))
+    handle
+        .engine
+        .validate_session_binding(binding)
+        .map_err(|error| ApiError::conflict(format!("session {client_id}: {error:#}")))
 }
 
 /// What the session contributes to context accounting and prefill work, without
@@ -2005,12 +2023,14 @@ async fn open_session_after_admission(
     handle: &ModelHandle,
     client_session_id: Option<&str>,
     held: Option<SessionLeaseGuard>,
+    worker: Option<crate::worker::WorkerId>,
 ) -> Result<Option<SessionLeaseGuard>, ApiError> {
-    if held.is_some() {
-        return Ok(held);
+    if let Some(lease) = held {
+        ensure_slot_matches(worker, lease.placement().worker)?;
+        return Ok(Some(lease));
     }
     match client_session_id {
-        Some(client_id) => get_or_create_session(state, handle, client_id)
+        Some(client_id) => get_or_create_session(state, handle, client_id, worker)
             .await
             .map(Some),
         None => Ok(None),
@@ -2038,16 +2058,32 @@ fn conversational_session_id<'a>(
 ///
 /// Returns the guard rather than the placement, so a caller cannot hold a
 /// session id it has not proved it may take a turn on.
+fn ensure_slot_matches(
+    selected: Option<crate::worker::WorkerId>,
+    owner: crate::worker::WorkerId,
+) -> Result<(), ApiError> {
+    if selected.is_some_and(|worker| worker != owner) {
+        return Err(ApiError::invalid_request(format!(
+            "id_slot={} conflicts with session owner slot {}; retain its slot or start a new session",
+            selected.unwrap().index(),
+            owner.index()
+        )));
+    }
+    Ok(())
+}
+
 async fn get_or_create_session(
     state: &AppState,
     handle: &ModelHandle,
     client_id: &str,
+    worker: Option<crate::worker::WorkerId>,
 ) -> Result<SessionLeaseGuard, ApiError> {
     let sessions = &state.sessions;
     // Bound in the window since the request last looked: this is another
     // request's session now, and taking a turn on it is subject to its lease.
     if let Some(binding) = sessions.get(client_id).map_err(session_registry_failure)? {
         ensure_session_belongs_to_model(handle, &binding, client_id)?;
+        ensure_slot_matches(worker, binding.placement().worker)?;
         return sessions
             .acquire(binding, client_id)
             .map_err(package_execution_failure);
@@ -2055,7 +2091,7 @@ async fn get_or_create_session(
 
     let opened = handle
         .engine
-        .create_session()
+        .create_session_on(worker)
         .await
         .map_err(session_create_failure)?;
     let binding = handle.engine.binding(opened);
@@ -2072,6 +2108,7 @@ async fn get_or_create_session(
         Ok(crate::session::SessionClaim::Existing(existing)) => {
             close_leased_session(&state.registry, lease).await?;
             ensure_session_belongs_to_model(handle, &existing, client_id)?;
+            ensure_slot_matches(worker, existing.placement().worker)?;
             sessions
                 .acquire(existing, client_id)
                 .map_err(package_execution_failure)
@@ -2220,16 +2257,18 @@ async fn submit_completion(
     generation: CompletionGeneration,
     session: Option<SessionLeaseGuard>,
     delivery_mode: crate::driver::GenerationDelivery,
+    selected_worker: Option<crate::worker::WorkerId>,
 ) -> Result<DriverGeneration, ApiError> {
     match generation {
         CompletionGeneration::Plain(request) => handle
             .engine
-            .generate(
+            .generate_on(
                 session,
                 request,
                 onnx_genai_engine::ToolCallPolicy::Disabled,
                 None,
                 delivery_mode,
+                selected_worker,
             )
             .await
             .map_err(map_generate_submit_error),
@@ -2240,7 +2279,7 @@ async fn submit_completion(
                 .ok_or_else(|| ApiError::invalid_request("FIM is not supported by this model"))?;
             handle
                 .engine
-                .generate_fim(tokens, fim_config, options, delivery_mode)
+                .generate_fim_on(tokens, fim_config, options, delivery_mode, selected_worker)
                 .await
                 .map_err(map_generate_submit_error)
         }

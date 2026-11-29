@@ -10,8 +10,8 @@
 //! to observe its exit; a [`WorkerPool`] is the set of those handles, addressed
 //! by [`WorkerId`].
 //!
-//! The pool defaults to one worker and may opt into multiple supported ORT
-//! workers. Session placements always name the worker that owns their KV state.
+//! The pool resolves Auto against the loaded Native CPU or ORT reference owner
+//! capability. Explicit multi-owner requests fail closed without that proof. Session placements always name the worker that owns their KV state.
 use std::{
     any::Any,
     fmt,
@@ -20,6 +20,7 @@ use std::{
     thread,
 };
 
+use crate::worker_backing::WorkerBacking;
 use onnx_genai::SessionId;
 use tokio::sync::mpsc;
 
@@ -34,7 +35,7 @@ use crate::driver::DriverCommand;
 pub(crate) struct WorkerId(usize);
 
 impl WorkerId {
-    /// The sole worker in the default configuration.
+    /// The first owner in every nonempty pool.
     pub(crate) const PRIMARY: Self = Self(0);
 
     pub(crate) const fn new(index: usize) -> Self {
@@ -52,6 +53,26 @@ impl fmt::Display for WorkerId {
     }
 }
 
+/// Authority for one loaded model's owner pool. Logical model names and local
+/// session numbers can repeat after reload; this identity cannot. The maximum
+/// value is reserved for synthetic test data and never minted at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ModelInstanceId(std::num::NonZeroU64);
+impl ModelInstanceId {
+    pub(crate) fn allocate() -> anyhow::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id=NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|next|next.checked_add(1))
+            .map_err(|_|anyhow::anyhow!("model instance authority space is exhausted; restart the server before loading another model"))?;
+        Ok(Self(
+            std::num::NonZeroU64::new(id).expect("runtime instance counter starts at one"),
+        ))
+    }
+    #[cfg(test)]
+    pub(crate) const fn for_test() -> Self {
+        Self(std::num::NonZeroU64::MAX)
+    }
+}
+
 /// Where a client's conversation lives: the worker that owns it, and the engine
 /// session id inside that worker.
 ///
@@ -65,14 +86,23 @@ pub(crate) struct SessionPlacement {
     pub(crate) worker: WorkerId,
     /// The engine session id, valid only on `worker`.
     pub(crate) engine_session_id: SessionId,
+    instance: ModelInstanceId,
 }
 
 impl SessionPlacement {
-    pub(crate) const fn new(worker: WorkerId, engine_session_id: SessionId) -> Self {
+    pub(crate) const fn new(
+        worker: WorkerId,
+        engine_session_id: SessionId,
+        instance: ModelInstanceId,
+    ) -> Self {
         Self {
             worker,
             engine_session_id,
+            instance,
         }
+    }
+    pub(crate) fn instance(self) -> ModelInstanceId {
+        self.instance
     }
 }
 
@@ -90,6 +120,13 @@ pub(crate) enum WorkerUnavailable {
     /// The worker thread panicked or otherwise failed after startup. Sessions
     /// owned by this worker are lost and are never migrated implicitly.
     Failed(WorkerId),
+    /// A placement minted by another or retired model pool cannot authorize
+    /// state access, even if its model name/worker/local id happen to match.
+    ForeignInstance {
+        worker: WorkerId,
+        expected: ModelInstanceId,
+        actual: ModelInstanceId,
+    },
     /// A live realtime connection exclusively owns this worker.
     Busy(WorkerId),
 }
@@ -97,6 +134,14 @@ pub(crate) enum WorkerUnavailable {
 impl fmt::Display for WorkerUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ForeignInstance {
+                worker,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "session slot {worker} belongs to another or retired model instance ({actual:?}, current {expected:?}); start a new X-Session-Id or DELETE the retired session before reusing its client ID"
+            ),
             Self::Unknown { worker, pool_size } => write!(
                 formatter,
                 "engine worker {worker} is not in this pool ({pool_size} worker(s) loaded)"
@@ -104,7 +149,10 @@ impl fmt::Display for WorkerUnavailable {
             // Deliberately the wording every caller already surfaces for a
             // closed command channel: a stopped worker is a stopped driver as
             // far as a request is concerned.
-            Self::Stopped(_) => formatter.write_str("engine driver stopped"),
+            Self::Stopped(worker) => write!(
+                formatter,
+                "engine driver stopped for worker {worker}; reload the model before submitting another request"
+            ),
             Self::Busy(worker) => write!(
                 formatter,
                 "engine worker {worker} is reserved or has active sessions/turns; retry after a realtime connection closes or configure more workers"
@@ -222,6 +270,17 @@ impl WorkerState {
         lock(&self.lifecycle).health = WorkerHealth::Healthy;
     }
 
+    fn mark_stopping(&self) {
+        let mut lifecycle = lock(&self.lifecycle);
+        if matches!(
+            lifecycle.health,
+            WorkerHealth::Starting | WorkerHealth::Healthy
+        ) {
+            lifecycle.health = WorkerHealth::Stopping;
+        }
+        // Retain active/pending counts and the package pin until actual owner exit.
+    }
+
     fn mark_stopped(&self) {
         let mut lifecycle = lock(&self.lifecycle);
         if lifecycle.health != WorkerHealth::Failed {
@@ -268,7 +327,7 @@ impl WorkerState {
                 })
             }
             WorkerHealth::Failed => Err(WorkerUnavailable::Failed(worker)),
-            WorkerHealth::Starting | WorkerHealth::Stopped => {
+            WorkerHealth::Starting | WorkerHealth::Stopping | WorkerHealth::Stopped => {
                 Err(WorkerUnavailable::Stopped(worker))
             }
         }
@@ -290,7 +349,7 @@ impl WorkerState {
                 })
             }
             WorkerHealth::Failed => Err(WorkerUnavailable::Failed(worker)),
-            WorkerHealth::Starting | WorkerHealth::Stopped => {
+            WorkerHealth::Starting | WorkerHealth::Stopping | WorkerHealth::Stopped => {
                 Err(WorkerUnavailable::Stopped(worker))
             }
         }
@@ -321,7 +380,7 @@ impl WorkerState {
                 })
             }
             WorkerHealth::Failed => Err(WorkerUnavailable::Failed(worker)),
-            WorkerHealth::Starting | WorkerHealth::Stopped => {
+            WorkerHealth::Starting | WorkerHealth::Stopping | WorkerHealth::Stopped => {
                 Err(WorkerUnavailable::Stopped(worker))
             }
         }
@@ -339,7 +398,7 @@ impl WorkerState {
         let mut lifecycle = lock(&self.lifecycle);
         match lifecycle.health {
             WorkerHealth::Failed => return Err(WorkerUnavailable::Failed(worker)),
-            WorkerHealth::Starting | WorkerHealth::Stopped => {
+            WorkerHealth::Starting | WorkerHealth::Stopping | WorkerHealth::Stopped => {
                 return Err(WorkerUnavailable::Stopped(worker));
             }
             WorkerHealth::Healthy => {}
@@ -402,6 +461,7 @@ fn checked_decrement(value: &mut usize, worker: WorkerId, counter: &'static str)
 pub(crate) enum WorkerHealth {
     Starting,
     Healthy,
+    Stopping,
     Stopped,
     Failed,
 }
@@ -411,6 +471,7 @@ impl WorkerHealth {
         match self {
             Self::Starting => "starting",
             Self::Healthy => "healthy",
+            Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
         }
@@ -643,7 +704,9 @@ impl WorkerHandle {
     pub(crate) fn sender(&self) -> Result<mpsc::Sender<DriverCommand>, WorkerUnavailable> {
         match self.state.health() {
             WorkerHealth::Failed => return Err(WorkerUnavailable::Failed(self.id)),
-            WorkerHealth::Stopped => return Err(WorkerUnavailable::Stopped(self.id)),
+            WorkerHealth::Stopping | WorkerHealth::Stopped => {
+                return Err(WorkerUnavailable::Stopped(self.id));
+            }
             WorkerHealth::Starting | WorkerHealth::Healthy => {}
         }
         if lock(&self.state.lifecycle).realtime_reserved {
@@ -671,14 +734,23 @@ impl WorkerHandle {
     /// `spawn_blocking`: it waits for the worker to finish the command it is
     /// running, which may be a full generation.
     pub(crate) fn shutdown(&self) {
+        self.request_shutdown();
+        self.join_shutdown();
+    }
+
+    fn request_shutdown(&self) {
+        self.state.mark_stopping();
         self.state.shutdown.send_replace(true);
-        let closed = lock(&self.commands).take().is_some();
+        lock(&self.commands).take();
+    }
+
+    fn join_shutdown(&self) {
         let mut join = lock(&self.join);
         if let Some(handle) = join.take() {
             if handle.join().is_err() {
-                tracing::error!(worker = %self.id, "engine worker thread panicked");
-            } else if closed {
-                tracing::debug!(worker = %self.id, "engine worker stopped");
+                tracing::error!(worker = %self.id,"engine worker thread panicked");
+            } else {
+                tracing::debug!(worker = %self.id,"engine worker stopped");
             }
         }
         self.state.mark_stopped();
@@ -754,13 +826,45 @@ impl fmt::Debug for WorkerHandle {
 ///
 /// The pool is addressed by [`WorkerId`] rather than by "the sender", so every
 /// session-bound command names the thread it must reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolAdmission {
+    Running,
+    Stopping,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerPool {
-    workers: Arc<Vec<Arc<WorkerHandle>>>,
-    selection: Arc<Mutex<()>>,
+    instance: ModelInstanceId,
+    workers: Arc<WorkerBacking<Arc<WorkerHandle>>>,
+    selection: Arc<Mutex<PoolAdmission>>,
 }
 
 impl WorkerPool {
+    pub(crate) fn model_instance(&self) -> ModelInstanceId {
+        self.instance
+    }
+    pub(crate) fn validate_placement(
+        &self,
+        placement: SessionPlacement,
+    ) -> Result<(), WorkerUnavailable> {
+        if placement.instance != self.instance {
+            return Err(WorkerUnavailable::ForeignInstance {
+                worker: placement.worker,
+                expected: self.instance,
+                actual: placement.instance,
+            });
+        }
+        self.worker(placement.worker).map(|_| ())
+    }
+
+    fn admission(&self) -> Result<MutexGuard<'_, PoolAdmission>, WorkerUnavailable> {
+        let guard = lock(&self.selection);
+        if *guard == PoolAdmission::Stopping {
+            return Err(WorkerUnavailable::Stopped(WorkerId::PRIMARY));
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn bind_cached_package(
         &self,
         package: &Arc<crate::model_cache::PublishedPackage>,
@@ -793,10 +897,16 @@ impl WorkerPool {
     /// A pool of exactly one worker, which owns the whole engine.
     #[cfg(test)]
     pub(crate) fn single(worker: Arc<WorkerHandle>) -> Self {
-        Self::new(vec![worker])
+        Self::new(
+            WorkerBacking::for_test(vec![worker]),
+            ModelInstanceId::for_test(),
+        )
     }
 
-    pub(crate) fn new(workers: Vec<Arc<WorkerHandle>>) -> Self {
+    pub(crate) fn new(
+        workers: WorkerBacking<Arc<WorkerHandle>>,
+        instance: ModelInstanceId,
+    ) -> Self {
         assert!(
             !workers.is_empty(),
             "worker pool is constructed with at least one worker"
@@ -810,7 +920,8 @@ impl WorkerPool {
         }
         Self {
             workers: Arc::new(workers),
-            selection: Arc::new(Mutex::new(())),
+            instance,
+            selection: Arc::new(Mutex::new(PoolAdmission::Running)),
         }
     }
 
@@ -826,7 +937,7 @@ impl WorkerPool {
     pub(crate) fn reserve_session_placement(
         &self,
     ) -> Result<SessionPlacementReservation, WorkerUnavailable> {
-        let _selection = lock(&self.selection);
+        let _selection = self.admission()?;
         loop {
             let worker = self
                 .workers
@@ -845,6 +956,7 @@ impl WorkerPool {
         &self,
         worker: WorkerId,
     ) -> Result<SessionPlacementReservation, WorkerUnavailable> {
+        let _selection = self.admission()?;
         self.worker(worker)?.reserve_session()
     }
 
@@ -852,7 +964,7 @@ impl WorkerPool {
     pub(crate) fn reserve_stateless_turn(
         &self,
     ) -> Result<(WorkerId, WorkerTurnGuard), WorkerUnavailable> {
-        let _selection = lock(&self.selection);
+        let _selection = self.admission()?;
         loop {
             let worker = self
                 .workers
@@ -867,13 +979,14 @@ impl WorkerPool {
     }
 
     pub(crate) fn reserve_turn(&self, id: WorkerId) -> Result<WorkerTurnGuard, WorkerUnavailable> {
+        let _selection = self.admission()?;
         let worker = self.worker(id)?;
         worker.sender()?;
         worker.reserve_turn()
     }
 
     pub(crate) fn reserve_realtime(&self) -> Result<WorkerRealtimeGuard, WorkerUnavailable> {
-        let _selection = lock(&self.selection);
+        let _selection = self.admission()?;
         for worker in self.workers.iter() {
             if worker.is_running()
                 && let Ok(guard) = worker.state.reserve_realtime(worker.id())
@@ -888,6 +1001,7 @@ impl WorkerPool {
         &self,
         guard: &WorkerRealtimeGuard,
     ) -> Result<mpsc::Sender<DriverCommand>, WorkerUnavailable> {
+        let _selection = self.admission()?;
         let worker = self.worker(guard.worker)?;
         if !Arc::ptr_eq(&worker.state, &guard.state) {
             return Err(WorkerUnavailable::Unknown {
@@ -916,6 +1030,7 @@ impl WorkerPool {
     }
 
     /// The pool's first worker, which every non-session command goes to.
+    #[cfg(test)]
     pub(crate) fn primary(&self) -> &Arc<WorkerHandle> {
         self.workers
             .first()
@@ -937,12 +1052,13 @@ impl WorkerPool {
         &self,
         id: WorkerId,
     ) -> Result<mpsc::Sender<DriverCommand>, WorkerUnavailable> {
+        let _selection = self.admission()?;
         self.worker(id)?.sender()
     }
 
     /// A sender for the worker that serves commands bound to no session.
     pub(crate) fn primary_sender(&self) -> Result<mpsc::Sender<DriverCommand>, WorkerUnavailable> {
-        self.primary().sender()
+        self.sender_for(WorkerId::PRIMARY)
     }
 
     pub(crate) fn statuses(&self) -> Vec<WorkerStatusSnapshot> {
@@ -954,8 +1070,17 @@ impl WorkerPool {
     /// **Blocking**, and idempotent, with the same contract as
     /// [`WorkerHandle::shutdown`].
     pub(crate) fn shutdown(&self) {
+        {
+            let mut admission = lock(&self.selection);
+            *admission = PoolAdmission::Stopping;
+            // Withdraw the entire pool under the same lock used for every
+            // reservation/sender lookup, before any potentially long join.
+            for worker in self.workers.iter() {
+                worker.request_shutdown();
+            }
+        }
         for worker in self.workers.iter() {
-            worker.shutdown();
+            worker.join_shutdown();
         }
     }
 }
@@ -1069,7 +1194,10 @@ mod tests {
 
         let error = worker.sender().expect_err("a stopped worker has no sender");
         assert_eq!(error, WorkerUnavailable::Stopped(WorkerId::PRIMARY));
-        assert_eq!(error.to_string(), "engine driver stopped");
+        assert_eq!(
+            error.to_string(),
+            "engine driver stopped for worker 0; reload the model before submitting another request"
+        );
     }
 
     /// An implicit drop still releases the engine on its own thread — it just
@@ -1134,7 +1262,13 @@ mod tests {
                 WorkerHandle::detached(WorkerId::new(index), commands)
             })
             .collect();
-        (WorkerPool::new(workers), receivers)
+        (
+            WorkerPool::new(
+                WorkerBacking::for_test(workers),
+                ModelInstanceId::for_test(),
+            ),
+            receivers,
+        )
     }
 
     #[test]
@@ -1342,7 +1476,10 @@ mod tests {
             })
             .collect();
         drop(dropped_tx);
-        let pool = WorkerPool::new(workers);
+        let pool = WorkerPool::new(
+            WorkerBacking::for_test(workers),
+            ModelInstanceId::for_test(),
+        );
 
         pool.shutdown();
 

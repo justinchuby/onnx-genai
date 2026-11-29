@@ -29,59 +29,57 @@ pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4096;
 const DEFAULT_MAX_SESSIONS: usize = 256;
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 const DEFAULT_MAX_BATCH: usize = 4;
-const MAX_ORT_SESSION_WORKERS: usize = 64;
 
-/// Number of owner threads used to execute distinct ORT sessions.
-///
-/// The name deliberately says what is multiplied: these are not ORT intra-op
-/// threads, Tokio workers, or native decode threads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OrtSessionWorkerCount(std::num::NonZeroUsize);
-
-impl OrtSessionWorkerCount {
-    pub const ONE: Self = Self(std::num::NonZeroUsize::MIN);
-
+/// Public llama.cpp slot policy. Negative CLI values select Auto, resolved to
+/// four independent owner-thread executors (not shared KV or intra-op threads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParallelWorkerCount {
+    #[default]
+    Auto,
+    Fixed(std::num::NonZeroUsize),
+}
+impl ParallelWorkerCount {
+    pub const ONE: Self = Self::Fixed(std::num::NonZeroUsize::MIN);
     pub fn new(value: usize) -> Result<Self, String> {
-        let value = std::num::NonZeroUsize::new(value)
-            .ok_or_else(|| "ORT session worker count must be greater than zero".to_string())?;
-        if value.get() > MAX_ORT_SESSION_WORKERS {
-            return Err(format!(
-                "ORT session worker count {} exceeds the supported maximum of \
-                 {MAX_ORT_SESSION_WORKERS}; choose a value from 1 to {MAX_ORT_SESSION_WORKERS}",
-                value.get()
-            ));
-        }
-        Ok(Self(value))
+        let count = std::num::NonZeroUsize::new(value)
+            .ok_or_else(|| "--parallel must be nonzero; use a negative value for automatic selection or a positive worker count".to_string())?;
+        Ok(Self::Fixed(count))
     }
-
     pub const fn get(self) -> usize {
-        self.0.get()
+        match self {
+            Self::Auto => 4,
+            Self::Fixed(value) => value.get(),
+        }
     }
 }
-
-impl Default for OrtSessionWorkerCount {
-    fn default() -> Self {
-        Self::ONE
-    }
-}
-
-impl std::str::FromStr for OrtSessionWorkerCount {
+impl std::str::FromStr for ParallelWorkerCount {
     type Err = String;
-
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let parsed = value.parse::<usize>().map_err(|_| {
-            format!(
-                "invalid ORT session worker count {value:?}; expected an integer from 1 to \
-                 {MAX_ORT_SESSION_WORKERS}"
-            )
-        })?;
-        Self::new(parsed)
+        let parsed = value.parse::<i32>().map_err(|_| format!("invalid --parallel {value:?}; use a signed 32-bit integer: negative selects automatic owners, positive selects an exact count; zero is invalid"))?;
+        if parsed < 0 {
+            return Ok(Self::Auto);
+        }
+        Self::new(
+            usize::try_from(parsed).map_err(|_| {
+                format!("--parallel {value} does not fit the platform worker count")
+            })?,
+        )
+    }
+}
+
+impl serde::Serialize for ParallelWorkerCount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Fixed(count) => serializer.serialize_u64(count.get() as u64),
+        }
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ServerMemoryAuthorities {
     effective_limit: Mutex<ResourceLimit>,
+    host_authority: Mutex<Option<onnx_genai_engine::HostMemoryAuthority>>,
     authorities: Mutex<HashMap<DeviceCompatibilityDomain, DeviceMemoryAuthority>>,
     process_memory_manager: ProcessMemoryManager,
 }
@@ -90,6 +88,7 @@ impl ServerMemoryAuthorities {
     pub(crate) fn new(configured_limit: ResourceLimit) -> Self {
         Self {
             effective_limit: Mutex::new(configured_limit),
+            host_authority: Mutex::new(None),
             authorities: Mutex::new(HashMap::new()),
             process_memory_manager: ProcessMemoryManager::new()
                 .expect("process memory manager identity is available"),
@@ -273,6 +272,26 @@ impl ServerMemoryAuthorities {
 }
 
 impl MemoryAuthorityProvider for ServerMemoryAuthorities {
+    fn host_authority(
+        &self,
+        host_bytes: u64,
+        disk_bytes: u64,
+    ) -> anyhow::Result<onnx_genai_engine::HostMemoryAuthority> {
+        let mut authority=self.host_authority.lock().map_err(|_|anyhow::anyhow!("server Host/Disk authority lock is poisoned; restart the server to rebuild its canonical memory policy"))?;
+        if let Some(existing) = authority.as_ref() {
+            anyhow::ensure!(
+                existing.host_limit() == host_bytes && existing.disk_limit() == disk_bytes,
+                "model Host/Disk limits ({host_bytes}/{disk_bytes} bytes) conflict with the canonical server limits ({}/{} bytes); configure --host-ram-limit and --disk-spill-limit once at server launch",
+                existing.host_limit(),
+                existing.disk_limit()
+            );
+            return Ok(existing.clone());
+        }
+        let resolved = onnx_genai_engine::HostMemoryAuthority::new(host_bytes, disk_bytes);
+        *authority = Some(resolved.clone());
+        Ok(resolved)
+    }
+
     fn process_memory_manager(&self) -> ProcessMemoryManager {
         self.process_memory_manager.clone()
     }
@@ -497,7 +516,7 @@ pub struct ServerConfig {
     pub max_queue_depth: usize,
     /// Number of distinct-session ORT engine workers. `1` preserves the
     /// historical single-owner execution path exactly.
-    pub ort_session_workers: OrtSessionWorkerCount,
+    pub parallel: ParallelWorkerCount,
     /// Operator-requested maximum continuous-batch width (`--max-batch`). `None`
     /// leaves the server default in place and clamps silently to what the decode
     /// path can honor. `Some(n)` with `n > 1` on a backend that cannot batch is a
@@ -595,7 +614,7 @@ impl Default for ServerConfig {
             reasoning_defaults: crate::ReasoningDefaults::default(),
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
-            ort_session_workers: OrtSessionWorkerCount::default(),
+            parallel: ParallelWorkerCount::default(),
             max_batch: None,
             enable_debug_endpoints: false,
             enable_admin_endpoints: false,
@@ -1102,7 +1121,8 @@ fn build_selected_handle(
     let engine_model_dir = model_dir.to_path_buf();
     let engine_config = config.engine_config.clone();
     let configured_max_batch = config.max_batch;
-    let worker_count = config.ort_session_workers.get();
+    let worker_policy = config.parallel;
+    let worker_count = worker_policy.get();
     let engine_model_directory = model_directory.clone();
     let (engine_driver, fim_config) = if worker_count == 1 {
         EngineDriver::start(
@@ -1124,23 +1144,37 @@ fn build_selected_handle(
             Arc::clone(&config.execution_metrics),
         )?
     } else {
-        EngineDriver::start_ort_workers(
+        EngineDriver::start_workers(
             move || {
                 let engine = Engine::from_dir_with_memory_authority_provider(
                     &engine_model_dir,
                     engine_config.clone(),
-                    authorities,
+                    Arc::clone(&authorities) as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>,
                 )?;
                 enforce_requested_max_batch(&engine, configured_max_batch)?;
                 let fim_config = engine.fim_config().cloned();
-                let factory = Arc::new(
-                    engine
+                let proposed = match engine.decode_backend() {
+                    onnx_genai_engine::EngineDecodeBackend::Ort => engine
                         .ort_worker_factory(engine_model_directory, engine_config)
-                        .context("requested ORT session worker pool is unsupported")?,
-                );
+                        .map(|factory| {
+                            crate::driver::OwnerEngineWorkerFactory::Ort(Arc::new(factory))
+                        })
+                        .map_err(anyhow::Error::new),
+                    _ => engine
+                        .native_cpu_worker_factory(engine_model_dir, engine_config, authorities)
+                        .map(|factory| {
+                            crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))
+                        }),
+                };
+                let factory = match (worker_policy, proposed) {
+                    (_, Ok(factory)) => factory,
+                    (ParallelWorkerCount::Auto, Err(error)) => crate::driver::OwnerEngineWorkerFactory::Serial { reason: format!("loaded profile has no admitted multi-owner factory: {error:#}") },
+                    (_, Err(error)) => return Err(error.context("requested fixed --parallel worker pool is unsupported; select --parallel 1 or a profile with isolated owner capability")),
+                };
+                let factory = Arc::new(factory);
                 Ok((engine, fim_config, factory))
             },
-            worker_count,
+            worker_policy,
             requested_max_batch,
             config.max_queue_depth,
             Arc::clone(&config.execution_metrics),
@@ -1175,13 +1209,23 @@ fn build_pipeline_handle(
     directory: PipelineModelDirectory,
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
-    if config.ort_session_workers.get() > 1 {
-        anyhow::bail!(
-            "ORT session workers currently support only a contracted single-decoder workflow; \
-             model '{model_id}' is a composite pipeline. Re-launch with \
-             --ort-session-workers 1."
-        );
+    // The ORT reference factory explicitly excludes interpreted composite
+    // workflows. Reject that declared mismatch before unrelated asset I/O;
+    // Native CPU workflows still consume the actual loaded-executor proof.
+    if config.engine_config.decode_backend == onnx_genai_engine::EngineDecodeBackend::Ort
+        && matches!(config.parallel, ParallelWorkerCount::Fixed(count) if count.get() > 1)
+    {
+        return Err(anyhow::Error::new(
+            onnx_genai_engine::OrtSessionWorkerLoadError::CompositeWorkflow,
+        ))
+        .with_context(|| {
+            format!(
+                "--parallel {} cannot serve this composite pipeline with ORT reference owners",
+                config.parallel.get()
+            )
+        });
     }
+
     let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
     let metadata_path = onnx_genai_metadata::find_metadata_path(model_dir);
     let (tool_protocol, tool_protocol_metadata_path) =
@@ -1227,19 +1271,39 @@ fn build_pipeline_handle(
     let engine_model_dir = model_dir.to_path_buf();
     let engine_config = config.engine_config.clone();
     let configured_max_batch = config.max_batch;
-    let (engine_driver, ()) = EngineDriver::start(
+    let worker_policy = config.parallel;
+    let (engine_driver, ()) = EngineDriver::start_workers(
         move || {
             let engine = Engine::from_dir_with_memory_authority_provider(
                 &engine_model_dir,
-                engine_config,
-                authorities,
+                engine_config.clone(),
+                authorities.clone(),
             )?;
             // The same admission the decoder path applies: an explicit
             // `--max-batch` the decode path cannot honor is refused rather than
             // silently ignored.
             enforce_requested_max_batch(&engine, configured_max_batch)?;
-            Ok((engine, ()))
+            // Workflow syntax alone is not an owner capability: speculative
+            // workflows can still hold the same isolated CPU decode core.
+            // Consume the actual executor proof, and keep unsupported composed
+            // profiles serial under Auto rather than guessing from metadata.
+            let factory = if engine_config.decode_backend
+                == onnx_genai_engine::EngineDecodeBackend::Ort
+            {
+                crate::driver::OwnerEngineWorkerFactory::Serial {
+                    reason: onnx_genai_engine::OrtSessionWorkerLoadError::CompositeWorkflow
+                        .to_string(),
+                }
+            } else {
+                match engine.native_cpu_worker_factory(engine_model_dir, engine_config, authorities) {
+                Ok(factory) => crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory)),
+                Err(error) if (matches!(worker_policy, ParallelWorkerCount::Auto) || worker_policy.get() == 1) => crate::driver::OwnerEngineWorkerFactory::Serial { reason: format!("profile has no independent owner capability: {error:#}") },
+                Err(error) => return Err(error).context(format!("--parallel {} requires an independent owner capability for this workflow; use --parallel 1", worker_policy.get())),
+            }
+            };
+            Ok((engine, (), Arc::new(factory)))
         },
+        config.parallel,
         requested_max_batch,
         config.max_queue_depth,
         Arc::clone(&config.execution_metrics),
