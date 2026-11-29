@@ -3869,9 +3869,11 @@ should be investigated separately from the already-cheap warm pool primitive.
 
 ### Workspace layout shortcut decision (2026-11-29)
 
-[The same-base M1 layout study](../benchmarks/2026-11-29-m1-workspace-layout-identities/README.md)
-found no attributable change across 14 constructor/provider/Session intervals.
-The two empty-layout shortcuts were withdrawn: retain standard checked
-`Layout::extend`, with differential coverage for empty-region padding,
-alignment retention and first overflow. Keep coarse workspace ownership and
-quota policy unchanged; extra production branches need a real measured benefit.
+[The M1 layout comparison is withdrawn](../benchmarks/2026-11-29-m1-workspace-layout-identities/README.md):
+Cargo reused the baseline benchmark executable for the candidate, despite
+rebuilding selected libraries. It supplies no valid candidate-performance
+conclusion. Retain standard checked `Layout::extend` and independent differential
+coverage for empty-region padding, alignment retention and first overflow.
+Future comparisons must establish benchmark freshness and executable identity,
+as well as source and library provenance. Coarse ownership and quota policy are
+unchanged; no unverified production shortcut is adopted.

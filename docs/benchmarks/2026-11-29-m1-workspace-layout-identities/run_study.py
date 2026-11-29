@@ -7,7 +7,7 @@ sdk=Path('/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-gen
 os.environ.update(CARGO_TARGET_DIR='/tmp/nxrt-ci-triage-target',CARGO_PROFILE_RELEASE_DEBUG='0',CARGO_PROFILE_BENCH_DEBUG='0',CARGO_INCREMENTAL='0',CARGO_NET_OFFLINE='true',NXRT_ORT_LIB_DIR=str(sdk),ONNX_GENAI_ORT_LIB=str(sdk/'libonnxruntime.1.32.0.dylib'),RAYON_NUM_THREADS='1',ONNX_GENAI_CPU_DECODE_THREADS='1',VECLIB_MAXIMUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
 os.environ['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+os.environ['PATH']
 roots={'baseline':Path('/tmp/nxrt-layout-identity-parent'),'candidate':Path('/tmp/nxrt-control-flow-weight-sharing')}
-report=Path('/tmp/nxrt-layout-identity-study');report.mkdir(exist_ok=False)
+report=Path('/tmp/nxrt-layout-identity-study-reproduction');report.mkdir(exist_ok=False)
 base='b15e4a907321186b9f73342b71c339b786268f68'
 paths=['crates/onnx-runtime-ep-api/src/workspace.rs','crates/onnx-runtime-session/benches/workspace_loan.rs','crates/onnx-runtime-session/benches/README.md','Cargo.lock']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -21,7 +21,7 @@ for arm,root in roots.items():
  assert changes<=set(paths) and not checked(['git','ls-files','--others','--exclude-standard'],root).strip(),changes
  frozen[arm]={'patch':checked(['git','diff','--binary'],root),'source_sha256':{p:sha(root/p) for p in paths}}
 for p in paths[1:]:assert frozen['baseline']['source_sha256'][p]==frozen['candidate']['source_sha256'][p],p
-receipt={'base':base,'protocol':Path('/tmp/nxrt-layout-protocol-note.txt').read_text(),'sources':frozen,'builds':{},'runs':[],'rustc':checked(['rustc','-Vv'],roots['candidate']),'host':checked(['uname','-a'],roots['candidate']),'sdk_sha256':sha(sdk/'libonnxruntime.1.32.0.dylib')}
+receipt={'base':base,'protocol':Path('/tmp/nxrt-layout-protocol-note.txt').read_text(),'sources':frozen,'builds':{},'runs':[],'comparison_valid':False,'rustc':checked(['rustc','-Vv'],roots['candidate']),'host':checked(['uname','-a'],roots['candidate']),'sdk_sha256':sha(sdk/'libonnxruntime.1.32.0.dylib')}
 def save(): (report/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
 def stable():
  for arm,root in roots.items():
@@ -39,6 +39,9 @@ for arm,root in roots.items():
   for directory in Path('/tmp/nxrt-ci-triage-target/release/.fingerprint').glob(package+'-*'):
    checksum=directory/('lib-'+package.replace('-','_'))
    if checksum.is_file():checksum.unlink();invalidated.append(str(checksum))
+ for directory in Path('/tmp/nxrt-ci-triage-target/release/.fingerprint').glob('onnx-runtime-session-*'):
+  checksum=directory/'test-bench-workspace_loan'
+  if checksum.is_file():checksum.unlink();invalidated.append(str(checksum))
  cmd=['cargo','build','--locked','--offline','--release','-p','onnx-runtime-session','--bench','workspace_loan','--message-format=json']
  print({'stage':'build','arm':arm},flush=True);p=command(cmd,root)
  (out/'build.jsonl').write_text(p.stdout);(out/'build.stderr').write_text(p.stderr)
@@ -47,8 +50,11 @@ for arm,root in roots.items():
  artifacts=[json.loads(line) for line in p.stdout.splitlines() if line.startswith('{')]
  for name in ['onnx_runtime_ep_api','onnx_runtime_ep_cpu','onnx_runtime_session','onnx_runtime_memory_governor']:
   matches=[a for a in artifacts if a.get('reason')=='compiler-artifact' and a.get('target',{}).get('name')==name];assert len(matches)==1 and not matches[0]['fresh'],(name,matches)
+ bench=[a for a in artifacts if a.get('reason')=='compiler-artifact' and a.get('target',{}).get('name')=='workspace_loan' and a.get('executable')];assert len(bench)==1 and bench[0]['fresh'] is False,'benchmark itself must be rebuilt'
+ assert Path(bench[0]['target']['src_path']).resolve()==(root/'crates/onnx-runtime-session/benches/workspace_loan.rs').resolve()
  bins=[a['executable'] for a in artifacts if a.get('reason')=='compiler-artifact' and a.get('target',{}).get('name')=='workspace_loan' and a.get('executable')];assert len(bins)==1
  binary=out/'probe-bin';shutil.copy2(bins[0],binary);receipt['builds'][arm]['binary_sha256']=sha(binary);save()
+ if arm=='candidate':assert receipt['builds']['candidate']['binary_sha256']!=receipt['builds']['baseline']['binary_sha256'],'identical executable bytes require generated-code identity proof; do not label reused code as an implementation comparison'
  for mode,args,count in [('default',[],27),('layout',['--layout-only'],12)]:
   p=command([str(binary),'--smoke',*args],root);(out/f'smoke-{mode}.tsv').write_text(p.stdout);(out/f'smoke-{mode}.stderr').write_text(p.stderr)
   receipt['builds'][arm][f'smoke_{mode}_exit_code']=p.returncode;save()
@@ -66,4 +72,4 @@ for index,(arm,rotation) in enumerate(zip(['baseline','candidate','candidate','b
   if p.returncode:print(p.stderr[-6000:]+p.stdout[-4000:],flush=True);sys.exit(p.returncode)
   assert sum(l.startswith('sample\t') for l in p.stdout.splitlines())==count
   assert sum(l.startswith('issuer\t') for l in p.stdout.splitlines())==issuers
-stable();receipt['completed']=True;save();print({'stage':'complete','directory':str(report)},flush=True)
+stable();receipt['completed']=True;receipt['comparison_valid']=True;save();print({'stage':'complete','directory':str(report)},flush=True)
