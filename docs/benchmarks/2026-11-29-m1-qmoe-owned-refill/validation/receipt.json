@@ -1,0 +1,68 @@
+[
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--test",
+      "qmoe_transient_allocations",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-owned-refill-full-0.log",
+    "source_sha256": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4",
+    "test_sha256": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+  },
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-owned-refill-full-1.log",
+    "source_sha256": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4",
+    "test_sha256": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-owned-refill-full-2.log",
+    "source_sha256": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4",
+    "test_sha256": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-owned-refill-full-3.log",
+    "source_sha256": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4",
+    "test_sha256": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+  }
+]

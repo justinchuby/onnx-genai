@@ -73,3 +73,6 @@ crates/onnx-genai-symphonia-ogg/LICENSE whitespace=-blank-at-eol
 # prefixes on blank/tabbed lines are intentional data, not source whitespace.
 docs/benchmarks/2026-11-29-m1-qmoe-serial-window/** -text
 docs/benchmarks/2026-11-29-m1-qmoe-serial-window/**/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab
+
+# Preserve raw owned-refill build/source/measurement evidence byte-for-byte.
+docs/benchmarks/2026-11-29-m1-qmoe-owned-refill/** -text

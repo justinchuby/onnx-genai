@@ -3948,3 +3948,11 @@ allocation count or a latency claim.
 Owned-refill correctness validation passes the full 2,419-test CPU unit suite
 (26 existing ignored), its real mmap allocation witness, and strict all-target
 CPU clippy. This still does not establish a latency benefit.
+
+The [owned-refill M1 comparison](../benchmarks/2026-11-29-m1-qmoe-owned-refill/README.md)
+retains all 320 formal sample rows. All four intervals qualify but remain unresolved
+under the fixed paired rules. Four-expert CPU paired median is about -0.46 us,
+with pair range -0.69 to +0.06 us; a sign reversal prevents a resolved benefit.
+Single-expert CPU is also unresolved. This does not prove zero overhead or model
+throughput. The separate allocator witness establishes selected FC backing
+allocations dropping from eight to two, not a whole-operation allocation count.
