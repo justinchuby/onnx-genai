@@ -24,6 +24,10 @@ pub(crate) fn seed_metadata<'a>(
             continue;
         }
         if original.is_constant_initializer(value) {
+            if matches!(original.initializers.get(&value), Some(onnx_runtime_ir::WeightRef::Inline(owner)) if Arc::ptr_eq(owner, tensor))
+            {
+                continue;
+            }
             graph
                 .to_mut()
                 .set_initializer(value, onnx_runtime_ir::WeightRef::Inline(tensor.clone()));
@@ -87,6 +91,10 @@ mod tests {
             panic!("bound inline metadata");
         };
         assert!(Arc::ptr_eq(payload, &tensor));
+        assert!(
+            matches!(seed_metadata(&bound, &metadata), Cow::Borrowed(_)),
+            "rebinding the same owned facts must not clone or mutate the graph"
+        );
         assert!(
             matches!(graph.initializers[&local], WeightRef::Unresolved { .. }),
             "source snapshot stays independent"

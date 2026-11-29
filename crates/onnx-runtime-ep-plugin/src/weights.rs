@@ -1,4 +1,4 @@
-//! Immutable fusion weights: one provider-owned arena per compiled partition.
+//! Immutable partition constants: one provider-owned arena per compiled partition.
 
 use crate::ep::EpHandle;
 use onnx_runtime_ep_api::{DeviceBuffer, TensorView, tensor::DevicePtr};
@@ -28,20 +28,26 @@ impl WeightPlan {
             })
             .chain(graph.outputs.iter().copied())
             .collect();
-        let mut changed = graph
+        let mut retained = graph
             .initializers
             .iter()
             .filter(|(value, weight)| {
-                used.contains(value) && original.initializers.get(value) != Some(*weight)
+                let transformed = original.initializers.get(value) != Some(*weight);
+                // Owned source metadata can be present before optimization.
+                // Without an ORT boundary slot it still needs real local backing
+                // to satisfy the kernel ABI, even when no rewrite changed it.
+                let local_owner =
+                    matches!(weight, WeightRef::Inline(_)) && !original.inputs.contains(value);
+                used.contains(value) && (transformed || local_owner)
             })
             .collect::<Vec<_>>();
-        changed.sort_unstable_by_key(|(value, _)| value.0);
+        retained.sort_unstable_by_key(|(value, _)| value.0);
         let mut plan = Self {
             slots: HashMap::new(),
             tensors: vec![],
             bytes: 0,
         };
-        for (&value, weight) in changed {
+        for (&value, weight) in retained {
             if original.inputs.contains(&value) {
                 return Err(format!(
                     "fusion initializer {value:?} replaces an ORT boundary input; preserve runtime/overridable input semantics"
@@ -280,6 +286,32 @@ mod tests {
         );
         graph.insert_node(Node::new(NodeId(0), "Test", vec![Some(a), Some(b)], vec![]));
         (original, graph, a, b)
+    }
+
+    #[test]
+    fn unchanged_local_owned_constants_receive_backing_but_boundary_defaults_do_not() {
+        let (_, mut graph, a, b) = graph_with_weights();
+        let plan = WeightPlan::new(&graph, &graph).unwrap();
+        assert!(plan.slots.contains_key(&a));
+        assert!(plan.slots.contains_key(&b));
+        graph.add_input(a);
+        let plan = WeightPlan::new(&graph, &graph).unwrap();
+        assert!(
+            !plan.slots.contains_key(&a),
+            "unchanged boundary defaults must use current ORT inputs"
+        );
+        assert!(plan.slots.contains_key(&b));
+        graph.initializers.insert(
+            b,
+            WeightRef::Unresolved {
+                dtype: DataType::Uint4,
+                dims: vec![3],
+            },
+        );
+        assert!(
+            WeightPlan::new(&graph, &graph).unwrap().slots.is_empty(),
+            "an unresolved declaration never grants a storage capability"
+        );
     }
 
     #[test]
