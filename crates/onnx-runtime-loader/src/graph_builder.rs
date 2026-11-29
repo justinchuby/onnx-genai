@@ -152,7 +152,7 @@ fn build_model_function_catalog(
     Ok(functions)
 }
 
-fn import_opsets(
+pub(crate) fn import_opsets(
     imports: &[onnx::OperatorSetIdProto],
     context: &str,
 ) -> Result<HashMap<String, u64>, LoaderError> {
