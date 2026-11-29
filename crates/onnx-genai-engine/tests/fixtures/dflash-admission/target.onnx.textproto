@@ -63,6 +63,7 @@ graph {
     output: ["recurrent_prefixes"]
     op_type: "Expand"
   }]
+  name: "nxrt_graph"
   initializer: [{
     dims: [11, 3]
     data_type: 1
