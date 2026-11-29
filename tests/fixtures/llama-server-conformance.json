@@ -112,7 +112,10 @@
         "audio_native_cancel_http",
         "audio_state_file_identity",
         "audio_state_file_mismatch",
-        "audio_state_file_http"
+        "audio_state_file_http",
+        "audio_codec_native_http",
+        "audio_opus_mp3_native_http",
+        "audio_invalid_native_http"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -554,7 +557,10 @@
         "audio_native_without_ort_http",
         "audio_state_file_identity",
         "audio_state_file_mismatch",
-        "audio_state_file_http"
+        "audio_state_file_http",
+        "audio_codec_native_http",
+        "audio_opus_mp3_native_http",
+        "audio_invalid_native_http"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -5193,6 +5199,45 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "audio_codec_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_codec_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_codec_http",
+      "test": "native_chat_codec_matrix_matches_independent_pcm_and_changed_audio_in_buffered_and_sse",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP; no socket/browser/device or installed-artifact claim. Fresh exact-revision runtime receipt required.",
+      "assertions": "17 authored codec fixtures through Native CPU buffered/SSE chat compared with independent FFmpeg PCM; exact model-selected token/usage and silence/signal alternation on one physical owner.",
+      "source_markers": [
+        "native_chat_codec_matrix_matches_independent_pcm_and_changed_audio_in_buffered_and_sse"
+      ]
+    },
+    "audio_opus_mp3_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_codec_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_codec_http",
+      "test": "native_chat_mp3_and_opus_containers_match_independent_pcm_in_buffered_and_sse",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP; no socket/browser/device or installed-artifact claim. Fresh exact-revision runtime receipt required.",
+      "assertions": "MP3 plus 8 Opus modes/channel mappings in Ogg/WebM/MP4 compared with independent interleaved PCM through real Native buffered/SSE chat; changed waveform must reset conditioned KV.",
+      "source_markers": [
+        "native_chat_mp3_and_opus_containers_match_independent_pcm_in_buffered_and_sse"
+      ]
+    },
+    "audio_invalid_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_codec_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_codec_http",
+      "test": "native_chat_malformed_audio_refuses_json_before_sse_and_preserves_retry",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP; no socket/browser/device or installed-artifact claim. Fresh exact-revision runtime receipt required.",
+      "assertions": "Blank format, invalid base64, truncated and empty encoded audio reject as actionable HTTP400 JSON before SSE; same-slot valid changed-audio retry executes actual Native model.",
+      "source_markers": [
+        "native_chat_malformed_audio_refuses_json_before_sse_and_preserves_retry"
+      ]
     }
   },
   "routes": [
@@ -5906,7 +5951,10 @@
         "audio_native_stream_http",
         "audio_native_template_stream_http",
         "audio_native_cancel_http",
-        "audio_native_without_ort_http"
+        "audio_native_without_ort_http",
+        "audio_codec_native_http",
+        "audio_opus_mp3_native_http",
+        "audio_invalid_native_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
