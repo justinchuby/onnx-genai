@@ -1,0 +1,97 @@
+[
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "task_runtime::"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 51 tests\n......................i............................\ntest result: ok. 50 passed; 0 failed; 1 ignored; 0 measured; 2394 filtered out; finished in 2.33s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "scoped_scratch::"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2444 filtered out; finished in 0.00s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "scratch_slots_cover_dispatch"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2443 filtered out; finished in 0.00s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "matmul_nbits"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 192 tests\ni...............i...................................................................... 87/192\n....................................................................................... 174/192\n..................\ntest result: ok. 190 passed; 0 failed; 2 ignored; 0 measured; 2253 filtered out; finished in 3.40s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--test",
+      "nbits_input_workspace"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--features",
+      "mlas",
+      "--lib",
+      "nbits_shape_variants_share_one_reference_pack"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 459 filtered out; finished in 0.03s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  }
+]

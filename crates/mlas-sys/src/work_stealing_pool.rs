@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-type JobFn = unsafe fn(*const (), usize, usize);
+type JobFn = unsafe fn(*const (), usize, usize, usize);
 
 const SPIN_LOOP_BUDGET: usize = 1 << 12;
 const YIELD_ROUNDS: usize = 64;
@@ -352,12 +352,15 @@ impl WorkStealingThreadPool {
         self.shared.thread_count
     }
 
-    /// Run `body(start, end)` over `[begin, end)` using chunks of at least `grain`.
+    /// Run `body(worker_id, start, end)` over `[begin, end)` using chunks of at least `grain`.
     ///
-    /// A single-chunk range runs inline, matching ORT's trivial-loop fast path.
+    /// Worker ids are below thread_count; the caller uses zero. A worker runs
+    /// its callbacks sequentially within this invocation; ids are not a global
+    /// ownership key across concurrent invocations. Not every worker must run.
+    /// A single-chunk range runs inline on id zero, matching ORT's fast path.
     pub fn parallel_for<F>(&self, begin: usize, end: usize, grain: usize, body: F)
     where
-        F: Fn(usize, usize) + Sync,
+        F: Fn(usize, usize, usize) + Sync,
     {
         assert!(begin <= end, "parallel_for begin must be <= end");
         assert!(grain > 0, "parallel_for grain must be non-zero");
@@ -366,7 +369,7 @@ impl WorkStealingThreadPool {
             return;
         }
         if len <= grain {
-            body(begin, end);
+            body(0, begin, end);
             return;
         }
 
@@ -395,12 +398,12 @@ impl WorkStealingThreadPool {
             }
         }
 
-        unsafe fn call<F>(data: *const (), begin: usize, end: usize)
+        unsafe fn call<F>(data: *const (), worker: usize, begin: usize, end: usize)
         where
-            F: Fn(usize, usize) + Sync,
+            F: Fn(usize, usize, usize) + Sync,
         {
             let body = unsafe { &*(data as *const F) };
-            body(begin, end);
+            body(worker, begin, end);
         }
 
         unsafe {
@@ -570,7 +573,7 @@ fn run_job(shared: &Shared, worker_id: usize) {
         let end = job.begin + iter_end.min(job.end - job.begin);
         shared.active.fetch_add(1, Ordering::AcqRel);
         let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-            call(job.data, begin, end);
+            call(job.data, worker_id, begin, end);
         }));
         shared.active.fetch_sub(1, Ordering::AcqRel);
         shared.remaining.fetch_sub(1, Ordering::Release);
@@ -629,7 +632,7 @@ mod tests {
     fn parallel_for_visits_every_item_once() {
         let pool = WorkStealingThreadPool::new(4).unwrap();
         let hits = (0..257).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
-        pool.parallel_for(0, hits.len(), 7, |begin, end| {
+        pool.parallel_for(0, hits.len(), 7, |_worker, begin, end| {
             for hit in &hits[begin..end] {
                 hit.fetch_add(1, Ordering::Relaxed);
             }
@@ -646,7 +649,7 @@ mod tests {
         let input = (0..128).collect::<Vec<usize>>();
         let sum = AtomicUsize::new(0);
 
-        pool.parallel_for(0, input.len(), 5, |begin, end| {
+        pool.parallel_for(0, input.len(), 5, |_worker, begin, end| {
             let local = input[begin..end].iter().sum::<usize>();
             sum.fetch_add(local, Ordering::Relaxed);
         });
@@ -659,7 +662,7 @@ mod tests {
         let pool = WorkStealingThreadPool::new(4).unwrap();
         let calls = AtomicUsize::new(0);
         for _ in 0..1000 {
-            pool.parallel_for(0, 64, 8, |_, _| {
+            pool.parallel_for(0, 64, 8, |_, _, _| {
                 calls.fetch_add(1, Ordering::Relaxed);
             });
         }
@@ -805,7 +808,7 @@ mod ready_backstop_tests {
         let pool = WorkStealingThreadPool::new(4).expect("healthy pool must build");
         assert_eq!(pool.thread_count(), 4);
         let calls = AtomicUsize::new(0);
-        pool.parallel_for(0, 64, 1, |begin, end| {
+        pool.parallel_for(0, 64, 1, |_worker, begin, end| {
             calls.fetch_add(end - begin, Ordering::Relaxed);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 64);
@@ -902,5 +905,48 @@ mod ready_backstop_tests {
         assert_eq!(pool.thread_count(), 3);
         drop(pool);
         drop(injected);
+    }
+}
+
+#[cfg(test)]
+mod worker_identity_tests {
+    use super::*;
+
+    #[test]
+    fn execution_ids_reuse_one_exclusive_slot_across_many_claims() {
+        let pool = WorkStealingThreadPool::new(4).unwrap();
+        let busy: Vec<_> = (0..4).map(|_| AtomicBool::new(false)).collect();
+        let calls: Vec<_> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        let threads: Vec<_> = (0..4).map(|_| Mutex::new(None)).collect();
+        let hits: Vec<_> = (0..1024).map(|_| AtomicUsize::new(0)).collect();
+        pool.parallel_for(0, hits.len(), 3, |worker, start, end| {
+            assert!(worker < pool.thread_count());
+            assert!(!busy[worker].swap(true, Ordering::SeqCst));
+            let id = thread::current().id();
+            let mut seen = threads[worker].lock().unwrap();
+            assert_eq!(*seen.get_or_insert(id), id);
+            drop(seen);
+            calls[worker].fetch_add(1, Ordering::Relaxed);
+            for hit in &hits[start..end] {
+                hit.fetch_add(1, Ordering::Relaxed);
+            }
+            thread::yield_now();
+            assert!(busy[worker].swap(false, Ordering::SeqCst));
+        });
+        assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
+        assert!(
+            calls
+                .iter()
+                .map(|n| n.load(Ordering::Relaxed))
+                .sum::<usize>()
+                > pool.thread_count()
+        );
+        assert!(busy.iter().all(|flag| !flag.load(Ordering::Relaxed)));
+        let inline = AtomicUsize::new(0);
+        pool.parallel_for(7, 8, 4, |worker, start, end| {
+            assert_eq!((worker, start, end), (0, 7, 8));
+            inline.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(inline.load(Ordering::Relaxed), 1);
     }
 }

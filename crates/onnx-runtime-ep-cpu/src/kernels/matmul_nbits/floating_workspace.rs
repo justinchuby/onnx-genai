@@ -5,8 +5,8 @@ use std::alloc::Layout;
 use onnx_runtime_ep_api::{Result, TensorMut, TensorView, WorkspaceLayout, WorkspaceRequirement};
 use onnx_runtime_ir::DataType;
 
+use super::decoder_workspace::DecoderPlan;
 use super::dense_inputs::DenseInputSources;
-use super::prefill_workspace::PrefillPlan;
 use super::{MatMulNBitsKernel, error};
 use crate::kernels::projection_input::ProjectionInput;
 use crate::strided::validate_host_storage;
@@ -15,7 +15,7 @@ pub(super) struct FloatingWorkspace<'a> {
     pub(super) activation: ProjectionInput<'a>,
     pub(super) bias: Option<ProjectionInput<'a>>,
     pub(super) layout: WorkspaceLayout<8>,
-    pub(super) prefill: Option<PrefillPlan>,
+    pub(super) decoder: Option<DecoderPlan>,
     pub(super) weights: DenseInputSources<'a>,
     pub(super) direct_output: bool,
     pub(super) output_elements: usize,
@@ -117,23 +117,18 @@ impl<'a> FloatingWorkspace<'a> {
             && !weights.overlaps(output_geometry);
         // A/Y leading dimensions already match. A nonempty Y proves N>0;
         // reuse its checked element count rather than rescan the shape.
-        let prefill = if output_elements == 0 {
+        let decoder = if output_elements == 0 {
             None
         } else {
-            PrefillPlan::new(output_elements / n, k, n)
+            Some(DecoderPlan::new(output_elements / n, k, n)?)
         };
-        let layout = if output_elements == 0
-            || (prefill.is_none()
-                && direct_output
-                && activation.staging_elements() == 0
-                && bias.as_ref().is_none_or(|v| v.staging_elements() == 0)
-                && !weights.needs_snapshot())
-        {
+        let layout = if output_elements == 0 {
             WorkspaceLayout::EMPTY
         } else {
             let [packed, scales, zero_points, groups] = weights.regions()?;
-            let prefill_projection = prefill
-                .map(PrefillPlan::region)
+            let decoded_projection = decoder
+                .as_ref()
+                .map(DecoderPlan::region)
                 .transpose()?
                 .unwrap_or(Layout::new::<()>());
             WorkspaceLayout::new([
@@ -151,13 +146,13 @@ impl<'a> FloatingWorkspace<'a> {
                 scales,
                 zero_points,
                 groups,
-                prefill_projection,
+                decoded_projection,
             ])?
         };
         Ok(Self {
             activation,
             bias,
-            prefill,
+            decoder,
             weights,
             layout,
             direct_output,

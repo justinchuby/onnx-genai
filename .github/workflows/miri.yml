@@ -139,6 +139,11 @@ jobs:
           run_miri "onnx-runtime-ep-cpu task runtime" \
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib task_runtime::
 
+          # The scratch table must create only the selected slot's mutable
+          # reference while another slot remains live on a different thread.
+          run_miri "onnx-runtime-ep-cpu concurrent scratch slots" \
+            cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib scoped_scratch::tests::simultaneous_slots_retag_only_their_own_values -- --exact
+
           # `-Zmiri-num-cpus` is load-bearing for aliasing coverage, not a
           # tuning knob. Miri reports `available_parallelism() == 1` by default,
           # so `resolve_width` gives a one-lane pool and every fan-out above

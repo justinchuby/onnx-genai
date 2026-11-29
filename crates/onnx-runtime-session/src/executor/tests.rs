@@ -16574,8 +16574,11 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
 
 #[test]
 fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+        ProcessMemoryManager,
+    };
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 24);
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -16620,11 +16623,21 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
     graph.add_input(a);
     graph.add_output(y);
     graph.insert_node(node);
-    let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let memory =
-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
-    let resources =
-        onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
+            .unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut executor = Executor::build(
@@ -16650,7 +16663,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         assert_eq!(output[0].as_bytes(), &[0.5f32.to_le_bytes(); 3].concat());
         assert_eq!(
             books.used(Tier::Host),
-            396,
+            396 + manager.process_used(Tier::Host),
             "all activation ranks must share one 33*3 f32 expansion"
         );
     }
@@ -16671,12 +16684,18 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
     );
     assert_eq!(
         books.used(Tier::Host),
-        792,
+        792 + manager.process_used(Tier::Host),
         "sessions must own distinct expansions"
     );
     drop(executor);
-    assert_eq!(books.used(Tier::Host), 396);
+    assert_eq!(
+        books.used(Tier::Host),
+        396 + manager.process_used(Tier::Host)
+    );
     drop(peer);
+    assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
 }
 
@@ -16692,8 +16711,11 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
         );
         return;
     }
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+        ProcessMemoryManager,
+    };
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 24);
     graph.opset_imports.insert("com.microsoft".into(), 1);
@@ -16731,11 +16753,21 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
     graph.add_input(a);
     graph.add_output(y);
     graph.insert_node(node);
-    let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let memory =
-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
-    let resources =
-        onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
+            .unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut executor = Executor::build(
@@ -16761,7 +16793,7 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
             output[0].as_bytes(),
             &[2.0f32.to_le_bytes(); 16].repeat(rows).concat()
         );
-        let bytes = books.used(Tier::Host);
+        let bytes = books.used(Tier::Host) - manager.process_used(Tier::Host);
         if let Some(first) = retained {
             assert_eq!(bytes, first, "shape variants must share one reference pack");
         } else {
@@ -16794,21 +16826,27 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
     );
     assert_eq!(
         books.used(Tier::Host),
-        2 * retained,
+        2 * retained + manager.process_used(Tier::Host),
         "sessions must own distinct reference packs"
     );
     drop(executor);
-    assert_eq!(books.used(Tier::Host), retained);
+    assert_eq!(
+        books.used(Tier::Host),
+        retained + manager.process_used(Tier::Host)
+    );
     assert_eq!(
         peer.run(&[("a", &input)]).unwrap()[0].as_bytes(),
         &[2.0f32.to_le_bytes(); 48].concat()
     );
     assert_eq!(
         books.used(Tier::Host),
-        retained,
+        retained + manager.process_used(Tier::Host),
         "other session teardown keeps warm ownership"
     );
     drop(peer);
+    assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
 }
 

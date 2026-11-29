@@ -254,15 +254,86 @@ pub fn for_each_range<F>(total: usize, min_grain: usize, body: F) -> Backend
 where
     F: Fn(usize, usize) + Sync,
 {
+    let result: std::result::Result<_, std::convert::Infallible> =
+        for_each_range_indexed(total, min_grain, |_| {
+            Ok(move |_: usize, start, end| body(start, end))
+        });
+    match result {
+        Ok(backend) => backend,
+        Err(never) => match never {},
+    }
+}
+
+/// Observe or resolve the native width without creating its pool.
+pub(crate) fn planning_width() -> usize {
+    built_pool().map_or_else(resolve_width, TaskPool::width)
+}
+
+/// Non-activating upper bound for either reachable dispatch backend. Metadata
+/// preparation may run outside the Host scope used by the actual compute call.
+/// Does not create the native pool or advance a Host preference probe.
+pub(crate) fn range_scratch_slots(total: usize, min_grain: usize) -> usize {
     if total == 0 {
-        return Backend::Serial;
+        return 0;
+    }
+    if total / min_grain.max(1) < 2 {
+        return 1;
+    }
+    let native = planning_width();
+    let host = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    plan_tasks(total, min_grain, native)
+        .unwrap_or(1)
+        .max(plan_tasks(total, min_grain, host).unwrap_or(1))
+}
+
+/// Lend one exclusive slot to each actual range task. Slots are borrowed from
+/// the caller's operation loan; this function never acquires backing or quota.
+/// An insufficient bound fails before callbacks; a rejected native launch uses
+/// slot zero for the existing whole-range serial fallback, without probing twice.
+pub(crate) fn for_each_range_with_scratch<T: Send, F>(
+    total: usize,
+    min_grain: usize,
+    scratch: &mut [T],
+    slot_width: usize,
+    body: F,
+) -> onnx_runtime_ep_api::Result<Backend>
+where
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    for_each_range_indexed(total, min_grain, |tasks| {
+        let slots = crate::scoped_scratch::ScratchSlots::new(
+            "CPU task runtime",
+            scratch,
+            slot_width,
+            tasks,
+        )?;
+        Ok(move |task, start, end| {
+            // SAFETY: each task index executes once, or a rejected launch runs
+            // only slot zero serially. Both backends join before returning.
+            unsafe { slots.with_slot(task, |scratch| body(start, end, scratch)) }
+        })
+    })
+}
+
+fn for_each_range_indexed<F, E>(
+    total: usize,
+    min_grain: usize,
+    prepare: impl FnOnce(usize) -> std::result::Result<F, E>,
+) -> std::result::Result<Backend, E>
+where
+    F: Fn(usize, usize, usize) + Sync,
+{
+    if total == 0 {
+        return Ok(Backend::Serial);
     }
     // Already inside a task on either pool: splitting again would put a second
     // region inside the first, and every thread in the outer region would try
     // it at once.
     if testing::forced_serial() || host_parallel::in_host_task() || in_task() {
-        body(0, total);
-        return Backend::Serial;
+        prepare(1)?(0, 0, total);
+        return Ok(Backend::Serial);
     }
 
     let host = host_parallel::current();
@@ -281,28 +352,39 @@ where
     };
 
     let Some(tasks) = plan_tasks(total, min_grain, width) else {
-        body(0, total);
-        return Backend::Serial;
+        prepare(1)?(0, 0, total);
+        return Ok(Backend::Serial);
     };
 
+    let body = prepare(tasks)?;
     let run_task = |task: usize| {
         let (start, end) = task_range(total, tasks, task);
         if start < end {
-            body(start, end);
+            body(task, start, end);
         }
     };
 
     if use_host && let Some(host) = host {
-        return run_on_host(&host, tasks, &run_task);
+        return Ok(run_on_host(&host, tasks, &run_task));
     }
 
-    if global_pool().dispatch(tasks, &run_task) {
-        Backend::Native
+    let dispatched = {
+        #[cfg(test)]
+        {
+            !testing::forced_native_rejection() && global_pool().dispatch(tasks, &run_task)
+        }
+        #[cfg(not(test))]
+        {
+            global_pool().dispatch(tasks, &run_task)
+        }
+    };
+    if dispatched {
+        Ok(Backend::Native)
     } else {
         // Every slot busy, or a pool that could not get threads. Correctness
         // never depends on the pool; only speed does.
-        body(0, total);
-        Backend::Serial
+        body(0, 0, total);
+        Ok(Backend::Serial)
     }
 }
 
@@ -416,8 +498,8 @@ where
 
 /// A `*mut T` that may cross into a task body.
 ///
-/// `Send`/`Sync` are asserted by the caller in [`chunks_mut`], which is the only
-/// constructor: disjointness is proved there by the partition, not here.
+/// The slice adapters in this module construct it from exclusive output loans;
+/// each proves its exact disjoint ranges before forming task-local references.
 ///
 /// `Clone`/`Copy` are written out rather than derived because the derive would
 /// add a `T: Copy` bound, and the pointee is very often not `Copy`.
@@ -440,9 +522,9 @@ impl<T> SendMutPtr<T> {
         self.0
     }
 }
-// SAFETY: see `chunks_mut`.
+// SAFETY: each slice adapter proves disjointness and blocking joins.
 unsafe impl<T: Send> Send for SendMutPtr<T> {}
-// SAFETY: see `chunks_mut`.
+// SAFETY: each slice adapter proves disjointness and blocking joins.
 unsafe impl<T: Send> Sync for SendMutPtr<T> {}
 
 /// Deterministic hooks for tests.
@@ -479,6 +561,26 @@ pub mod testing {
         fn drop(&mut self) {
             FORCE_SERIAL.with(|c| c.set(self.0));
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static REJECT_NATIVE: Cell<bool> = const { Cell::new(false) };
+    }
+    #[cfg(test)]
+    pub(super) fn forced_native_rejection() -> bool {
+        REJECT_NATIVE.with(Cell::get)
+    }
+    #[cfg(test)]
+    pub(super) fn reject_native<R>(operation: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REJECT_NATIVE.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(REJECT_NATIVE.with(|c| c.replace(true)));
+        operation()
     }
 
     /// Counters for the process-wide native pool, or zeroes if no kernel has
@@ -988,5 +1090,256 @@ mod tests {
              exists to catch"
         );
         println!("observer_child before={before} after={after} with_pool={with_pool}");
+    }
+}
+
+/// Slice adapter over the same indexed dispatch, keeping raw disjoint-range
+/// construction inside the blocking runtime boundary rather than kernel math.
+pub(crate) fn output_ranges_with_scratch<F>(
+    output: &mut [f32],
+    min_grain: usize,
+    scratch: &mut [f32],
+    slot_width: usize,
+    body: F,
+) -> onnx_runtime_ep_api::Result<Backend>
+where
+    F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
+{
+    let total = output.len();
+    let base = SendMutPtr(output.as_mut_ptr());
+    let failure = crate::scoped_scratch::DispatchFailure::new();
+    let backend = for_each_range_with_scratch(
+        total,
+        min_grain,
+        scratch,
+        slot_width,
+        |start, end, scratch| {
+            // SAFETY: task_range covers disjoint in-bounds ranges exactly once;
+            // a rejected launch executes only the full serial range. The runtime
+            // joins all callbacks before this exclusive output borrow can retire.
+            let output =
+                unsafe { std::slice::from_raw_parts_mut(base.as_ptr().add(start), end - start) };
+            failure.record(body(start, output, scratch));
+        },
+    )?;
+    failure.finish()?;
+    Ok(backend)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    unsafe fn serial_host(
+        host: *mut std::ffi::c_void,
+        total: usize,
+        body: &(dyn Fn(usize) + Sync),
+    ) {
+        // SAFETY: each test installs a handle only while this counter is live.
+        unsafe { &*(host as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+        for task in 0..total {
+            body(task);
+        }
+    }
+
+    #[test]
+    fn short_slots_refuse_before_callbacks_or_output_writes() {
+        let _serial = testing::force_serial();
+        let mut output = [73.; 8];
+        let mut scratch = [29.; 3];
+        let calls = AtomicUsize::new(0);
+        let error = output_ranges_with_scratch(&mut output, 1, &mut scratch, 4, |_, _, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("reprepare"), "{error}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(output, [73.; 8]);
+        assert_eq!(scratch, [29.; 3]);
+    }
+
+    #[test]
+    fn host_ranges_keep_floor_grain_and_unique_borrowed_slots() {
+        let launches = AtomicUsize::new(0);
+        // Null probe intentionally selects the host without probing it.
+        let host = unsafe {
+            host_parallel::HostParallel::new(
+                (&launches as *const AtomicUsize).cast_mut().cast(),
+                serial_host,
+                std::ptr::null(),
+            )
+        };
+        let mut output = [73.; 19];
+        let slots = range_scratch_slots(output.len(), 3);
+        let mut scratch = vec![29.; slots * 4 + 3];
+        let mut seen = vec![false; slots];
+        let seen = std::sync::Mutex::new(&mut seen);
+        let scratch_base = scratch.as_ptr() as usize;
+        host_parallel::scope(host, || {
+            output_ranges_with_scratch(
+                &mut output,
+                3,
+                &mut scratch[..slots * 4],
+                4,
+                |start, output, decoder| {
+                    assert!(output.len() >= 3);
+                    let slot = (decoder.as_ptr() as usize - scratch_base) / (4 * size_of::<f32>());
+                    let mut seen = seen.lock().unwrap();
+                    assert!(!seen[slot]);
+                    seen[slot] = true;
+                    drop(seen);
+                    decoder.fill(start as f32);
+                    for (offset, value) in output.iter_mut().enumerate() {
+                        *value = (start + offset) as f32;
+                    }
+                    let mut nested = [0f32; 2];
+                    assert_eq!(
+                        for_each_range_with_scratch(2, 1, &mut nested, 2, |start, end, values| {
+                            assert_eq!((start, end), (0, 2));
+                            values.fill(1.);
+                        })?,
+                        Backend::Serial
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        assert_eq!(output, std::array::from_fn(|i| i as f32));
+        assert_eq!(&scratch[slots * 4..], &[29.; 3]);
+        assert!(seen.lock().unwrap().iter().any(|&v| v));
+        let expected_host_calls = usize::from(
+            plan_tasks(
+                19,
+                3,
+                std::thread::available_parallelism()
+                    .map(NonZeroUsize::get)
+                    .unwrap_or(1),
+            )
+            .is_some(),
+        );
+        assert_eq!(launches.load(Ordering::Relaxed), expected_host_calls);
+    }
+
+    #[test]
+    fn planning_never_probes_and_native_rejection_reuses_slot_zero_once() {
+        if testing::pool_width() <= 1 {
+            return;
+        }
+        let launches = AtomicUsize::new(0);
+        let probe = AtomicU32::new(0);
+        let host = unsafe {
+            host_parallel::HostParallel::new(
+                (&launches as *const AtomicUsize).cast_mut().cast(),
+                serial_host,
+                &probe,
+            )
+        };
+        host_parallel::scope(host, || {
+            let slots = range_scratch_slots(128, 1);
+            assert_eq!(probe.load(Ordering::Relaxed), 0);
+            assert_eq!(launches.load(Ordering::Relaxed), 0);
+            let mut scratch = vec![29f32; slots * 4];
+            let mut output = [73.; 128];
+            let calls = AtomicUsize::new(0);
+            let backend = testing::reject_native(|| {
+                output_ranges_with_scratch(
+                    &mut output,
+                    1,
+                    &mut scratch,
+                    4,
+                    |start, output, decoder| {
+                        assert_eq!((start, output.len()), (0, 128));
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        decoder.fill(11.);
+                        output.fill(7.);
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(backend, Backend::Serial);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(&scratch[..4], &[11.; 4]);
+            assert!(scratch[4..].iter().all(|&v| v == 29.));
+            assert_eq!(output, [7.; 128]);
+            assert_eq!(probe.load(Ordering::Relaxed), 1);
+            assert_eq!(launches.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn errors_join_all_host_ranges_and_leave_unused_capacity_untouched() {
+        let launches = AtomicUsize::new(0);
+        let host = unsafe {
+            host_parallel::HostParallel::new(
+                (&launches as *const AtomicUsize).cast_mut().cast(),
+                serial_host,
+                std::ptr::null(),
+            )
+        };
+        let slots = range_scratch_slots(64, 1);
+        let mut scratch = vec![29.; slots * 2 + 3];
+        let mut output = [73.; 64];
+        let visited = AtomicUsize::new(0);
+        let error = host_parallel::scope(host, || {
+            output_ranges_with_scratch(
+                &mut output,
+                1,
+                &mut scratch[..slots * 2],
+                2,
+                |start, output, decoder| {
+                    visited.fetch_add(output.len(), Ordering::Relaxed);
+                    decoder.fill(0.);
+                    if start == 0 {
+                        Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                            "injected decoded task failure".into(),
+                        ))
+                    } else {
+                        output.fill(1.);
+                        Ok(())
+                    }
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected decoded task"));
+        assert_eq!(visited.load(Ordering::Relaxed), 64);
+        assert_eq!(&scratch[slots * 2..], &[29.; 3]);
+        scratch.fill(5.); // all exclusive callback borrows have joined
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "a fresh process is required to observe no native pool")]
+    fn scratch_bound_query_does_not_construct_a_native_pool() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_runtime::scratch_tests::scratch_bound_query_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("NXRT_SCRATCH_QUERY_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    #[test]
+    #[ignore = "spawned by the non-activating bound query test"]
+    fn scratch_bound_query_child() {
+        if std::env::var_os("NXRT_SCRATCH_QUERY_CHILD").is_none() {
+            return;
+        }
+        assert!(built_pool().is_none());
+        assert!(range_scratch_slots(4096, 1) >= 1);
+        assert!(built_pool().is_none());
     }
 }

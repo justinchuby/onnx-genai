@@ -15,7 +15,7 @@ use onnx_runtime_memory_governor::{
 
 #[test]
 fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_untouched() {
-    let governor = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 372, 0));
+    let governor = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 452, 0));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool =
         HostWorkspacePool::governed(&manager, std::sync::Arc::new(governor.clone())).unwrap();
@@ -120,7 +120,7 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
             .unwrap();
         assert_eq!(
             req.capacity.minimum(),
-            116,
+            196,
             "normal library must admit all four source snapshots"
         );
         let mut allocation = provider
@@ -134,7 +134,7 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
         }
         // SAFETY: active exclusive allocation contains the complete byte region.
         unsafe {
-            std::ptr::write_bytes(allocation.as_mut_ptr().cast::<u8>(), 0xab, 116);
+            std::ptr::write_bytes(allocation.as_mut_ptr().cast::<u8>(), 0xab, 196);
         }
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
@@ -152,14 +152,14 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
         if iteration != 0 {
             // SAFETY: execution has joined all workers; allocation remains live.
             let scratch =
-                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 116) };
+                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 196) };
             assert!(scratch.iter().all(|&v| v == 0xab));
         }
         provider.deallocate_workspace(allocation).unwrap();
-        assert_eq!(governor.used(Tier::Host), 372);
+        assert_eq!(governor.used(Tier::Host), 452);
     }
     drop(kernel);
     drop(provider);
-    pool.trim_idle(116).unwrap();
+    pool.trim_idle(196).unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
 }

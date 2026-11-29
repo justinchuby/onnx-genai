@@ -1,0 +1,19 @@
+[
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "-p",
+      "onnx-runtime-ep-cpu-plugin",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  }
+]

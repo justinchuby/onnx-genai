@@ -2082,9 +2082,9 @@ impl SpmdDecodePools {
 
         #[cfg(feature = "mlas")]
         if schedule == DecodeSchedule::Steal {
-            // The work-stealing pool is its own executor with no inline
-            // dispatcher, so there is no reserved CPU to reclaim: it spawns a
-            // thread per shard and the dispatcher never computes.
+            // The research executor owns its thread budget and includes the
+            // caller as worker zero. It does not use our native dispatcher
+            // shard, so do not append another caller slot to that budget.
             return Self {
                 shared: None,
                 join_handles: Mutex::new(Vec::new()),
@@ -3076,7 +3076,7 @@ impl SpmdDecodePools {
     {
         #[cfg(feature = "mlas")]
         if let Some(pool) = &self.work_stealing_pool {
-            pool.parallel_for(0, self.total_workers, 1, |begin, end| {
+            pool.parallel_for(0, self.total_workers, 1, |_worker, begin, end| {
                 for global_index in begin..end {
                     job(global_index);
                 }
@@ -3374,16 +3374,62 @@ impl SpmdDecodePools {
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
-        let n = result.len();
+        self.dispatch_output_rows_worker_indexed(result, k, &|_, start, output| {
+            compute(start, output)
+        });
+    }
+
+    pub(crate) fn output_scratch_slots(&self, n: usize, k: usize) -> usize {
         if self.total_workers <= 1 || output_chunk_len_for(self.total_workers, n, k) >= n {
-            compute(0, result);
+            1
+        } else {
+            self.total_workers
+        }
+    }
+
+    /// One K-value slot per executing worker, independent of logical tile count.
+    /// The complete exclusive loan is checked before any compute callback.
+    pub(crate) fn dispatch_output_rows_with_scratch<F>(
+        &self,
+        result: &mut [f32],
+        k: usize,
+        scratch: &mut [f32],
+        compute: &F,
+    ) -> onnx_runtime_ep_api::Result<()>
+    where
+        F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
+    {
+        let slots = crate::scoped_scratch::ScratchSlots::new(
+            "SPMD decoded output",
+            scratch,
+            k,
+            self.output_scratch_slots(result.len(), k),
+        )?;
+        let failure = crate::scoped_scratch::DispatchFailure::new();
+        self.dispatch_output_rows_worker_indexed(result, k, &|worker, start, output| {
+            // SAFETY: native fixed/stealing callbacks use the unique global
+            // worker id; the MLAS loop supplies its executing worker id. Each
+            // worker executes callbacks sequentially and dispatch joins all.
+            failure.record(unsafe {
+                slots.with_slot(worker, |scratch| compute(start, output, scratch))
+            });
+        });
+        failure.finish()
+    }
+
+    fn dispatch_output_rows_worker_indexed<F>(&self, result: &mut [f32], k: usize, compute: &F)
+    where
+        F: Fn(usize, usize, &mut [f32]) + Sync,
+    {
+        if self.output_scratch_slots(result.len(), k) == 1 {
+            compute(0, 0, result);
             return;
         }
         if self.uses_work_stealing() {
             self.dispatch_rows_work_stealing(result, 1, compute);
-            return;
+        } else {
+            self.dispatch_rows_across_workers(result, compute);
         }
-        self.dispatch_rows_across_workers(result, &compute);
     }
 
     /// Public view of the contiguous `(start, len)` output-column segment each
@@ -3433,7 +3479,7 @@ impl SpmdDecodePools {
             let next = &next;
             #[cfg(feature = "mlas")]
             if let Some(pool) = &self.work_stealing_pool {
-                pool.parallel_for(0, segments.len(), 1, |begin, end| {
+                pool.parallel_for(0, segments.len(), 1, |_worker, begin, end| {
                     for task_index in begin..end {
                         let (start, len) = table.segments[task_index];
                         if len == 0 {
@@ -3569,7 +3615,7 @@ impl SpmdDecodePools {
     /// tests exercise the multi-worker path directly through it.
     fn dispatch_rows_across_workers<F>(&self, result: &mut [f32], compute: &F)
     where
-        F: Fn(usize, &mut [f32]) + Sync,
+        F: Fn(usize, usize, &mut [f32]) + Sync,
     {
         let n = result.len();
         let segments = self.worker_row_segments(n);
@@ -3591,14 +3637,14 @@ impl SpmdDecodePools {
             // ranges covering `0..n` exactly once, and each worker touches only
             // its own segment, so these mutable slices never alias.
             let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
-            compute(start, outputs);
+            compute(global_index, start, outputs);
         };
         self.dispatch(&job);
     }
 
     fn dispatch_rows_work_stealing<F>(&self, result: &mut [f32], align: usize, compute: &F)
     where
-        F: Fn(usize, &mut [f32]) + Sync,
+        F: Fn(usize, usize, &mut [f32]) + Sync,
     {
         let segments = self.work_stealing_segments_aligned(result.len(), align);
         let table = RowTable {
@@ -3608,7 +3654,7 @@ impl SpmdDecodePools {
         let table = &table;
         #[cfg(feature = "mlas")]
         if let Some(pool) = &self.work_stealing_pool {
-            pool.parallel_for(0, segments.len(), 1, |begin, end| {
+            pool.parallel_for(0, segments.len(), 1, |worker, begin, end| {
                 for task_index in begin..end {
                     let (start, len) = table.segments[task_index];
                     if len == 0 {
@@ -3619,14 +3665,14 @@ impl SpmdDecodePools {
                     // to exactly one worker.
                     let outputs =
                         unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
-                    compute(start, outputs);
+                    compute(worker, start, outputs);
                 }
             });
             return;
         }
         let next = AtomicUsize::new(0);
         let next = &next;
-        let job = move |_global_index: usize| loop {
+        let job = move |global_index: usize| loop {
             let task_index = next.fetch_add(1, Ordering::Relaxed);
             let Some(&(start, len)) = table.segments.get(task_index) else {
                 break;
@@ -3637,7 +3683,7 @@ impl SpmdDecodePools {
             // SAFETY: each dynamic tile is a disjoint, in-bounds row range, and
             // the atomic cursor hands every tile to exactly one worker.
             let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
-            compute(start, outputs);
+            compute(global_index, start, outputs);
         };
         self.dispatch(&job);
     }
@@ -5582,6 +5628,159 @@ pub(crate) fn auto_record_sample(path: AutoPath, elapsed: Duration) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg_attr(miri, ignore = "requires a fresh process for the tile environment")]
+    fn scratch_capacity_stays_worker_bounded_with_many_stealable_tiles() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "decode_spmd::tests::scratch_many_tiles_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("NXRT_SCRATCH_TILES_CHILD", "1")
+            .env("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER", "64")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    #[ignore = "launched by the many-tile capacity test"]
+    fn scratch_many_tiles_child() {
+        assert!(std::env::var_os("NXRT_SCRATCH_TILES_CHILD").is_some());
+        let pool = single_group_pool_with_schedule(4, DecodeSchedule::Steal);
+        let tiles = pool.work_stealing_segments_aligned(4099, 1);
+        assert!(tiles.len() > pool.total_workers() * 4);
+        assert_eq!(pool.output_scratch_slots(4099, 256), pool.total_workers());
+        scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks();
+    }
+
+    #[test]
+    fn scratch_callback_panic_joins_live_worker_borrows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        for schedule in [DecodeSchedule::Fixed, DecodeSchedule::Steal] {
+            let pools = single_group_pool_with_schedule(4, schedule);
+            let (n, k) = (4099usize, 256usize);
+            let slots = pools.output_scratch_slots(n, k);
+            let mut scratch = vec![29.; slots * k + 7];
+            let mut output = vec![73.; n];
+            let active = AtomicUsize::new(0);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pools.dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k],
+                    &|start, _, decoder| {
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let _active = Active(&active);
+                        decoder.fill(start as f32);
+                        if start == 0 {
+                            panic!("injected decoder panic");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        assert!(decoder.iter().all(|&v| v == start as f32));
+                        Ok(())
+                    },
+                )
+            }));
+            assert!(outcome.is_err());
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert_eq!(&scratch[slots * k..], &[29.; 7]);
+            scratch.fill(5.); // no worker can retain its exclusive slot after unwind
+        }
+    }
+
+    #[test]
+    fn scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for schedule in [DecodeSchedule::Fixed, DecodeSchedule::Steal] {
+            let pools = single_group_pool_with_schedule(4, schedule);
+            let (n, k) = (4099usize, 256usize);
+            let slots = pools.output_scratch_slots(n, k);
+            let mut scratch = vec![29.; slots * k + 7];
+            let mut output = vec![73.; n];
+            let calls = AtomicUsize::new(0);
+            let error = pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k - 1],
+                    &|_, _, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("reprepare"));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(output.iter().all(|&x| x == 73.));
+            assert!(scratch.iter().all(|&x| x == 29.));
+            let live = Mutex::new(std::collections::HashSet::new());
+            let visited = AtomicUsize::new(0);
+            let base = scratch.as_ptr() as usize;
+            pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k],
+                    &|start, out, decoder| {
+                        let address = decoder.as_ptr() as usize;
+                        assert_eq!((address - base) % (k * 4), 0);
+                        assert!((address - base) / (k * 4) < slots);
+                        assert!(live.lock().unwrap().insert(address));
+                        decoder.fill(start as f32);
+                        std::thread::yield_now();
+                        for (offset, value) in out.iter_mut().enumerate() {
+                            *value = (start + offset) as f32;
+                        }
+                        visited.fetch_add(out.len(), Ordering::Relaxed);
+                        assert!(live.lock().unwrap().remove(&address));
+                        if start == 0 {
+                            Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                                "injected scratch callback failure".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(visited.load(Ordering::Relaxed), n);
+            assert!(live.lock().unwrap().is_empty());
+            assert!(output.iter().enumerate().all(|(i, &v)| v == i as f32));
+            assert_eq!(&scratch[slots * k..], &[29.; 7]);
+            pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k],
+                    &|_, out, decoder| {
+                        decoder.fill(3.);
+                        out.fill(5.);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(output.iter().all(|&v| v == 5.));
+        }
+    }
+
     use super::*;
 
     /// A host that never enters an SPMD decode scope (the plugin EP) turns the
@@ -10886,7 +11085,7 @@ mod tests {
             }
         };
         let mut sharded = vec![0.0f32; n];
-        pool.dispatch_rows_across_workers(&mut sharded, &compute);
+        pool.dispatch_rows_across_workers(&mut sharded, &|_, start, output| compute(start, output));
         let mut flat = vec![0.0f32; n];
         compute(0, &mut flat);
         assert_eq!(sharded, flat);
@@ -10936,7 +11135,7 @@ mod tests {
             }
         };
         let mut sharded = vec![0.0f32; n];
-        pool.dispatch_rows_across_workers(&mut sharded, &compute);
+        pool.dispatch_rows_across_workers(&mut sharded, &|_, start, output| compute(start, output));
         let mut reference = vec![0.0f32; n];
         compute(0, &mut reference);
         assert_eq!(
@@ -10993,11 +11192,15 @@ mod tests {
                     }
                 };
                 let mut live = vec![0.0f32; n];
-                pool.dispatch_rows_across_workers(&mut live, &compute);
+                pool.dispatch_rows_across_workers(&mut live, &|_, start, output| {
+                    compute(start, output)
+                });
                 let before = pool.counters();
                 pool.shutdown();
                 let mut after = vec![0.0f32; n];
-                pool.dispatch_rows_across_workers(&mut after, &compute);
+                pool.dispatch_rows_across_workers(&mut after, &|_, start, output| {
+                    compute(start, output)
+                });
                 let _ = tx.send((live, after, before, pool.counters()));
             });
             let (live, after, before, counters) = rx
@@ -11065,11 +11268,15 @@ mod tests {
                     *out = (output_start + offset) as f32;
                 }
             };
-            pool.dispatch_rows_across_workers(&mut warm, &compute);
+            pool.dispatch_rows_across_workers(&mut warm, &|_, start, output| {
+                compute(start, output)
+            });
             pool.shutdown();
             pool.shutdown();
             let mut after = vec![0.0f32; 256];
-            pool.dispatch_rows_across_workers(&mut after, &compute);
+            pool.dispatch_rows_across_workers(&mut after, &|_, start, output| {
+                compute(start, output)
+            });
             let _ = tx.send((after, pool.counters()));
         });
         let (after, counters) = rx
@@ -11134,7 +11341,7 @@ mod tests {
                 }
             };
             let mut got = vec![0.0f32; n];
-            pool.dispatch_rows_across_workers(&mut got, &compute);
+            pool.dispatch_rows_across_workers(&mut got, &|_, start, output| compute(start, output));
             let mut want = vec![0.0f32; n];
             compute(0, &mut want);
             assert_eq!(got, want, "round {round}");
@@ -11155,7 +11362,7 @@ mod tests {
                 }
             };
             let mut got = vec![-1.0f32; n];
-            pool.dispatch_rows_across_workers(&mut got, &compute);
+            pool.dispatch_rows_across_workers(&mut got, &|_, start, output| compute(start, output));
             let mut want = vec![0.0f32; n];
             compute(0, &mut want);
             assert_eq!(got, want);

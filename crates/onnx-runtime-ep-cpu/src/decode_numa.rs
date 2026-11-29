@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::decode_affinity::{DecodeAffinity, NodeShard, NumaTopology};
-use crate::kernels::matmul_nbits::output_chunk_len;
+use crate::kernels::matmul_nbits::output_chunk_len_for;
 
 /// One NUMA node's decode sub-pool, pinned to that node's CPUs.
 struct NodePool {
@@ -121,14 +121,65 @@ impl NumaDecodePools {
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
+        self.dispatch_output_rows_indexed(result, k, &|_, start, output| compute(start, output));
+    }
+
+    pub(crate) fn output_scratch_slots(&self, n: usize, k: usize) -> usize {
+        self.row_lengths(n)
+            .into_iter()
+            .zip(&self.nodes)
+            .map(|(len, node)| {
+                let chunk = output_chunk_len_for(node.workers, len, k);
+                len.div_ceil(chunk).max(1)
+            })
+            .sum()
+    }
+
+    /// Keep each node's original chunks and lend one slot per local chunk.
+    /// In particular the bound is not merely the node's worker count.
+    pub(crate) fn dispatch_output_rows_with_scratch<F>(
+        &self,
+        result: &mut [f32],
+        k: usize,
+        scratch: &mut [f32],
+        compute: &F,
+    ) -> onnx_runtime_ep_api::Result<()>
+    where
+        F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
+    {
+        let slots = crate::scoped_scratch::ScratchSlots::new(
+            "NUMA decoded output",
+            scratch,
+            k,
+            self.output_scratch_slots(result.len(), k),
+        )?;
+        let failure = crate::scoped_scratch::DispatchFailure::new();
+        self.dispatch_output_rows_indexed(result, k, &|slot, start, output| {
+            // SAFETY: the node-local slot prefixes are disjoint and every local
+            // chunk executes once. The dispatcher joins every node sub-pool.
+            failure.record(unsafe {
+                slots.with_slot(slot, |scratch| compute(start, output, scratch))
+            });
+        });
+        failure.finish()
+    }
+
+    fn dispatch_output_rows_indexed<F>(&self, result: &mut [f32], k: usize, compute: &F)
+    where
+        F: Fn(usize, usize, &mut [f32]) + Sync,
+    {
         let n = result.len();
         let lengths = self.row_lengths(n);
-        let mut segments: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(self.nodes.len());
+        let mut segments: Vec<(usize, usize, usize, usize, &mut [f32])> =
+            Vec::with_capacity(self.nodes.len());
         let mut rest = result;
         let mut output_start = 0;
+        let mut slot_base = 0;
         for (position, len) in lengths.into_iter().enumerate() {
             let (head, tail) = rest.split_at_mut(len);
-            segments.push((position, output_start, head));
+            let chunk = output_chunk_len_for(self.nodes[position].workers, len, k);
+            segments.push((position, output_start, slot_base, chunk, head));
+            slot_base += len.div_ceil(chunk).max(1);
             output_start += len;
             rest = tail;
         }
@@ -136,22 +187,25 @@ impl NumaDecodePools {
         // onto its node sub-pool concurrently; the `for_each` join is the only
         // cross-node synchronization point (the second barrier level).
         self.dispatcher.install(|| {
-            segments
-                .into_par_iter()
-                .for_each(|(position, output_start, segment)| {
+            segments.into_par_iter().for_each(
+                |(position, output_start, slot_base, chunk, segment)| {
                     self.nodes[position].pool.install(|| {
-                        let chunk = output_chunk_len(segment.len(), k);
                         if chunk < segment.len() {
                             segment.par_chunks_mut(chunk).enumerate().for_each(
                                 |(chunk_index, outputs)| {
-                                    compute(output_start + chunk_index * chunk, outputs)
+                                    compute(
+                                        slot_base + chunk_index,
+                                        output_start + chunk_index * chunk,
+                                        outputs,
+                                    )
                                 },
                             );
                         } else {
-                            compute(output_start, segment);
+                            compute(slot_base, output_start, segment);
                         }
                     });
-                });
+                },
+            );
         });
     }
 
@@ -283,6 +337,84 @@ fn report_numa_fallback(message: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        {
+            let pools = asymmetric_two_node_pools();
+            let (n, k) = (4099usize, 256usize);
+            let slots = pools.output_scratch_slots(n, k);
+            let mut scratch = vec![29.; slots * k + 7];
+            let mut output = vec![73.; n];
+            let calls = AtomicUsize::new(0);
+            let error = pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k - 1],
+                    &|_, _, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("reprepare"));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(output.iter().all(|&x| x == 73.));
+            assert!(scratch.iter().all(|&x| x == 29.));
+            let live = Mutex::new(std::collections::HashSet::new());
+            let visited = AtomicUsize::new(0);
+            let base = scratch.as_ptr() as usize;
+            pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k],
+                    &|start, out, decoder| {
+                        let address = decoder.as_ptr() as usize;
+                        assert_eq!((address - base) % (k * 4), 0);
+                        assert!((address - base) / (k * 4) < slots);
+                        assert!(live.lock().unwrap().insert(address));
+                        decoder.fill(start as f32);
+                        std::thread::yield_now();
+                        for (offset, value) in out.iter_mut().enumerate() {
+                            *value = (start + offset) as f32;
+                        }
+                        visited.fetch_add(out.len(), Ordering::Relaxed);
+                        assert!(live.lock().unwrap().remove(&address));
+                        if start == 0 {
+                            Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                                "injected scratch callback failure".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(visited.load(Ordering::Relaxed), n);
+            assert!(live.lock().unwrap().is_empty());
+            assert!(output.iter().enumerate().all(|(i, &v)| v == i as f32));
+            assert_eq!(&scratch[slots * k..], &[29.; 7]);
+            pools
+                .dispatch_output_rows_with_scratch(
+                    &mut output,
+                    k,
+                    &mut scratch[..slots * k],
+                    &|_, out, decoder| {
+                        decoder.fill(3.);
+                        out.fill(5.);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(output.iter().all(|&v| v == 5.));
+        }
+    }
+
     use super::*;
 
     fn two_node_pools() -> NumaDecodePools {

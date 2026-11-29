@@ -126,18 +126,6 @@ impl<'a> DenseInputSources<'a> {
                 .as_ref()
                 .is_some_and(|v| v.geometry.overlaps(target))
     }
-    pub(super) fn needs_snapshot(&self) -> bool {
-        self.packed.copy_bytes() != 0
-            || self.scales.staging_elements() != 0
-            || self
-                .zero_points
-                .as_ref()
-                .is_some_and(|v| v.copy_bytes() != 0)
-            || self
-                .groups
-                .as_ref()
-                .is_some_and(|v| v.staging_elements() != 0)
-    }
     pub(super) fn regions(&self) -> Result<[Layout; 4]> {
         let elements = [
             self.packed.copy_bytes().div_ceil(4),

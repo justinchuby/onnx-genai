@@ -1,0 +1,2489 @@
+diff --git a/.github/workflows/miri.yml b/.github/workflows/miri.yml
+index b08ffd5c3..40ce7aa71 100644
+--- a/.github/workflows/miri.yml
++++ b/.github/workflows/miri.yml
+@@ -139,6 +139,11 @@ jobs:
+           run_miri "onnx-runtime-ep-cpu task runtime" \
+             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib task_runtime::
+ 
++          # The scratch table must create only the selected slot's mutable
++          # reference while another slot remains live on a different thread.
++          run_miri "onnx-runtime-ep-cpu concurrent scratch slots" \
++            cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib scoped_scratch::tests::simultaneous_slots_retag_only_their_own_values -- --exact
++
+           # `-Zmiri-num-cpus` is load-bearing for aliasing coverage, not a
+           # tuning knob. Miri reports `available_parallelism() == 1` by default,
+           # so `resolve_width` gives a one-lane pool and every fan-out above
+diff --git a/crates/mlas-sys/benches/pool_microbench.rs b/crates/mlas-sys/benches/pool_microbench.rs
+index 6c61b1fd2..73c08c9ca 100644
+--- a/crates/mlas-sys/benches/pool_microbench.rs
++++ b/crates/mlas-sys/benches/pool_microbench.rs
+@@ -47,7 +47,7 @@ fn main() {
+     report(
+         "dispatch/eigen-style",
+         measure(DISPATCH_ITERS, |iter| {
+-            eigen.parallel_for(0, dispatch_items, GRAIN, |begin, end| {
++            eigen.parallel_for(0, dispatch_items, GRAIN, |_worker, begin, end| {
+                 std::hint::black_box(((begin as u64) << 32) ^ end as u64 ^ iter as u64);
+             });
+         }),
+@@ -77,7 +77,7 @@ fn main() {
+     report(
+         "contention/eigen-style",
+         measure(THROUGHPUT_ITERS, |iter| {
+-            eigen.parallel_for(0, ITEMS, GRAIN, |begin, end| {
++            eigen.parallel_for(0, ITEMS, GRAIN, |_worker, begin, end| {
+                 simulated_contention(iter, begin);
+                 burn(&checksum, begin, end);
+             });
+diff --git a/crates/mlas-sys/src/lib.rs b/crates/mlas-sys/src/lib.rs
+index b2b6eff54..aa6d7f2d5 100644
+--- a/crates/mlas-sys/src/lib.rs
++++ b/crates/mlas-sys/src/lib.rs
+@@ -654,7 +654,7 @@ unsafe extern "C" fn work_stealing_parallel_for(
+         let total = iterations as usize;
+         MLAS_PARALLEL_FOR_BLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+         MLAS_PARALLEL_FOR_BLOCKS_CLAIMED.fetch_add(total, Ordering::Relaxed);
+-        pool.parallel_for(0, total, 1, |begin, end| {
++        pool.parallel_for(0, total, 1, |_worker, begin, end| {
+             for tid in begin..end {
+                 // SAFETY: `task_ctx` is valid for the whole MLAS call that
+                 // drives this parallel-for; each `tid` touches a disjoint
+diff --git a/crates/mlas-sys/src/work_stealing_pool.rs b/crates/mlas-sys/src/work_stealing_pool.rs
+index 257b2323b..df7b4d02a 100644
+--- a/crates/mlas-sys/src/work_stealing_pool.rs
++++ b/crates/mlas-sys/src/work_stealing_pool.rs
+@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
+ use std::thread::{self, JoinHandle, Thread};
+ use std::time::{Duration, Instant};
+ 
+-type JobFn = unsafe fn(*const (), usize, usize);
++type JobFn = unsafe fn(*const (), usize, usize, usize);
+ 
+ const SPIN_LOOP_BUDGET: usize = 1 << 12;
+ const YIELD_ROUNDS: usize = 64;
+@@ -352,12 +352,15 @@ impl WorkStealingThreadPool {
+         self.shared.thread_count
+     }
+ 
+-    /// Run `body(start, end)` over `[begin, end)` using chunks of at least `grain`.
++    /// Run `body(worker_id, start, end)` over `[begin, end)` using chunks of at least `grain`.
+     ///
+-    /// A single-chunk range runs inline, matching ORT's trivial-loop fast path.
++    /// Worker ids are below thread_count; the caller uses zero. A worker runs
++    /// its callbacks sequentially within this invocation; ids are not a global
++    /// ownership key across concurrent invocations. Not every worker must run.
++    /// A single-chunk range runs inline on id zero, matching ORT's fast path.
+     pub fn parallel_for<F>(&self, begin: usize, end: usize, grain: usize, body: F)
+     where
+-        F: Fn(usize, usize) + Sync,
++        F: Fn(usize, usize, usize) + Sync,
+     {
+         assert!(begin <= end, "parallel_for begin must be <= end");
+         assert!(grain > 0, "parallel_for grain must be non-zero");
+@@ -366,7 +369,7 @@ impl WorkStealingThreadPool {
+             return;
+         }
+         if len <= grain {
+-            body(begin, end);
++            body(0, begin, end);
+             return;
+         }
+ 
+@@ -395,12 +398,12 @@ impl WorkStealingThreadPool {
+             }
+         }
+ 
+-        unsafe fn call<F>(data: *const (), begin: usize, end: usize)
++        unsafe fn call<F>(data: *const (), worker: usize, begin: usize, end: usize)
+         where
+-            F: Fn(usize, usize) + Sync,
++            F: Fn(usize, usize, usize) + Sync,
+         {
+             let body = unsafe { &*(data as *const F) };
+-            body(begin, end);
++            body(worker, begin, end);
+         }
+ 
+         unsafe {
+@@ -570,7 +573,7 @@ fn run_job(shared: &Shared, worker_id: usize) {
+         let end = job.begin + iter_end.min(job.end - job.begin);
+         shared.active.fetch_add(1, Ordering::AcqRel);
+         let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+-            call(job.data, begin, end);
++            call(job.data, worker_id, begin, end);
+         }));
+         shared.active.fetch_sub(1, Ordering::AcqRel);
+         shared.remaining.fetch_sub(1, Ordering::Release);
+@@ -629,7 +632,7 @@ mod tests {
+     fn parallel_for_visits_every_item_once() {
+         let pool = WorkStealingThreadPool::new(4).unwrap();
+         let hits = (0..257).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+-        pool.parallel_for(0, hits.len(), 7, |begin, end| {
++        pool.parallel_for(0, hits.len(), 7, |_worker, begin, end| {
+             for hit in &hits[begin..end] {
+                 hit.fetch_add(1, Ordering::Relaxed);
+             }
+@@ -646,7 +649,7 @@ mod tests {
+         let input = (0..128).collect::<Vec<usize>>();
+         let sum = AtomicUsize::new(0);
+ 
+-        pool.parallel_for(0, input.len(), 5, |begin, end| {
++        pool.parallel_for(0, input.len(), 5, |_worker, begin, end| {
+             let local = input[begin..end].iter().sum::<usize>();
+             sum.fetch_add(local, Ordering::Relaxed);
+         });
+@@ -659,7 +662,7 @@ mod tests {
+         let pool = WorkStealingThreadPool::new(4).unwrap();
+         let calls = AtomicUsize::new(0);
+         for _ in 0..1000 {
+-            pool.parallel_for(0, 64, 8, |_, _| {
++            pool.parallel_for(0, 64, 8, |_, _, _| {
+                 calls.fetch_add(1, Ordering::Relaxed);
+             });
+         }
+@@ -805,7 +808,7 @@ mod ready_backstop_tests {
+         let pool = WorkStealingThreadPool::new(4).expect("healthy pool must build");
+         assert_eq!(pool.thread_count(), 4);
+         let calls = AtomicUsize::new(0);
+-        pool.parallel_for(0, 64, 1, |begin, end| {
++        pool.parallel_for(0, 64, 1, |_worker, begin, end| {
+             calls.fetch_add(end - begin, Ordering::Relaxed);
+         });
+         assert_eq!(calls.load(Ordering::Relaxed), 64);
+@@ -904,3 +907,46 @@ mod ready_backstop_tests {
+         drop(injected);
+     }
+ }
++
++#[cfg(test)]
++mod worker_identity_tests {
++    use super::*;
++
++    #[test]
++    fn execution_ids_reuse_one_exclusive_slot_across_many_claims() {
++        let pool = WorkStealingThreadPool::new(4).unwrap();
++        let busy: Vec<_> = (0..4).map(|_| AtomicBool::new(false)).collect();
++        let calls: Vec<_> = (0..4).map(|_| AtomicUsize::new(0)).collect();
++        let threads: Vec<_> = (0..4).map(|_| Mutex::new(None)).collect();
++        let hits: Vec<_> = (0..1024).map(|_| AtomicUsize::new(0)).collect();
++        pool.parallel_for(0, hits.len(), 3, |worker, start, end| {
++            assert!(worker < pool.thread_count());
++            assert!(!busy[worker].swap(true, Ordering::SeqCst));
++            let id = thread::current().id();
++            let mut seen = threads[worker].lock().unwrap();
++            assert_eq!(*seen.get_or_insert(id), id);
++            drop(seen);
++            calls[worker].fetch_add(1, Ordering::Relaxed);
++            for hit in &hits[start..end] {
++                hit.fetch_add(1, Ordering::Relaxed);
++            }
++            thread::yield_now();
++            assert!(busy[worker].swap(false, Ordering::SeqCst));
++        });
++        assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
++        assert!(
++            calls
++                .iter()
++                .map(|n| n.load(Ordering::Relaxed))
++                .sum::<usize>()
++                > pool.thread_count()
++        );
++        assert!(busy.iter().all(|flag| !flag.load(Ordering::Relaxed)));
++        let inline = AtomicUsize::new(0);
++        pool.parallel_for(7, 8, 4, |worker, start, end| {
++            assert_eq!((worker, start, end), (0, 7, 8));
++            inline.fetch_add(1, Ordering::Relaxed);
++        });
++        assert_eq!(inline.load(Ordering::Relaxed), 1);
++    }
++}
+diff --git a/crates/mlas-sys/tests/concurrent_dispatch.rs b/crates/mlas-sys/tests/concurrent_dispatch.rs
+index 4ac190e92..29e4ecee0 100644
+--- a/crates/mlas-sys/tests/concurrent_dispatch.rs
++++ b/crates/mlas-sys/tests/concurrent_dispatch.rs
+@@ -76,7 +76,7 @@ fn overlapping_dispatches_never_return_with_work_unexecuted() {
+                 for round in 0..rounds {
+                     let tag = dispatcher * rounds + round + 1;
+                     let slots: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+-                    pool.parallel_for(0, len, 1, |begin, end| {
++                    pool.parallel_for(0, len, 1, |_worker, begin, end| {
+                         for slot in &slots[begin..end] {
+                             slot.store(tag, Ordering::Relaxed);
+                         }
+@@ -132,7 +132,7 @@ fn parallel_for_returns_only_after_every_worker_has_left_the_closure() {
+             let peak = AtomicUsize::new(0);
+             let mut verdict = Ok(0);
+             for _ in 0..2000 {
+-                pool.parallel_for(0, 64, 1, |begin, end| {
++                pool.parallel_for(0, 64, 1, |_worker, begin, end| {
+                     let now = inside.fetch_add(1, Ordering::AcqRel) + 1;
+                     peak.fetch_max(now, Ordering::AcqRel);
+                     std::hint::black_box(end - begin);
+diff --git a/crates/onnx-runtime-ep-cpu/src/decode_numa.rs b/crates/onnx-runtime-ep-cpu/src/decode_numa.rs
+index b85460891..84793579c 100644
+--- a/crates/onnx-runtime-ep-cpu/src/decode_numa.rs
++++ b/crates/onnx-runtime-ep-cpu/src/decode_numa.rs
+@@ -28,7 +28,7 @@ use std::sync::OnceLock;
+ use rayon::prelude::*;
+ 
+ use crate::decode_affinity::{DecodeAffinity, NodeShard, NumaTopology};
+-use crate::kernels::matmul_nbits::output_chunk_len;
++use crate::kernels::matmul_nbits::output_chunk_len_for;
+ 
+ /// One NUMA node's decode sub-pool, pinned to that node's CPUs.
+ struct NodePool {
+@@ -120,15 +120,66 @@ impl NumaDecodePools {
+     pub fn dispatch_output_rows<F>(&self, result: &mut [f32], k: usize, compute: &F)
+     where
+         F: Fn(usize, &mut [f32]) + Sync,
++    {
++        self.dispatch_output_rows_indexed(result, k, &|_, start, output| compute(start, output));
++    }
++
++    pub(crate) fn output_scratch_slots(&self, n: usize, k: usize) -> usize {
++        self.row_lengths(n)
++            .into_iter()
++            .zip(&self.nodes)
++            .map(|(len, node)| {
++                let chunk = output_chunk_len_for(node.workers, len, k);
++                len.div_ceil(chunk).max(1)
++            })
++            .sum()
++    }
++
++    /// Keep each node's original chunks and lend one slot per local chunk.
++    /// In particular the bound is not merely the node's worker count.
++    pub(crate) fn dispatch_output_rows_with_scratch<F>(
++        &self,
++        result: &mut [f32],
++        k: usize,
++        scratch: &mut [f32],
++        compute: &F,
++    ) -> onnx_runtime_ep_api::Result<()>
++    where
++        F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
++    {
++        let slots = crate::scoped_scratch::ScratchSlots::new(
++            "NUMA decoded output",
++            scratch,
++            k,
++            self.output_scratch_slots(result.len(), k),
++        )?;
++        let failure = crate::scoped_scratch::DispatchFailure::new();
++        self.dispatch_output_rows_indexed(result, k, &|slot, start, output| {
++            // SAFETY: the node-local slot prefixes are disjoint and every local
++            // chunk executes once. The dispatcher joins every node sub-pool.
++            failure.record(unsafe {
++                slots.with_slot(slot, |scratch| compute(start, output, scratch))
++            });
++        });
++        failure.finish()
++    }
++
++    fn dispatch_output_rows_indexed<F>(&self, result: &mut [f32], k: usize, compute: &F)
++    where
++        F: Fn(usize, usize, &mut [f32]) + Sync,
+     {
+         let n = result.len();
+         let lengths = self.row_lengths(n);
+-        let mut segments: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(self.nodes.len());
++        let mut segments: Vec<(usize, usize, usize, usize, &mut [f32])> =
++            Vec::with_capacity(self.nodes.len());
+         let mut rest = result;
+         let mut output_start = 0;
++        let mut slot_base = 0;
+         for (position, len) in lengths.into_iter().enumerate() {
+             let (head, tail) = rest.split_at_mut(len);
+-            segments.push((position, output_start, head));
++            let chunk = output_chunk_len_for(self.nodes[position].workers, len, k);
++            segments.push((position, output_start, slot_base, chunk, head));
++            slot_base += len.div_ceil(chunk).max(1);
+             output_start += len;
+             rest = tail;
+         }
+@@ -136,22 +187,25 @@ impl NumaDecodePools {
+         // onto its node sub-pool concurrently; the `for_each` join is the only
+         // cross-node synchronization point (the second barrier level).
+         self.dispatcher.install(|| {
+-            segments
+-                .into_par_iter()
+-                .for_each(|(position, output_start, segment)| {
++            segments.into_par_iter().for_each(
++                |(position, output_start, slot_base, chunk, segment)| {
+                     self.nodes[position].pool.install(|| {
+-                        let chunk = output_chunk_len(segment.len(), k);
+                         if chunk < segment.len() {
+                             segment.par_chunks_mut(chunk).enumerate().for_each(
+                                 |(chunk_index, outputs)| {
+-                                    compute(output_start + chunk_index * chunk, outputs)
++                                    compute(
++                                        slot_base + chunk_index,
++                                        output_start + chunk_index * chunk,
++                                        outputs,
++                                    )
+                                 },
+                             );
+                         } else {
+-                            compute(output_start, segment);
++                            compute(slot_base, output_start, segment);
+                         }
+                     });
+-                });
++                },
++            );
+         });
+     }
+ 
+@@ -283,6 +337,84 @@ fn report_numa_fallback(message: &str) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks() {
++        use std::sync::{
++            Mutex,
++            atomic::{AtomicUsize, Ordering},
++        };
++        {
++            let pools = asymmetric_two_node_pools();
++            let (n, k) = (4099usize, 256usize);
++            let slots = pools.output_scratch_slots(n, k);
++            let mut scratch = vec![29.; slots * k + 7];
++            let mut output = vec![73.; n];
++            let calls = AtomicUsize::new(0);
++            let error = pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k - 1],
++                    &|_, _, _| {
++                        calls.fetch_add(1, Ordering::Relaxed);
++                        Ok(())
++                    },
++                )
++                .unwrap_err();
++            assert!(error.to_string().contains("reprepare"));
++            assert_eq!(calls.load(Ordering::Relaxed), 0);
++            assert!(output.iter().all(|&x| x == 73.));
++            assert!(scratch.iter().all(|&x| x == 29.));
++            let live = Mutex::new(std::collections::HashSet::new());
++            let visited = AtomicUsize::new(0);
++            let base = scratch.as_ptr() as usize;
++            pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k],
++                    &|start, out, decoder| {
++                        let address = decoder.as_ptr() as usize;
++                        assert_eq!((address - base) % (k * 4), 0);
++                        assert!((address - base) / (k * 4) < slots);
++                        assert!(live.lock().unwrap().insert(address));
++                        decoder.fill(start as f32);
++                        std::thread::yield_now();
++                        for (offset, value) in out.iter_mut().enumerate() {
++                            *value = (start + offset) as f32;
++                        }
++                        visited.fetch_add(out.len(), Ordering::Relaxed);
++                        assert!(live.lock().unwrap().remove(&address));
++                        if start == 0 {
++                            Err(onnx_runtime_ep_api::EpError::KernelFailed(
++                                "injected scratch callback failure".into(),
++                            ))
++                        } else {
++                            Ok(())
++                        }
++                    },
++                )
++                .unwrap_err();
++            assert_eq!(visited.load(Ordering::Relaxed), n);
++            assert!(live.lock().unwrap().is_empty());
++            assert!(output.iter().enumerate().all(|(i, &v)| v == i as f32));
++            assert_eq!(&scratch[slots * k..], &[29.; 7]);
++            pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k],
++                    &|_, out, decoder| {
++                        decoder.fill(3.);
++                        out.fill(5.);
++                        Ok(())
++                    },
++                )
++                .unwrap();
++            assert!(output.iter().all(|&v| v == 5.));
++        }
++    }
++
+     use super::*;
+ 
+     fn two_node_pools() -> NumaDecodePools {
+diff --git a/crates/onnx-runtime-ep-cpu/src/decode_spmd.rs b/crates/onnx-runtime-ep-cpu/src/decode_spmd.rs
+index 409ca0ba6..8a68f1d35 100644
+--- a/crates/onnx-runtime-ep-cpu/src/decode_spmd.rs
++++ b/crates/onnx-runtime-ep-cpu/src/decode_spmd.rs
+@@ -2082,9 +2082,9 @@ impl SpmdDecodePools {
+ 
+         #[cfg(feature = "mlas")]
+         if schedule == DecodeSchedule::Steal {
+-            // The work-stealing pool is its own executor with no inline
+-            // dispatcher, so there is no reserved CPU to reclaim: it spawns a
+-            // thread per shard and the dispatcher never computes.
++            // The research executor owns its thread budget and includes the
++            // caller as worker zero. It does not use our native dispatcher
++            // shard, so do not append another caller slot to that budget.
+             return Self {
+                 shared: None,
+                 join_handles: Mutex::new(Vec::new()),
+@@ -3076,7 +3076,7 @@ impl SpmdDecodePools {
+     {
+         #[cfg(feature = "mlas")]
+         if let Some(pool) = &self.work_stealing_pool {
+-            pool.parallel_for(0, self.total_workers, 1, |begin, end| {
++            pool.parallel_for(0, self.total_workers, 1, |_worker, begin, end| {
+                 for global_index in begin..end {
+                     job(global_index);
+                 }
+@@ -3374,16 +3374,62 @@ impl SpmdDecodePools {
+     where
+         F: Fn(usize, &mut [f32]) + Sync,
+     {
+-        let n = result.len();
++        self.dispatch_output_rows_worker_indexed(result, k, &|_, start, output| {
++            compute(start, output)
++        });
++    }
++
++    pub(crate) fn output_scratch_slots(&self, n: usize, k: usize) -> usize {
+         if self.total_workers <= 1 || output_chunk_len_for(self.total_workers, n, k) >= n {
+-            compute(0, result);
++            1
++        } else {
++            self.total_workers
++        }
++    }
++
++    /// One K-value slot per executing worker, independent of logical tile count.
++    /// The complete exclusive loan is checked before any compute callback.
++    pub(crate) fn dispatch_output_rows_with_scratch<F>(
++        &self,
++        result: &mut [f32],
++        k: usize,
++        scratch: &mut [f32],
++        compute: &F,
++    ) -> onnx_runtime_ep_api::Result<()>
++    where
++        F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
++    {
++        let slots = crate::scoped_scratch::ScratchSlots::new(
++            "SPMD decoded output",
++            scratch,
++            k,
++            self.output_scratch_slots(result.len(), k),
++        )?;
++        let failure = crate::scoped_scratch::DispatchFailure::new();
++        self.dispatch_output_rows_worker_indexed(result, k, &|worker, start, output| {
++            // SAFETY: native fixed/stealing callbacks use the unique global
++            // worker id; the MLAS loop supplies its executing worker id. Each
++            // worker executes callbacks sequentially and dispatch joins all.
++            failure.record(unsafe {
++                slots.with_slot(worker, |scratch| compute(start, output, scratch))
++            });
++        });
++        failure.finish()
++    }
++
++    fn dispatch_output_rows_worker_indexed<F>(&self, result: &mut [f32], k: usize, compute: &F)
++    where
++        F: Fn(usize, usize, &mut [f32]) + Sync,
++    {
++        if self.output_scratch_slots(result.len(), k) == 1 {
++            compute(0, 0, result);
+             return;
+         }
+         if self.uses_work_stealing() {
+             self.dispatch_rows_work_stealing(result, 1, compute);
+-            return;
++        } else {
++            self.dispatch_rows_across_workers(result, compute);
+         }
+-        self.dispatch_rows_across_workers(result, &compute);
+     }
+ 
+     /// Public view of the contiguous `(start, len)` output-column segment each
+@@ -3433,7 +3479,7 @@ impl SpmdDecodePools {
+             let next = &next;
+             #[cfg(feature = "mlas")]
+             if let Some(pool) = &self.work_stealing_pool {
+-                pool.parallel_for(0, segments.len(), 1, |begin, end| {
++                pool.parallel_for(0, segments.len(), 1, |_worker, begin, end| {
+                     for task_index in begin..end {
+                         let (start, len) = table.segments[task_index];
+                         if len == 0 {
+@@ -3569,7 +3615,7 @@ impl SpmdDecodePools {
+     /// tests exercise the multi-worker path directly through it.
+     fn dispatch_rows_across_workers<F>(&self, result: &mut [f32], compute: &F)
+     where
+-        F: Fn(usize, &mut [f32]) + Sync,
++        F: Fn(usize, usize, &mut [f32]) + Sync,
+     {
+         let n = result.len();
+         let segments = self.worker_row_segments(n);
+@@ -3591,14 +3637,14 @@ impl SpmdDecodePools {
+             // ranges covering `0..n` exactly once, and each worker touches only
+             // its own segment, so these mutable slices never alias.
+             let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
+-            compute(start, outputs);
++            compute(global_index, start, outputs);
+         };
+         self.dispatch(&job);
+     }
+ 
+     fn dispatch_rows_work_stealing<F>(&self, result: &mut [f32], align: usize, compute: &F)
+     where
+-        F: Fn(usize, &mut [f32]) + Sync,
++        F: Fn(usize, usize, &mut [f32]) + Sync,
+     {
+         let segments = self.work_stealing_segments_aligned(result.len(), align);
+         let table = RowTable {
+@@ -3608,7 +3654,7 @@ impl SpmdDecodePools {
+         let table = &table;
+         #[cfg(feature = "mlas")]
+         if let Some(pool) = &self.work_stealing_pool {
+-            pool.parallel_for(0, segments.len(), 1, |begin, end| {
++            pool.parallel_for(0, segments.len(), 1, |worker, begin, end| {
+                 for task_index in begin..end {
+                     let (start, len) = table.segments[task_index];
+                     if len == 0 {
+@@ -3619,14 +3665,14 @@ impl SpmdDecodePools {
+                     // to exactly one worker.
+                     let outputs =
+                         unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
+-                    compute(start, outputs);
++                    compute(worker, start, outputs);
+                 }
+             });
+             return;
+         }
+         let next = AtomicUsize::new(0);
+         let next = &next;
+-        let job = move |_global_index: usize| loop {
++        let job = move |global_index: usize| loop {
+             let task_index = next.fetch_add(1, Ordering::Relaxed);
+             let Some(&(start, len)) = table.segments.get(task_index) else {
+                 break;
+@@ -3637,7 +3683,7 @@ impl SpmdDecodePools {
+             // SAFETY: each dynamic tile is a disjoint, in-bounds row range, and
+             // the atomic cursor hands every tile to exactly one worker.
+             let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
+-            compute(start, outputs);
++            compute(global_index, start, outputs);
+         };
+         self.dispatch(&job);
+     }
+@@ -5582,6 +5628,159 @@ pub(crate) fn auto_record_sample(path: AutoPath, elapsed: Duration) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    #[cfg_attr(miri, ignore = "requires a fresh process for the tile environment")]
++    fn scratch_capacity_stays_worker_bounded_with_many_stealable_tiles() {
++        let result = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "decode_spmd::tests::scratch_many_tiles_child",
++                "--ignored",
++                "--test-threads=1",
++            ])
++            .env("NXRT_SCRATCH_TILES_CHILD", "1")
++            .env("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER", "64")
++            .output()
++            .unwrap();
++        assert!(
++            result.status.success(),
++            "{}{}",
++            String::from_utf8_lossy(&result.stdout),
++            String::from_utf8_lossy(&result.stderr)
++        );
++        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
++    }
++
++    #[test]
++    #[ignore = "launched by the many-tile capacity test"]
++    fn scratch_many_tiles_child() {
++        assert!(std::env::var_os("NXRT_SCRATCH_TILES_CHILD").is_some());
++        let pool = single_group_pool_with_schedule(4, DecodeSchedule::Steal);
++        let tiles = pool.work_stealing_segments_aligned(4099, 1);
++        assert!(tiles.len() > pool.total_workers() * 4);
++        assert_eq!(pool.output_scratch_slots(4099, 256), pool.total_workers());
++        scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks();
++    }
++
++    #[test]
++    fn scratch_callback_panic_joins_live_worker_borrows() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        struct Active<'a>(&'a AtomicUsize);
++        impl Drop for Active<'_> {
++            fn drop(&mut self) {
++                self.0.fetch_sub(1, Ordering::Release);
++            }
++        }
++        for schedule in [DecodeSchedule::Fixed, DecodeSchedule::Steal] {
++            let pools = single_group_pool_with_schedule(4, schedule);
++            let (n, k) = (4099usize, 256usize);
++            let slots = pools.output_scratch_slots(n, k);
++            let mut scratch = vec![29.; slots * k + 7];
++            let mut output = vec![73.; n];
++            let active = AtomicUsize::new(0);
++            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                pools.dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k],
++                    &|start, _, decoder| {
++                        active.fetch_add(1, Ordering::Relaxed);
++                        let _active = Active(&active);
++                        decoder.fill(start as f32);
++                        if start == 0 {
++                            panic!("injected decoder panic");
++                        }
++                        std::thread::sleep(std::time::Duration::from_millis(2));
++                        assert!(decoder.iter().all(|&v| v == start as f32));
++                        Ok(())
++                    },
++                )
++            }));
++            assert!(outcome.is_err());
++            assert_eq!(active.load(Ordering::Acquire), 0);
++            assert_eq!(&scratch[slots * k..], &[29.; 7]);
++            scratch.fill(5.); // no worker can retain its exclusive slot after unwind
++        }
++    }
++
++    #[test]
++    fn scratch_slots_cover_dispatch_and_reject_short_loans_before_callbacks() {
++        use std::sync::{
++            Mutex,
++            atomic::{AtomicUsize, Ordering},
++        };
++        for schedule in [DecodeSchedule::Fixed, DecodeSchedule::Steal] {
++            let pools = single_group_pool_with_schedule(4, schedule);
++            let (n, k) = (4099usize, 256usize);
++            let slots = pools.output_scratch_slots(n, k);
++            let mut scratch = vec![29.; slots * k + 7];
++            let mut output = vec![73.; n];
++            let calls = AtomicUsize::new(0);
++            let error = pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k - 1],
++                    &|_, _, _| {
++                        calls.fetch_add(1, Ordering::Relaxed);
++                        Ok(())
++                    },
++                )
++                .unwrap_err();
++            assert!(error.to_string().contains("reprepare"));
++            assert_eq!(calls.load(Ordering::Relaxed), 0);
++            assert!(output.iter().all(|&x| x == 73.));
++            assert!(scratch.iter().all(|&x| x == 29.));
++            let live = Mutex::new(std::collections::HashSet::new());
++            let visited = AtomicUsize::new(0);
++            let base = scratch.as_ptr() as usize;
++            pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k],
++                    &|start, out, decoder| {
++                        let address = decoder.as_ptr() as usize;
++                        assert_eq!((address - base) % (k * 4), 0);
++                        assert!((address - base) / (k * 4) < slots);
++                        assert!(live.lock().unwrap().insert(address));
++                        decoder.fill(start as f32);
++                        std::thread::yield_now();
++                        for (offset, value) in out.iter_mut().enumerate() {
++                            *value = (start + offset) as f32;
++                        }
++                        visited.fetch_add(out.len(), Ordering::Relaxed);
++                        assert!(live.lock().unwrap().remove(&address));
++                        if start == 0 {
++                            Err(onnx_runtime_ep_api::EpError::KernelFailed(
++                                "injected scratch callback failure".into(),
++                            ))
++                        } else {
++                            Ok(())
++                        }
++                    },
++                )
++                .unwrap_err();
++            assert_eq!(visited.load(Ordering::Relaxed), n);
++            assert!(live.lock().unwrap().is_empty());
++            assert!(output.iter().enumerate().all(|(i, &v)| v == i as f32));
++            assert_eq!(&scratch[slots * k..], &[29.; 7]);
++            pools
++                .dispatch_output_rows_with_scratch(
++                    &mut output,
++                    k,
++                    &mut scratch[..slots * k],
++                    &|_, out, decoder| {
++                        decoder.fill(3.);
++                        out.fill(5.);
++                        Ok(())
++                    },
++                )
++                .unwrap();
++            assert!(output.iter().all(|&v| v == 5.));
++        }
++    }
++
+     use super::*;
+ 
+     /// A host that never enters an SPMD decode scope (the plugin EP) turns the
+@@ -10886,7 +11085,7 @@ mod tests {
+             }
+         };
+         let mut sharded = vec![0.0f32; n];
+-        pool.dispatch_rows_across_workers(&mut sharded, &compute);
++        pool.dispatch_rows_across_workers(&mut sharded, &|_, start, output| compute(start, output));
+         let mut flat = vec![0.0f32; n];
+         compute(0, &mut flat);
+         assert_eq!(sharded, flat);
+@@ -10936,7 +11135,7 @@ mod tests {
+             }
+         };
+         let mut sharded = vec![0.0f32; n];
+-        pool.dispatch_rows_across_workers(&mut sharded, &compute);
++        pool.dispatch_rows_across_workers(&mut sharded, &|_, start, output| compute(start, output));
+         let mut reference = vec![0.0f32; n];
+         compute(0, &mut reference);
+         assert_eq!(
+@@ -10993,11 +11192,15 @@ mod tests {
+                     }
+                 };
+                 let mut live = vec![0.0f32; n];
+-                pool.dispatch_rows_across_workers(&mut live, &compute);
++                pool.dispatch_rows_across_workers(&mut live, &|_, start, output| {
++                    compute(start, output)
++                });
+                 let before = pool.counters();
+                 pool.shutdown();
+                 let mut after = vec![0.0f32; n];
+-                pool.dispatch_rows_across_workers(&mut after, &compute);
++                pool.dispatch_rows_across_workers(&mut after, &|_, start, output| {
++                    compute(start, output)
++                });
+                 let _ = tx.send((live, after, before, pool.counters()));
+             });
+             let (live, after, before, counters) = rx
+@@ -11065,11 +11268,15 @@ mod tests {
+                     *out = (output_start + offset) as f32;
+                 }
+             };
+-            pool.dispatch_rows_across_workers(&mut warm, &compute);
++            pool.dispatch_rows_across_workers(&mut warm, &|_, start, output| {
++                compute(start, output)
++            });
+             pool.shutdown();
+             pool.shutdown();
+             let mut after = vec![0.0f32; 256];
+-            pool.dispatch_rows_across_workers(&mut after, &compute);
++            pool.dispatch_rows_across_workers(&mut after, &|_, start, output| {
++                compute(start, output)
++            });
+             let _ = tx.send((after, pool.counters()));
+         });
+         let (after, counters) = rx
+@@ -11134,7 +11341,7 @@ mod tests {
+                 }
+             };
+             let mut got = vec![0.0f32; n];
+-            pool.dispatch_rows_across_workers(&mut got, &compute);
++            pool.dispatch_rows_across_workers(&mut got, &|_, start, output| compute(start, output));
+             let mut want = vec![0.0f32; n];
+             compute(0, &mut want);
+             assert_eq!(got, want, "round {round}");
+@@ -11155,7 +11362,7 @@ mod tests {
+                 }
+             };
+             let mut got = vec![-1.0f32; n];
+-            pool.dispatch_rows_across_workers(&mut got, &compute);
++            pool.dispatch_rows_across_workers(&mut got, &|_, start, output| compute(start, output));
+             let mut want = vec![0.0f32; n];
+             compute(0, &mut want);
+             assert_eq!(got, want);
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs b/crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs
+index 70e09b823..5c70c9651 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs
+@@ -282,6 +282,7 @@ impl<'a> ProjectionScratch<'a> {
+ /// The initialized destination is caller-owned staging: geometry failures leave
+ /// it untouched, while a later decoder/dispatch failure may modify it. Callers
+ /// publish actual tensor outputs only after successful computation.
++#[cfg(test)]
+ #[allow(clippy::too_many_arguments)]
+ pub(super) fn linear_decoded_grouped_into<const FEATURE_TILE: usize, D>(
+     context: &str,
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs
+index 2b93eff3a..c5855d3e6 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs
+@@ -42,13 +42,14 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+ 
+ mod dense_inputs;
+ use dense_inputs::DenseInputWorkspace;
++mod decoder_workspace;
+ mod floating_workspace;
+-mod prefill_workspace;
++mod single_row_workspace;
+ use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
+ use crate::strided::numel;
+ use crate::{CpuMemoryResources, DerivedWeightMemory};
++use decoder_workspace::DecoderWorkspace;
+ use floating_workspace::FloatingWorkspace;
+-use prefill_workspace::PrefillWorkspace;
+ 
+ /// Temporary, opt-in per-phase timers for the f16-activation MatMulNBits decode
+ /// path, gated by `ONNX_GENAI_PROFILE_MM=1`. Zero-cost when unset (one cached
+@@ -507,15 +508,15 @@ where
+     if wide < MIN_ROUTED_FAN_OUT_WIDTH {
+         return PrefillFanOut::Wide;
+     }
++    if fan_out_macs < HOT_FAN_OUT_MACS || calls < HOT_FAN_OUT_CALLS {
++        return PrefillFanOut::TaskRuntime;
++    }
+     // Rayon is not actually wider than the pool, so the runtime's SMT cap costs
+     // nothing and its cheaper dispatch is free money.
+     if wide <= lanes() {
+         return PrefillFanOut::TaskRuntime;
+     }
+-    if fan_out_macs >= HOT_FAN_OUT_MACS && calls >= HOT_FAN_OUT_CALLS {
+-        return PrefillFanOut::Wide;
+-    }
+-    PrefillFanOut::TaskRuntime
++    PrefillFanOut::Wide
+ }
+ 
+ /// Smallest amount of multiply-accumulate work worth handing to another thread
+@@ -1983,7 +1984,7 @@ impl MatMulNBitsKernel {
+             scales_lane,
+             points_lane,
+             groups_lane,
+-            prefill_lane,
++            decoded_lane,
+         ] = unsafe {
+             super::decoded_projection::ProjectionScratch::bind_layout(
+                 "MatMulNBits float workspace binding",
+@@ -1996,7 +1997,7 @@ impl MatMulNBitsKernel {
+             &prepared.weights,
+             [packed_lane, scales_lane, points_lane, groups_lane],
+         );
+-        let mut prefill = PrefillWorkspace::new(prepared.prefill, prefill_lane);
++        let mut decoder = DecoderWorkspace::new(prepared.decoder, decoded_lane);
+         let k_blocks = self.k.div_ceil(self.block_size);
+         let blob_size = self.block_size * self.bits / 8;
+         require_flat_or_matrix_shape("scales", inputs[2].shape, self.n, k_blocks)?;
+@@ -2112,7 +2113,7 @@ impl MatMulNBitsKernel {
+         if self.round_affine_weights {
+             // A standalone DequantizeLinear rounds each weight before MatMul;
+             // the factored block dot cannot replace that rounding boundary.
+-            self.project_dense_rows(&mut dense_inputs, &mut prefill, activations, m, result)?;
++            decoder.project(&mut dense_inputs, activations, result)?;
+             if let Some(bias) = bias {
+                 for row in result.chunks_exact_mut(self.n) {
+                     for (value, bias) in row.iter_mut().zip(bias) {
+@@ -2601,13 +2602,7 @@ impl MatMulNBitsKernel {
+                 Some(weight) => with_decode_pool_lazy(|| {
+                     gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
+                 })?,
+-                None => self.project_dense_rows(
+-                    &mut dense_inputs,
+-                    &mut prefill,
+-                    activations,
+-                    m,
+-                    result,
+-                )?,
++                None => decoder.project(&mut dense_inputs, activations, result)?,
+             }
+         } else {
+             // Prefill / batched (m > 1) fallback for cases not owned by the
+@@ -2700,13 +2695,7 @@ impl MatMulNBitsKernel {
+                         Some(weight) => {
+                             gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
+                         }
+-                        None => self.project_dense_rows(
+-                            &mut dense_inputs,
+-                            &mut prefill,
+-                            activations,
+-                            m,
+-                            result,
+-                        )?,
++                        None => decoder.project(&mut dense_inputs, activations, result)?,
+                     }
+                 }
+             }
+@@ -4253,76 +4242,6 @@ impl MatMulNBitsKernel {
+         }
+     }
+ 
+-    fn project_dense_rows(
+-        &self,
+-        sources: &mut DenseInputWorkspace<'_, '_>,
+-        prefill: &mut PrefillWorkspace<'_>,
+-        activations: &[f32],
+-        m: usize,
+-        result: &mut [f32],
+-    ) -> Result<()> {
+-        let rows = sources.rows()?;
+-        if prefill.project(&rows, activations, result)? {
+-            return Ok(());
+-        }
+-        // Keep independent staging: allocation/decoder/dispatch failures must
+-        // not partially publish into a direct Float32 tensor output.
+-        let mut output = super::decoded_projection::zeroed_f32(
+-            "MatMulNBits",
+-            "decoded output staging",
+-            result.len(),
+-        )?;
+-        super::decoded_projection::linear_decoded_grouped_into::<1, _>(
+-            "MatMulNBits",
+-            activations,
+-            m,
+-            self.k,
+-            self.n,
+-            None,
+-            &mut output,
+-            || {
+-                |feature, output: &mut [f32]| {
+-                    rows.decode_row(feature, output);
+-                    Ok(())
+-                }
+-            },
+-            |input, row, output, rows, k, _features| {
+-                if rows == 1 {
+-                    output[0] = dot_f32(input, row);
+-                    Ok(())
+-                } else {
+-                    super::matmul::gemm_bt_serial(input, row, output, rows, k, 1)
+-                }
+-            },
+-            |columns, rows, compute| {
+-                if rows != 1 {
+-                    return super::decoded_projection::rayon_decoded_columns(
+-                        columns, rows, compute,
+-                    );
+-                }
+-                // The same scheduler as a full-weight GEMV: deferred flat
+-                // installs and resident NUMA/SPMD scopes keep their budget.
+-                let failure = std::sync::Mutex::new(None);
+-                with_decode_pool_lazy(|| {
+-                    parallel_output_rows(columns, self.k, |start, output| {
+-                        if let Err(error) = compute(start, output) {
+-                            failure
+-                                .lock()
+-                                .unwrap_or_else(|p| p.into_inner())
+-                                .get_or_insert(error);
+-                        }
+-                    })
+-                })?;
+-                match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
+-                    Some(error) => Err(error),
+-                    None => Ok(()),
+-                }
+-            },
+-        )?;
+-        result.copy_from_slice(&output);
+-        Ok(())
+-    }
+-
+     fn dequantize_weight(
+         &self,
+         sources: &mut DenseInputWorkspace<'_, '_>,
+@@ -11539,7 +11458,7 @@ mod tests {
+             HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+         };
+         let _probe = lock_dispatch_probe();
+-        let books = Arc::new(RecordingGovernor::new_host(64));
++        let books = Arc::new(RecordingGovernor::new_host(136));
+         let manager = ProcessMemoryManager::new().unwrap();
+         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+         let providers = [true, false].map(|retention| {
+@@ -11586,7 +11505,7 @@ mod tests {
+         assert!(
+             providers[1]
+                 .allocate_workspace(
+-                    onnx_runtime_ep_api::CapacityRange::exact(64),
++                    onnx_runtime_ep_api::CapacityRange::exact(136),
+                     4,
+                     request.role()
+                 )
+@@ -11599,7 +11518,7 @@ mod tests {
+             let index = iteration % 2;
+             let mut allocation = providers[index]
+                 .allocate_workspace(
+-                    onnx_runtime_ep_api::CapacityRange::exact(64),
++                    onnx_runtime_ep_api::CapacityRange::exact(136),
+                     4,
+                     request.role(),
+                 )
+@@ -11621,15 +11540,15 @@ mod tests {
+             providers[index].deallocate_workspace(allocation).unwrap();
+         }
+         assert_eq!((books.claims(), books.releases()), calls);
+-        assert_eq!(books.used(Tier::Host), 64);
++        assert_eq!(books.used(Tier::Host), 136);
+         let pressure = books
+-            .reserve(Tier::Host, 64, MemoryRole::KvCache, HolderId::new(27))
++            .reserve(Tier::Host, 136, MemoryRole::KvCache, HolderId::new(27))
+             .unwrap();
+         assert_eq!(manager.process_used(Tier::Host), 0);
+         drop(pressure);
+         let allocation = providers[0]
+             .allocate_workspace(
+-                onnx_runtime_ep_api::CapacityRange::exact(64),
++                onnx_runtime_ep_api::CapacityRange::exact(136),
+                 4,
+                 request.role(),
+             )
+@@ -11641,7 +11560,7 @@ mod tests {
+         providers[0].deallocate_workspace(allocation).unwrap();
+         drop(kernels);
+         drop(providers);
+-        pool.trim_idle(64).unwrap();
++        pool.trim_idle(136).unwrap();
+         assert_eq!(books.used(Tier::Host), 0);
+         assert_eq!(manager.process_used(Tier::Host), 0);
+     }
+@@ -29015,7 +28934,12 @@ mod tests {
+     #[test]
+     fn flat_fan_out_keeps_one_shot_fan_outs_on_the_runtime() {
+         assert_eq!(
+-            flat_fan_out(usize::MAX, 1, || 16, 32),
++            flat_fan_out(
++                usize::MAX,
++                1,
++                || panic!("one-shot routing must not query or initialize native lanes"),
++                32
++            ),
+             PrefillFanOut::TaskRuntime
+         );
+     }
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs
+index cdd0aaa6f..f277e805b 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs
+@@ -126,18 +126,6 @@ impl<'a> DenseInputSources<'a> {
+                 .as_ref()
+                 .is_some_and(|v| v.geometry.overlaps(target))
+     }
+-    pub(super) fn needs_snapshot(&self) -> bool {
+-        self.packed.copy_bytes() != 0
+-            || self.scales.staging_elements() != 0
+-            || self
+-                .zero_points
+-                .as_ref()
+-                .is_some_and(|v| v.copy_bytes() != 0)
+-            || self
+-                .groups
+-                .as_ref()
+-                .is_some_and(|v| v.staging_elements() != 0)
+-    }
+     pub(super) fn regions(&self) -> Result<[Layout; 4]> {
+         let elements = [
+             self.packed.copy_bytes().div_ceil(4),
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs
+index 7a3617c6f..a9b193a6e 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs
+@@ -5,8 +5,8 @@ use std::alloc::Layout;
+ use onnx_runtime_ep_api::{Result, TensorMut, TensorView, WorkspaceLayout, WorkspaceRequirement};
+ use onnx_runtime_ir::DataType;
+ 
++use super::decoder_workspace::DecoderPlan;
+ use super::dense_inputs::DenseInputSources;
+-use super::prefill_workspace::PrefillPlan;
+ use super::{MatMulNBitsKernel, error};
+ use crate::kernels::projection_input::ProjectionInput;
+ use crate::strided::validate_host_storage;
+@@ -15,7 +15,7 @@ pub(super) struct FloatingWorkspace<'a> {
+     pub(super) activation: ProjectionInput<'a>,
+     pub(super) bias: Option<ProjectionInput<'a>>,
+     pub(super) layout: WorkspaceLayout<8>,
+-    pub(super) prefill: Option<PrefillPlan>,
++    pub(super) decoder: Option<DecoderPlan>,
+     pub(super) weights: DenseInputSources<'a>,
+     pub(super) direct_output: bool,
+     pub(super) output_elements: usize,
+@@ -117,23 +117,17 @@ impl<'a> FloatingWorkspace<'a> {
+             && !weights.overlaps(output_geometry);
+         // A/Y leading dimensions already match. A nonempty Y proves N>0;
+         // reuse its checked element count rather than rescan the shape.
+-        let prefill = if output_elements == 0 {
++        let decoder = if output_elements == 0 {
+             None
+         } else {
+-            PrefillPlan::new(output_elements / n, k, n)
++            Some(DecoderPlan::new(output_elements / n, k, n)?)
+         };
+-        let layout = if output_elements == 0
+-            || (prefill.is_none()
+-                && direct_output
+-                && activation.staging_elements() == 0
+-                && bias.as_ref().is_none_or(|v| v.staging_elements() == 0)
+-                && !weights.needs_snapshot())
+-        {
++        let layout = if output_elements == 0 {
+             WorkspaceLayout::EMPTY
+         } else {
+             let [packed, scales, zero_points, groups] = weights.regions()?;
+-            let prefill_projection = prefill
+-                .map(PrefillPlan::region)
++            let decoded_projection = decoder
++                .map(DecoderPlan::region)
+                 .transpose()?
+                 .unwrap_or(Layout::new::<()>());
+             WorkspaceLayout::new([
+@@ -151,13 +145,13 @@ impl<'a> FloatingWorkspace<'a> {
+                 scales,
+                 zero_points,
+                 groups,
+-                prefill_projection,
++                decoded_projection,
+             ])?
+         };
+         Ok(Self {
+             activation,
+             bias,
+-            prefill,
++            decoder,
+             weights,
+             layout,
+             direct_output,
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/prefill_workspace.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/prefill_workspace.rs
+deleted file mode 100644
+index 29ac7c2c8..000000000
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/prefill_workspace.rs
++++ /dev/null
+@@ -1,109 +0,0 @@
+-//! Batched row-decoder storage on the caller's already selected Rayon pool.
+-//! One column matrix isolates publication; unit-N needs an explicit destination.
+-use std::{alloc::Layout, num::NonZeroUsize};
+-
+-use onnx_runtime_ep_api::Result;
+-
+-use super::{NBitsDenseRows, error};
+-use crate::kernels::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
+-
+-#[derive(Clone, Copy)]
+-pub(super) struct PrefillPlan {
+-    projection: DecodedProjectionPlan,
+-    rows: usize,
+-    k: usize,
+-    n: usize,
+-}
+-impl PrefillPlan {
+-    pub(super) fn new(rows: usize, k: usize, n: usize) -> Option<Self> {
+-        (rows > 1 && n > 0).then(|| Self {
+-            projection: DecodedProjectionPlan::for_current_pool(NonZeroUsize::new(1).unwrap()),
+-            rows,
+-            k,
+-            n,
+-        })
+-    }
+-
+-    fn elements(self) -> Result<(usize, usize)> {
+-        let [columns, decoded] = self
+-            .projection
+-            .workspace_elements(self.rows, self.k, self.n)?;
+-        // Unit-N uses the same destination prefix for staging rather than
+-        // transposition. Both paths need exactly one M*N destination matrix.
+-        let destination = if self.n == 1 { self.rows } else { columns };
+-        let total = destination.checked_add(decoded).ok_or_else(|| {
+-            error("batched decoder scratch element count overflows; reduce projection dimensions")
+-        })?;
+-        Ok((destination, total))
+-    }
+-
+-    pub(super) fn region(self) -> Result<Layout> {
+-        let (_, total) = self.elements()?;
+-        Layout::array::<f32>(total).map_err(|_|
+-            error("batched decoder scratch exceeds addressable capacity; reduce projection dimensions"))
+-    }
+-}
+-
+-pub(super) struct PrefillWorkspace<'a> {
+-    plan: Option<PrefillPlan>,
+-    scratch: ProjectionScratch<'a>,
+-}
+-impl<'a> PrefillWorkspace<'a> {
+-    pub(super) fn new(plan: Option<PrefillPlan>, scratch: ProjectionScratch<'a>) -> Self {
+-        Self { plan, scratch }
+-    }
+-
+-    /// False is the single-row path, whose NUMA/SPMD/task scheduler is separate.
+-    /// No source decoder or scratch is initialized by a retained-cache hit.
+-    pub(super) fn project(
+-        &mut self,
+-        weights: &NBitsDenseRows<'_>,
+-        input: &[f32],
+-        output: &mut [f32],
+-    ) -> Result<bool> {
+-        let Some(plan) = self.plan else {
+-            return Ok(false);
+-        };
+-        let (destination, total) = plan.elements()?;
+-        if output.len() != destination {
+-            return Err(error(format!(
+-                "batched decoder output has {} values, expected {destination}; bind the matching projection shape",
+-                output.len()
+-            )));
+-        }
+-        let (staging, decoded) = self
+-            .scratch
+-            .initialized_prefix(total)?
+-            .split_at_mut(destination);
+-        let mut execute = |output: &mut [f32], columns: &mut [f32]| {
+-            plan.projection.project::<1, _>(
+-                input,
+-                plan.rows,
+-                plan.k,
+-                plan.n,
+-                None,
+-                output,
+-                columns,
+-                decoded,
+-                || {
+-                    |feature, row: &mut [f32]| {
+-                        weights.decode_row(feature, row);
+-                        Ok(())
+-                    }
+-                },
+-                |input, weight, output, rows, k, _| {
+-                    super::super::matmul::gemm_bt_serial(input, weight, output, rows, k, 1)
+-                },
+-            )
+-        };
+-        if plan.n == 1 {
+-            execute(staging, &mut [])?;
+-            output.copy_from_slice(staging);
+-        } else {
+-            // All shards join successfully before project transposes staging
+-            // into the actual destination. Errors never publish partial Y.
+-            execute(output, staging)?;
+-        }
+-        Ok(true)
+-    }
+-}
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/tests/dense_inputs_tests.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/tests/dense_inputs_tests.rs
+index d5389df79..bd1bc2bf2 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/tests/dense_inputs_tests.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/tests/dense_inputs_tests.rs
+@@ -81,11 +81,12 @@ fn every_dense_source_snapshot_has_exact_cost_and_correct_values() {
+         });
+         let mut output = Owned::zeros_f32(&[1, 4]);
+         let req = requirement(&kernel, &actual, &output.view_mut());
+-        let expected: usize = [32, 16, 4, 64]
+-            .into_iter()
+-            .enumerate()
+-            .filter_map(|(i, bytes)| (mask & (1 << i) != 0).then_some(bytes))
+-            .sum();
++        let expected: usize = 80
++            + [32, 16, 4, 64]
++                .into_iter()
++                .enumerate()
++                .filter_map(|(i, bytes)| (mask & (1 << i) != 0).then_some(bytes))
++                .sum::<usize>();
+         assert_eq!(req.capacity.minimum(), expected as u64, "mask {mask}");
+         kernel
+             .execute_prepared(&actual, &mut [output.view_mut()])
+@@ -132,7 +133,7 @@ fn staged_weight_sources_may_alias_y_on_dense_and_rounded_routes() {
+                 output.byte_offset = 32;
+                 assert_eq!(
+                     requirement(&kernel, &actual, &output).capacity.minimum(),
+-                    132
++                    212
+                 );
+                 let before =
+                     unsafe { std::slice::from_raw_parts(base, std::mem::size_of_val(&backing)) }
+@@ -195,9 +196,9 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
+     );
+     let mut output = Owned::f32(&[1, 4], &[73.; 4]);
+     let req = requirement(&kernel, &actual, &output.view_mut());
+-    assert_eq!(req.capacity.minimum(), 116);
+-    let mut scratch = [0xababababababababababababababababu128; 8];
+-    let short = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 115);
++    assert_eq!(req.capacity.minimum(), 196);
++    let mut scratch = [0xababababababababababababababababu128; 13];
++    let short = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 195);
+     let error = kernel
+         .execute_with_workspace(&actual, &mut [output.view_mut()], Some(short))
+         .unwrap_err();
+@@ -216,12 +217,12 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
+         &[2],
+         DeviceId::cpu(),
+     );
+-    let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 116);
++    let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 196);
+     let error = kernel
+         .execute_with_workspace(&actual, &mut [output.view_mut()], Some(full))
+         .unwrap_err();
+     assert!(error.to_string().contains("g_idx[15]=1"), "{error}");
+-    let bytes = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 116) };
++    let bytes = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 196) };
+     assert!(bytes[..52].iter().all(|&v| v == 0xab));
+     assert_eq!(output.to_f32(), [73.; 4]);
+ }
+@@ -235,7 +236,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
+         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+     };
+     let _probe = lock_dispatch_probe();
+-    let books = Arc::new(RecordingGovernor::new_host(372));
++    let books = Arc::new(RecordingGovernor::new_host(452));
+     let manager = ProcessMemoryManager::new().unwrap();
+     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+     let resources = CpuMemoryResources::new(
+@@ -270,7 +271,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
+             DeviceId::cpu(),
+         );
+         let req = requirement(kernel.as_ref(), &actual, &output.view_mut());
+-        assert_eq!(req.capacity.minimum(), 116);
++        assert_eq!(req.capacity.minimum(), 196);
+         let mut allocation = provider
+             .allocate_workspace(req.capacity, req.alignment, req.role())
+             .unwrap();
+@@ -283,7 +284,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
+         // Fresh execution borrows uninitialized scratch, so poison it to prove
+         // warm cache hits never materialize source snapshots or clear backing.
+         unsafe {
+-            std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, 116);
++            std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, 196);
+         }
+         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
+         kernel
+@@ -300,7 +301,7 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
+         );
+         if iteration != 0 {
+             let bytes =
+-                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 116) };
++                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 196) };
+             assert!(bytes.iter().all(|&v| v == 0xab));
+         }
+         provider.deallocate_workspace(allocation).unwrap();
+@@ -310,13 +311,13 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
+         } else {
+             cold_issuer = Some(issuer);
+         }
+-        assert_eq!(books.used(Tier::Host), 372);
++        assert_eq!(books.used(Tier::Host), 452);
+     }
+     let concrete = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
+     assert_eq!(concrete.dense_weights.stats(), (1, 256));
+     drop(kernel);
+     drop(provider);
+-    pool.trim_idle(116).unwrap();
++    pool.trim_idle(196).unwrap();
+     assert_eq!(books.used(Tier::Host), 0);
+ }
+ 
+@@ -368,7 +369,7 @@ fn reversed_and_unaligned_groups_keep_logical_order_in_admitted_i32_storage() {
+             requirement(&kernel, &actual, &output.view_mut())
+                 .capacity
+                 .minimum(),
+-            128
++            272
+         );
+         kernel
+             .execute_prepared(&actual, &mut [output.view_mut()])
+diff --git a/crates/onnx-runtime-ep-cpu/src/lib.rs b/crates/onnx-runtime-ep-cpu/src/lib.rs
+index 965296098..54dd01811 100644
+--- a/crates/onnx-runtime-ep-cpu/src/lib.rs
++++ b/crates/onnx-runtime-ep-cpu/src/lib.rs
+@@ -63,6 +63,7 @@ pub mod optimizer;
+ pub(crate) mod persistent_pool_width;
+ pub mod provider;
+ mod resources;
++mod scoped_scratch;
+ pub mod strided;
+ pub mod task_runtime;
+ #[cfg(test)]
+diff --git a/crates/onnx-runtime-ep-cpu/src/task_runtime/mod.rs b/crates/onnx-runtime-ep-cpu/src/task_runtime/mod.rs
+index f02566b33..40656273b 100644
+--- a/crates/onnx-runtime-ep-cpu/src/task_runtime/mod.rs
++++ b/crates/onnx-runtime-ep-cpu/src/task_runtime/mod.rs
+@@ -254,15 +254,86 @@ pub fn for_each_range<F>(total: usize, min_grain: usize, body: F) -> Backend
+ where
+     F: Fn(usize, usize) + Sync,
+ {
++    let result: std::result::Result<_, std::convert::Infallible> =
++        for_each_range_indexed(total, min_grain, |_| {
++            Ok(move |_: usize, start, end| body(start, end))
++        });
++    match result {
++        Ok(backend) => backend,
++        Err(never) => match never {},
++    }
++}
++
++/// Observe or resolve the native width without creating its pool.
++pub(crate) fn planning_width() -> usize {
++    built_pool().map_or_else(resolve_width, TaskPool::width)
++}
++
++/// Non-activating upper bound for either reachable dispatch backend. Metadata
++/// preparation may run outside the Host scope used by the actual compute call.
++/// Does not create the native pool or advance a Host preference probe.
++pub(crate) fn range_scratch_slots(total: usize, min_grain: usize) -> usize {
+     if total == 0 {
+-        return Backend::Serial;
++        return 0;
++    }
++    if total / min_grain.max(1) < 2 {
++        return 1;
++    }
++    let native = planning_width();
++    let host = std::thread::available_parallelism()
++        .map(NonZeroUsize::get)
++        .unwrap_or(1);
++    plan_tasks(total, min_grain, native)
++        .unwrap_or(1)
++        .max(plan_tasks(total, min_grain, host).unwrap_or(1))
++}
++
++/// Lend one exclusive slot to each actual range task. Slots are borrowed from
++/// the caller's operation loan; this function never acquires backing or quota.
++/// An insufficient bound fails before callbacks; a rejected native launch uses
++/// slot zero for the existing whole-range serial fallback, without probing twice.
++pub(crate) fn for_each_range_with_scratch<T: Send, F>(
++    total: usize,
++    min_grain: usize,
++    scratch: &mut [T],
++    slot_width: usize,
++    body: F,
++) -> onnx_runtime_ep_api::Result<Backend>
++where
++    F: Fn(usize, usize, &mut [T]) + Sync,
++{
++    for_each_range_indexed(total, min_grain, |tasks| {
++        let slots = crate::scoped_scratch::ScratchSlots::new(
++            "CPU task runtime",
++            scratch,
++            slot_width,
++            tasks,
++        )?;
++        Ok(move |task, start, end| {
++            // SAFETY: each task index executes once, or a rejected launch runs
++            // only slot zero serially. Both backends join before returning.
++            unsafe { slots.with_slot(task, |scratch| body(start, end, scratch)) }
++        })
++    })
++}
++
++fn for_each_range_indexed<F, E>(
++    total: usize,
++    min_grain: usize,
++    prepare: impl FnOnce(usize) -> std::result::Result<F, E>,
++) -> std::result::Result<Backend, E>
++where
++    F: Fn(usize, usize, usize) + Sync,
++{
++    if total == 0 {
++        return Ok(Backend::Serial);
+     }
+     // Already inside a task on either pool: splitting again would put a second
+     // region inside the first, and every thread in the outer region would try
+     // it at once.
+     if testing::forced_serial() || host_parallel::in_host_task() || in_task() {
+-        body(0, total);
+-        return Backend::Serial;
++        prepare(1)?(0, 0, total);
++        return Ok(Backend::Serial);
+     }
+ 
+     let host = host_parallel::current();
+@@ -281,28 +352,39 @@ where
+     };
+ 
+     let Some(tasks) = plan_tasks(total, min_grain, width) else {
+-        body(0, total);
+-        return Backend::Serial;
++        prepare(1)?(0, 0, total);
++        return Ok(Backend::Serial);
+     };
+ 
++    let body = prepare(tasks)?;
+     let run_task = |task: usize| {
+         let (start, end) = task_range(total, tasks, task);
+         if start < end {
+-            body(start, end);
++            body(task, start, end);
+         }
+     };
+ 
+     if use_host && let Some(host) = host {
+-        return run_on_host(&host, tasks, &run_task);
++        return Ok(run_on_host(&host, tasks, &run_task));
+     }
+ 
+-    if global_pool().dispatch(tasks, &run_task) {
+-        Backend::Native
++    let dispatched = {
++        #[cfg(test)]
++        {
++            !testing::forced_native_rejection() && global_pool().dispatch(tasks, &run_task)
++        }
++        #[cfg(not(test))]
++        {
++            global_pool().dispatch(tasks, &run_task)
++        }
++    };
++    if dispatched {
++        Ok(Backend::Native)
+     } else {
+         // Every slot busy, or a pool that could not get threads. Correctness
+         // never depends on the pool; only speed does.
+-        body(0, total);
+-        Backend::Serial
++        body(0, 0, total);
++        Ok(Backend::Serial)
+     }
+ }
+ 
+@@ -416,8 +498,8 @@ where
+ 
+ /// A `*mut T` that may cross into a task body.
+ ///
+-/// `Send`/`Sync` are asserted by the caller in [`chunks_mut`], which is the only
+-/// constructor: disjointness is proved there by the partition, not here.
++/// The slice adapters in this module construct it from exclusive output loans;
++/// each proves its exact disjoint ranges before forming task-local references.
+ ///
+ /// `Clone`/`Copy` are written out rather than derived because the derive would
+ /// add a `T: Copy` bound, and the pointee is very often not `Copy`.
+@@ -440,9 +522,9 @@ impl<T> SendMutPtr<T> {
+         self.0
+     }
+ }
+-// SAFETY: see `chunks_mut`.
++// SAFETY: each slice adapter proves disjointness and blocking joins.
+ unsafe impl<T: Send> Send for SendMutPtr<T> {}
+-// SAFETY: see `chunks_mut`.
++// SAFETY: each slice adapter proves disjointness and blocking joins.
+ unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+ 
+ /// Deterministic hooks for tests.
+@@ -481,6 +563,26 @@ pub mod testing {
+         }
+     }
+ 
++    #[cfg(test)]
++    thread_local! {
++        static REJECT_NATIVE: Cell<bool> = const { Cell::new(false) };
++    }
++    #[cfg(test)]
++    pub(super) fn forced_native_rejection() -> bool {
++        REJECT_NATIVE.with(Cell::get)
++    }
++    #[cfg(test)]
++    pub(super) fn reject_native<R>(operation: impl FnOnce() -> R) -> R {
++        struct Restore(bool);
++        impl Drop for Restore {
++            fn drop(&mut self) {
++                REJECT_NATIVE.with(|c| c.set(self.0));
++            }
++        }
++        let _restore = Restore(REJECT_NATIVE.with(|c| c.replace(true)));
++        operation()
++    }
++
+     /// Counters for the process-wide native pool, or zeroes if no kernel has
+     /// built it yet.
+     ///
+@@ -990,3 +1092,254 @@ mod tests {
+         println!("observer_child before={before} after={after} with_pool={with_pool}");
+     }
+ }
++
++/// Slice adapter over the same indexed dispatch, keeping raw disjoint-range
++/// construction inside the blocking runtime boundary rather than kernel math.
++pub(crate) fn output_ranges_with_scratch<F>(
++    output: &mut [f32],
++    min_grain: usize,
++    scratch: &mut [f32],
++    slot_width: usize,
++    body: F,
++) -> onnx_runtime_ep_api::Result<Backend>
++where
++    F: Fn(usize, &mut [f32], &mut [f32]) -> onnx_runtime_ep_api::Result<()> + Sync,
++{
++    let total = output.len();
++    let base = SendMutPtr(output.as_mut_ptr());
++    let failure = crate::scoped_scratch::DispatchFailure::new();
++    let backend = for_each_range_with_scratch(
++        total,
++        min_grain,
++        scratch,
++        slot_width,
++        |start, end, scratch| {
++            // SAFETY: task_range covers disjoint in-bounds ranges exactly once;
++            // a rejected launch executes only the full serial range. The runtime
++            // joins all callbacks before this exclusive output borrow can retire.
++            let output =
++                unsafe { std::slice::from_raw_parts_mut(base.as_ptr().add(start), end - start) };
++            failure.record(body(start, output, scratch));
++        },
++    )?;
++    failure.finish()?;
++    Ok(backend)
++}
++
++#[cfg(test)]
++mod scratch_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicU32, AtomicUsize};
++
++    unsafe fn serial_host(
++        host: *mut std::ffi::c_void,
++        total: usize,
++        body: &(dyn Fn(usize) + Sync),
++    ) {
++        // SAFETY: each test installs a handle only while this counter is live.
++        unsafe { &*(host as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
++        for task in 0..total {
++            body(task);
++        }
++    }
++
++    #[test]
++    fn short_slots_refuse_before_callbacks_or_output_writes() {
++        let _serial = testing::force_serial();
++        let mut output = [73.; 8];
++        let mut scratch = [29.; 3];
++        let calls = AtomicUsize::new(0);
++        let error = output_ranges_with_scratch(&mut output, 1, &mut scratch, 4, |_, _, _| {
++            calls.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        })
++        .unwrap_err();
++        assert!(error.to_string().contains("reprepare"), "{error}");
++        assert_eq!(calls.load(Ordering::Relaxed), 0);
++        assert_eq!(output, [73.; 8]);
++        assert_eq!(scratch, [29.; 3]);
++    }
++
++    #[test]
++    fn host_ranges_keep_floor_grain_and_unique_borrowed_slots() {
++        let launches = AtomicUsize::new(0);
++        // Null probe intentionally selects the host without probing it.
++        let host = unsafe {
++            host_parallel::HostParallel::new(
++                (&launches as *const AtomicUsize).cast_mut().cast(),
++                serial_host,
++                std::ptr::null(),
++            )
++        };
++        let mut output = [73.; 19];
++        let slots = range_scratch_slots(output.len(), 3);
++        let mut scratch = vec![29.; slots * 4 + 3];
++        let mut seen = vec![false; slots];
++        let seen = std::sync::Mutex::new(&mut seen);
++        let scratch_base = scratch.as_ptr() as usize;
++        host_parallel::scope(host, || {
++            output_ranges_with_scratch(
++                &mut output,
++                3,
++                &mut scratch[..slots * 4],
++                4,
++                |start, output, decoder| {
++                    assert!(output.len() >= 3);
++                    let slot = (decoder.as_ptr() as usize - scratch_base) / (4 * size_of::<f32>());
++                    let mut seen = seen.lock().unwrap();
++                    assert!(!seen[slot]);
++                    seen[slot] = true;
++                    drop(seen);
++                    decoder.fill(start as f32);
++                    for (offset, value) in output.iter_mut().enumerate() {
++                        *value = (start + offset) as f32;
++                    }
++                    let mut nested = [0f32; 2];
++                    assert_eq!(
++                        for_each_range_with_scratch(2, 1, &mut nested, 2, |start, end, values| {
++                            assert_eq!((start, end), (0, 2));
++                            values.fill(1.);
++                        })?,
++                        Backend::Serial
++                    );
++                    Ok(())
++                },
++            )
++            .unwrap();
++        });
++        assert_eq!(output, std::array::from_fn(|i| i as f32));
++        assert_eq!(&scratch[slots * 4..], &[29.; 3]);
++        assert!(seen.lock().unwrap().iter().any(|&v| v));
++        let expected_host_calls = usize::from(
++            plan_tasks(
++                19,
++                3,
++                std::thread::available_parallelism()
++                    .map(NonZeroUsize::get)
++                    .unwrap_or(1),
++            )
++            .is_some(),
++        );
++        assert_eq!(launches.load(Ordering::Relaxed), expected_host_calls);
++    }
++
++    #[test]
++    fn planning_never_probes_and_native_rejection_reuses_slot_zero_once() {
++        if testing::pool_width() <= 1 {
++            return;
++        }
++        let launches = AtomicUsize::new(0);
++        let probe = AtomicU32::new(0);
++        let host = unsafe {
++            host_parallel::HostParallel::new(
++                (&launches as *const AtomicUsize).cast_mut().cast(),
++                serial_host,
++                &probe,
++            )
++        };
++        host_parallel::scope(host, || {
++            let slots = range_scratch_slots(128, 1);
++            assert_eq!(probe.load(Ordering::Relaxed), 0);
++            assert_eq!(launches.load(Ordering::Relaxed), 0);
++            let mut scratch = vec![29f32; slots * 4];
++            let mut output = [73.; 128];
++            let calls = AtomicUsize::new(0);
++            let backend = testing::reject_native(|| {
++                output_ranges_with_scratch(
++                    &mut output,
++                    1,
++                    &mut scratch,
++                    4,
++                    |start, output, decoder| {
++                        assert_eq!((start, output.len()), (0, 128));
++                        calls.fetch_add(1, Ordering::Relaxed);
++                        decoder.fill(11.);
++                        output.fill(7.);
++                        Ok(())
++                    },
++                )
++            })
++            .unwrap();
++            assert_eq!(backend, Backend::Serial);
++            assert_eq!(calls.load(Ordering::Relaxed), 1);
++            assert_eq!(&scratch[..4], &[11.; 4]);
++            assert!(scratch[4..].iter().all(|&v| v == 29.));
++            assert_eq!(output, [7.; 128]);
++            assert_eq!(probe.load(Ordering::Relaxed), 1);
++            assert_eq!(launches.load(Ordering::Relaxed), 1);
++        });
++    }
++
++    #[test]
++    fn errors_join_all_host_ranges_and_leave_unused_capacity_untouched() {
++        let launches = AtomicUsize::new(0);
++        let host = unsafe {
++            host_parallel::HostParallel::new(
++                (&launches as *const AtomicUsize).cast_mut().cast(),
++                serial_host,
++                std::ptr::null(),
++            )
++        };
++        let slots = range_scratch_slots(64, 1);
++        let mut scratch = vec![29.; slots * 2 + 3];
++        let mut output = [73.; 64];
++        let visited = AtomicUsize::new(0);
++        let error = host_parallel::scope(host, || {
++            output_ranges_with_scratch(
++                &mut output,
++                1,
++                &mut scratch[..slots * 2],
++                2,
++                |start, output, decoder| {
++                    visited.fetch_add(output.len(), Ordering::Relaxed);
++                    decoder.fill(0.);
++                    if start == 0 {
++                        Err(onnx_runtime_ep_api::EpError::KernelFailed(
++                            "injected decoded task failure".into(),
++                        ))
++                    } else {
++                        output.fill(1.);
++                        Ok(())
++                    }
++                },
++            )
++        })
++        .unwrap_err();
++        assert!(error.to_string().contains("injected decoded task"));
++        assert_eq!(visited.load(Ordering::Relaxed), 64);
++        assert_eq!(&scratch[slots * 2..], &[29.; 3]);
++        scratch.fill(5.); // all exclusive callback borrows have joined
++    }
++
++    #[test]
++    #[cfg_attr(miri, ignore = "a fresh process is required to observe no native pool")]
++    fn scratch_bound_query_does_not_construct_a_native_pool() {
++        let output = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "task_runtime::scratch_tests::scratch_bound_query_child",
++                "--ignored",
++                "--test-threads=1",
++            ])
++            .env("NXRT_SCRATCH_QUERY_CHILD", "1")
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "{}{}",
++            String::from_utf8_lossy(&output.stdout),
++            String::from_utf8_lossy(&output.stderr)
++        );
++        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
++    }
++    #[test]
++    #[ignore = "spawned by the non-activating bound query test"]
++    fn scratch_bound_query_child() {
++        if std::env::var_os("NXRT_SCRATCH_QUERY_CHILD").is_none() {
++            return;
++        }
++        assert!(built_pool().is_none());
++        assert!(range_scratch_slots(4096, 1) >= 1);
++        assert!(built_pool().is_none());
++    }
++}
+diff --git a/crates/onnx-runtime-ep-cpu/tests/nbits_input_workspace.rs b/crates/onnx-runtime-ep-cpu/tests/nbits_input_workspace.rs
+index 34aab0728..e424835a3 100644
+--- a/crates/onnx-runtime-ep-cpu/tests/nbits_input_workspace.rs
++++ b/crates/onnx-runtime-ep-cpu/tests/nbits_input_workspace.rs
+@@ -15,7 +15,7 @@ use onnx_runtime_memory_governor::{
+ 
+ #[test]
+ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_untouched() {
+-    let governor = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 372, 0));
++    let governor = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 452, 0));
+     let manager = ProcessMemoryManager::new().unwrap();
+     let pool =
+         HostWorkspacePool::governed(&manager, std::sync::Arc::new(governor.clone())).unwrap();
+@@ -120,7 +120,7 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
+             .unwrap();
+         assert_eq!(
+             req.capacity.minimum(),
+-            116,
++            196,
+             "normal library must admit all four source snapshots"
+         );
+         let mut allocation = provider
+@@ -134,7 +134,7 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
+         }
+         // SAFETY: active exclusive allocation contains the complete byte region.
+         unsafe {
+-            std::ptr::write_bytes(allocation.as_mut_ptr().cast::<u8>(), 0xab, 116);
++            std::ptr::write_bytes(allocation.as_mut_ptr().cast::<u8>(), 0xab, 196);
+         }
+         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
+         kernel
+@@ -152,14 +152,14 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
+         if iteration != 0 {
+             // SAFETY: execution has joined all workers; allocation remains live.
+             let scratch =
+-                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 116) };
++                unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 196) };
+             assert!(scratch.iter().all(|&v| v == 0xab));
+         }
+         provider.deallocate_workspace(allocation).unwrap();
+-        assert_eq!(governor.used(Tier::Host), 372);
++        assert_eq!(governor.used(Tier::Host), 452);
+     }
+     drop(kernel);
+     drop(provider);
+-    pool.trim_idle(116).unwrap();
++    pool.trim_idle(196).unwrap();
+     assert_eq!(governor.used(Tier::Host), 0);
+ }
+diff --git a/crates/onnx-runtime-session/src/executor/tests.rs b/crates/onnx-runtime-session/src/executor/tests.rs
+index 6861ec76d..708488906 100644
+--- a/crates/onnx-runtime-session/src/executor/tests.rs
++++ b/crates/onnx-runtime-session/src/executor/tests.rs
+@@ -16574,8 +16574,11 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
+ 
+ #[test]
+ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
+-    use onnx_runtime_memory_api::Tier;
+-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
++    use onnx_runtime_memory_api::{DeviceKey, Tier};
++    use onnx_runtime_memory_governor::{
++        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
++        ProcessMemoryManager,
++    };
+     let mut graph = Graph::new();
+     graph.opset_imports.insert(String::new(), 24);
+     graph.opset_imports.insert("com.microsoft".into(), 1);
+@@ -16620,11 +16623,21 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
+     graph.add_input(a);
+     graph.add_output(y);
+     graph.insert_node(node);
+-    let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
++    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
++        DeviceKey::HOST,
++        0,
++        1 << 20,
++        0,
++    )));
++    let manager = ProcessMemoryManager::new().unwrap();
++    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+     let memory =
+-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
+-    let resources =
+-        onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
++        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
++            .unwrap();
++    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
++        .unwrap()
++        .with_workspace_pool(pool.clone())
++        .unwrap();
+     let cpu: Arc<dyn ExecutionProvider> =
+         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+     let mut executor = Executor::build(
+@@ -16650,7 +16663,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
+         assert_eq!(output[0].as_bytes(), &[0.5f32.to_le_bytes(); 3].concat());
+         assert_eq!(
+             books.used(Tier::Host),
+-            396,
++            396 + manager.process_used(Tier::Host),
+             "all activation ranks must share one 33*3 f32 expansion"
+         );
+     }
+@@ -16671,12 +16684,18 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
+     );
+     assert_eq!(
+         books.used(Tier::Host),
+-        792,
++        792 + manager.process_used(Tier::Host),
+         "sessions must own distinct expansions"
+     );
+     drop(executor);
+-    assert_eq!(books.used(Tier::Host), 396);
++    assert_eq!(
++        books.used(Tier::Host),
++        396 + manager.process_used(Tier::Host)
++    );
+     drop(peer);
++    assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));
++    pool.trim_idle(u64::MAX).unwrap();
++    assert_eq!(manager.process_used(Tier::Host), 0);
+     assert_eq!(books.used(Tier::Host), 0);
+ }
+ 
+diff --git a/docs/memory/MEMORY_CLEANUP_PLAN.md b/docs/memory/MEMORY_CLEANUP_PLAN.md
+index 37973c335..c8da46f95 100644
+--- a/docs/memory/MEMORY_CLEANUP_PLAN.md
++++ b/docs/memory/MEMORY_CLEANUP_PLAN.md
+@@ -3749,8 +3749,9 @@ separate when required by aliases or dtype. This additional mandatory capacity
+ competes with derived-weight retention on the same ledger;
+ prior unaccounted scratch must not remain available as fictional cache headroom.
+ The prefill plan is built from the live caller Rayon pool, not the ambient pool
+-at kernel construction time. M=1 keeps the existing NUMA/SPMD/Flat scheduler and
+-still needs a worker-scoped decoder borrowing interface. No per-tile loan, new
++at kernel construction time. At this batched-migration revision, M=1 retained
++the NUMA/SPMD/Flat scheduler and callback-local decoders; its subsequent borrowing
++interface is described below. No per-tile loan, new
+ pool, metadata cache or scratch lock is introduced by the batched migration.
+ 
+ The [M1 Max prefill workspace probe](../benchmarks/2026-11-29-m1-nbits-prefill-workspace/README.md)
+@@ -3787,11 +3788,52 @@ fixed-revision links above remain historical evidence.
+   This agrees with the existing nxrt rule: reuse a complete serial phase, while
+   independently live buffers have disjoint regions.
+ 
+-The next single-row NBits migration should therefore lend one decoder row to
++These upstream observations set the single-row NBits requirement: lend one decoder row to
+ an executing worker for its complete drain loop, with a separate caller slot
+ when that caller participates. Preserve existing tile/grain decisions and
+ successful-only output publication. Native SPMD already exposes a worker index;
+ the optional MLAS reference needs its worker-aware callback seam at `run_job`,
+ not another task queue. Flat host preference must still be decided only once,
+-and NUMA retains node-local partitioning. These are implementation requirements,
+-not claims that single-row scratch has already been migrated.
++and NUMA retains node-local partitioning. The implementation below follows these
++requirements; the upstream inspection itself supplies no nxrt performance evidence.
++
++
++### Single-row decoder: operation admission, worker/task borrowing
++
++The single-row implementation extends the existing eight-region operation
++layout. Its decoder region contains N output-staging values followed by
++`slots * K` decoder values. SPMD fixed and stealing dispatch lend one K-row
++per executing worker, including any participating caller; tile count does not
++increase this bound. The optional MLAS research executor passes the execution
++worker index through its existing loop instead of adding a queue or changing
++claim/grain policy. NUMA retains one slot per node-local Rayon chunk, which can
++exceed the node worker count; Flat retains one slot per actual indexed task.
++All dimensions come from live execution geometry.
++
++Admission happens before dispatch. A short bound fails before callbacks; a
++rejected native launch uses only slot zero for the original full-range serial
++fallback. Host preference is probed once at actual launch, while its conservative
++capacity bound can be queried outside the Host scope without constructing the
++native pool. Successful callbacks neither request nor return quota and acquire
++no scratch mutex. Returned callback errors are collected only on failure and
++reported after join; final Y publication follows successful completion.
++
++Retained-weight hits reserve the same conservative fallback capacity but do not
++initialize its decoder region. Generic fallback initializes the full region on
++the dispatcher before lending slots, so NUMA first-touch placement differs from
++callback-local allocations; this change does not establish unchanged NUMA
++locality. The public stateless task API shares the indexed dispatch core through
++a static adapter. Source-level absence of a mode branch does not prove unchanged
++code generation or latency. Focused correctness coverage and matched parent/head
++measurements must accompany the change; previous prefill measurements remain
++historical evidence for their own recorded trees.
++
++
++The single-row planner remains live on retained hits as well as misses.
++Non-resident Flat planning can resolve configured width and task-width policy
++again during refinement and execution. With decode explicitly opted out, asking
++Rayon for the ambient/global width can initialize the global pool on its first
++observation. Only the native task-bound query has a non-construction contract;
++this implementation does not claim all planning is allocation-free. A later
++width-observation simplification must preserve runtime configuration before the
++first fan-out and observed pool geometry, without a new metadata cache.
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/decoder_workspace.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/decoder_workspace.rs
+new file mode 100644
+index 0000000..e984837
+--- /dev/null
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/decoder_workspace.rs
+@@ -0,0 +1,137 @@
++//! Batched row-decoder storage on the caller's already selected Rayon pool.
++//! One column matrix isolates publication; unit-N needs an explicit destination.
++use std::{alloc::Layout, num::NonZeroUsize};
++
++use onnx_runtime_ep_api::Result;
++
++use super::error;
++use crate::kernels::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
++
++#[derive(Clone, Copy)]
++pub(super) struct BatchPlan {
++    projection: DecodedProjectionPlan,
++    rows: usize,
++    k: usize,
++    n: usize,
++}
++impl BatchPlan {
++    pub(super) fn new(rows: usize, k: usize, n: usize) -> Option<Self> {
++        (rows > 1 && n > 0).then(|| Self {
++            projection: DecodedProjectionPlan::for_current_pool(NonZeroUsize::new(1).unwrap()),
++            rows,
++            k,
++            n,
++        })
++    }
++
++    fn elements(self) -> Result<(usize, usize)> {
++        let [columns, decoded] = self
++            .projection
++            .workspace_elements(self.rows, self.k, self.n)?;
++        // Unit-N uses the same destination prefix for staging rather than
++        // transposition. Both paths need exactly one M*N destination matrix.
++        let destination = if self.n == 1 { self.rows } else { columns };
++        let total = destination.checked_add(decoded).ok_or_else(|| {
++            error("batched decoder scratch element count overflows; reduce projection dimensions")
++        })?;
++        Ok((destination, total))
++    }
++
++    pub(super) fn region(self) -> Result<Layout> {
++        let (_, total) = self.elements()?;
++        Layout::array::<f32>(total).map_err(|_|
++            error("batched decoder scratch exceeds addressable capacity; reduce projection dimensions"))
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum DecoderPlan {
++    Single(super::single_row_workspace::SingleRowPlan),
++    Batch(BatchPlan),
++}
++impl DecoderPlan {
++    pub(super) fn new(rows: usize, k: usize, n: usize) -> Result<Self> {
++        if rows == 1 {
++            Ok(Self::Single(
++                super::single_row_workspace::SingleRowPlan::new(n, k)?,
++            ))
++        } else {
++            Ok(Self::Batch(BatchPlan::new(rows, k, n).ok_or_else(|| error("batched row decoder needs nonempty outputs and at least two activation rows; bind valid live geometry"))?))
++        }
++    }
++    pub(super) fn region(self) -> Result<Layout> {
++        match self {
++            Self::Single(plan) => plan.region(),
++            Self::Batch(plan) => plan.region(),
++        }
++    }
++}
++
++pub(super) struct DecoderWorkspace<'a> {
++    plan: Option<DecoderPlan>,
++    scratch: ProjectionScratch<'a>,
++}
++impl<'a> DecoderWorkspace<'a> {
++    pub(super) fn new(plan: Option<DecoderPlan>, scratch: ProjectionScratch<'a>) -> Self {
++        Self { plan, scratch }
++    }
++
++    /// Read sources and initialize decoder storage only on the actual fallback.
++    /// Retained-cache hits never call this operation.
++    pub(super) fn project(
++        &mut self,
++        sources: &mut super::DenseInputWorkspace<'_, '_>,
++        input: &[f32],
++        output: &mut [f32],
++    ) -> Result<()> {
++        let plan = self.plan.ok_or_else(|| error("row decoder has no live output plan; refine the complete nonempty projection before execution"))?;
++        let weights = sources.rows()?;
++        let plan = match plan {
++            DecoderPlan::Single(plan) => {
++                return plan.project(&weights, input, output, &mut self.scratch);
++            }
++            DecoderPlan::Batch(plan) => plan,
++        };
++        let (destination, total) = plan.elements()?;
++        if output.len() != destination {
++            return Err(error(format!(
++                "batched decoder output has {} values, expected {destination}; bind the matching projection shape",
++                output.len()
++            )));
++        }
++        let (staging, decoded) = self
++            .scratch
++            .initialized_prefix(total)?
++            .split_at_mut(destination);
++        let mut execute = |output: &mut [f32], columns: &mut [f32]| {
++            plan.projection.project::<1, _>(
++                input,
++                plan.rows,
++                plan.k,
++                plan.n,
++                None,
++                output,
++                columns,
++                decoded,
++                || {
++                    |feature, row: &mut [f32]| {
++                        weights.decode_row(feature, row);
++                        Ok(())
++                    }
++                },
++                |input, weight, output, rows, k, _| {
++                    super::super::matmul::gemm_bt_serial(input, weight, output, rows, k, 1)
++                },
++            )
++        };
++        if plan.n == 1 {
++            execute(staging, &mut [])?;
++            output.copy_from_slice(staging);
++        } else {
++            // All shards join successfully before project transposes staging
++            // into the actual destination. Errors never publish partial Y.
++            execute(output, staging)?;
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/single_row_workspace.rs b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/single_row_workspace.rs
+new file mode 100644
+index 0000000..27709ef
+--- /dev/null
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/single_row_workspace.rs
+@@ -0,0 +1,168 @@
++//! A decoded row belongs to the selected executor's worker/task for this call.
++use std::{alloc::Layout, num::NonZeroUsize};
++
++use onnx_runtime_ep_api::Result;
++use rayon::prelude::*;
++
++use super::{NBitsDenseRows, PrefillFanOut, error};
++use crate::kernels::decoded_projection::ProjectionScratch;
++
++#[derive(Clone, Copy)]
++enum Executor {
++    Serial,
++    Numa(&'static crate::decode_numa::NumaDecodePools),
++    Spmd(&'static crate::decode_spmd::SpmdDecodePools),
++    Wide { chunk: usize },
++    Flat { chunk: usize },
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct SingleRowPlan {
++    executor: Executor,
++    slots: usize,
++    n: usize,
++    k: NonZeroUsize,
++}
++impl SingleRowPlan {
++    pub(super) fn new(n: usize, k: usize) -> Result<Self> {
++        let (executor, slots) = if let Some(pool) = super::numa_decode_active() {
++            (Executor::Numa(pool), pool.output_scratch_slots(n, k))
++        } else if let Some(pool) = super::spmd_decode_active() {
++            (Executor::Spmd(pool), pool.output_scratch_slots(n, k))
++        } else if super::output_chunk_len_for(2, n, k) >= n
++            || (!super::IN_DECODE_POOL.with(std::cell::Cell::get)
++                && super::decode_threads_override() == Some(1))
++        {
++            // Two is the smallest parallel width. If it cannot split this
++            // projection, neither a larger per-thread work threshold nor the
++            // same minimum output grain can split it at a wider budget.
++            (Executor::Serial, 1)
++        } else {
++            super::with_decode_pool_lazy(|| {
++                let chunk = super::output_chunk_len(n, k);
++                if chunk >= n {
++                    return (Executor::Serial, 1);
++                }
++                match super::flat_fan_out(
++                    n.saturating_mul(k),
++                    1,
++                    crate::task_runtime::planning_width,
++                    super::effective_fan_out_width(),
++                ) {
++                    PrefillFanOut::Wide => (Executor::Wide { chunk }, n.div_ceil(chunk)),
++                    PrefillFanOut::TaskRuntime => (
++                        Executor::Flat { chunk },
++                        crate::task_runtime::range_scratch_slots(n, chunk),
++                    ),
++                }
++            })?
++        };
++        let k = NonZeroUsize::new(k).ok_or_else(|| error("single-row decoder requires positive K; bind the MatMulNBits contraction dimension"))?;
++        Ok(Self {
++            executor,
++            slots,
++            n,
++            k,
++        })
++    }
++
++    fn elements(self) -> Result<usize> {
++        self.slots.checked_mul(self.k.get()).and_then(|n| n.checked_add(self.n))
++            .ok_or_else(|| error("single-row decoder scratch exceeds addressable capacity; reduce projection dimensions or worker count"))
++    }
++    pub(super) fn region(self) -> Result<Layout> {
++        Layout::array::<f32>(self.elements()?).map_err(|_|
++            error("single-row decoder scratch exceeds addressable f32 layout; reduce projection dimensions or worker count"))
++    }
++    pub(super) fn project(
++        self,
++        rows: &NBitsDenseRows<'_>,
++        input: &[f32],
++        output: &mut [f32],
++        scratch: &mut ProjectionScratch<'_>,
++    ) -> Result<()> {
++        let k = self.k.get();
++        if input.len() != k || output.len() != self.n {
++            return Err(error(format!(
++                "single-row decoder expects K={} input and N={} output values, received {} and {}; bind the matching live projection geometry",
++                k,
++                self.n,
++                input.len(),
++                output.len()
++            )));
++        }
++        let (staging, decoded) = scratch
++            .initialized_prefix(self.elements()?)?
++            .split_at_mut(self.n);
++        let compute = |start: usize, output: &mut [f32], decoder: &mut [f32]| {
++            for (column, value) in output.iter_mut().enumerate() {
++                rows.decode_row(start + column, decoder);
++                *value = super::dot_f32(input, decoder);
++            }
++            Ok(())
++        };
++        super::with_decode_pool_lazy(|| -> Result<()> {
++            match self.executor {
++                Executor::Serial => compute(0, staging, &mut decoded[..k]),
++                Executor::Spmd(pool) => {
++                    #[cfg(test)]
++                    super::SPMD_TEST_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    pool.dispatch_output_rows_with_scratch(staging, k, decoded, &compute)
++                }
++                Executor::Numa(pool) => {
++                    pool.dispatch_output_rows_with_scratch(staging, k, decoded, &compute)
++                }
++                Executor::Wide { chunk } => {
++                    let failure = crate::scoped_scratch::DispatchFailure::new();
++                    let mut dispatch = || {
++                        staging
++                            .par_chunks_mut(chunk)
++                            .zip(decoded.par_chunks_mut(k))
++                            .enumerate()
++                            .for_each(|(task, (output, decoder))| {
++                                failure.record(compute(task * chunk, output, decoder));
++                            })
++                    };
++                    if super::deferred_decode_width().is_some() {
++                        super::install_deferred_decode_pool(dispatch);
++                    } else {
++                        dispatch();
++                    }
++                    failure.finish()
++                }
++                Executor::Flat { chunk } => {
++                    let backend = crate::task_runtime::output_ranges_with_scratch(
++                        staging, chunk, decoded, k, compute,
++                    )?;
++                    #[cfg(test)]
++                    super::FLAT_FAN_OUT_TEST_BACKEND.with(|cell| cell.set(Some(backend)));
++                    #[cfg(not(test))]
++                    let _ = backend;
++                    Ok(())
++                }
++            }
++        })??;
++        output.copy_from_slice(staging);
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn smallest_parallel_width_serial_bound_holds_at_every_wider_budget() {
++        use super::super::output_chunk_len_for;
++        for n in [0, 1, 15, 16, 17, 31, 32, 63, 128, 4096, usize::MAX / 2] {
++            for k in [1, 16, 255, 256, 1024, usize::MAX / 2] {
++                if output_chunk_len_for(2, n, k) >= n {
++                    for width in [3, 4, 8, 16, 48, 49, 128, 1024] {
++                        assert!(
++                            output_chunk_len_for(width, n, k) >= n,
++                            "n={n} k={k} width={width}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/onnx-runtime-ep-cpu/src/scoped_scratch.rs b/crates/onnx-runtime-ep-cpu/src/scoped_scratch.rs
+new file mode 100644
+index 0000000..66fb05b
+--- /dev/null
++++ b/crates/onnx-runtime-ep-cpu/src/scoped_scratch.rs
+@@ -0,0 +1,113 @@
++//! Exclusive slots borrowed for one blocking scheduler invocation.
++use std::marker::PhantomData;
++
++use onnx_runtime_ep_api::{EpError, Result};
++
++pub(crate) struct ScratchSlots<'a, T> {
++    base: *mut T,
++    width: usize,
++    slots: usize,
++    _borrow: PhantomData<&'a mut [T]>,
++}
++// SAFETY: constructing the table exclusively borrows the complete backing.
++// Each scheduler must prove unique concurrently live slot indices and join all
++// callbacks before returning. T: Send permits moving that exclusive borrow.
++unsafe impl<T: Send> Sync for ScratchSlots<'_, T> {}
++
++impl<'a, T> ScratchSlots<'a, T> {
++    pub(crate) fn new(
++        context: &str,
++        storage: &'a mut [T],
++        width: usize,
++        slots: usize,
++    ) -> Result<Self> {
++        let required = width.checked_mul(slots).ok_or_else(|| EpError::KernelFailed(
++            format!("{context}: {slots} scratch slots of {width} values overflow; reduce worker or projection dimensions")
++        ))?;
++        if required > storage.len() {
++            return Err(EpError::KernelFailed(format!(
++                "{context}: needs {slots} scratch slots of {width} values ({required} total), received {}; reprepare and admit the current execution bound before dispatch",
++                storage.len()
++            )));
++        }
++        Ok(Self {
++            base: storage.as_mut_ptr(),
++            width,
++            slots,
++            _borrow: PhantomData,
++        })
++    }
++
++    /// # Safety
++    /// Index must name a slot not in use by another callback. The scheduler
++    /// must join every callback before this table or its backing can retire.
++    /// Borrowed values cannot escape the closure.
++    pub(crate) unsafe fn with_slot<R>(&self, index: usize, body: impl FnOnce(&mut [T]) -> R) -> R {
++        assert!(
++            index < self.slots,
++            "scheduler scratch index exceeds its admitted slot bound"
++        );
++        // SAFETY: construction checked the full product and capacity. The
++        // caller proves this short exclusive slot does not overlap live work.
++        let values = unsafe {
++            std::slice::from_raw_parts_mut(self.base.add(index * self.width), self.width)
++        };
++        body(values)
++    }
++}
++
++/// Only failed callbacks acquire the mutex. Successful task/drain iterations
++/// have no lock or scratch-admission operation; finish follows the scheduler join.
++pub(crate) struct DispatchFailure(std::sync::Mutex<Option<EpError>>);
++impl DispatchFailure {
++    pub(crate) fn new() -> Self {
++        Self(std::sync::Mutex::new(None))
++    }
++    pub(crate) fn record(&self, result: Result<()>) {
++        if let Err(error) = result {
++            self.0
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++                .get_or_insert(error);
++        }
++    }
++    pub(crate) fn finish(self) -> Result<()> {
++        match self.0.into_inner().unwrap_or_else(|p| p.into_inner()) {
++            Some(error) => Err(error),
++            None => Ok(()),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn simultaneous_slots_retag_only_their_own_values() {
++        let mut storage = [29u32; 11];
++        {
++            let slots = ScratchSlots::new("borrow proof", &mut storage[..8], 4, 2).unwrap();
++            let barrier = std::sync::Barrier::new(2);
++            std::thread::scope(|scope| {
++                let slots = &slots;
++                let barrier = &barrier;
++                for slot in 0..2 {
++                    scope.spawn(move || {
++                        // SAFETY: each joined thread owns one distinct slot.
++                        unsafe {
++                            slots.with_slot(slot, |values| {
++                                values.fill(slot as u32);
++                                barrier.wait();
++                                assert!(values.iter().all(|&v| v == slot as u32));
++                                barrier.wait();
++                                values[0] += 10;
++                            });
++                        }
++                    });
++                }
++            });
++        }
++        assert_eq!(storage, [10, 0, 0, 0, 11, 1, 1, 1, 29, 29, 29]);
++    }
++}

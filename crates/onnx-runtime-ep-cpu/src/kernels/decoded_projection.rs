@@ -282,6 +282,7 @@ impl<'a> ProjectionScratch<'a> {
 /// The initialized destination is caller-owned staging: geometry failures leave
 /// it untouched, while a later decoder/dispatch failure may modify it. Callers
 /// publish actual tensor outputs only after successful computation.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_decoded_grouped_into<const FEATURE_TILE: usize, D>(
     context: &str,

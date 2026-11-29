@@ -47,7 +47,7 @@ fn main() {
     report(
         "dispatch/eigen-style",
         measure(DISPATCH_ITERS, |iter| {
-            eigen.parallel_for(0, dispatch_items, GRAIN, |begin, end| {
+            eigen.parallel_for(0, dispatch_items, GRAIN, |_worker, begin, end| {
                 std::hint::black_box(((begin as u64) << 32) ^ end as u64 ^ iter as u64);
             });
         }),
@@ -77,7 +77,7 @@ fn main() {
     report(
         "contention/eigen-style",
         measure(THROUGHPUT_ITERS, |iter| {
-            eigen.parallel_for(0, ITEMS, GRAIN, |begin, end| {
+            eigen.parallel_for(0, ITEMS, GRAIN, |_worker, begin, end| {
                 simulated_contention(iter, begin);
                 burn(&checksum, begin, end);
             });

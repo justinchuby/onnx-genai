@@ -1,0 +1,10 @@
+{
+  "validated_revision": "1383819fc59b22a2a914666da32ca3af1c239830",
+  "base": "b0aabb70730f90886a5eb09b1485807625e9c48d",
+  "final_command_count": 10,
+  "all_final_commands_passed": true,
+  "reference_case_tier_opt_out": false,
+  "runtime_fingerprints_match": "../borrowed-plan/receipt.json",
+  "local_miri": "toolchain unavailable; CI selector added",
+  "cuda_execution": "not performed"
+}

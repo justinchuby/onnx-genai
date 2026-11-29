@@ -1,0 +1,138 @@
+[
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 2445 tests\n....................................................................................... 87/2445\n.....................................................i............i.................... 174/2445\n.........................i............................................................. 261/2445\n.........................................................i............................. 348/2445\n...............................................i....................................... 435/2445\n....................................................................................... 522/2445\n...............................................................i....................... 609/2445\n....................................................................................... 696/2445\n....................................................................................... 783/2445\n..................................................................................i.... 870/2445\n....................................................................................... 957/2445\n...................i.................i................................................. 1044/2445\n...................................................................................ii.. 1131/2445\n....................................................................................... 1218/2445\n..................i.....................i.............................................. 1305/2445\n....................................................................................... 1392/2445\n.........................................................i............................. 1479/2445\n........................................i.............................................. 1566/2445\n..............i...........ii...........................................i............... 1653/2445\n....................................................................................... 1740/2445\n....................................................................................... 1827/2445\n.i............................................................................i........ 1914/2445\n....................................................................................... 2001/2445\n....................ii.......ii........................................................ 2088/2445\n....................................................................................... 2175/2445\n....................................................................................... 2262/2445\n....................................................................................... 2349/2445\n.....................................................i................................. 2436/2445\n.........\ntest result: ok. 2419 passed; 0 failed; 26 ignored; 0 measured; 0 filtered out; finished in 46.78s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--lib"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 458 tests\n....................................................................................... 87/458\n....................................................................................... 174/458\n....................................................................................... 261/458\n....................................................................................... 348/458\n....................................................................................... 435/458\n.......................\ntest result: ok. 458 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--test",
+      "control_flow",
+      "--test",
+      "projection_fusion",
+      "--test",
+      "quantized_matmul",
+      "--test",
+      "quantized_grouped",
+      "--test",
+      "qmoe_routing_workspace"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 29 tests\n.............................\ntest result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n\n\nrunning 6 tests\n......\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.27s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n\nrunning 5 tests\n.....\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "build",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu-plugin"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu-plugin",
+      "--test",
+      "plugin_ort_e2e"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 88 tests\n.2026-11-29 03:42:57.361 plugin_ort_e2e-3317000dceecec38[37165:26384850] 2026-11-29 03:42:57.361323 [W:onnxruntime:nxrt-test-process, telemetry_1ds.cc:613 operator()] Failed to persist telemetry device ID; using an in-memory identifier\n..2026-11-29 03:42:58.132 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.132194 [W:onnxruntime:, graph.cc:1492 Graph] Initializer B appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n2026-11-29 03:42:58.132 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.132394 [W:onnxruntime:, graph.cc:1492 Graph] Initializer scales appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n2026-11-29 03:42:58.139 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.139853 [W:onnxruntime:, graph.cc:1492 Graph] Initializer B appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n2026-11-29 03:42:58.140 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.140027 [W:onnxruntime:, graph.cc:1492 Graph] Initializer scales appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n2026-11-29 03:42:58.143 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.143361 [W:onnxruntime:, graph.cc:1492 Graph] Initializer B appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n2026-11-29 03:42:58.143 plugin_ort_e2e-3317000dceecec38[37165:26384846] 2026-11-29 03:42:58.143492 [W:onnxruntime:, graph.cc:1492 Graph] Initializer scales appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n................................................2026-11-29 03:43:00.584 plugin_ort_e2e-3317000dceecec38[37165:26385813] 2026-11-29 03:43:00.584811 [W:onnxruntime:, graph.cc:1492 Graph] Initializer scale appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n.......2026-11-29 03:43:00.653 plugin_ort_e2e-3317000dceecec38[37165:26386025] 2026-11-29 03:43:00.653661 [W:onnxruntime:, transpose_optimizer.cc:37 ApplyImpl] Transpose optimizer failed: Unsupported ONNX opset: 29\n2026-11-29 03:43:00.654 plugin_ort_e2e-3317000dceecec38[37165:26386025] 2026-11-29 03:43:00.654890 [W:onnxruntime:, transpose_optimizer.cc:37 ApplyImpl] Transpose optimizer failed: Unsupported ONNX opset: 29\n.....i.onnx-genai: native CPU worker affinity policy: ONNX_GENAI_CPU_DECODE_AFFINITY unset and CPU pinning is not supported on this OS; decode pool left unpinned. This configures CPU kernels only and does not select the decode backend\n.............2026-11-29 03:43:01.730 plugin_ort_e2e-3317000dceecec38[37165:26386130] 2026-11-29 03:43:01.730125 [W:onnxruntime:, graph.cc:1492 Graph] Initializer axes appears in graph inputs and will not be treated as constant value/weight. This may prevent some of the graph optimizations, like const folding. Move it out of graph inputs if there is no need to override it, by either re-generating the model with latest exporter/converter or with the tool onnxruntime/tools/python/remove_initializer_from_input.py.\n......... 87/88\n.\ntest result: ok. 87 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.17s\n\n"
+  },
+  {
+    "command": [
+      "python3",
+      ".github/scripts/verify_documented_env_vars.py"
+    ],
+    "exit_code": 0,
+    "output": "env var honesty: 145 documented, 14 known-unimplemented, all accounted for\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--features",
+      "mlas",
+      "--lib",
+      "nbits_shape_variants_share_one_reference_pack",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "output": "\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 459 filtered out; finished in 0.03s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "-q",
+      "-p",
+      "onnx-runtime-session",
+      "--features",
+      "mlas",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--check"
+    ],
+    "exit_code": 0,
+    "output": ""
+  }
+]
