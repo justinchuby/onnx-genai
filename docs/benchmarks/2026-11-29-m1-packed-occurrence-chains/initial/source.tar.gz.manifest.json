@@ -1,0 +1,126 @@
+{
+  "baseline/source/.cargo/config.toml": {
+    "bytes": 41,
+    "sha256": "783fdc447abb5b8f8b5652157aa9ede64da640813fa89679c29c5251c8e0cbe6"
+  },
+  "baseline/source/Cargo.lock": {
+    "bytes": 126690,
+    "sha256": "ef44a30b4bdbb9807f4c8c05a1f3fa9f0ecb2af991e3e3e9edffcc5b843bff8d"
+  },
+  "baseline/source/Cargo.toml": {
+    "bytes": 15196,
+    "sha256": "323773a6ee5d1a2b46a4633347aad14d4501b314a85b1fb09f551f902758e73b"
+  },
+  "baseline/source/crates/onnx-runtime-ep-api/src/lib.rs": {
+    "bytes": 8401,
+    "sha256": "b5449d67dc6fdbebde9ae739fc120a63d8807dc5771707da84acfe3a3729951e"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/Cargo.toml": {
+    "bytes": 5363,
+    "sha256": "eb5e75675cbf314b43ed0b66613f1278e5b1622cd32b3e50d6a5fb66eca22a2c"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": {
+    "bytes": 12827,
+    "sha256": "19b70f70ac3fcf17a0a69ef48387d2a4d0d5fff26a91081c39065339824deab9"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": {
+    "bytes": 41220,
+    "sha256": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": {
+    "bytes": 167560,
+    "sha256": "62aeafcee65e81c7f54c87c2ed45156266b038c33314220fce19877e981286b3"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": {
+    "bytes": 5416,
+    "sha256": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": {
+    "bytes": 4590,
+    "sha256": "81d1925e412deb4858bcd4ebbed95b81413d72c338b8a224ec41c88c2f3aea2d"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": {
+    "bytes": 30640,
+    "sha256": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+  },
+  "baseline/source/crates/onnx-runtime-ep-cpu/src/lib.rs": {
+    "bytes": 12094,
+    "sha256": "ec284082fc30e13abae7ce9d724fdf4cda19623499c42a0d0bffa70775ca6240"
+  },
+  "baseline/source/crates/onnx-runtime-memory-api/src/lib.rs": {
+    "bytes": 7691,
+    "sha256": "4ec4bd088d95f0463b41f4949707b662b311794253a37648824439906642365d"
+  },
+  "baseline/source/crates/onnx-runtime-memory-governor/src/lib.rs": {
+    "bytes": 125757,
+    "sha256": "83d4b397477b13d537c89cdf608a6613b5599dd8672048adcee46f8364fa170f"
+  },
+  "baseline/source/rust-toolchain.toml": {
+    "bytes": 3049,
+    "sha256": "b7dc2284d89b6c73ea37df1158e9705b1ccd0bfcca6d4fbb628f17f84d5a32f2"
+  },
+  "candidate/source/.cargo/config.toml": {
+    "bytes": 41,
+    "sha256": "783fdc447abb5b8f8b5652157aa9ede64da640813fa89679c29c5251c8e0cbe6"
+  },
+  "candidate/source/Cargo.lock": {
+    "bytes": 126690,
+    "sha256": "ef44a30b4bdbb9807f4c8c05a1f3fa9f0ecb2af991e3e3e9edffcc5b843bff8d"
+  },
+  "candidate/source/Cargo.toml": {
+    "bytes": 15196,
+    "sha256": "323773a6ee5d1a2b46a4633347aad14d4501b314a85b1fb09f551f902758e73b"
+  },
+  "candidate/source/crates/onnx-runtime-ep-api/src/lib.rs": {
+    "bytes": 8401,
+    "sha256": "b5449d67dc6fdbebde9ae739fc120a63d8807dc5771707da84acfe3a3729951e"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/Cargo.toml": {
+    "bytes": 5363,
+    "sha256": "eb5e75675cbf314b43ed0b66613f1278e5b1622cd32b3e50d6a5fb66eca22a2c"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs": {
+    "bytes": 13960,
+    "sha256": "bc632a5ba1795560545ad9b6d8669abcd5606ef2745629ecf9d5a552e4a6d68d"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs": {
+    "bytes": 41220,
+    "sha256": "8619508f290b5ea461df384c242d9c2d6d21ce3fd996eafc9e50872d98b4418f"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": {
+    "bytes": 167577,
+    "sha256": "99254e038a55566ca99d92d2fd95ac9b7054dd79717a176dd08cdcbe5bc237c7"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/ordered_dot.rs": {
+    "bytes": 6259,
+    "sha256": "f74be7b48cede55a3c38154af9a221574167a5530f11310eb8cddd7fb99a62aa"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/packed_occurrence_process.rs": {
+    "bytes": 5416,
+    "sha256": "5662ef231a844ca100aa4bcef896750beef98e93d7e8df1a6e58dea72868d63e"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": {
+    "bytes": 5328,
+    "sha256": "51ee61605a66a9fa2ad12268522888e8ddec1cf4b3c564612545e231b1b38934"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": {
+    "bytes": 30640,
+    "sha256": "60282de97454c18177d00768faf7169983c70f3536db8275602d098c5613b1ed"
+  },
+  "candidate/source/crates/onnx-runtime-ep-cpu/src/lib.rs": {
+    "bytes": 12094,
+    "sha256": "ec284082fc30e13abae7ce9d724fdf4cda19623499c42a0d0bffa70775ca6240"
+  },
+  "candidate/source/crates/onnx-runtime-memory-api/src/lib.rs": {
+    "bytes": 7691,
+    "sha256": "4ec4bd088d95f0463b41f4949707b662b311794253a37648824439906642365d"
+  },
+  "candidate/source/crates/onnx-runtime-memory-governor/src/lib.rs": {
+    "bytes": 125757,
+    "sha256": "83d4b397477b13d537c89cdf608a6613b5599dd8672048adcee46f8364fa170f"
+  },
+  "candidate/source/rust-toolchain.toml": {
+    "bytes": 3049,
+    "sha256": "b7dc2284d89b6c73ea37df1158e9705b1ccd0bfcca6d4fbb628f17f84d5a32f2"
+  }
+}

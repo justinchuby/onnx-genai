@@ -1,0 +1,7 @@
+
+running 2 tests
+test kernels::ordered_dot::tests::four_rows_keep_separate_multiply_add_and_nonfinite_contract ... ok
+test kernels::ordered_dot::tests::four_rows_preserve_each_scalar_chain_across_blocks_and_read_aliases ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2449 filtered out; finished in 0.00s
+

@@ -82,3 +82,9 @@ docs/benchmarks/2026-11-29-m1-qmoe-owned-refill/validation/*.log whitespace=-bla
 docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/** -text
 docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab
 docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/validation/*.log whitespace=-blank-at-eof
+
+# Frozen packed-occurrence cohorts retain raw evidence byte-for-byte.
+docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/** -text
+docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab
+docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/validation/*.log whitespace=-blank-at-eof
+docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/optimized-helper.stdout whitespace=-blank-at-eof

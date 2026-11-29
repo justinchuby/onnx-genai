@@ -1,0 +1,8 @@
+
+running 1 test
+onnx-genai: CPU decode budget 1 bounded the global Rayon pool (prefill/MLAS parallelism capped at 1 workers)
+OCCURRENCE_PROCESS,routed,2,0,0,1,0,3184,1737729670121976741,2080,3184
+test kernels::routed_moe::packed_tests::packed_occurrence_whole_process ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2450 filtered out; finished in 0.01s
+

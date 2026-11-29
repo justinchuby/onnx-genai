@@ -1,0 +1,8 @@
+   Compiling onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)
+   Compiling onnx-runtime-ep-cpu v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu)
+    Finished `test` profile [unoptimized] target(s) in 21.75s
+     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_cpu-d7c0f567211e4c44)
+kernels::ordered_dot::tests::four_rows_keep_separate_multiply_add_and_nonfinite_contract: test
+kernels::ordered_dot::tests::four_rows_preserve_each_scalar_chain_across_blocks_and_read_aliases: test
+
+2 tests, 0 benchmarks
