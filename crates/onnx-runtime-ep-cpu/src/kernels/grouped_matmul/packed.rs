@@ -20,7 +20,9 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 }
 impl Packed {
     fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
-        let indices = if l.k != 0 && l.routes > 1 {
+        // Snapshot rows use the scalar traversal, so only borrowable rows need
+        // a permutation. Preparation and execution share this exact layout.
+        let indices = if l.k != 0 && l.routes > 1 && row_elements == 0 {
             l.routes.checked_mul(2).ok_or_else(|| {
                 error("routing order workspace length overflows; reduce group_indices dimensions")
             })?
