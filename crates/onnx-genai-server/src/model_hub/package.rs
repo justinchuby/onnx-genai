@@ -473,27 +473,29 @@ pub(crate) mod tests {
         let mut manifest =
             serde_json::json!({"schema_version":"1.0","components":{"model":reference}});
         if default_selection && matches!(fault, None | Some("cpu_first")) {
+            // AUX is a Windows device name, including as a directory component.
+            // Keep the actual download/restart fixture portable across hosts.
             let auxiliary = serde_json::json!({"component_name":"auxiliary","variants":{
-                "gpu":{"variant_directory":"aux/gpu","ep":"CUDAExecutionProvider"},
-                "cpu":{"variant_directory":"aux/cpu","ep":"CPUExecutionProvider"}
+                "gpu":{"variant_directory":"auxiliary/gpu","ep":"CUDAExecutionProvider"},
+                "cpu":{"variant_directory":"auxiliary/cpu","ep":"CPUExecutionProvider"}
             }});
             files.insert(
-                "aux/component.json".into(),
+                "auxiliary/component.json".into(),
                 serde_json::to_vec(&auxiliary).unwrap(),
             );
             files.insert(
-                "aux/gpu/declared.bin".into(),
+                "auxiliary/gpu/declared.bin".into(),
                 b"declared GPU component payload".to_vec(),
             );
             files.insert(
-                "aux/cpu/declared.bin".into(),
+                "auxiliary/cpu/declared.bin".into(),
                 b"declared CPU component payload".to_vec(),
             );
             files.insert(
                 "unrelated/provenance.txt".into(),
                 b"not an executable component root".to_vec(),
             );
-            manifest["components"]["auxiliary"] = serde_json::json!("aux/component.json");
+            manifest["components"]["auxiliary"] = serde_json::json!("auxiliary/component.json");
         }
         match fault {
             Some("version") => manifest["schema_version"] = serde_json::json!("2.0"),
@@ -772,7 +774,7 @@ pub(crate) mod tests {
                 assert!(plan.files().all(|(name, _)| name == "manifest.json"
                     || name.starts_with("small/")
                     || (default_selection
-                        && (name.starts_with("large/") || name.starts_with("aux/")))
+                        && (name.starts_with("large/") || name.starts_with("auxiliary/")))
                     || name.starts_with("components/")
                     || name.starts_with("shared_assets/")));
                 let plan = DownloadPlan::decode(&plan.encode().unwrap(), limits).unwrap();
@@ -866,9 +868,9 @@ pub(crate) mod tests {
                 assert!(!transfer.path().join("unrelated").exists());
                 if default_selection {
                     for path in [
-                        "aux/component.json",
-                        "aux/gpu/declared.bin",
-                        "aux/cpu/declared.bin",
+                        "auxiliary/component.json",
+                        "auxiliary/gpu/declared.bin",
+                        "auxiliary/cpu/declared.bin",
                     ] {
                         assert!(transfer.path().join(path).is_file());
                     }
@@ -1055,10 +1057,15 @@ pub(crate) mod tests {
             .unwrap();
             let transfer = cache.begin_seeded(plan, &[]).unwrap();
             let (_control, mut pause) = tokio::sync::watch::channel(false);
-            let crate::model_cache::TransferOutcome::Complete(completed) =
-                transfer.run(&client, &mut pause, |_| {}).await
-            else {
-                panic!("selected composed package transfer must complete");
+            let completed = match transfer.run(&client, &mut pause, |_| {}).await {
+                crate::model_cache::TransferOutcome::Complete(completed) => completed,
+                crate::model_cache::TransferOutcome::Failed(failure) => panic!(
+                    "selected composed package transfer failed: {:#}; inspect the fixture's portable file paths and retry",
+                    failure.cause
+                ),
+                crate::model_cache::TransferOutcome::Paused(_) => panic!(
+                    "selected composed package transfer paused unexpectedly; retain its live false pause sender until completion"
+                ),
             };
             let published = completed.publish().unwrap();
             assert_eq!(
@@ -1259,10 +1266,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let transfer = cache.begin_seeded(plan, &[]).unwrap();
-        let crate::model_cache::TransferOutcome::Complete(completed) =
-            transfer.run(&client, &mut pause, |_| {}).await
-        else {
-            panic!("corrected default package must complete")
+        let completed = match transfer.run(&client, &mut pause, |_| {}).await {
+            crate::model_cache::TransferOutcome::Complete(completed) => completed,
+            crate::model_cache::TransferOutcome::Failed(failure) => panic!(
+                "corrected default package failed: {:#}; inspect the fixture's portable file paths and retry",
+                failure.cause
+            ),
+            crate::model_cache::TransferOutcome::Paused(_) => panic!(
+                "corrected default package paused unexpectedly; retain its live false pause sender until completion"
+            ),
         };
         let published = completed.publish().unwrap();
         assert_eq!(published.id(), "owner/package");
@@ -1513,7 +1525,7 @@ pub(crate) mod tests {
         let info: RepositoryInfo = serde_json::from_slice(&bytes).unwrap();
         let indexes = [
             "manifest.json",
-            "aux/component.json",
+            "auxiliary/component.json",
             "components/component.json",
         ];
         let manifest_file = info
