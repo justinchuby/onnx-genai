@@ -19734,3 +19734,84 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
         executor.run(&[("borrowed", &fresh)]).unwrap();
     }
 }
+
+#[test]
+fn child_plan_lookup_borrows_owned_and_scoped_capture_geometry_without_allocating() {
+    let mut child = captured_add_child("borrowed-signatures");
+    let input = Tensor::from_f32(&[1], &[1.]).unwrap();
+    let capture = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let mut owned = HashMap::from([("captured".to_string(), capture)]);
+    child.run(&[&input], &owned).unwrap();
+    let source = ExternalBindings::default();
+    let empty_scoped = HashMap::new();
+    let scope = ChildCaptureScope {
+        owned: &owned,
+        scoped: &empty_scoped,
+        source: &source,
+    };
+    let (hit, allocations) = count_host_allocations(|| child.cached_plan_index(&[&input], &scope));
+    assert_eq!(hit.unwrap(), Some(0));
+    assert_eq!(
+        allocations, 0,
+        "a cached lookup must not allocate a signature or clone any shape"
+    );
+    let wider = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+    let (miss, allocations) = count_host_allocations(|| child.cached_plan_index(&[&wider], &scope));
+    assert_eq!(miss.unwrap(), None);
+    assert_eq!(
+        allocations, 0,
+        "a miss compares borrowed metadata before compiling a new signature"
+    );
+    let changed_dtype = Tensor::from_raw(DataType::Int32, vec![1], &1i32.to_le_bytes()).unwrap();
+    assert_eq!(
+        child.cached_plan_index(&[&changed_dtype], &scope).unwrap(),
+        None
+    );
+
+    let borrowed = &owned["captured"];
+    let scoped = HashMap::from([(
+        "captured".to_string(),
+        ExternalValue {
+            dtype: borrowed.dtype,
+            shape: borrowed.shape.clone(),
+            ptr: borrowed.as_bytes().as_ptr() as usize,
+            len: borrowed.as_bytes().len(),
+            alignment: 4,
+            device: borrowed.device(),
+            accepts_subshape: false,
+            strides: None,
+            fixed_stride_shape: None,
+        },
+    )]);
+    let no_owned = HashMap::new();
+    let source = ExternalBindings {
+        lifetime: RunBindingLifetime::Scoped,
+        ..Default::default()
+    };
+    let scope = ChildCaptureScope {
+        owned: &no_owned,
+        scoped: &scoped,
+        source: &source,
+    };
+    let (hit, allocations) = count_host_allocations(|| child.cached_plan_index(&[&input], &scope));
+    assert_eq!(hit.unwrap(), Some(0));
+    assert_eq!(
+        allocations, 0,
+        "temporary captures must use the same metadata comparison without owning shape copies"
+    );
+
+    owned.clear();
+    let scope = ChildCaptureScope {
+        owned: &owned,
+        scoped: &empty_scoped,
+        source: &source,
+    };
+    let error = child
+        .cached_plan_index(&[&wider], &scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("captured") && error.contains("borrowed-signatures"),
+        "{error}"
+    );
+}

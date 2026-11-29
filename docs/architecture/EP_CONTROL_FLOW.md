@@ -97,6 +97,13 @@ outbound reader closes only such a callback root using the enclosing node's
 implicit-input descriptors. Recursively imported bodies keep their ONNX formal
 arity and lexical links.
 
+Child plan lookup reads borrowed dtype/shape metadata directly from formal
+inputs and either owned or scoped captures. It checks the most recent plan
+first, preserves that plan in place on a hit, and copies shapes into an owned
+signature only on a miss. The existing bounded LRU still admits distinct
+geometries and evicts the oldest signature. Missing captures remain named
+errors, including when another input's geometry already differs.
+
 ## Runtime input loans
 
 A run scope holds the executor borrow until every temporary input alias has been

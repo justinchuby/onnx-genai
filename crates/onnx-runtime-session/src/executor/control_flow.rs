@@ -305,6 +305,52 @@ impl ChildExecutor {
         )
     }
 
+    fn external_metadata<'a>(
+        &'a self,
+        formal_inputs: &'a [&'a Tensor],
+        scope: &'a ChildCaptureScope<'_>,
+    ) -> impl Iterator<Item = Result<(DataType, &'a [usize])>> + 'a {
+        formal_inputs
+            .iter()
+            .map(|tensor| Ok((tensor.dtype, tensor.shape.as_slice())))
+            .chain(self.capture_names.iter().map(|name| {
+                if let Some(value) = scope.scoped.get(name) {
+                    Ok((value.dtype, value.shape.as_slice()))
+                } else {
+                    scope
+                        .owned
+                        .get(name)
+                        .map(|tensor| (tensor.dtype, tensor.shape.as_slice()))
+                        .ok_or_else(|| missing_capture_error(&self.name, name))
+                }
+            }))
+    }
+
+    /// Inspect borrowed metadata, most recent plan first. Only a cache miss
+    /// copies shapes into the new plan's owned signature.
+    pub(super) fn cached_plan_index(
+        &self,
+        formal_inputs: &[&Tensor],
+        scope: &ChildCaptureScope<'_>,
+    ) -> Result<Option<usize>> {
+        for (index, compiled) in self.compiled.iter().enumerate().rev() {
+            if compiled.signature.len() != formal_inputs.len() + self.capture_names.len() {
+                continue;
+            }
+            let matches = self
+                .external_metadata(formal_inputs, scope)
+                .zip(&compiled.signature)
+                .try_fold(true, |matches, (metadata, signature)| -> Result<bool> {
+                    let (dtype, shape) = metadata?;
+                    Ok(matches && signature.dtype == dtype && signature.shape == shape)
+                })?;
+            if matches {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn run_with_workspace(
         &mut self,
         formal_inputs: &[&Tensor],
@@ -320,39 +366,23 @@ impl ChildExecutor {
             )));
         }
 
-        let mut signature: Vec<_> = formal_inputs
-            .iter()
-            .map(|tensor| ChildInputSignature {
-                dtype: tensor.dtype,
-                shape: tensor.shape.clone(),
-            })
-            .collect();
-        for name in &self.capture_names {
-            if let Some(value) = scope.scoped.get(name) {
-                signature.push(ChildInputSignature {
-                    dtype: value.dtype,
-                    shape: value.shape.clone(),
-                });
-            } else {
-                let tensor = scope
-                    .owned
-                    .get(name)
-                    .ok_or_else(|| missing_capture_error(&self.name, name))?;
-                signature.push(ChildInputSignature {
-                    dtype: tensor.dtype,
-                    shape: tensor.shape.clone(),
-                });
+        let cache_index = if let Some(index) = self.cached_plan_index(formal_inputs, &scope)? {
+            let most_recent = self.compiled.len() - 1;
+            if index != most_recent {
+                let compiled = self.compiled.remove(index);
+                self.compiled.push(compiled);
             }
-        }
-        let cache_index = if let Some(index) = self
-            .compiled
-            .iter()
-            .position(|compiled| compiled.signature == signature)
-        {
-            let compiled = self.compiled.remove(index);
-            self.compiled.push(compiled);
-            self.compiled.len() - 1
+            most_recent
         } else {
+            let signature = self
+                .external_metadata(formal_inputs, &scope)
+                .map(|metadata| {
+                    metadata.map(|(dtype, shape)| ChildInputSignature {
+                        dtype,
+                        shape: shape.to_vec(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             let compiled = self.compile(signature)?;
             if self.compiled.len() == CHILD_EXECUTOR_CACHE_CAPACITY {
                 self.compiled.remove(0);
