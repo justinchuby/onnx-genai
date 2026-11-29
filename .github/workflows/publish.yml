@@ -211,6 +211,7 @@ jobs:
           publish_crate onnx-genai-llguidance
           publish_crate onnx-genai-engine
           publish_crate onnx-genai
+          publish_crate onnx-genai-cache-fs
           publish_crate onnx-genai-server
 
 
