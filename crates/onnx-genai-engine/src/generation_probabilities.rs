@@ -1,6 +1,7 @@
 //! A scored result's text capability is prepared together with its records.
-//! Numeric records still use the legacy representation pending the required
-//! primitive SoA migration; this owner does not claim those bytes as managed.
+//! Numeric IDs/scores are retained by each record's managed primitive arrays.
+//! The record-handle Vec and projection metadata are separate opaque metadata;
+//! these numeric owners do not claim arbitrary allocator overhead or RSS.
 use crate::{TokenId, TokenLogprob, TokenTextFragments};
 use anyhow::Context as _;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ impl GenerationLogprobs {
             entries
                 .iter()
                 .zip(ids)
-                .all(|(entry, id)| entry.token_id == *id),
+                .all(|(entry, id)| entry.token_id() == *id),
             "generation probability record identity differs from its committed token stream; align scoring with accepted tokens before semantic commit"
         );
         let origin = entries.iter().find_map(|entry| entry.prepared_top.as_ref());
@@ -53,7 +54,7 @@ impl GenerationLogprobs {
                     );
                 }
                 None => anyhow::ensure!(
-                    entry.top.is_empty(),
+                    entry.top().is_empty(),
                     "generation probability alternatives lack matching precommit decoder text; prepare every scored top ID at the shared token publication boundary"
                 ),
             }
@@ -98,10 +99,10 @@ mod tests {
         let scope = crate::ProcessorAllocationScope::standalone(4096);
         let text =
             TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
-        let unprepared = TokenLogprob::new(0, -0.5, vec![(0, -0.5)]);
+        let unprepared = TokenLogprob::new(&scope, 0, -0.5, &[(0, -0.5)])?;
         let error = GenerationLogprobs::prepare(vec![unprepared], text.clone(), &[0]).unwrap_err();
         assert!(format!("{error:#}").contains("precommit decoder text"));
-        let mut entry = TokenLogprob::new(0, -0.5, vec![(0, -0.5)]);
+        let mut entry = TokenLogprob::new(&scope, 0, -0.5, &[(0, -0.5)])?;
         let decoder = crate::tokenization::TokenTextDecoder::default();
         entry.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
@@ -110,8 +111,9 @@ mod tests {
             &decoder.probability_budget(),
             &scope,
         )?);
-        let mut wrong_top = entry.clone();
-        wrong_top.top[0].0 = 1;
+        let mut wrong_top =
+            TokenLogprob::new(&scope, entry.token_id(), entry.logprob(), &[(1, -0.5)])?;
+        wrong_top.prepared_top = entry.prepared_top.clone();
         let error = GenerationLogprobs::prepare(vec![wrong_top], text.clone(), &[0]).unwrap_err();
         assert!(format!("{error:#}").contains("precommit decoder text"));
         assert!(GenerationLogprobs::prepare(vec![entry.clone()], text.clone(), &[1]).is_err());
@@ -126,7 +128,7 @@ mod tests {
         drop(reporting);
         drop(text);
         drop(tokenizer);
-        assert_eq!(retained.first().unwrap().logprob, -0.5);
+        assert_eq!(retained.first().unwrap().logprob(), -0.5);
         assert_eq!(retained.text_fragments().get(0).unwrap(), "a");
         assert!(
             scope
@@ -157,7 +159,7 @@ mod tests {
         let scope = crate::ProcessorAllocationScope::standalone(8192);
         let wrong =
             TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
-        let mut entry = TokenLogprob::new(1, -0.25, vec![(1, -0.25)]);
+        let mut entry = TokenLogprob::new(&scope, 1, -0.25, &[(1, -0.25)])?;
         let decoder = crate::tokenization::TokenTextDecoder::default();
         entry.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
@@ -229,7 +231,7 @@ mod tests {
         let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024);
         let first = crate::tokenization::TokenTextDecoder::default();
-        let mut a = TokenLogprob::new(0, 0.0, vec![(0, 0.0)]);
+        let mut a = TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0)])?;
         a.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
             &a,
@@ -243,7 +245,7 @@ mod tests {
             .probability_budget()
             .extended(&tokenizer, 0, &scope)?;
         foreign.commit_probability_budget(budget);
-        let mut b = TokenLogprob::new(0, 0.0, vec![(0, 0.0)]);
+        let mut b = TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0)])?;
         b.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
             &b,

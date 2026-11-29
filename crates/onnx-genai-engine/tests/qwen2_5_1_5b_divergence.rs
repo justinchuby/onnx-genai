@@ -144,9 +144,9 @@ fn assert_oracle_token(label: &str, result: &onnx_genai_engine::GenerateResult) 
         .expect("top_logprobs requested but absent")
         .get(0)
         .expect("scored token must exist")
-        .top;
+        .top();
     assert_eq!(
-        top.first().map(|(token, _)| *token),
+        top.first().map(|(token, _)| token),
         Some(NATIVE_ORACLE_TOKEN),
         "{label}: {top:?}"
     );
@@ -164,21 +164,21 @@ fn assert_bench_oracle_token(label: &str, result: &onnx_genai_engine::GenerateRe
         .expect("top_logprobs requested but absent")
         .get(BENCH_DIVERGENCE_INDEX)
         .expect("scored token must exist")
-        .top;
+        .top();
     assert_eq!(
-        top.first().map(|(token, _)| *token),
+        top.first().map(|(token, _)| token),
         Some(BENCH_NATIVE_ORACLE_TOKEN),
         "{label}: {top:?}"
     );
     let native_lp = top
         .iter()
         .find(|(token, _)| *token == BENCH_NATIVE_ORACLE_TOKEN)
-        .map(|(_, value)| *value)
+        .map(|(_, value)| value)
         .expect("oracle/native token missing from top logprobs");
     let ort_lp = top
         .iter()
         .find(|(token, _)| *token == BENCH_ORT_CUDA_TOKEN)
-        .map(|(_, value)| *value)
+        .map(|(_, value)| value)
         .expect("ORT-CUDA alternative token missing from top logprobs");
     let margin = native_lp - ort_lp;
     eprintln!(
@@ -224,9 +224,9 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
     )?;
     assert_oracle_token("native CUDA", &native);
 
-    let oracle_top = &fp32_oracle.logprobs.as_ref().unwrap().get(0).unwrap().top;
+    let oracle_top = &fp32_oracle.logprobs.as_ref().unwrap().get(0).unwrap().top();
     assert!(
-        oracle_top.iter().any(|(token, _)| *token == ORT_CUDA_TOKEN),
+        oracle_top.iter().any(|(token, _)| token == ORT_CUDA_TOKEN),
         "ORT CUDA token {ORT_CUDA_TOKEN} left the oracle top-8: {oracle_top:?}"
     );
     Ok(())

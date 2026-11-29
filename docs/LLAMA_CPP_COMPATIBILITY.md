@@ -663,6 +663,9 @@ before the output budget. Committed callback batches verify their full decoded
 text before publishing; a decoder that revises a prior prefix defers that batch's
 text to its last token. Live callbacks cannot retract published bytes and report
 an explicit error if a decoder changes them.
+Probability numerical storage and pre-sampler quota admission are described in
+[Probability reporting and ownership](TOKEN_PROBABILITIES.md).
+
 OpenAI chat and legacy completion probability records use the same precommitted
 selected text fragments, including empty fragments for pending Unicode; score-only
 SSE events keep one record per selected ID. Selected top alternatives use those

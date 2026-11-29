@@ -111,7 +111,7 @@ pub use engine::{
     SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionCheckpoint, SessionForkError,
     SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan, SessionId,
     SessionPosition, SessionPrefillCarry, SpeculativeMode, TokenLogprob, ToolCallPolicy,
-    WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
+    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
     parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};

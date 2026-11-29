@@ -124,8 +124,9 @@ fn top(result: &GenerateResult) -> Vec<(u32, f32)> {
         .as_ref()
         .and_then(|logprobs| logprobs.first())
         .expect("teacher-forced step must return logprobs")
-        .top
-        .clone()
+        .top()
+        .iter()
+        .collect()
 }
 
 #[test]

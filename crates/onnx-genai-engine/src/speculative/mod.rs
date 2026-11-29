@@ -2579,7 +2579,11 @@ impl Engine {
             history.append_text(decoded.as_str())?;
             drop(decoded);
             let context = history.view(&state.tokens[..base_len], step + idx);
-            let probabilities = ProbabilitySnapshot::capture(options, &target_logits[idx])?;
+            let probabilities = ProbabilitySnapshot::capture(
+                options,
+                &target_logits[idx],
+                chain.allocation_scope(),
+            )?;
             let target_token = select_next_token_with_rng(
                 target_logits[idx].try_mut()?,
                 &context,
@@ -2587,14 +2591,10 @@ impl Engine {
                 chain,
                 rng,
             )?;
-            if let (Some(top_logprobs), Some(logprobs)) =
-                (options.top_logprobs, candidate_logprobs.as_mut())
+            if let (Some(probabilities), Some(logprobs)) =
+                (probabilities, candidate_logprobs.as_mut())
             {
-                logprobs.push(probabilities.for_token(
-                    &target_logits[idx],
-                    target_token,
-                    top_logprobs,
-                ));
+                logprobs.push(probabilities.for_token(&target_logits[idx], target_token)?);
             }
             if target_token == draft_tokens[idx] {
                 accepted += 1;
@@ -2678,6 +2678,7 @@ impl Engine {
                 target_logits
                     .last()
                     .context("target verification did not produce next-token logits")?,
+                chain.allocation_scope(),
             )?;
             let token = select_next_token_with_rng(
                 target_logits
@@ -2689,8 +2690,7 @@ impl Engine {
                 chain,
                 rng,
             )?;
-            if let (Some(top_logprobs), Some(logprobs)) =
-                (options.top_logprobs, commit_logprobs.as_mut())
+            if let (Some(probabilities), Some(logprobs)) = (probabilities, commit_logprobs.as_mut())
             {
                 logprobs.push(
                     probabilities.for_token(
@@ -2698,8 +2698,7 @@ impl Engine {
                             .last()
                             .context("target verification did not produce next-token logits")?,
                         token,
-                        top_logprobs,
-                    ),
+                    )?,
                 );
             }
             commit_tokens.push(token);

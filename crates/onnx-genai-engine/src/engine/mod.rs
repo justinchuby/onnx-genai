@@ -56,7 +56,7 @@ pub use crate::config::{
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
     SessionCheckpoint, SessionId, SessionPosition, SpeculativeMode, TokenLogprob, ToolCallPolicy,
-    WeightAccessPattern, WeightPlacementReport, XtcConfig, parse_device_policy,
+    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, parse_device_policy,
     parse_resource_limit,
 };
 pub use crate::connector_bridge::{ConnectorLookupOutcome, ConnectorStats};
@@ -1563,15 +1563,22 @@ mod tests {
     #[test]
     fn token_logprobs_use_log_softmax_and_sorted_top_tokens() {
         let logits = [1.0, f32::NEG_INFINITY, 3.0, 2.0];
-        let result = logprob_for_token(&logits, 3, 2);
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let result = logprob_for_token(&scope, &logits, 3, 2).unwrap();
         let logsumexp = 3.0 + ((1.0_f32 - 3.0).exp() + 1.0 + (2.0_f32 - 3.0).exp()).ln();
 
-        assert_eq!(result.token_id, 3);
-        assert_eq!(result.logprob, 2.0 - logsumexp);
-        assert!(result.logprob <= 0.0);
-        assert!(result.top.windows(2).all(|pair| pair[0].1 >= pair[1].1));
-        assert!(result.top.iter().any(|(token_id, _)| *token_id == 3));
-        assert!(result.top.iter().all(|(token_id, _)| *token_id != 1));
+        assert_eq!(result.token_id(), 3);
+        assert_eq!(result.logprob(), 2.0 - logsumexp);
+        assert!(result.logprob() <= 0.0);
+        assert!(
+            result
+                .top()
+                .iter()
+                .zip(result.top().iter().skip(1))
+                .all(|(a, b)| a.1 >= b.1)
+        );
+        assert!(result.top().iter().any(|(token_id, _)| token_id == 3));
+        assert!(result.top().iter().all(|(token_id, _)| token_id != 1));
     }
 
     #[test]
@@ -1967,19 +1974,20 @@ mod tests {
 
         assert_eq!(logprobs.len(), result.token_ids.len());
         for (token_id, token_logprob) in result.token_ids.iter().zip(logprobs.iter()) {
-            assert_eq!(*token_id, token_logprob.token_id);
-            assert!(token_logprob.logprob <= 0.0);
+            assert_eq!(*token_id, token_logprob.token_id());
+            assert!(token_logprob.logprob() <= 0.0);
             assert!(
                 token_logprob
-                    .top
-                    .windows(2)
-                    .all(|pair| pair[0].1 >= pair[1].1)
+                    .top()
+                    .iter()
+                    .zip(token_logprob.top().iter().skip(1))
+                    .all(|(a, b)| a.1 >= b.1)
             );
             assert!(
                 token_logprob
-                    .top
+                    .top()
                     .iter()
-                    .any(|(top_token_id, _)| top_token_id == token_id)
+                    .any(|(top_token_id, _)| top_token_id == *token_id)
             );
         }
 

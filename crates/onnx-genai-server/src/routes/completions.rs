@@ -3206,11 +3206,11 @@ fn chat_token_logprob(
 ) -> anyhow::Result<ChatTokenLogprob> {
     let token = selected_text.to_owned();
     let top_logprobs = entry
-        .top
+        .top()
         .iter()
         .take(requested_top_logprobs)
         .enumerate()
-        .map(|(index, &(_, logprob))| {
+        .map(|(index, (_, logprob))| {
             let token = entry
                 .alternative_text(index)?
                 .map_or(selected_text, |text| text.as_str())
@@ -3225,7 +3225,7 @@ fn chat_token_logprob(
     Ok(ChatTokenLogprob {
         bytes: token.as_bytes().to_vec(),
         token,
-        logprob: entry.logprob,
+        logprob: entry.logprob(),
         top_logprobs,
     })
 }
@@ -3259,10 +3259,10 @@ fn completion_logprobs(
         text_offset.push(offset);
         offset += token.len();
         tokens.push(token);
-        token_logprobs.push(entry.logprob);
+        token_logprobs.push(entry.logprob());
         let selected_text = tokens.last().map(String::as_str).unwrap_or_default();
         let mut alternatives = std::collections::BTreeMap::<String, f32>::new();
-        for (index, &(_, score)) in entry.top.iter().take(requested_top_logprobs).enumerate() {
+        for (index, (_, score)) in entry.top().iter().take(requested_top_logprobs).enumerate() {
             let text = entry
                 .alternative_text(index)?
                 .map_or(selected_text, |text| text.as_str());
@@ -3279,7 +3279,7 @@ fn completion_logprobs(
         // Keep the selected score for its key, even if a pending-byte candidate
         // collides with it. Other collisions retain the highest score.
         if let Some(score) = alternatives.get_mut(selected_text) {
-            *score = entry.logprob;
+            *score = entry.logprob();
         }
         top_logprobs.push(alternatives);
     }
