@@ -80,6 +80,7 @@ pub(crate) async fn props(
     let mut properties = json!({
         "role": "model",
         "model_alias": handle.id,
+        "model_path": handle.model_path.to_string_lossy(),
         "default_generation_settings": {
             "n_ctx": handle.model_max_context,
             "params": {
