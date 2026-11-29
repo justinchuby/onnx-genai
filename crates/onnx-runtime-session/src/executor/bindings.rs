@@ -213,9 +213,11 @@ pub(super) fn merge_workspace_peak(
     requirement: WorkspaceRequirement,
 ) {
     let alignment = peak.alignment.max(requirement.alignment);
-    if requirement.bytes > peak.bytes {
+    let capacity = peak.capacity.serial_peak(requirement.capacity);
+    if requirement.capacity.minimum() > peak.capacity.minimum() {
         *peak = requirement;
     }
+    peak.capacity = capacity;
     peak.alignment = alignment;
 }
 
@@ -825,7 +827,7 @@ impl Executor {
                     continue;
                 }
             };
-            if requirement.bytes == 0 {
+            if requirement.capacity.minimum() == 0 {
                 continue;
             }
             let peak = match requirement.lifetime {
@@ -906,13 +908,13 @@ impl Executor {
         slot: &mut Option<PreparedWorkspace>,
         peak: WorkspaceRequirement,
     ) -> Result<()> {
-        if peak.bytes == 0 {
+        if peak.capacity.minimum() == 0 {
             return Ok(());
         }
-        let bytes = usize::try_from(peak.bytes).map_err(|_| {
+        let bytes = usize::try_from(peak.capacity.minimum()).map_err(|_| {
             SessionError::Internal(format!(
                 "workspace requirement {} does not fit usize",
-                peak.bytes
+                peak.capacity.minimum()
             ))
         })?;
         if slot
@@ -922,10 +924,10 @@ impl Executor {
             return Ok(());
         };
         let peak = workspace_high_water(peak, slot.as_ref());
-        let bytes = usize::try_from(peak.bytes).map_err(|_| {
+        usize::try_from(peak.capacity.minimum()).map_err(|_| {
             SessionError::Internal(format!(
                 "workspace peak {} does not fit usize; reduce the prepared capacity",
-                peak.bytes
+                peak.capacity.minimum()
             ))
         })?;
         // Restore the owner on normal errors and unwind. Once the provider
@@ -941,7 +943,12 @@ impl Executor {
         }
         let owner = slot.take().map(|workspace| workspace.buffer);
         let mut restore = RestoreSlot { slot, owner };
-        let fresh = ep.replace_workspace(&mut restore.owner, bytes, peak.alignment, peak.role())?;
+        let fresh = ep.replace_workspace(
+            &mut restore.owner,
+            peak.capacity,
+            peak.alignment,
+            peak.role(),
+        )?;
         restore.owner = Some(fresh);
         Ok(())
     }
@@ -1042,7 +1049,7 @@ impl Executor {
                     continue;
                 }
             };
-            if requirement.bytes == 0 {
+            if requirement.capacity.minimum() == 0 {
                 continue;
             }
             let peak = match requirement.lifetime {
@@ -2055,7 +2062,7 @@ mod planned_workspace_node_tests {
     #[test]
     fn same_lifetime_gemm_requirements_merge_as_one_peak_not_a_sum() {
         let requirement = WorkspaceRequirement {
-            bytes: 32 * 1024 * 1024,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(32 * 1024 * 1024),
             alignment: 256,
             lifetime: WorkspaceLifetime::SessionPersistent,
         };
@@ -2063,7 +2070,7 @@ mod planned_workspace_node_tests {
         for _ in 0..4 {
             merge_workspace_peak(&mut peak, requirement);
         }
-        assert_eq!(peak.bytes, requirement.bytes);
+        assert_eq!(peak.capacity.minimum(), requirement.capacity.minimum());
     }
 }
 

@@ -353,15 +353,7 @@ impl HostWorkspacePool {
                 })
         };
         if let Some(old) = replacement {
-            let peak = capacity.preferred().max(old.owner.len() as u64);
-            capacity = if capacity.minimum() == capacity.preferred() {
-                // Fixed-size lanes retain their existing high-water policy.
-                CapacityRange::exact(peak)
-            } else {
-                // Elastic demand may shrink an optional peak when books tighten.
-                CapacityRange::new(capacity.minimum(), peak)
-                    .expect("retaining a peak only raises preferred capacity")
-            };
+            capacity = capacity.retaining_peak(old.owner.len() as u64);
             alignment = alignment.max(old.owner.alignment());
             if !valid_layout(capacity, alignment) {
                 self.0
@@ -952,5 +944,32 @@ mod tests {
         assert_eq!(books.callbacks(), calls);
         pool.recycle_completed(preferred).unwrap();
         pool.recycle_completed(minimum).unwrap();
+    }
+    #[test]
+    fn alignment_replacement_does_not_promote_an_optional_old_peak_to_required() {
+        let (books, manager, _, pool) = fixture(112);
+        let old = pool
+            .checkout(CapacityRange::new(16, 64).unwrap(), 16, ROLE)
+            .unwrap();
+        assert_eq!(old.len(), 64);
+        pool.recycle_completed(old).unwrap();
+        let other = books
+            .reserve(Tier::Host, 32, MemoryRole::Weights, HolderId::new(99))
+            .unwrap();
+        books.0.inner.ledger().set_limit(Tier::Host, 80);
+        let new = pool.checkout(CapacityRange::exact(16), 128, ROLE).unwrap();
+        assert_eq!(
+            new.len(),
+            48,
+            "available capacity is sufficient for minimum but below the old optional peak"
+        );
+        assert!(new.alignment() >= 128);
+        assert_eq!(books.used(Tier::Host), 80);
+        assert_eq!(manager.process_used(Tier::Host), 48);
+        pool.recycle_completed(new).unwrap();
+        pool.trim_idle(u64::MAX).unwrap();
+        drop(other);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }

@@ -115,7 +115,7 @@ impl Kernel for MaxUnpool {
         let elements = rules::checked_bytes("output", shape, width).map_err(invalid)? / width;
         let layout = scratch(elements)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            bytes: layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
             alignment: layout.alignment(),
             lifetime: WorkspaceLifetime::StepScoped,
         }))

@@ -51,12 +51,13 @@ impl WorkspaceReplacement {
     ) -> Result<()> {
         if matches!(self, Self::CapturePinned)
             && slot.is_some_and(|slot| {
-                requirement.bytes > slot.bytes as u64 || requirement.alignment > slot.alignment
+                requirement.capacity.minimum() > slot.bytes as u64
+                    || requirement.alignment > slot.alignment
             })
         {
             return Err(EpError::KernelFailed(format!(
                 "cannot grow {:?} workspace to {} bytes aligned to {} while an installed device graph may reference its current address; reset_device_graph for every installed graph slot, then prepare the larger shape again",
-                requirement.lifetime, requirement.bytes, requirement.alignment
+                requirement.lifetime, requirement.capacity.minimum(), requirement.alignment
             )).into());
         }
         Ok(())
@@ -447,14 +448,14 @@ impl WorkspaceReuse {
     }
 }
 
-/// Keep both dimensions of the physical lane peak when either must grow.
+/// Retain alignment and prefer the prior capacity without raising minimum.
 pub(super) fn workspace_high_water(
     requirement: WorkspaceRequirement,
     old: Option<&PreparedWorkspace>,
 ) -> WorkspaceRequirement {
     match old {
         Some(old) => WorkspaceRequirement {
-            bytes: requirement.bytes.max(old.bytes as u64),
+            capacity: requirement.capacity.retaining_peak(old.bytes as u64),
             alignment: requirement.alignment.max(old.alignment),
             ..requirement
         },

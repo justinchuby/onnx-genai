@@ -67,7 +67,8 @@ impl<'a> PreparedKernel<'a> {
             req.alignment,
             std::mem::align_of::<u128>()
         );
-        let bytes = usize::try_from(req.bytes).expect("benchmark workspace must be addressable");
+        let bytes = usize::try_from(req.capacity.minimum())
+            .expect("benchmark workspace must be addressable");
         Self {
             kernel,
             scratch: vec![0; bytes.div_ceil(16)],
@@ -121,18 +122,18 @@ impl<'a> PreparedKernel<'a> {
             )?
             .require_ready()?;
         let capacity = std::mem::size_of_val(self.scratch.as_slice());
-        if req.bytes > capacity as u64
+        if req.capacity.minimum() > capacity as u64
             || !req.alignment.is_power_of_two()
             || req.alignment > std::mem::align_of::<u128>()
         {
             return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
                 "benchmark execution refinement needs {} bytes aligned to {}, but its fixed scratch owner has {capacity} bytes aligned to {}; construct PreparedKernel for the current bindings or use a dynamically admitted executor",
-                req.bytes,
+                req.capacity.minimum(),
                 req.alignment,
                 std::mem::align_of::<u128>()
             )));
         }
-        let workspace = (req.bytes != 0).then(|| {
+        let workspace = (req.capacity.minimum() != 0).then(|| {
             onnx_runtime_ep_api::WorkspaceView::new(
                 DevicePtrMut(self.scratch.as_mut_ptr().cast()),
                 capacity,

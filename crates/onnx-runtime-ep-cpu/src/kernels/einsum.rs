@@ -752,7 +752,7 @@ impl Kernel for EinsumKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: layout.size() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
                 alignment: layout.align(),
                 ..WorkspaceRequirement::NONE
             },
@@ -3152,7 +3152,7 @@ mod tests {
                 .require_ready()
                 .unwrap();
             assert_eq!(
-                (request.bytes, request.alignment),
+                (request.capacity.minimum(), request.alignment),
                 (2 * width as u64, width)
             );
         }
@@ -3188,7 +3188,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes, bytes);
+            assert_eq!(request.capacity.minimum(), bytes);
         }
         let tree = kernel(
             "ab,bc,cd->ad",
@@ -3339,11 +3339,21 @@ mod tests {
             .require_ready()
             .unwrap();
         let mut allocation = providers[0]
-            .allocate_workspace(16, first.alignment, first.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(16),
+                first.alignment,
+                first.role(),
+            )
             .unwrap();
         let identity = allocation.managed_owner().unwrap().identity();
         assert!(
-            providers[1].allocate_workspace(8, 4, first.role()).is_err(),
+            providers[1]
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(8),
+                    4,
+                    first.role()
+                )
+                .is_err(),
             "a second active lane must not execute without its own grant"
         );
         let input64 = Owned::f64(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
@@ -3372,7 +3382,13 @@ mod tests {
                 .require_ready()
                 .unwrap();
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = Some(WorkspaceView::new(

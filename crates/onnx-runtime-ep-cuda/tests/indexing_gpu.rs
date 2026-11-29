@@ -412,8 +412,10 @@ fn with_warmed_capture(
         assert!(missing.contains("workspace needs"), "{missing}");
         assert!(!kernel.cuda_graph_compatible());
         // Overrides never borrow the cell; rewarm after releasing this borrow.
-        let short =
-            onnx_runtime_ep_api::WorkspaceView::new(view.ptr(), requirement.bytes as usize - 1);
+        let short = onnx_runtime_ep_api::WorkspaceView::new(
+            view.ptr(),
+            requirement.capacity.minimum() as usize - 1,
+        );
         assert!(
             execute(&mut output_buffers, Some(Some(short)))
                 .unwrap_err()

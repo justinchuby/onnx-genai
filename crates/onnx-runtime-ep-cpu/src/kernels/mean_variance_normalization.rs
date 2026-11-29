@@ -124,7 +124,11 @@ impl MeanVarianceNormalization {
             .map(OutputMetadata::from_view)
             .collect::<smallvec::SmallVec<[_; 1]>>();
         let geometry = self.geometry(&metadata, &facts)?;
-        let direct = Self::direct(&inputs[0], &outputs[0], geometry.full.bytes as usize)?;
+        let direct = Self::direct(
+            &inputs[0],
+            &outputs[0],
+            geometry.full.capacity.minimum() as usize,
+        )?;
         if geometry.count == 0 {
             return Ok(());
         }
@@ -214,7 +218,7 @@ impl Kernel for MeanVarianceNormalization {
                     metadata[0].shape
                 )));
             }
-            let direct = Self::direct(x, y, geometry.full.bytes as usize)?;
+            let direct = Self::direct(x, y, geometry.full.capacity.minimum() as usize)?;
             if geometry.count == 0 || direct {
                 return Ok(WorkspaceExecutionPreparation::Ready(
                     WorkspaceRequirement::NONE,

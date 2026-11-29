@@ -896,17 +896,13 @@ impl ExecutionProvider for CpuExecutionProvider {
 
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> Result<onnx_runtime_ep_api::WorkspaceAllocation> {
         let owner = self
             .workspace_pool()?
-            .checkout(
-                onnx_runtime_memory_governor::CapacityRange::exact(size as u64),
-                alignment,
-                role,
-            )
+            .checkout(capacity, alignment, role)
             .map_err(|source| EpError::Backend {
                 operation: "borrow CPU execution workspace",
                 source: Box::new(source),
@@ -1437,7 +1433,9 @@ mod tests {
         let first = CpuExecutionProvider::with_resources(resources.clone());
         let second = CpuExecutionProvider::with_resources(resources);
         let role = MemoryRole::Workspace { step_scoped: true };
-        let slot = first.allocate_workspace(64, 16, role).unwrap();
+        let slot = first
+            .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 16, role)
+            .unwrap();
         let identity = slot.managed_owner().unwrap().identity();
         let wrapper = std::ptr::from_ref(slot.managed_owner().unwrap());
         let buffer = slot.into_buffer();
@@ -1445,7 +1443,9 @@ mod tests {
             .deallocate_workspace(onnx_runtime_ep_api::WorkspaceAllocation::new(buffer))
             .unwrap();
         for _ in 0..32 {
-            let next = second.allocate_workspace(16, 8, role).unwrap();
+            let next = second
+                .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(16), 8, role)
+                .unwrap();
             assert_eq!(next.managed_owner().unwrap().identity(), identity);
             assert_eq!(std::ptr::from_ref(next.managed_owner().unwrap()), wrapper);
             assert_eq!(next.len(), 64);
@@ -1486,7 +1486,7 @@ mod tests {
         let ep = CpuExecutionProvider::with_resources(resources.clone());
         assert!(
             ep.allocate_workspace(
-                16,
+                onnx_runtime_ep_api::CapacityRange::exact(16),
                 16,
                 onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true }
             )
@@ -1516,11 +1516,15 @@ mod tests {
     fn ungoverned_cpu_workspace_reuses_real_backing_without_inventing_a_budget() {
         let ep = CpuExecutionProvider::new();
         let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true };
-        let first = ep.allocate_workspace(64, 16, role).unwrap();
+        let first = ep
+            .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 16, role)
+            .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(ep.workspace_pool().unwrap().authority_id().is_none());
         ep.deallocate_workspace(first).unwrap();
-        let next = ep.allocate_workspace(32, 16, role).unwrap();
+        let next = ep
+            .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(32), 16, role)
+            .unwrap();
         assert_eq!(next.managed_owner().unwrap().identity(), identity);
         ep.deallocate_workspace(next).unwrap();
     }

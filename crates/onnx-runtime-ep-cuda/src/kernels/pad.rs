@@ -519,7 +519,7 @@ mod workspace_tests {
         ] {
             let inputs = [TensorMetadata::new(dtype, shape, true)];
             let plan = pad_workspace(25, &inputs, &[OutputMetadata::Unresolved { dtype }]).unwrap();
-            assert_eq!(plan.requirement().bytes, expected);
+            assert_eq!(plan.requirement().capacity.minimum(), expected);
             assert_eq!(
                 pad_workspace(25, &inputs, &[OutputMetadata::tensor(dtype, &[0])])
                     .unwrap()

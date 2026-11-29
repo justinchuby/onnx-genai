@@ -15,11 +15,17 @@ fn validation_poll_is_host_only_and_preserves_exact_workspace_generation() {
     let mut source = ep.allocate(64, 256).unwrap();
     ep.copy_from_host(&[0x5a; 64], &mut source).unwrap();
     let requirement = onnx_runtime_ep_api::WorkspaceRequirement {
-        bytes: 64,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
         alignment: 256,
         lifetime: onnx_runtime_ep_api::WorkspaceLifetime::StepScoped,
     };
-    let mut workspace = ep.allocate_workspace(64, 256, requirement.role()).unwrap();
+    let mut workspace = ep
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(64),
+            256,
+            requirement.role(),
+        )
+        .unwrap();
     let first = ep.begin_device_validation(&submitter).unwrap();
     let bound = ep
         .add_device_validation_recipient(first, &recipient)

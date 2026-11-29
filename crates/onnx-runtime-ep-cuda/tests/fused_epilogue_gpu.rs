@@ -166,9 +166,12 @@ fn run_model(
         .unwrap()
         .require_ready()
         .unwrap();
-    let mut workspace = (requirement.bytes != 0).then(|| {
-        ep.allocate(requirement.bytes as usize, requirement.alignment)
-            .unwrap()
+    let mut workspace = (requirement.capacity.minimum() != 0).then(|| {
+        ep.allocate(
+            requirement.capacity.minimum() as usize,
+            requirement.alignment,
+        )
+        .unwrap()
     });
     let workspace_view = workspace
         .as_mut()

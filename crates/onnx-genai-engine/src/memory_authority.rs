@@ -170,6 +170,17 @@ impl MemoryGovernor for DeviceMemoryAuthority {
         self.governor.reserve(tier, bytes, role, holder)
     }
 
+    fn try_reserve_range(
+        &self,
+        tier: Tier,
+        capacity: onnx_runtime_memory_governor::CapacityRange,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Result<Option<MemoryLease>, MemoryError> {
+        self.governor
+            .try_reserve_range(tier, capacity, role, holder)
+    }
+
     fn record_committed(
         &self,
         tier: Tier,
@@ -368,6 +379,17 @@ impl MemoryGovernor for EngineMemoryGovernor {
         holder: HolderId,
     ) -> Result<MemoryLease, MemoryError> {
         self.governor(tier).reserve(tier, bytes, role, holder)
+    }
+
+    fn try_reserve_range(
+        &self,
+        tier: Tier,
+        capacity: onnx_runtime_memory_governor::CapacityRange,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Result<Option<MemoryLease>, MemoryError> {
+        self.governor(tier)
+            .try_reserve_range(tier, capacity, role, holder)
     }
 
     fn record_committed(
@@ -640,5 +662,43 @@ mod tests {
 
         assert_ne!(cuda0.authority_id(), cuda1.authority_id());
         assert_ne!(cuda0.authority_id(), other.authority_id());
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn engine_cpu_workspace_range_uses_existing_host_books_and_leaves_device_untouched() {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        use onnx_runtime_memory_governor::{CapacityRange, HostWorkspacePool, ProcessMemoryLimits};
+        let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(0), 128);
+        let memory = EngineMemoryGovernor::new(device.clone(), 48, 0);
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 96,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let pool = HostWorkspacePool::governed(&manager, Arc::new(memory.clone())).unwrap();
+        assert_eq!(pool.authority_id(), Some(memory.authority_id(Tier::Host)));
+        let weights =
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&memory, HolderId::new(7)).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(weights, Default::default())
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+        let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
+            .unwrap();
+        let loan = cpu
+            .allocate_workspace(
+                CapacityRange::new(16, 96).unwrap(),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        assert_eq!(loan.len(), 48);
+        assert_eq!(memory.used(Tier::Host), 48);
+        assert_eq!(manager.process_used(Tier::Host), 48);
+        assert_eq!(device.governor.used(Tier::Device), 0);
+        cpu.deallocate_workspace(loan).unwrap();
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(memory.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }

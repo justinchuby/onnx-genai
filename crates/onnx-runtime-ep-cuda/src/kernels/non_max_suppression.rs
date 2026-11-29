@@ -537,7 +537,7 @@ impl Kernel for NonMaxSuppressionKernel {
         let layout = workspace_layout(geometry)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: layout.bytes as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes as u64),
                 alignment: 8,
                 lifetime: WorkspaceLifetime::StepScoped,
             },

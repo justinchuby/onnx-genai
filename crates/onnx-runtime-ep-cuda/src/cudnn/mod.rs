@@ -30,7 +30,7 @@ pub const fn governed_workspace_requirement(bytes: usize) -> WorkspaceRequiremen
         WorkspaceRequirement::NONE
     } else {
         WorkspaceRequirement {
-            bytes: bytes as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
             alignment: WORKSPACE_ALIGNMENT,
             lifetime: WorkspaceLifetime::SessionPersistent,
         }

@@ -24,7 +24,7 @@ struct Probe {
 }
 fn requirement(bytes: usize) -> WorkspaceRequirement {
     WorkspaceRequirement {
-        bytes: bytes as u64,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
         alignment: 4,
         ..WorkspaceRequirement::NONE
     }
@@ -302,7 +302,7 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(ready.bytes, bytes as u64);
+        assert_eq!(ready.capacity.minimum(), bytes as u64);
         assert_eq!(
             observed.last_origin.load(Ordering::Relaxed),
             storage.as_ptr() as usize

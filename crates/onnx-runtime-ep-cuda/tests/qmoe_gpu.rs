@@ -3490,7 +3490,7 @@ fn qmoe_grouped_capture_rejects_unfunded_rewarm_and_keeps_installed_caller_owner
         .unwrap()
     };
     let full = b.caller_view.unwrap();
-    let short = WorkspaceView::new(full.ptr(), required.bytes as usize - 1);
+    let short = WorkspaceView::new(full.ptr(), required.capacity.minimum() as usize - 1);
     let error = a
         .kernel
         .execute_with_workspace(&b.views(), &mut [b.output_view()], Some(short))

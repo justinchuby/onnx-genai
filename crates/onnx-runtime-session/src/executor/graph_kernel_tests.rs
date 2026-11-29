@@ -87,7 +87,7 @@ impl Kernel for IfPatternKernel {
         );
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: self.scratch_bytes as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(self.scratch_bytes as u64),
                 alignment: 16,
                 ..WorkspaceRequirement::NONE
             },
@@ -302,20 +302,20 @@ impl ExecutionProvider for PatternGraphEp {
 
     fn allocate_workspace(
         &self,
-        bytes: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
-        self.cpu.allocate_workspace(bytes, alignment, role)
+        self.cpu.allocate_workspace(capacity, alignment, role)
     }
     fn replace_workspace(
         &self,
         old: &mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
-        bytes: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
-        self.cpu.replace_workspace(old, bytes, alignment, role)
+        self.cpu.replace_workspace(old, capacity, alignment, role)
     }
     fn deallocate_workspace(
         &self,
@@ -891,7 +891,7 @@ fn claimed_dynamic_outputs_use_prepared_scratch_without_lending_it_to_outputs() 
             .unwrap()
             .require_complete()
             .unwrap();
-        assert_eq!(requirement.step().bytes, 64);
+        assert_eq!(requirement.step().capacity.minimum(), 64);
         assert_eq!(requirement.step().lifetime, WorkspaceLifetime::StepScoped);
         let address = executor
             .workspaces

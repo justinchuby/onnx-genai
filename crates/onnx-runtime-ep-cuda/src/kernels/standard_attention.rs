@@ -1351,9 +1351,11 @@ fn std_attention_workspace_requirement(
         split_bytes,
     )?;
     Ok(WorkspaceRequirement {
-        bytes: u64::try_from(layout.bytes()).map_err(|_| {
-            EpError::KernelFailed("Attention: composite workspace does not fit u64".into())
-        })?,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(
+            u64::try_from(layout.bytes()).map_err(|_| {
+                EpError::KernelFailed("Attention: composite workspace does not fit u64".into())
+            })?,
+        ),
         alignment: STD_SCORES_ALIGN,
         lifetime: WorkspaceLifetime::SessionPersistent,
     })
@@ -2677,12 +2679,12 @@ fn execute_prepared(
         .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
     let owner = crate::runtime::NativeDeviceAllocation::allocate_shared(
         &kernel.runtime,
-        requirement.bytes as usize,
+        requirement.capacity.minimum() as usize,
         onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
     )?;
     let view = WorkspaceView::new(
         onnx_runtime_ep_api::DevicePtrMut(owner.ptr() as *mut c_void),
-        requirement.bytes as usize,
+        requirement.capacity.minimum() as usize,
     );
     let result = kernel.execute_with_workspace(inputs, outputs, Some(view));
     let complete = kernel
@@ -3368,11 +3370,12 @@ mod alias_tests {
                 .unwrap()
         };
         let bytes = requirement(&first, 1)
-            .bytes
-            .max(requirement(&second, 2).bytes) as usize;
+            .capacity
+            .minimum()
+            .max(requirement(&second, 2).capacity.minimum()) as usize;
         let mut workspace = ep
             .allocate_workspace(
-                bytes,
+                onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
                 STD_SCORES_ALIGN,
                 MemoryRole::Workspace { step_scoped: false },
             )
@@ -3631,7 +3634,7 @@ mod workspace_governance_tests {
             1, 2, 1, 2, 1, 2, 3, 2, 5, 4, false, false, true, false, 1, false, 0,
         )
         .unwrap();
-        assert_eq!(req.bytes, expected.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), expected.bytes() as u64);
         assert!(region(expected, PRESENT_KEY).bytes() > 0);
         assert_eq!(region(expected, PRESENT_VALUE).bytes(), 0);
         assert!(
@@ -3685,7 +3688,7 @@ mod workspace_governance_tests {
             &outputs,
         )
         .unwrap();
-        assert_eq!(req.bytes, expected.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), expected.bytes() as u64);
         assert_eq!(region(expected, DEVICE_LENGTH).bytes(), 4);
         assert_eq!(region(expected, SPLIT_PARTIALS).bytes(), bytes);
     }
@@ -3781,7 +3784,7 @@ mod workspace_governance_tests {
             1, 32, 2048, 2048, 32, 2048, 128, 2048, 128, 4, false, false, false, false, 1, false, 0,
         )
         .unwrap();
-        assert_eq!(req.bytes, layout.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), layout.bytes() as u64);
         // batch(1) x heads x q_seq x kv_seq x f32, in the order
         // std_attention_workspace_layout multiplies them; the unit batch is
         // elided so the expression is not an identity op.
@@ -3803,7 +3806,7 @@ mod workspace_governance_tests {
         )
         .unwrap();
         let req = requirement(&inputs, Some(32), Some(8), true, 3).unwrap();
-        assert_eq!(req.bytes, layout.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), layout.bytes() as u64);
         assert_eq!(region(layout, STAGED_KEY).bytes(), 8 * 2049 * 128 * 2);
         assert_eq!(region(layout, STAGED_VALUE).bytes(), 8 * 2049 * 128 * 2);
         assert_eq!(req.lifetime, WorkspaceLifetime::SessionPersistent);
@@ -3821,7 +3824,7 @@ mod workspace_governance_tests {
         )
         .unwrap();
         let req = requirement(&inputs, Some(32), Some(8), true, 3).unwrap();
-        assert_eq!(req.bytes, layout.bytes() as u64);
+        assert_eq!(req.capacity.minimum(), layout.bytes() as u64);
         assert!(region(layout, STAGED_KEY).bytes() != 0);
         assert!(region(layout, STAGED_VALUE).bytes() != 0);
         assert_eq!(req.lifetime, WorkspaceLifetime::SessionPersistent);
@@ -3870,19 +3873,19 @@ mod workspace_governance_tests {
             .unwrap()
         };
         let known = requirement(&dense);
-        assert!(requirement(&unresolved).bytes >= known.bytes);
+        assert!(requirement(&unresolved).capacity.minimum() >= known.capacity.minimum());
         let mut one_unknown = dense.clone();
         one_unknown[1] = unresolved[1].clone();
-        assert!(requirement(&one_unknown).bytes >= known.bytes);
+        assert!(requirement(&one_unknown).capacity.minimum() >= known.capacity.minimum());
         one_unknown = dense.clone();
         one_unknown[2] = unresolved[2].clone();
-        assert!(requirement(&one_unknown).bytes >= known.bytes);
+        assert!(requirement(&one_unknown).capacity.minimum() >= known.capacity.minimum());
         let frozen = [
             dense[0].clone(),
             OutputMetadata::tensor(DataType::Float32, &[1, 1, 4, 3]),
             OutputMetadata::tensor(DataType::Float32, &[1, 1, 4, 5]),
         ];
-        assert!(requirement(&frozen).bytes < known.bytes);
+        assert!(requirement(&frozen).capacity.minimum() < known.capacity.minimum());
     }
 
     #[test]
@@ -3917,7 +3920,7 @@ mod workspace_governance_tests {
             mixed[index] = OutputMetadata::Unresolved {
                 dtype: DataType::Float32,
             };
-            assert!(requirement(&mixed).unwrap().bytes >= known.bytes);
+            assert!(requirement(&mixed).unwrap().capacity.minimum() >= known.capacity.minimum());
         }
         let mut mismatched = outputs.clone();
         mismatched[2] = OutputMetadata::tensor(DataType::Float32, &[1, 1, 12, 5]);

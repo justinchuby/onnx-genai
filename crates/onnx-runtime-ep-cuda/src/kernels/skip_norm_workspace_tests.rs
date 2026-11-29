@@ -31,7 +31,10 @@ fn staged(route: SkipNormRoute) -> WorkspaceLayout<8> {
 fn skip_norm_workspace_partitions_one_peak_with_holes_and_mixed_parameter_dtypes() {
     let route = skip_norm_route(&inputs(), &outputs(), true).unwrap();
     let requirement = route.requirement();
-    assert_eq!((requirement.bytes, requirement.alignment), (216, 16));
+    assert_eq!(
+        (requirement.capacity.minimum(), requirement.alignment),
+        (216, 16)
+    );
     assert_eq!(requirement.lifetime, WorkspaceLifetime::SessionPersistent);
     let layout = staged(route);
     let regions = layout
@@ -79,7 +82,8 @@ fn skip_norm_workspace_native_and_direct_are_zero_but_fallback_is_prepared() {
         skip_norm_route(&input, &output, false)
             .unwrap()
             .requirement()
-            .bytes
+            .capacity
+            .minimum()
             > 0
     );
     input[0].dtype = DataType::Float16;
@@ -372,14 +376,16 @@ fn skip_norm_workspace_bf16_broadcast_holes_capture_and_failure_revoke_warm_proo
         .unwrap();
     let mut workspace = ep
         .allocate_workspace(
-            requirement.bytes as usize,
+            onnx_runtime_ep_api::CapacityRange::exact(
+                (requirement.capacity.minimum() as usize) as u64,
+            ),
             requirement.alignment,
             requirement.role(),
         )
         .unwrap();
     let scratch = WorkspaceView::new(
         DevicePtrMut(workspace.as_mut_ptr()),
-        requirement.bytes as usize,
+        requirement.capacity.minimum() as usize,
     );
     let execute = |workspace| {
         let mut outputs = [

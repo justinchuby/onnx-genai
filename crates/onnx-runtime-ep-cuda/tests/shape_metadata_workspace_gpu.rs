@@ -286,7 +286,7 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             &output,
         )
         .unwrap();
-        assert_eq!(requirement.bytes, case.metadata_bytes);
+        assert_eq!(requirement.capacity.minimum(), case.metadata_bytes);
         let view = common::prepare_workspace(&ep, requirement, &mut workspace)
             .unwrap()
             .unwrap();
@@ -308,7 +308,7 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             None,
             Some(WorkspaceView::new(
                 view.ptr(),
-                requirement.bytes as usize - 1,
+                requirement.capacity.minimum() as usize - 1,
             )),
             Some(WorkspaceView::new(
                 DevicePtrMut(view.ptr().0.wrapping_add(1)),

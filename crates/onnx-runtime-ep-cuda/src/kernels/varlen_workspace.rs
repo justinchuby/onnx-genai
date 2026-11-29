@@ -55,11 +55,14 @@ pub(super) fn scratch_layout(
 
 pub(super) fn requirement(layout: &WorkspaceLayout<2>) -> Result<WorkspaceRequirement> {
     Ok(WorkspaceRequirement {
-        bytes: u64::try_from(layout.bytes()).map_err(|_| {
-            EpError::KernelFailed(
-                "variable-length attention workspace exceeds u64; reduce scratch dimensions".into(),
-            )
-        })?,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(
+            u64::try_from(layout.bytes()).map_err(|_| {
+                EpError::KernelFailed(
+                    "variable-length attention workspace exceeds u64; reduce scratch dimensions"
+                        .into(),
+                )
+            })?,
+        ),
         alignment: 256,
         lifetime: WorkspaceLifetime::SessionPersistent,
     })

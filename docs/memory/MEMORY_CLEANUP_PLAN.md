@@ -2244,7 +2244,7 @@ requires distinct storage. Keep capacity and alignment planning outside the
 inner compute loops.
 
 An EP kernel declares its workspace planning capability and a checked
-`WorkspaceRequirement` (bytes, alignment and lifetime), then computes using
+`WorkspaceRequirement` (capacity range, alignment and lifetime), then computes using
 the supplied `WorkspaceView`. `WorkspaceLayout` partitions composite scratch
 without allocating or charging. The executor owns graph preparation and
 workspace lifetimes; the provider supplies the backing owner and completion
@@ -3518,12 +3518,22 @@ without that capability retain ORT's exact-minimum scratch. Do not poll availabl
 quota, retry decreasing sizes, infer devices from provider names, or relabel
 step-scoped storage as persistent.
 
-The first part is now implemented: validated `CapacityRange`, non-reclaiming
-atomic Ledger admission, process/authority range negotiation in the existing
-allocation transaction, and range-aware Host pool checkout. A minimum-fit warm
-owner is retained without expanding it. Authority refusal/unsupported capability
-returns provisional parent surplus before minimum pressure, and successful
-smaller grants return surplus before allocation. The kernel/provider demand API
-and synchronous step-scoped plugin integration remain future work. Existing CPU
-and ABI callers now pass explicit exact ranges, so this foundation alone does
-not activate larger cold-start fused-MoE tiles.
+Range admission now propagates through `WorkspaceRequirement.capacity` and
+provider allocation/replacement. Every current Rust caller has migrated to the
+validated type; no old byte-field alias remains. Native/eager execution and
+persistent plugin lanes use minimum for fit and pass preferred only to cold
+admission. Engine Host/Device ledger wrappers preserve the optional capability;
+ticket-based HostLeaseGovernor remains minimum-only because it cannot provide a
+non-reclaiming atomic range claim.
+
+Routed-MoE declares its bounded tile preference using the same checked layout
+selection as execution. Low budgets preserve the original minimum. A previous
+large allocation never raises a later correctness minimum: retained peaks only
+extend preferred, including alignment-driven replacement. Metadata peak merging
+retains min/preferred independently. Bind metadata stays clipped to the prefix,
+while execution receives the actual full owner capacity.
+
+The remaining plugin integration is an explicit synchronous Host completion
+proof plus a step-scoped operation guard. CPU step requests still use ORT's
+minimum-only scratch, so do not claim default plugin cold-start tile benefits
+until that owner-return path is implemented and verified.

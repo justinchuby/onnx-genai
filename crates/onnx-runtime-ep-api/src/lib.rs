@@ -183,3 +183,6 @@ mod error {
         Memory(#[from] onnx_runtime_memory_api::MemoryError),
     }
 }
+
+/// Validated required and optional workspace capacity bounds.
+pub use onnx_runtime_memory_governor::CapacityRange;

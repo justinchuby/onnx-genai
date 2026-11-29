@@ -665,7 +665,7 @@ fn matmul_dense_plans_borrow_one_caller_workspace_gpu() {
     let runtime_before_planning = runtime.allocation_counts();
     let requirement = refine!();
     assert!(
-        requirement.bytes > 0,
+        requirement.capacity.minimum() > 0,
         "this scratch regression needs a non-zero cuBLASLt requirement"
     );
     assert_eq!(
@@ -701,7 +701,10 @@ fn matmul_dense_plans_borrow_one_caller_workspace_gpu() {
     assert!(error.contains("workspace needs"), "{error}");
     assert!(!kernel.capture_support().is_supported());
     refine!();
-    let short = onnx_runtime_ep_api::WorkspaceView::new(view.ptr(), requirement.bytes as usize - 1);
+    let short = onnx_runtime_ep_api::WorkspaceView::new(
+        view.ptr(),
+        requirement.capacity.minimum() as usize - 1,
+    );
     assert!(
         execute!(Some(short))
             .unwrap_err()

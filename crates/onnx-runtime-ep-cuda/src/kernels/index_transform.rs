@@ -699,7 +699,8 @@ mod workspace_tests {
             center_workspace(&center, &unresolved)
                 .unwrap()
                 .requirement()
-                .bytes,
+                .capacity
+                .minimum(),
             64
         );
         assert_eq!(
@@ -717,7 +718,8 @@ mod workspace_tests {
             col2im_workspace(&col, &unresolved)
                 .unwrap()
                 .requirement()
-                .bytes,
+                .capacity
+                .minimum(),
             96
         );
         let mut invalid = col;

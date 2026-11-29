@@ -11,7 +11,7 @@ use onnx_runtime_ir::packed_routed::Op;
 pub(super) fn requirement(needed: bool) -> WorkspaceRequirement {
     if needed {
         WorkspaceRequirement {
-            bytes: size_of::<u32>() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(size_of::<u32>() as u64),
             alignment: align_of::<u32>(),
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -55,7 +55,7 @@ mod tests {
             pointer as usize as u64
         );
         assert_eq!(words, [0xdead_beef, 0x1234_5678]);
-        assert_eq!(requirement(true).bytes, 4);
+        assert_eq!(requirement(true).capacity.minimum(), 4);
         assert_eq!(requirement(true).alignment, 4);
         assert_eq!(
             requirement(true).lifetime,

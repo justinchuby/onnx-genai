@@ -793,7 +793,7 @@ fn run_gpu_observed(
             .workspace_requirement_for_execution(&input_views, &out_views, &[], &[], None)?
             .require_ready()?;
         let view = common::prepare_workspace(ep, prepared, &mut workspace)?;
-        let request_bytes = prepared.bytes as usize;
+        let request_bytes = prepared.capacity.minimum() as usize;
         for offered in [
             None,
             Some(onnx_runtime_ep_api::WorkspaceView::new(

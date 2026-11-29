@@ -2434,13 +2434,13 @@ pub(crate) fn accept_eager_workspace_preparation(
     match report {
         WorkspacePreparationReport::Complete(known) => {
             tracing::debug!(
-                persistent_bytes = known.persistent().bytes,
-                step_bytes = known.step().bytes,
+                persistent_bytes = known.persistent().capacity.minimum(),
+                step_bytes = known.step().capacity.minimum(),
                 "native metadata workspace bounds reserved"
             );
         }
         WorkspacePreparationReport::Deferred { known, pending } => {
-            tracing::debug!(persistent_bytes = known.persistent().bytes, step_bytes = known.step().bytes,
+            tracing::debug!(persistent_bytes = known.persistent().capacity.minimum(), step_bytes = known.step().capacity.minimum(),
                 pending_nodes = ?pending, "native workspace preparation deferred; exact demands will be admitted at eager dispatch");
         }
     }

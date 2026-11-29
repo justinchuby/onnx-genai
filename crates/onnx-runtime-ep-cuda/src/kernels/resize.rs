@@ -665,14 +665,14 @@ mod tests {
         assert_eq!(scales.control, ResizeControl::Scales(2));
         assert!(scales.symmetric);
         assert_eq!(scales.integer_bytes, 64);
-        assert_eq!(scales.workspace.requirement().bytes, 96);
+        assert_eq!(scales.workspace.requirement().capacity.minimum(), 96);
         inputs[2].shape = &[0];
         inputs[3].shape = &[2];
         let sizes =
             resize_metadata(11, CoordinateMode::HalfPixelSymmetric, &inputs, &outputs).unwrap();
         assert_eq!(sizes.control, ResizeControl::Sizes(3));
         assert!(!sizes.symmetric);
-        assert_eq!(sizes.workspace.requirement().bytes, 80);
+        assert_eq!(sizes.workspace.requirement().capacity.minimum(), 80);
         inputs[2].shape = &[2];
         assert!(select_control(11, &inputs).is_err());
     }

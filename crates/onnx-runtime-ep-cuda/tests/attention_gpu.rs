@@ -1003,7 +1003,8 @@ fn attention_rejects_unsupported_dtype_and_rank() {
             &[]
         )
         .unwrap()
-        .bytes
+        .capacity
+        .minimum()
             > 0
     );
     let error = blas_softmax.execute(&inputs4, &mut [output4]).unwrap_err();

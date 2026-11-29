@@ -114,7 +114,7 @@ enum ParityVerdict {
 /// nondeterministic there (a near-tie, not a Marlin regression). Only a
 /// divergence at a position where every prefix-matching probe agrees with the
 /// tiled reference is a regression.
-fn classify_parity(tiled: &[u32], marlin: &[u32], probes: &[Vec<u32>]) -> ParityVerdict {
+fn classify_parity<P: AsRef<[u32]>>(tiled: &[u32], marlin: &[u32], probes: &[P]) -> ParityVerdict {
     let Some(d) = tiled.iter().zip(marlin).position(|(t, m)| t != m) else {
         return if tiled.len() == marlin.len() {
             ParityVerdict::Identical
@@ -130,6 +130,7 @@ fn classify_parity(tiled: &[u32], marlin: &[u32], probes: &[Vec<u32>]) -> Parity
     let tiled_tok = tiled[d];
     let mut prefix_reproduced = false;
     for probe in probes {
+        let probe = probe.as_ref();
         if probe.get(..d) != Some(prefix) {
             continue;
         }
@@ -198,7 +199,7 @@ fn assert_marlin_matches_tiled(dir: &Path, label: &str) -> anyhow::Result<()> {
         .zip(&marlin.token_ids)
         .any(|(t, m)| t != m)
         || tiled.token_ids.len() != marlin.token_ids.len();
-    let mut probes: Vec<Vec<u32>> = Vec::new();
+    let mut probes: Vec<onnx_genai_engine::TokenIds> = Vec::new();
     if diverges {
         eprintln!("[{label}] streams diverge — probing whether the first divergence is a near-tie");
         // These probes must re-run the *tiled reference* to expose its own
@@ -259,13 +260,16 @@ fn assert_marlin_matches_tiled(dir: &Path, label: &str) -> anyhow::Result<()> {
 #[test]
 fn classify_parity_identical_streams() {
     let s = vec![1, 2, 3, 4];
-    assert_eq!(classify_parity(&s, &s, &[]), ParityVerdict::Identical);
+    assert_eq!(
+        classify_parity::<Vec<u32>>(&s, &s, &[]),
+        ParityVerdict::Identical
+    );
 }
 
 #[test]
 fn classify_parity_flags_length_mismatch() {
     assert_eq!(
-        classify_parity(&[1, 2, 3], &[1, 2, 3, 4], &[]),
+        classify_parity::<Vec<u32>>(&[1, 2, 3], &[1, 2, 3, 4], &[]),
         ParityVerdict::LengthMismatch {
             tiled: 3,
             marlin: 4

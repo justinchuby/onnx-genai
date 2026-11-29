@@ -103,7 +103,7 @@ fn rms_graph_uses_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
                 .require_complete()
                 .unwrap();
             assert_eq!(
-                peak.step().bytes,
+                peak.step().capacity.minimum(),
                 40,
                 "max(32-byte RMS, 40-byte Simplified), never the sum"
             );

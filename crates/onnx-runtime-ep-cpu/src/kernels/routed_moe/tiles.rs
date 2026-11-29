@@ -66,10 +66,48 @@ impl TilePlan {
         router_row: usize,
         workspace: Option<WorkspaceView>,
     ) -> Result<Option<Self>> {
-        let baseline = g.plan(k, x_row, router_row)?.requirement().bytes as usize;
-        let available = workspace
-            .map_or(0, WorkspaceView::bytes)
-            .min(baseline.saturating_add(MAX_EXTRA_BYTES));
+        Self::fit(
+            g,
+            k,
+            x_row,
+            router_row,
+            workspace.map_or(0, WorkspaceView::bytes),
+        )
+    }
+
+    /// A read-free preference computed from exactly the same tile layouts as
+    /// execution. No address or source payload is needed to choose a size.
+    pub(super) fn preferred_capacity(
+        g: &Geometry,
+        k: usize,
+        x_row: usize,
+        router_row: usize,
+    ) -> Result<onnx_runtime_ep_api::CapacityRange> {
+        let baseline = g
+            .plan(k, x_row, router_row)?
+            .requirement()
+            .capacity
+            .minimum();
+        let preferred = Self::fit(g, k, x_row, router_row, usize::MAX)?.map_or(baseline, |plan| {
+            plan.workspace.requirement().capacity.minimum()
+        });
+        Ok(onnx_runtime_ep_api::CapacityRange::new(baseline, preferred)
+            .expect("a fitted tile extends baseline storage"))
+    }
+
+    fn fit(
+        g: &Geometry,
+        k: usize,
+        x_row: usize,
+        router_row: usize,
+        available: usize,
+    ) -> Result<Option<Self>> {
+        let baseline = g
+            .plan(k, x_row, router_row)?
+            .requirement()
+            .capacity
+            .minimum() as usize;
+        let available = available.min(baseline.saturating_add(MAX_EXTRA_BYTES));
         if available <= baseline || g.tokens < 2 {
             return Ok(None);
         }
@@ -86,7 +124,7 @@ impl TilePlan {
                 NonZeroUsize::new(mid).expect("mid >= 2"),
             );
             if let Ok(plan) = candidate
-                && plan.workspace.requirement().bytes as usize <= available
+                && plan.workspace.requirement().capacity.minimum() as usize <= available
             {
                 selected = Some(plan);
                 low = mid + 1;

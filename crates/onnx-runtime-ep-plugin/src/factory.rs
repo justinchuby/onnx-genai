@@ -2080,12 +2080,16 @@ mod tests {
     }
 
     #[test]
-    fn persistent_workspace_lane_warm_fit_and_peak_preserve_capacity_and_alignment() {
+    fn persistent_minimum_provider_reuses_fitting_owners_and_preserves_alignment() {
         let fixture = LaneFixture::new();
         let mut lane = fixture.lane();
-        let first = lane.borrow(128, 16).unwrap();
+        let first = lane
+            .borrow(onnx_runtime_ep_api::CapacityRange::exact(128), 16)
+            .unwrap();
         for _ in 0..32 {
-            let smaller = lane.borrow(32, 8).unwrap();
+            let smaller = lane
+                .borrow(onnx_runtime_ep_api::CapacityRange::exact(32), 8)
+                .unwrap();
             assert_eq!(smaller.ptr().0, first.ptr().0);
             assert_eq!(
                 smaller.bytes(),
@@ -2095,35 +2099,68 @@ mod tests {
         }
         assert_eq!(fixture.allocations.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 0);
-        lane.borrow(16, 64).unwrap();
+        let aligned = lane
+            .borrow(onnx_runtime_ep_api::CapacityRange::exact(16), 64)
+            .unwrap();
+        assert_eq!(
+            aligned.bytes(),
+            16,
+            "this provider supplies only the current minimum"
+        );
         for _ in 0..32 {
-            lane.borrow(128, 16).unwrap();
+            lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(128), 16)
+                .unwrap();
         }
         assert_eq!(
             fixture.allocations.load(Ordering::SeqCst),
-            2,
-            "alignment growth must preserve peak capacity"
+            3,
+            "minimum-only allocation may release optional capacity during alignment replacement"
         );
-        assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 1);
-        drop(lane);
         assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 2);
+        drop(lane);
+        assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn persistent_range_accepts_minimum_only_provider_and_ignores_warm_preference_growth() {
+        let fixture = LaneFixture::new();
+        let mut lane = fixture.lane();
+        let first = lane
+            .borrow(onnx_runtime_ep_api::CapacityRange::new(16, 96).unwrap(), 16)
+            .unwrap();
+        assert_eq!(
+            first.bytes(),
+            16,
+            "this provider deliberately supplies only minimum"
+        );
+        for _ in 0..64 {
+            let warm = lane
+                .borrow(onnx_runtime_ep_api::CapacityRange::new(8, 192).unwrap(), 16)
+                .unwrap();
+            assert_eq!(warm.ptr().0, first.ptr().0);
+            assert_eq!(warm.bytes(), 16);
+        }
+        assert_eq!(fixture.allocations.load(Ordering::SeqCst), 1);
+        drop(lane);
+        assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn persistent_workspace_lane_growth_failure_consumes_old_once_and_refuses_retry() {
         let fixture = LaneFixture::new();
         let mut lane = fixture.lane();
-        lane.borrow(32, 16).unwrap();
+        lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(32), 16)
+            .unwrap();
         fixture.reject.store(true, Ordering::SeqCst);
         assert!(
-            lane.borrow(64, 16)
+            lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(64), 16)
                 .unwrap_err()
                 .contains("planned workspace allocation failure")
         );
         assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 1);
         fixture.reject.store(false, Ordering::SeqCst);
         assert!(
-            lane.borrow(16, 16)
+            lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(16), 16)
                 .unwrap_err()
                 .contains("recreate the session")
         );
@@ -2147,7 +2184,7 @@ mod tests {
             crate::workspace::WorkspaceLane::new(Some(fixture.provider.clone()), None);
         assert!(
             unknown
-                .borrow(16, 16)
+                .borrow(onnx_runtime_ep_api::CapacityRange::exact(16), 16)
                 .unwrap_err()
                 .contains("registered execution ordering")
         );
@@ -2157,7 +2194,7 @@ mod tests {
         );
         assert!(
             missing
-                .borrow(16, 16)
+                .borrow(onnx_runtime_ep_api::CapacityRange::exact(16), 16)
                 .unwrap_err()
                 .contains("originating provider")
         );
@@ -2168,10 +2205,11 @@ mod tests {
     fn persistent_workspace_lane_retired_execution_keeps_owner_until_release() {
         let fixture = LaneFixture::new();
         let mut lane = fixture.lane();
-        lane.borrow(64, 16).unwrap();
+        lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(64), 16)
+            .unwrap();
         lane.retire("planned upload failure");
         assert!(
-            lane.borrow(8, 8)
+            lane.borrow(onnx_runtime_ep_api::CapacityRange::exact(8), 8)
                 .unwrap_err()
                 .contains("planned upload failure")
         );
@@ -2185,8 +2223,12 @@ mod tests {
         let fixture = LaneFixture::new();
         let mut first = fixture.lane();
         let mut second = fixture.lane();
-        let a = first.borrow(64, 16).unwrap();
-        let b = second.borrow(64, 16).unwrap();
+        let a = first
+            .borrow(onnx_runtime_ep_api::CapacityRange::exact(64), 16)
+            .unwrap();
+        let b = second
+            .borrow(onnx_runtime_ep_api::CapacityRange::exact(64), 16)
+            .unwrap();
         assert_ne!(a.ptr().0, b.ptr().0);
         let lane = Arc::new(Mutex::new(first));
         let active = Arc::new(AtomicUsize::new(0));
@@ -2197,7 +2239,9 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..16 {
                         let mut guard = lane.lock().unwrap();
-                        let view = guard.borrow(64, 16).unwrap();
+                        let view = guard
+                            .borrow(onnx_runtime_ep_api::CapacityRange::exact(64), 16)
+                            .unwrap();
                         assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
                         unsafe {
                             std::ptr::write_bytes(view.ptr().0.cast::<u8>(), 7, view.bytes());

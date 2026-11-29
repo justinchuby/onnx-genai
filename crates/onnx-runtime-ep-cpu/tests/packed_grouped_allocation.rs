@@ -252,10 +252,11 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut backing = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16)];
+        let mut backing =
+            vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16)];
         let lane = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         );
         for _ in 0..4 {
             let (_, payloads) = observed(threshold, || {

@@ -194,12 +194,14 @@ struct Run {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct Measurement {
+// Child serialization keeps the managed payload; parent IPC decoding owns
+// ordinary report values and does not manufacture unbudgeted engine owners.
+struct Measurement<Tokens = Vec<u32>, Text = String> {
     label: String,
     capacity: usize,
     seq_major: bool,
-    token_ids: onnx_genai_engine::TokenIds,
-    text: onnx_genai_engine::Utf8Text,
+    token_ids: Tokens,
+    text: Text,
     physical_committed_bytes: usize,
     kv_committed_len: usize,
     max_len: usize,
@@ -260,7 +262,11 @@ fn generate(dir: &Path, seq_major: bool, min_bucket: usize) -> anyhow::Result<Ru
     Ok(Run { result, stats })
 }
 
-fn measurement(label: String, capacity: usize, run: Run) -> anyhow::Result<Measurement> {
+fn measurement(
+    label: String,
+    capacity: usize,
+    run: Run,
+) -> anyhow::Result<Measurement<onnx_genai_engine::TokenIds, onnx_genai_engine::Utf8Text>> {
     let stats = run
         .stats
         .context("native CUDA measurement did not expose debug stats")?;
@@ -289,7 +295,7 @@ fn granules(bytes: usize) -> f64 {
     bytes as f64 / GRANULE_BYTES as f64
 }
 
-fn report(m: &Measurement) {
+fn report<Tokens, Text>(m: &Measurement<Tokens, Text>) {
     eprintln!(
         "  [{}] cap={} committed={} B (~{:.0} granules, {:.3} GiB) committed_len={} max_len={} \
          growth_events={} kv_bytes_moved={} captures={} replays={} invalidations={} \

@@ -257,10 +257,11 @@ impl HostScratch {
             let capacity = hint.max(bytes);
             let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true };
             self.primary = Some(
-                match self
-                    .provider
-                    .allocate_workspace(capacity, Self::ALIGNMENT, role)
-                {
+                match self.provider.allocate_workspace(
+                    crate::CapacityRange::exact((capacity) as u64),
+                    Self::ALIGNMENT,
+                    role,
+                ) {
                     Ok(loan) => loan,
                     Err(error) if capacity > bytes && Self::capacity_refusal(&error) => {
                         // Explicit capacity refusal can discard an old large hint;
@@ -271,8 +272,11 @@ impl HostScratch {
                             Ordering::Relaxed,
                             Ordering::Relaxed,
                         );
-                        self.provider
-                            .allocate_workspace(bytes, Self::ALIGNMENT, role)?
+                        self.provider.allocate_workspace(
+                            crate::CapacityRange::exact((bytes) as u64),
+                            Self::ALIGNMENT,
+                            role,
+                        )?
                     }
                     Err(error) => return Err(error),
                 },
@@ -298,7 +302,7 @@ impl HostScratch {
             // address. The next Compute borrows one larger lane instead.
             self.spills.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("plugin scratch spill bookkeeping allocation failed: {error}; reduce concurrent scratch requests")))?;
             let mut spill = self.provider.allocate_workspace(
-                bytes,
+                crate::CapacityRange::exact((bytes) as u64),
                 Self::ALIGNMENT,
                 onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true },
             )?;
@@ -2863,18 +2867,14 @@ mod tests {
         }
         fn allocate_workspace(
             &self,
-            bytes: usize,
+            capacity: crate::CapacityRange,
             alignment: usize,
             role: onnx_runtime_memory_api::MemoryRole,
         ) -> Result<crate::WorkspaceAllocation> {
             self.loans.fetch_add(1, Ordering::Relaxed);
             let owner = self
                 .pool
-                .checkout(
-                    onnx_runtime_memory_governor::CapacityRange::exact(bytes as u64),
-                    alignment,
-                    role,
-                )
+                .checkout(capacity, alignment, role)
                 .map_err(|source| EpError::Backend {
                     operation: "test Host workspace admission",
                     source: Box::new(source),

@@ -718,8 +718,10 @@ impl Kernel for IndexShareKernel {
         let layout = index_share_workspace_layout(dims, dtype, has_bias, self.present_outputs)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: u64::try_from(layout.bytes)
-                    .map_err(|_| error("IndexShare workspace does not fit u64"))?,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    u64::try_from(layout.bytes)
+                        .map_err(|_| error("IndexShare workspace does not fit u64"))?,
+                ),
                 alignment: WORKSPACE_ALIGNMENT,
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },

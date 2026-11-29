@@ -703,7 +703,7 @@ pub const fn governed_workspace_requirement(bytes: usize) -> WorkspaceRequiremen
         WorkspaceRequirement::NONE
     } else {
         WorkspaceRequirement {
-            bytes: bytes as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
             alignment: WORKSPACE_ALIGNMENT,
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -1500,7 +1500,7 @@ mod raw_workspace_allocation_guard {
     #[test]
     fn exact_requirement_is_persistent_and_shortfall_is_deterministic() {
         let requirement = governed_workspace_requirement(96);
-        assert_eq!(requirement.bytes, 96);
+        assert_eq!(requirement.capacity.minimum(), 96);
         assert_eq!(requirement.alignment, WORKSPACE_ALIGNMENT);
         assert_eq!(requirement.lifetime, WorkspaceLifetime::SessionPersistent);
         assert!(matches!(

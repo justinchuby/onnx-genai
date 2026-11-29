@@ -56,7 +56,9 @@ impl Kernel for Rnn {
         };
         let g = self.config.geometry(x.shape, r.shape)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            bytes: workspace_bytes(&g, x.dtype)? as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                workspace_bytes(&g, x.dtype)? as u64
+            ),
             alignment: 8,
             lifetime: WorkspaceLifetime::StepScoped,
         }))

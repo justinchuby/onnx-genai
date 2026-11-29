@@ -2051,15 +2051,15 @@ impl KernelDispatchContext<'_> {
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
         requirement: WorkspaceRequirement,
     ) -> Result<Option<WorkspaceView>> {
-        if requirement.bytes != 0
+        if requirement.capacity.minimum() != 0
             && workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None
         {
             return Err(EpError::KernelFailed(format!(
             "provider '{}' declared no executor workspace for node #{} ('{}::{}') but execution requires {} bytes; declare Metadata workspace planning for this selected implementation before preparing the session",
-            self.ep.name(), node.id.0, node.domain, node.op_type, requirement.bytes,
+            self.ep.name(), node.id.0, node.domain, node.op_type, requirement.capacity.minimum(),
         )).into());
         }
-        if requirement.bytes != 0
+        if requirement.capacity.minimum() != 0
             && (requirement.alignment == 0 || !requirement.alignment.is_power_of_two())
         {
             return Err(EpError::KernelFailed(format!(
@@ -2071,13 +2071,13 @@ impl KernelDispatchContext<'_> {
             WorkspaceLifetime::SessionPersistent => &mut *self.persistent_workspace,
             WorkspaceLifetime::StepScoped => &mut *self.step_workspace,
         };
-        let workspace = if requirement.bytes == 0 {
+        let workspace = if requirement.capacity.minimum() == 0 {
             None
         } else {
-            let required = usize::try_from(requirement.bytes).map_err(|_| {
+            let required = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
                 EpError::KernelFailed(format!(
                     "kernel workspace requirement {} does not fit usize",
-                    requirement.bytes
+                    requirement.capacity.minimum()
                 ))
             })?;
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {

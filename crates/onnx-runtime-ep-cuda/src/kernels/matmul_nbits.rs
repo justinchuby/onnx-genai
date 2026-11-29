@@ -7999,7 +7999,7 @@ impl MatMulNBitsKernel {
         }
         .regions(
             decode_gemv_loop_max_m(),
-            usize::try_from(blas.bytes)
+            usize::try_from(blas.capacity.minimum())
                 .map_err(|_| error("BLAS workspace exceeds usize; reduce prefill dimensions"))?,
         )?;
         let output_elements = if a.is_some_and(|a| a.dtype == DataType::BFloat16) {
@@ -12417,12 +12417,12 @@ mod tests {
             .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()))
             .collect::<Vec<_>>();
         let requirement = kernel.workspace_requirement_for(&metadata)?;
-        let owner = if requirement.bytes == 0 {
+        let owner = if requirement.capacity.minimum() == 0 {
             None
         } else {
             Some(NativeDeviceAllocation::allocate_shared(
                 &kernel.runtime,
-                usize::try_from(requirement.bytes)
+                usize::try_from(requirement.capacity.minimum())
                     .map_err(|_| error("test workspace size exceeds usize"))?,
                 onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
             )?)
@@ -12430,7 +12430,7 @@ mod tests {
         let view = owner.as_ref().map(|owner| {
             WorkspaceView::new(
                 DevicePtrMut(raw_ptr(owner.ptr())),
-                requirement.bytes as usize,
+                requirement.capacity.minimum() as usize,
             )
         });
         let result = kernel.run(inputs, outputs, view);
@@ -13708,16 +13708,19 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
                 .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()))
                 .collect::<Vec<_>>();
             let requirement = kernel.workspace_requirement_for(&metadata).unwrap();
-            let owner = (requirement.bytes != 0).then(|| {
+            let owner = (requirement.capacity.minimum() != 0).then(|| {
                 NativeDeviceAllocation::allocate_shared(
                     &runtime,
-                    requirement.bytes as usize,
+                    requirement.capacity.minimum() as usize,
                     onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
                 )
                 .unwrap()
             });
             let workspace = owner.as_ref().map(|owner| {
-                WorkspaceView::new(device_ptr_mut(owner.ptr()), requirement.bytes as usize)
+                WorkspaceView::new(
+                    device_ptr_mut(owner.ptr()),
+                    requirement.capacity.minimum() as usize,
+                )
             });
             let run = || {
                 let mut outputs = [TensorMut::new(
@@ -14229,7 +14232,9 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         let requirement = kernel.workspace_requirement_for(&metadata).unwrap();
         let mut owner = ep
             .allocate_workspace(
-                requirement.bytes as usize,
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (requirement.capacity.minimum() as usize) as u64,
+                ),
                 requirement.alignment,
                 requirement.role(),
             )
@@ -14288,7 +14293,8 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             "only both immutable repacked weights belong to the kernel"
         );
         if check_capture {
-            let short = WorkspaceView::new(workspace.ptr(), requirement.bytes as usize - 1);
+            let short =
+                WorkspaceView::new(workspace.ptr(), requirement.capacity.minimum() as usize - 1);
             assert!(kernel.run(&inputs, &mut [output()], Some(short)).is_err());
             assert!(!kernel.capture_support().is_supported());
             kernel
@@ -15750,7 +15756,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             present: true,
         }];
         let requirement = kernel.workspace_requirement_for(&metadata).unwrap();
-        let workspace_bytes = requirement.bytes.max(1) as usize;
+        let workspace_bytes = requirement.capacity.minimum().max(1) as usize;
         let workspace_dev = runtime.alloc_raw(workspace_bytes).unwrap();
 
         let run_once = |dequant_f16: bool| -> Vec<f16> {
@@ -15788,7 +15794,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         };
 
         assert!(
-            requirement.bytes > 0,
+            requirement.capacity.minimum() > 0,
             "the dequant-f16 path must declare a cuBLASLt workspace; a zero requirement means \
              the launch would fail and silently fall back to Marlin"
         );
@@ -22618,7 +22624,9 @@ extern "C" __global__ void ref_silu_mul_f16(
             let requirement = kernel.workspace_requirement_for(&metadata).unwrap();
             let mut owner = ep
                 .allocate_workspace(
-                    requirement.bytes as usize,
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (requirement.capacity.minimum() as usize) as u64,
+                    ),
                     requirement.alignment,
                     requirement.role(),
                 )

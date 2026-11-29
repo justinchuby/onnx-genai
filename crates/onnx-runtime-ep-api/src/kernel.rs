@@ -739,23 +739,25 @@ pub enum WorkspaceLifetime {
 /// Kernels choose the lifetime; the corresponding ledger role is derived.
 ///
 /// ```
-/// use onnx_runtime_ep_api::{WorkspaceLifetime, WorkspaceRequirement};
+/// use onnx_runtime_ep_api::{CapacityRange, WorkspaceLifetime, WorkspaceRequirement};
 /// use onnx_runtime_memory_api::MemoryRole;
-/// let step = WorkspaceRequirement { bytes: 4096, alignment: 64, ..WorkspaceRequirement::NONE };
+/// let step = WorkspaceRequirement { capacity: CapacityRange::exact(4096), alignment: 64, ..WorkspaceRequirement::NONE };
 /// assert_eq!(step.role(), MemoryRole::Workspace { step_scoped: true });
 /// let persistent = WorkspaceRequirement { lifetime: WorkspaceLifetime::SessionPersistent, ..step };
 /// assert_eq!(persistent.role(), MemoryRole::Workspace { step_scoped: false });
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkspaceRequirement {
-    pub bytes: u64,
+    /// Required correctness minimum and optional performance preference.
+    /// A minimum-fit owner is sufficient; preference alone never forces growth.
+    pub capacity: crate::CapacityRange,
     pub alignment: usize,
     pub lifetime: WorkspaceLifetime,
 }
 
 impl WorkspaceRequirement {
     pub const NONE: Self = Self {
-        bytes: 0,
+        capacity: crate::CapacityRange::exact(0),
         alignment: 1,
         lifetime: WorkspaceLifetime::StepScoped,
     };
@@ -829,7 +831,7 @@ impl WorkspaceExecutionPreparation {
         mut prepare: impl FnMut(WorkspaceRequirement) -> std::result::Result<Option<WorkspaceView>, E>,
     ) -> std::result::Result<(WorkspaceRequirement, Option<WorkspaceView>), E> {
         let mut admit = |requirement: WorkspaceRequirement| {
-            if requirement.bytes == 0 {
+            if requirement.capacity.minimum() == 0 {
                 Ok(None)
             } else {
                 prepare(requirement)
@@ -844,20 +846,20 @@ impl WorkspaceExecutionPreparation {
                         prefix.alignment,
                     )).into());
                 }
-                let prefix_layout = if prefix.bytes != 0 {
-                    let bytes = usize::try_from(prefix.bytes).map_err(|_| crate::EpError::KernelFailed(
-                        format!("bound workspace prefix {} bytes exceeds addressable capacity; reduce the workspace geometry", prefix.bytes),
+                let prefix_layout = if prefix.capacity.minimum() != 0 {
+                    let bytes = usize::try_from(prefix.capacity.minimum()).map_err(|_| crate::EpError::KernelFailed(
+                        format!("bound workspace prefix {} bytes exceeds addressable capacity; reduce the workspace geometry", prefix.capacity.minimum()),
                     ))?;
                     let layout = std::alloc::Layout::from_size_align(bytes, prefix.alignment)
-                        .map_err(|_| crate::EpError::KernelFailed(format!("bound workspace prefix {} bytes aligned to {} cannot form an addressable layout; reduce the workspace geometry or alignment", prefix.bytes, prefix.alignment)))?;
+                        .map_err(|_| crate::EpError::KernelFailed(format!("bound workspace prefix {} bytes aligned to {} cannot form an addressable layout; reduce the workspace geometry or alignment", prefix.capacity.minimum(), prefix.alignment)))?;
                     Some(layout)
                 } else {
                     None
                 };
-                let binding = admit(prefix)?;
+                let owner_binding = admit(prefix)?;
                 let binding = match prefix_layout {
                     Some(layout) => {
-                        let [used] = crate::WorkspaceLayout::new([layout])?.bind(binding)?;
+                        let [used] = crate::WorkspaceLayout::new([layout])?.bind(owner_binding)?;
                         Some(used)
                     }
                     None => None,
@@ -865,7 +867,7 @@ impl WorkspaceExecutionPreparation {
                 let final_requirement =
                     kernel.workspace_requirement_for_bound_execution(binding)?;
                 if final_requirement.lifetime != prefix.lifetime
-                    || final_requirement.bytes < prefix.bytes
+                    || final_requirement.capacity.minimum() < prefix.capacity.minimum()
                     || final_requirement.alignment < prefix.alignment
                     || !final_requirement.alignment.is_power_of_two()
                 {
@@ -874,7 +876,7 @@ impl WorkspaceExecutionPreparation {
                     )).into());
                 }
                 let final_binding = if final_requirement == prefix {
-                    binding
+                    owner_binding
                 } else {
                     admit(final_requirement)?
                 };
@@ -1842,7 +1844,7 @@ mod output_workspace_metadata_tests {
                 assert_eq!(metadata, [OutputMetadata::from_view(output)]);
                 let origin = output.data.0 as usize + output.byte_offset;
                 Ok(WorkspaceExecutionPreparation::Ready(WorkspaceRequirement {
-                    bytes: origin.trailing_zeros() as u64,
+                    capacity: crate::CapacityRange::exact(origin.trailing_zeros() as u64),
                     ..WorkspaceRequirement::NONE
                 }))
             }
@@ -1867,7 +1869,7 @@ mod output_workspace_metadata_tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(requirement.bytes, expected);
+        assert_eq!(requirement.capacity.minimum(), expected);
         assert!(
             kernel
                 .workspace_requirement_for_execution(&[], &[], &[], &metadata, Some(preparation))
@@ -1919,7 +1921,9 @@ mod output_workspace_metadata_tests {
                     ));
                 };
                 Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-                    bytes: shape.iter().product::<usize>() as u64 * 4,
+                    capacity: crate::CapacityRange::exact(
+                        shape.iter().product::<usize>() as u64 * 4,
+                    ),
                     ..WorkspaceRequirement::NONE
                 }))
             }
@@ -1934,7 +1938,8 @@ mod output_workspace_metadata_tests {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             60
         );
         let unknown = [
@@ -1986,7 +1991,7 @@ mod bound_workspace_tests {
     }
     fn requirement(bytes: u64) -> WorkspaceRequirement {
         WorkspaceRequirement {
-            bytes,
+            capacity: crate::CapacityRange::exact(bytes),
             alignment: 16,
             lifetime: WorkspaceLifetime::SessionPersistent,
         }
@@ -1997,6 +2002,31 @@ mod bound_workspace_tests {
             bindings: Default::default(),
             fail: false,
         }
+    }
+
+    #[test]
+    fn bound_preference_keeps_actual_loan_but_limits_metadata_to_prefix() {
+        let request = WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(16, 96).unwrap(),
+            ..requirement(16)
+        };
+        let kernel = probe(request);
+        let mut backing = [0u128; 4];
+        let mut calls = 0;
+        let (resolved, view) = WorkspaceExecutionPreparation::Bind(request)
+            .resolve::<crate::EpError>(&kernel, |observed| {
+                calls += 1;
+                assert_eq!(observed.capacity, request.capacity);
+                Ok(Some(WorkspaceView::new(
+                    crate::DevicePtrMut(backing.as_mut_ptr().cast()),
+                    64,
+                )))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(resolved, request);
+        assert_eq!(kernel.bindings.lock().unwrap()[0].unwrap().1, 16);
+        assert_eq!(view.unwrap().bytes(), 64);
     }
 
     #[test]
@@ -2037,7 +2067,11 @@ mod bound_workspace_tests {
             if final_bytes == 0 {
                 assert!(view.is_none());
             } else {
-                assert_eq!(view.unwrap().bytes(), final_bytes as usize);
+                assert_eq!(
+                    view.unwrap().bytes(),
+                    64,
+                    "execution retains the actual enclosing loan"
+                );
                 if calls == 2 {
                     assert_eq!(
                         view.unwrap().ptr().0 as usize,

@@ -211,7 +211,7 @@ impl Kernel for Native {
     ) -> Result<WorkspacePreparation> {
         let p = self.config.prepare(inputs)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            bytes: p.workspace.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(p.workspace.bytes() as u64),
             alignment: p.workspace.alignment(),
             ..WorkspaceRequirement::NONE
         }))

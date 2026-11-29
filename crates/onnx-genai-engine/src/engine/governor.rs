@@ -1457,7 +1457,11 @@ mod tests {
             worker.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true));
         let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources);
         let workspace = ep
-            .allocate_workspace(64, 16, MemoryRole::Workspace { step_scoped: true })
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(64),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
             .unwrap();
         assert_eq!(root.memory.used(Tier::Host), 64);
         assert_eq!(worker.memory.used(Tier::Host), 64);

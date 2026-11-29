@@ -646,7 +646,7 @@ fn run_gpu_node(
     let requirement = kernel
         .workspace_requirement(&metadata, &[])
         .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
-    let workspace_bytes = usize::try_from(requirement.bytes)
+    let workspace_bytes = usize::try_from(requirement.capacity.minimum())
         .map_err(|_| onnx_runtime_ep_api::EpError::KernelFailed("workspace too large".into()))?;
     let mut workspace = ep.allocate(workspace_bytes, requirement.alignment)?;
     kernel.execute_with_workspace(
@@ -890,7 +890,7 @@ fn block_quantized_moe_rejects_raw_substituted_and_mutated_projection_views() {
         .unwrap()
         .require_ready()
         .unwrap();
-    let workspace_bytes = requirement.bytes as usize;
+    let workspace_bytes = requirement.capacity.minimum() as usize;
     let mut workspace = ep.allocate(workspace_bytes, requirement.alignment).unwrap();
     let mut output = ep.allocate(32 * 4, 256).unwrap();
     let workspace_ptr = workspace.as_mut_ptr();
@@ -1115,7 +1115,7 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
         .unwrap()
         .require_ready()
         .unwrap();
-    let workspace_bytes = usize::try_from(requirement.bytes).unwrap();
+    let workspace_bytes = usize::try_from(requirement.capacity.minimum()).unwrap();
     let mut workspace = ep.allocate(workspace_bytes, requirement.alignment).unwrap();
     let workspace_ptr = workspace.as_mut_ptr();
     let workspace_view = || WorkspaceView::new(DevicePtrMut(workspace_ptr), workspace_bytes);
@@ -1423,7 +1423,7 @@ fn measure_captured_moe(
         .unwrap()
         .require_ready()
         .unwrap();
-    let workspace_bytes = usize::try_from(requirement.bytes).unwrap();
+    let workspace_bytes = usize::try_from(requirement.capacity.minimum()).unwrap();
     let mut workspace = ep.allocate(workspace_bytes, requirement.alignment).unwrap();
     let workspace_ptr = workspace.as_mut_ptr();
     let workspace_view = || WorkspaceView::new(DevicePtrMut(workspace_ptr), workspace_bytes);
@@ -2069,7 +2069,7 @@ mod route_telemetry_impl {
         let requirement = kernel
             .workspace_requirement(&metadata, &[])
             .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
-        let workspace_bytes = usize::try_from(requirement.bytes).unwrap();
+        let workspace_bytes = usize::try_from(requirement.capacity.minimum()).unwrap();
         let mut workspace = ep.allocate(workspace_bytes, requirement.alignment)?;
         kernel.execute_with_workspace(
             &views,

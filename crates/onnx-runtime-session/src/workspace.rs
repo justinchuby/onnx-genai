@@ -26,7 +26,7 @@ impl WorkspaceBounds {
                 WorkspaceLifetime::SessionPersistent => &mut bounds.persistent,
                 WorkspaceLifetime::StepScoped => &mut bounds.step,
             };
-            peak.bytes = peak.bytes.max(requirement.bytes);
+            peak.capacity = peak.capacity.serial_peak(requirement.capacity);
             peak.alignment = peak.alignment.max(requirement.alignment);
         }
         bounds
@@ -105,12 +105,12 @@ mod tests {
     #[test]
     fn combined_passes_keep_both_lifetime_bounds_and_never_hide_deferral() {
         let persistent = WorkspaceRequirement {
-            bytes: 128,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(128),
             alignment: 64,
             lifetime: WorkspaceLifetime::SessionPersistent,
         };
         let step = WorkspaceRequirement {
-            bytes: 256,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(256),
             alignment: 16,
             ..WorkspaceRequirement::NONE
         };
@@ -144,5 +144,16 @@ mod tests {
             WorkspacePreparationReport::NONE.require_complete().unwrap(),
             WorkspaceBounds::NONE
         );
+    }
+    #[test]
+    fn serial_peaks_preserve_minimum_and_preferred_independently() {
+        let range = |minimum, preferred| WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(minimum, preferred).unwrap(),
+            alignment: 16,
+            ..WorkspaceRequirement::NONE
+        };
+        let bounds = WorkspaceBounds::from_requirements([range(64, 256), range(96, 128)]);
+        assert_eq!(bounds.step().capacity.minimum(), 96);
+        assert_eq!(bounds.step().capacity.preferred(), 256);
     }
 }

@@ -213,21 +213,21 @@ impl ExecutionProvider for PluginExecutionProvider {
     // default workspace adapter would bypass the CPU's funded execution pool.
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
-        self.cpu.allocate_workspace(size, alignment, role)
+        self.cpu.allocate_workspace(capacity, alignment, role)
     }
 
     fn replace_workspace(
         &self,
         old: &mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
-        self.cpu.replace_workspace(old, size, alignment, role)
+        self.cpu.replace_workspace(old, capacity, alignment, role)
     }
 
     fn deallocate_workspace(

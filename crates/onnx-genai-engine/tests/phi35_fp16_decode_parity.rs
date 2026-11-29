@@ -20,7 +20,7 @@
 
 use onnx_genai_engine::{
     DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
-    NativeDecodeDevice,
+    NativeDecodeDevice, TokenIds,
 };
 
 const DEFAULT_MODEL_DIR: &str =
@@ -30,7 +30,7 @@ const PROMPT: &str = "Hello";
 const HORIZON: usize = 64;
 
 struct Run {
-    tokens: Vec<u32>,
+    tokens: TokenIds,
     decode_secs: f64,
 }
 

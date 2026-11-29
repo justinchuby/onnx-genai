@@ -141,7 +141,7 @@ fn exact_routing_composite_refuses_short_budget_and_reuses_one_owner() {
                             .prepare_with_device_bindings(&inputs, &mut [])
                             .unwrap();
                         assert_eq!(
-                            report.require_complete().unwrap().step().bytes,
+                            report.require_complete().unwrap().step().capacity.minimum(),
                             bytes(rows, aggregation)
                         );
                         for _ in 0..3 {

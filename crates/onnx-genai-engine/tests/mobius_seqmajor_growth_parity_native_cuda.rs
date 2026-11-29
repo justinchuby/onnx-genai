@@ -132,10 +132,12 @@ struct Mode {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Measurement {
+// Child serialization keeps the managed payload; parent IPC decoding owns
+// ordinary report values and does not manufacture unbudgeted engine owners.
+struct Measurement<Tokens = Vec<u32>, Text = String> {
     label: String,
-    token_ids: onnx_genai_engine::TokenIds,
-    text: onnx_genai_engine::Utf8Text,
+    token_ids: Tokens,
+    text: Text,
     seq_major: bool,
     physical_committed_bytes: usize,
     growth_events: u64,
@@ -229,7 +231,10 @@ fn report(label: &str, run: &Run) {
     eprintln!();
 }
 
-fn measurement(label: String, run: Run) -> anyhow::Result<Measurement> {
+fn measurement(
+    label: String,
+    run: Run,
+) -> anyhow::Result<Measurement<onnx_genai_engine::TokenIds, onnx_genai_engine::Utf8Text>> {
     let stats = run
         .stats
         .context("native CUDA measurement did not expose debug stats")?;

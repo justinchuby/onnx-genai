@@ -323,9 +323,11 @@ impl StftKernel {
             .work_bytes();
         let layout = WorkspaceLayout::new(spec, work_bytes)?;
         Ok(WorkspaceRequirement {
-            bytes: u64::try_from(layout.total_bytes).map_err(|_| {
-                EpError::KernelFailed("cuda_ep STFT: workspace size exceeds u64".into())
-            })?,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                u64::try_from(layout.total_bytes).map_err(|_| {
+                    EpError::KernelFailed("cuda_ep STFT: workspace size exceeds u64".into())
+                })?,
+            ),
             alignment: WORKSPACE_ALIGNMENT,
             lifetime: WorkspaceLifetime::StepScoped,
         })

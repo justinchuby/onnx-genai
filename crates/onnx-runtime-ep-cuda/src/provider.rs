@@ -4843,10 +4843,17 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> Result<WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         self.allocation_domain.require_allocation_outside_capture(
             &self.runtime,
             "allocate workspace",
@@ -4867,10 +4874,17 @@ impl ExecutionProvider for CudaExecutionProvider {
     fn replace_workspace(
         &self,
         old: &mut Option<WorkspaceAllocation>,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> Result<WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         self.allocation_domain.require_allocation_outside_capture(
             &self.runtime,
             "replace workspace",
@@ -4887,7 +4901,7 @@ impl ExecutionProvider for CudaExecutionProvider {
                 std::time::Duration::from_secs(30),
             )?;
         }
-        self.allocate_workspace(size, alignment, role)
+        self.allocate_workspace(capacity, alignment, role)
     }
 
     fn deallocate_workspace(&self, workspace: WorkspaceAllocation) -> Result<()> {

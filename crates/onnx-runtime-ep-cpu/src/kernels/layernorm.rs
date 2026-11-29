@@ -691,7 +691,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes
+                    .capacity
+                    .minimum()
             };
         assert_eq!(
             request(&standard(), &[x, scale], std::slice::from_ref(&y)),
@@ -1163,14 +1164,22 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.bytes, 80);
+        assert_eq!(request.capacity.minimum(), 80);
         let first = provider
-            .allocate_workspace(80, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(80),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         assert!(
             provider
-                .allocate_workspace(80, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(80),
+                    request.alignment,
+                    request.role()
+                )
                 .is_err()
         );
         provider.deallocate_workspace(first).unwrap();
@@ -1202,9 +1211,15 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes, if which == 0 { 48 } else { 80 });
+            assert_eq!(request.capacity.minimum(), if which == 0 { 48 } else { 80 });
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let view = WorkspaceView::new(
@@ -1333,7 +1348,7 @@ mod tests {
                         .require_ready()
                         .unwrap();
                     assert_eq!(
-                        request.bytes,
+                        request.capacity.minimum(),
                         ((24 + 2 * groups) * 4) as u64,
                         "coefficients never expand into workspace"
                     );

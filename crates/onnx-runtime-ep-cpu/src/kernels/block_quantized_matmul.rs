@@ -430,7 +430,7 @@ impl BlockQuantizedMatMulKernel {
         Ok((
             plan,
             WorkspaceRequirement {
-                bytes: layout.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
                 alignment: layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -1923,7 +1923,7 @@ mod tests {
                     1
                 };
                 let expected = (2 * R * N + width * tile * K) * 4;
-                assert_eq!(req.bytes, expected as u64);
+                assert_eq!(req.capacity.minimum(), expected as u64);
                 let mut scratch = vec![f32::NAN; expected / 4 + 7];
                 scratch[expected / 4..].fill(83.);
                 let view = WorkspaceView::new(
@@ -2898,7 +2898,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert!(requirement.bytes > 0);
+            assert!(requirement.capacity.minimum() > 0);
             let error = kernel
                 .execute(&[a.view(), b.view()], &mut [y.view_mut()])
                 .unwrap_err();
@@ -2927,7 +2927,9 @@ mod tests {
             for iteration in 0..65 {
                 let mut loan = cpu
                     .allocate_workspace(
-                        requirement.bytes as usize,
+                        onnx_runtime_ep_api::CapacityRange::exact(
+                            (requirement.capacity.minimum() as usize) as u64,
+                        ),
                         requirement.alignment,
                         requirement.role(),
                     )

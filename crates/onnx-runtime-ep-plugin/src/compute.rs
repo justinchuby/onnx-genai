@@ -2638,7 +2638,7 @@ fn prepare_workspace_requirement(
     requirement: onnx_runtime_ep_api::WorkspaceRequirement,
     node_label: impl std::fmt::Display + Copy,
 ) -> Result<Option<WorkspaceView>, String> {
-    if requirement.bytes == 0 {
+    if requirement.capacity.minimum() == 0 {
         return Ok(None);
     }
 
@@ -2649,15 +2649,15 @@ fn prepare_workspace_requirement(
              which is not a non-zero power of two"
         ));
     }
-    let bytes = usize::try_from(requirement.bytes).map_err(|_| {
+    let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
         format!(
             "{node_label}: workspace requirement of {} bytes exceeds usize on this target",
-            requirement.bytes
+            requirement.capacity.minimum()
         )
     })?;
     if requirement.lifetime == WorkspaceLifetime::SessionPersistent {
         return lane
-            .borrow(bytes, alignment)
+            .borrow(requirement.capacity, alignment)
             .map(Some)
             .map_err(|error| format!("{node_label}: {error}"));
     }
@@ -10948,7 +10948,7 @@ mod workspace_plan_cache_tests {
 
     fn requirement(bytes: u64) -> WorkspacePreparation {
         WorkspacePreparation::Ready(WorkspaceRequirement {
-            bytes,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
             alignment: 256,
             ..WorkspaceRequirement::NONE
         })
@@ -11027,7 +11027,7 @@ mod workspace_plan_cache_tests {
                     .unwrap()
                     .require_ready()
                     .unwrap();
-                assert_eq!(req.bytes, bytes);
+                assert_eq!(req.capacity.minimum(), bytes);
                 assert_eq!(calls.load(Ordering::SeqCst), count);
             }
         }
@@ -11055,7 +11055,7 @@ mod workspace_plan_cache_tests {
                         || {
                             calls.fetch_add(1, Ordering::Relaxed);
                             Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-                                bytes,
+                                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
                                 ..WorkspaceRequirement::NONE
                             }))
                         },
@@ -11063,7 +11063,8 @@ mod workspace_plan_cache_tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes
+                    .capacity
+                    .minimum()
             };
             assert_eq!(query(&small, 16), 16);
             assert_eq!(query(&small, 999), 16); // publishes the recurring small plan
@@ -11168,7 +11169,7 @@ mod workspace_plan_cache_tests {
             "the signature every dispatch uses was evicted -- move-to-front is not promoting it"
         );
         assert_eq!(
-            got.require_ready().unwrap().bytes,
+            got.require_ready().unwrap().capacity.minimum(),
             4,
             "wrong plan served for the hot signature"
         );
@@ -11242,9 +11243,12 @@ mod workspace_plan_cache_tests {
             )
             .expect("plan");
 
-        assert_eq!(small_req.require_ready().unwrap().bytes, 4 * 8 * 4);
         assert_eq!(
-            large_req.require_ready().unwrap().bytes,
+            small_req.require_ready().unwrap().capacity.minimum(),
+            4 * 8 * 4
+        );
+        assert_eq!(
+            large_req.require_ready().unwrap().capacity.minimum(),
             4 * 16 * 4,
             "the larger geometry must get its own plan, not the smaller one's"
         );
@@ -11304,9 +11308,9 @@ mod workspace_plan_cache_tests {
             )
             .expect("plan");
 
-        assert_eq!(f32_req.require_ready().unwrap().bytes, 64 * 4);
+        assert_eq!(f32_req.require_ready().unwrap().capacity.minimum(), 64 * 4);
         assert_eq!(
-            f16_req.require_ready().unwrap().bytes,
+            f16_req.require_ready().unwrap().capacity.minimum(),
             64 * 2,
             "an f16 dispatch must not be served the f32 plan"
         );
@@ -11350,9 +11354,9 @@ mod workspace_plan_cache_tests {
             )
             .expect("plan");
 
-        assert_eq!(with.require_ready().unwrap().bytes, 16 * 4 * 2);
+        assert_eq!(with.require_ready().unwrap().capacity.minimum(), 16 * 4 * 2);
         assert_eq!(
-            without.require_ready().unwrap().bytes,
+            without.require_ready().unwrap().capacity.minimum(),
             16 * 4,
             "an absent optional operand must not be served the plan that charged for it"
         );
@@ -11389,8 +11393,11 @@ mod workspace_plan_cache_tests {
             )
             .expect("plan");
 
-        assert_eq!(one_req.require_ready().unwrap().bytes, 8 * 4);
-        assert_eq!(two_req.require_ready().unwrap().bytes, 8 * 4 * 2);
+        assert_eq!(one_req.require_ready().unwrap().capacity.minimum(), 8 * 4);
+        assert_eq!(
+            two_req.require_ready().unwrap().capacity.minimum(),
+            8 * 4 * 2
+        );
         assert_eq!(planner.calls(), 2);
     }
 
@@ -11418,7 +11425,7 @@ mod workspace_plan_cache_tests {
                     )
                     .expect("plan");
                 assert_eq!(
-                    got.require_ready().unwrap().bytes,
+                    got.require_ready().unwrap().capacity.minimum(),
                     (shape[0] * 4) as u64,
                     "signature {shape:?} was served another signature's plan"
                 );
@@ -11542,7 +11549,7 @@ mod workspace_plan_cache_tests {
                             )
                             .expect("plan");
                         assert_eq!(
-                            got.require_ready().unwrap().bytes,
+                            got.require_ready().unwrap().capacity.minimum(),
                             (id * 32 * 4) as u64,
                             "thread {id} was served another thread's plan"
                         );
@@ -11601,7 +11608,7 @@ mod workspace_plan_cache_tests {
                 || planner.plan(&metadata),
             )
             .expect("a poisoned lock must not fail the dispatch");
-        assert_eq!(got.require_ready().unwrap().bytes, 12 * 4);
+        assert_eq!(got.require_ready().unwrap().capacity.minimum(), 12 * 4);
         assert_eq!(
             planner.calls(),
             1,
@@ -11725,7 +11732,7 @@ mod workspace_plan_cache_tests {
                 |_| panic!("the published plan must not be re-planned"),
             )
             .expect("served from the lock-free slot");
-        assert_eq!(got.require_ready().unwrap().bytes, 8 * 4);
+        assert_eq!(got.require_ready().unwrap().capacity.minimum(), 8 * 4);
         assert_eq!(planner.calls(), before);
     }
 
@@ -11769,7 +11776,7 @@ mod workspace_plan_cache_tests {
                         |_| panic!("must not re-plan"),
                     )
                     .expect("served");
-                let _ = tx.send(got.require_ready().unwrap().bytes);
+                let _ = tx.send(got.require_ready().unwrap().capacity.minimum());
             })
         };
         let bytes = rx
@@ -11818,7 +11825,15 @@ mod workspace_plan_cache_tests {
             &decode[..],
             "the one-off prefill shape was pinned instead of the recurring decode shape"
         );
-        assert_eq!(published.requirement.require_ready().unwrap().bytes, 4);
+        assert_eq!(
+            published
+                .requirement
+                .require_ready()
+                .unwrap()
+                .capacity
+                .minimum(),
+            4
+        );
     }
 
     /// Falsification of fast-path bypass: once a signature is published, every
@@ -11864,7 +11879,7 @@ mod workspace_plan_cache_tests {
                 )
                 .expect("plan");
             assert_eq!(
-                got.require_ready().unwrap().bytes,
+                got.require_ready().unwrap().capacity.minimum(),
                 4 * 4,
                 "a changed shape was served the published plan"
             );
@@ -11884,7 +11899,7 @@ mod workspace_plan_cache_tests {
                 )
                 .expect("plan");
             assert_eq!(
-                got.require_ready().unwrap().bytes,
+                got.require_ready().unwrap().capacity.minimum(),
                 8 * 2,
                 "a changed dtype was served the published plan"
             );
@@ -11904,7 +11919,7 @@ mod workspace_plan_cache_tests {
                 )
                 .expect("plan");
             assert_eq!(
-                got.require_ready().unwrap().bytes,
+                got.require_ready().unwrap().capacity.minimum(),
                 1,
                 "an absent optional slot was served the present operand's plan"
             );
@@ -11927,7 +11942,7 @@ mod workspace_plan_cache_tests {
                 )
                 .expect("plan");
             assert_eq!(
-                got.require_ready().unwrap().bytes,
+                got.require_ready().unwrap().capacity.minimum(),
                 8 * 4 * 2,
                 "a longer operand list was served the shorter signature's plan"
             );
@@ -11960,7 +11975,7 @@ mod workspace_plan_cache_tests {
                         )
                         .expect("plan");
                     assert_eq!(
-                        got.require_ready().unwrap().bytes as usize,
+                        got.require_ready().unwrap().capacity.minimum() as usize,
                         n * 2 * 4,
                         "a concurrent dispatch received another signature's plan"
                     );

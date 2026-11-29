@@ -209,11 +209,13 @@ fn workspace_requirement(op: &str, inputs: &[TensorMetadata<'_>]) -> Result<Work
         return Ok(WorkspaceRequirement::NONE);
     }
     Ok(WorkspaceRequirement {
-        bytes: u64::try_from(layout.bytes()).map_err(|_| {
-            EpError::KernelFailed(format!(
-                "cuda_ep {op}: workspace size exceeds u64; reduce the output shape"
-            ))
-        })?,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(
+            u64::try_from(layout.bytes()).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "cuda_ep {op}: workspace size exceeds u64; reduce the output shape"
+                ))
+            })?,
+        ),
         alignment: layout.alignment(),
         // Deferred device bindings must not retire/readmit fitting scratch every token.
         lifetime: WorkspaceLifetime::SessionPersistent,
@@ -454,7 +456,7 @@ mod tests {
                     TensorMetadata::new(dtype, &[2, 1], true),
                 ];
                 let req = workspace_requirement(op, &inputs).unwrap();
-                assert_eq!(req.bytes, 24 + 3 * 2 * 2 * 8);
+                assert_eq!(req.capacity.minimum(), 24 + 3 * 2 * 2 * 8);
                 assert_eq!(req.alignment, 8);
                 assert_eq!(req.lifetime, WorkspaceLifetime::SessionPersistent);
             }
@@ -469,7 +471,7 @@ mod tests {
         let [acc, metadata] = layout
             .bind(Some(WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                scalar.bytes as usize,
+                scalar.capacity.minimum() as usize,
             )))
             .unwrap();
         assert_eq!(acc.bytes(), 4);

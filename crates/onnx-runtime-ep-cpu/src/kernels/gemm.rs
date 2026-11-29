@@ -303,7 +303,7 @@ impl Kernel for GemmKernel {
         let plan = self.layout_plan(inputs, None)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: plan.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.bytes() as u64),
                 alignment: plan.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -321,7 +321,7 @@ impl Kernel for GemmKernel {
         let plan = self.layout_plan(metadata, Some(inputs))?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
-                bytes: plan.bytes() as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.bytes() as u64),
                 alignment: plan.alignment(),
                 ..WorkspaceRequirement::NONE
             },
@@ -802,7 +802,13 @@ mod tests {
             .require_ready()
             .unwrap();
         let first = provider
-            .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(
+                    (request.capacity.minimum() as usize) as u64,
+                ),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         let identity = first.managed_owner().unwrap().identity();
         provider.deallocate_workspace(first).unwrap();
@@ -825,7 +831,13 @@ mod tests {
         let calls = (books.claims(), books.releases());
         for _ in 0..4096 {
             let mut allocation = provider
-                .allocate_workspace(request.bytes as usize, request.alignment, request.role())
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(
+                        (request.capacity.minimum() as usize) as u64,
+                    ),
+                    request.alignment,
+                    request.role(),
+                )
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(
@@ -919,7 +931,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(bound.bytes, (6 + 12) * 4);
+        assert_eq!(bound.capacity.minimum(), (6 + 12) * 4);
         let mut backing = vec![0f32; 18];
         let workspace = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
@@ -978,7 +990,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(bound.bytes, 24);
+            assert_eq!(bound.capacity.minimum(), 24);
             assert_eq!(
                 kernel
                     .workspace_requirement_for_execution(
@@ -991,7 +1003,8 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 0
             );
             a.strides = vec![1, 3];
@@ -1076,7 +1089,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert!(bound.bytes >= 12);
+        assert!(bound.capacity.minimum() >= 12);
         let mut out = Owned::zeros_f32(&[1, 2]);
         for (stride, offset, expected) in [(2, 0, [4., 5.]), (-2, 16, [4., 3.])] {
             a.strides = vec![stride, 1];
@@ -1086,8 +1099,8 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(requirement.bytes, 12);
-            assert!(requirement.bytes <= bound.bytes);
+            assert_eq!(requirement.capacity.minimum(), 12);
+            assert!(requirement.capacity.minimum() <= bound.capacity.minimum());
             kernel
                 .execute_prepared(
                     &[a.view().with_byte_offset(offset), b.view()],

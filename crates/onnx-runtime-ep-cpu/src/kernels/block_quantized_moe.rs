@@ -298,7 +298,7 @@ impl Kernel for BlockQuantizedMoEKernel {
             optional_input(inputs, 8).is_some(),
         )?;
         let requirement = WorkspaceRequirement {
-            bytes: layout.bytes() as u64,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
             alignment: layout.alignment(),
             ..WorkspaceRequirement::NONE
         };
@@ -1894,7 +1894,7 @@ mod tests {
                     .unwrap()
                     .0
                     .size();
-                assert_eq!(req.bytes, expected as u64);
+                assert_eq!(req.capacity.minimum(), expected as u64);
                 let mut scratch = vec![f32::NAN; expected / 4 + 7];
                 scratch[expected / 4..].fill(83.);
                 let view = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), expected);
@@ -1997,7 +1997,8 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             0
         );
         let input = Owned::f32(&[1, 0], &[]);
@@ -2069,13 +2070,13 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        let mut scratch = vec![29.0f32; req.bytes as usize / 4];
+        let mut scratch = vec![29.0f32; req.capacity.minimum() as usize / 4];
         assert!(!scratch.is_empty());
         let mut output = Owned::zeros_f32(&[1, H]);
         for _ in 0..2 {
             let workspace = WorkspaceView::new(
                 DevicePtrMut(scratch.as_mut_ptr().cast()),
-                req.bytes as usize,
+                req.capacity.minimum() as usize,
             );
             kernel
                 .workspace_requirement_for_execution(
@@ -2251,7 +2252,7 @@ mod tests {
                     (hidden.max(inter), (fc1_size + if separate { inter } else { 0 }).max(hidden))
                 };
                 assert_eq!(
-                    req.bytes, std::alloc::Layout::from_size_align(max + rows * (a + b + hidden) * std::mem::size_of::<f32>(),4).unwrap().extend(RoutingArena::layout(rows,experts,2,false).unwrap()).unwrap().0.size() as u64,
+                    req.capacity.minimum(), std::alloc::Layout::from_size_align(max + rows * (a + b + hidden) * std::mem::size_of::<f32>(),4).unwrap().extend(RoutingArena::layout(rows,experts,2,false).unwrap()).unwrap().0.size() as u64,
                     "serial projections share their max; routing separately covers rows*k and expert scratch"
                 );
                 assert!(max < l1.bytes() + l2.bytes());
@@ -2271,7 +2272,7 @@ mod tests {
                 let mut counts = None;
                 for _ in 0..17 {
                     let mut backing = cpu
-                        .allocate_workspace(req.bytes as usize, req.alignment, req.role())
+                        .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(req.capacity.minimum()), req.alignment, req.role())
                         .unwrap();
                     let workspace =
                         WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr()), backing.len());
@@ -2280,7 +2281,7 @@ mod tests {
                     ).unwrap().require_ready().unwrap();
                     kernel.execute_with_workspace(&views, &mut [output.view_mut()], Some(workspace)).unwrap();
                     cpu.deallocate_workspace(backing).unwrap();
-                    assert_eq!(manager.process_used(onnx_runtime_memory_api::Tier::Host), req.bytes,
+                    assert_eq!(manager.process_used(onnx_runtime_memory_api::Tier::Host), req.capacity.minimum(),
                         "idle backing stays charged at the complete physical lane capacity");
                     let current = (books.claims(), books.releases());
                     assert_eq!(
@@ -2329,7 +2330,8 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap()
-                .bytes,
+                .capacity
+                .minimum(),
             0
         );
         metadata[3].present = true;

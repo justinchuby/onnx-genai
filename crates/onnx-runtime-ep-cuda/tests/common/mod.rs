@@ -61,13 +61,13 @@ pub fn prepare_workspace(
     requirement: WorkspaceRequirement,
     workspace: &mut Option<WorkspaceAllocation>,
 ) -> onnx_runtime_ep_api::Result<Option<WorkspaceView>> {
-    if requirement.bytes == 0 {
+    if requirement.capacity.minimum() == 0 {
         return Ok(None);
     }
-    let required = usize::try_from(requirement.bytes).map_err(|_| {
+    let required = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
         onnx_runtime_ep_api::EpError::KernelFailed(format!(
             "test workspace requirement {} does not fit usize",
-            requirement.bytes
+            requirement.capacity.minimum()
         ))
     })?;
     let needs_replacement = workspace
@@ -76,7 +76,7 @@ pub fn prepare_workspace(
     if needs_replacement {
         let fresh = ep.replace_workspace(
             workspace,
-            required,
+            onnx_runtime_ep_api::CapacityRange::exact((required) as u64),
             requirement.alignment,
             requirement.role(),
         )?;
@@ -500,16 +500,20 @@ pub fn execute_cpu_kernel(
         .map(onnx_runtime_ep_api::OutputMetadata::from_view)
         .collect::<Vec<_>>();
     let requirement = runtime_workspace_requirement(kernel, inputs, &output_metadata, outputs)?;
-    let mut owner = if requirement.bytes == 0 {
+    let mut owner = if requirement.capacity.minimum() == 0 {
         None
     } else {
-        let bytes = usize::try_from(requirement.bytes).map_err(|_| {
+        let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
             onnx_runtime_ep_api::EpError::KernelFailed(format!(
                 "CPU oracle workspace requires {} bytes beyond usize; reduce the test dimensions",
-                requirement.bytes
+                requirement.capacity.minimum()
             ))
         })?;
-        Some(ep.allocate_workspace(bytes, requirement.alignment, requirement.role())?)
+        Some(ep.allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
+            requirement.alignment,
+            requirement.role(),
+        )?)
     };
     let workspace = owner
         .as_mut()

@@ -262,7 +262,7 @@ fn affine_moe_whole_workspace_preserves_routing_bits_and_strided_rows() {
                 let req = requirement(&kernel(k), &inputs, &[y.view_mut()]);
                 let floats = 8 + 2 * k + 4 + if mode >= 2 { 7 } else { 0 };
                 assert_eq!(
-                    req.bytes,
+                    req.capacity.minimum(),
                     ((floats * 4).next_multiple_of(align_of::<usize>()) + 3 * size_of::<usize>())
                         as u64
                 );
@@ -289,17 +289,18 @@ fn affine_moe_refuses_before_data_reads_or_partial_workspace_initialization() {
     let mut out = Owned::f32(&[2, 4], &[123.; 8]);
     let k = kernel(2);
     let req = requirement(&k, &inputs, &[out.view_mut()]);
-    let mut backing = vec![0xaaaaaaaaaaaaaaaau128; (req.bytes as usize).div_ceil(16) + 1];
+    let mut backing =
+        vec![0xaaaaaaaaaaaaaaaau128; (req.capacity.minimum() as usize).div_ceil(16) + 1];
     let ptr = backing.as_mut_ptr().cast::<u8>();
     for view in [
         None,
         Some(WorkspaceView::new(
             DevicePtrMut(ptr.cast()),
-            req.bytes as usize - 1,
+            req.capacity.minimum() as usize - 1,
         )),
         Some(WorkspaceView::new(
             DevicePtrMut(unsafe { ptr.add(1).cast() }),
-            req.bytes as usize,
+            req.capacity.minimum() as usize,
         )),
     ] {
         assert!(
@@ -397,14 +398,22 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let mut y = Owned::zeros_f32(&[2, 4]);
     let request = requirement(&k, &inputs, &[y.view_mut()]);
-    assert_eq!(request.bytes, expected as u64);
+    assert_eq!(request.capacity.minimum(), expected as u64);
     let first = provider
-        .allocate_workspace(expected, request.alignment, request.role())
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+            request.alignment,
+            request.role(),
+        )
         .unwrap();
     let identity = first.managed_owner().unwrap().identity();
     assert!(
         provider
-            .allocate_workspace(expected, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                request.alignment,
+                request.role()
+            )
             .is_err()
     );
     provider.deallocate_workspace(first).unwrap();
@@ -422,9 +431,13 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
     let calls = (books.claims(), books.releases());
     for _ in 0..4096 {
         let request = requirement(&k, &inputs, &[y.view_mut()]);
-        assert_eq!(request.bytes, expected as u64);
+        assert_eq!(request.capacity.minimum(), expected as u64);
         let mut allocation = provider
-            .allocate_workspace(expected, request.alignment, request.role())
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                request.alignment,
+                request.role(),
+            )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
@@ -498,7 +511,7 @@ fn missing_actuals_keep_complete_conservative_budget_and_stale_metadata_fails() 
         .unwrap()
         .require_ready()
         .unwrap();
-    assert_eq!(req.bytes, workspace_bytes(23, 3) as u64);
+    assert_eq!(req.capacity.minimum(), workspace_bytes(23, 3) as u64);
     let mut out = Owned::zeros_f32(&[2, 4]);
     metadata[1].dtype = DataType::Float64;
     assert!(

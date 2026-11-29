@@ -106,11 +106,13 @@ impl Kernel for DeferredValidationKernel {
         };
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: (bytes
-                    * inputs
-                        .first()
-                        .map_or(0, |input| input.shape.iter().product::<usize>())
-                    * self.workspace_scale) as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    (bytes
+                        * inputs
+                            .first()
+                            .map_or(0, |input| input.shape.iter().product::<usize>())
+                        * self.workspace_scale) as u64,
+                ),
                 alignment: 64,
                 lifetime: self.workspace_lifetime,
             },
@@ -135,11 +137,13 @@ impl Kernel for DeferredValidationKernel {
         }
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
-                bytes: (bytes
-                    * metadata
-                        .first()
-                        .map_or(0, |input| input.shape.iter().product::<usize>())
-                    * self.workspace_scale) as u64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    (bytes
+                        * metadata
+                            .first()
+                            .map_or(0, |input| input.shape.iter().product::<usize>())
+                        * self.workspace_scale) as u64,
+                ),
                 alignment: 64,
                 lifetime: self.workspace_lifetime,
             },
@@ -491,12 +495,12 @@ impl ExecutionProvider for DeferredValidationEp {
 
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
         self.workspace_allocations.fetch_add(1, Ordering::Relaxed);
-        self.cpu.allocate_workspace(size, alignment, role)
+        self.cpu.allocate_workspace(capacity, alignment, role)
     }
 
     fn deallocate_workspace(
@@ -5480,7 +5484,7 @@ impl Kernel for WeightDeliveryKernel {
         };
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
                 alignment: if rows >= 4 { 512 } else { 256 },
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },
@@ -5562,7 +5566,7 @@ impl Kernel for WorkspaceOnlyKernel {
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes: self.bytes,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(self.bytes),
                 alignment: 256,
                 lifetime: WorkspaceLifetime::SessionPersistent,
             },
@@ -5946,10 +5950,17 @@ impl ExecutionProvider for WeightDeliveryEp {
 
     fn allocate_workspace(
         &self,
-        size: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                capacity.minimum()
+            ))
+        })?;
+
         let bytes = size as u64;
         assert_eq!(role, MemoryRole::Workspace { step_scoped: false });
         self.deliveries.lock().unwrap().push("allocate_workspace");
@@ -6088,8 +6099,8 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
         .unwrap()
         .require_complete()
         .unwrap();
-    assert_eq!(requirement.persistent().bytes, 4096);
-    assert_eq!(requirement.step().bytes, 0);
+    assert_eq!(requirement.persistent().capacity.minimum(), 4096);
+    assert_eq!(requirement.step().capacity.minimum(), 0);
     assert_eq!(
         executor
             .workspaces
@@ -6153,8 +6164,8 @@ fn prepare_reserves_static_index_share_workspace() {
         .unwrap()
         .require_complete()
         .unwrap();
-    assert_eq!(requirement.persistent().bytes, 768);
-    assert_eq!(requirement.step().bytes, 0);
+    assert_eq!(requirement.persistent().capacity.minimum(), 768);
+    assert_eq!(requirement.step().capacity.minimum(), 0);
     assert_eq!(
         requirement.persistent().role(),
         MemoryRole::Workspace { step_scoped: false }
@@ -14535,7 +14546,7 @@ mod einsum_workspace_tests {
                 .require_complete()
                 .unwrap();
             assert_eq!(
-                requirement.step().bytes,
+                requirement.step().capacity.minimum(),
                 24,
                 "max(24,8), never a sum or a fixed process budget"
             );
@@ -14599,7 +14610,8 @@ mod einsum_workspace_tests {
                     .require_complete()
                     .unwrap()
                     .step()
-                    .bytes,
+                    .capacity
+                    .minimum(),
                 8
             );
             assert_eq!(
@@ -14624,12 +14636,12 @@ mod einsum_workspace_tests {
 #[test]
 fn workspace_peak_preserves_alignment_of_smaller_nodes_in_either_order() {
     let small = WorkspaceRequirement {
-        bytes: 16,
+        capacity: onnx_runtime_ep_api::CapacityRange::new(16, 128).unwrap(),
         alignment: 64,
         ..WorkspaceRequirement::NONE
     };
     let large = WorkspaceRequirement {
-        bytes: 24,
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(24),
         alignment: 4,
         ..WorkspaceRequirement::NONE
     };
@@ -14638,7 +14650,12 @@ fn workspace_peak_preserves_alignment_of_smaller_nodes_in_either_order() {
         for requirement in requirements {
             super::bindings::merge_workspace_peak(&mut peak, requirement);
         }
-        assert_eq!((peak.bytes, peak.alignment), (24, 64));
+        assert_eq!((peak.capacity.minimum(), peak.alignment), (24, 64));
+        assert_eq!(
+            peak.capacity.preferred(),
+            128,
+            "a smaller minimum may carry the larger preference"
+        );
     }
 }
 
@@ -14767,7 +14784,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             );
         }
         assert_eq!(
-            requirement.step().bytes,
+            requirement.step().capacity.minimum(),
             24,
             "the graph uses max(16,24), never their sum or a fixed process reserve"
         );
@@ -14791,7 +14808,8 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         24
     );
     assert_eq!(books.used(Tier::Host), 24);
@@ -14804,7 +14822,8 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         12
     );
     assert_eq!(
@@ -14833,7 +14852,8 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         24
     );
     assert_eq!(
@@ -14904,7 +14924,13 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
         )
         .unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
-        let local = ep.allocate_workspace(local_bytes, 4, role).unwrap();
+        let local = ep
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact((local_bytes) as u64),
+                4,
+                role,
+            )
+            .unwrap();
         let original = local.as_ptr();
         executor.workspaces.active_mut().step = Some(PreparedWorkspace {
             bytes: local.len(),
@@ -14968,7 +14994,7 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
             Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
         let mut persistent = ep
             .allocate_workspace(
-                persistent_bytes as usize,
+                onnx_runtime_ep_api::CapacityRange::exact((persistent_bytes as usize) as u64),
                 8,
                 MemoryRole::Workspace { step_scoped: false },
             )
@@ -15092,7 +15118,11 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
         .unwrap()
         .require_complete()
         .unwrap();
-    assert_eq!(requirement.step().bytes, 32, "max(24,32), not their sum");
+    assert_eq!(
+        requirement.step().capacity.minimum(),
+        32,
+        "max(24,32), not their sum"
+    );
     let identity = manager.snapshot().unwrap().allocations[0].identity;
     for _ in 0..8 {
         executor
@@ -15197,7 +15227,7 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
             .require_complete()
             .unwrap();
         assert_eq!(
-            requirement.step().bytes,
+            requirement.step().capacity.minimum(),
             128,
             "max(128,64), not the sum of per-node conversions"
         );
@@ -15224,7 +15254,8 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         128
     );
     assert_eq!(books.used(Tier::Host), 128);
@@ -17342,7 +17373,8 @@ fn a_false_no_workspace_declaration_is_rejected_before_late_allocation() {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         0
     );
     let error = executor.run(&[("a", &input)]).unwrap_err().to_string();
@@ -17401,6 +17433,37 @@ impl onnx_runtime_memory_governor::LeaseAccounting for WorkspaceAccounting {
     }
 }
 
+/// Test-only observer around the real lease, without a second claim or a
+/// forgotten inner owner. Warm assertions must observe range releases too.
+#[derive(Debug)]
+struct CountedWorkspaceRange {
+    granted: std::sync::Mutex<onnx_runtime_memory_governor::MemoryLease>,
+    books: Arc<WorkspaceAccounting>,
+}
+impl onnx_runtime_memory_governor::LeaseAccounting for CountedWorkspaceRange {
+    fn authority_id(&self) -> Option<onnx_runtime_memory_governor::MemoryAuthorityId> {
+        Some(self.books.inner.authority_id(Tier::Host))
+    }
+    fn try_claim(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+    ) -> std::result::Result<(), onnx_runtime_memory_api::MemoryError> {
+        self.books.claims.fetch_add(1, Ordering::Relaxed);
+        let mut granted = self.granted.lock().unwrap();
+        assert_eq!(granted.tier(), tier);
+        assert_eq!(granted.role(), role);
+        granted.grow(bytes)
+    }
+    fn release(&self, tier: Tier, bytes: u64) {
+        self.books.returns.fetch_add(1, Ordering::Relaxed);
+        let mut granted = self.granted.lock().unwrap();
+        assert_eq!(granted.tier(), tier);
+        assert_eq!(granted.shrink(bytes), bytes);
+    }
+}
+
 impl MemoryGovernor for WorkspaceCountingAuthority {
     fn authority_id(&self, tier: Tier) -> onnx_runtime_memory_governor::MemoryAuthorityId {
         self.0.inner.authority_id(tier)
@@ -17434,6 +17497,34 @@ impl MemoryGovernor for WorkspaceCountingAuthority {
             holder,
             self.0.clone(),
         ))
+    }
+    fn try_reserve_range(
+        &self,
+        tier: Tier,
+        capacity: onnx_runtime_memory_governor::CapacityRange,
+        role: MemoryRole,
+        holder: onnx_runtime_memory_governor::HolderId,
+    ) -> std::result::Result<
+        Option<onnx_runtime_memory_governor::MemoryLease>,
+        onnx_runtime_memory_api::MemoryError,
+    > {
+        self.0.claims.fetch_add(1, Ordering::Relaxed);
+        let granted = self
+            .0
+            .inner
+            .try_reserve_range(tier, capacity, role, holder)?
+            .expect("reference ledger supports atomic ranges");
+        let bytes = granted.bytes();
+        Ok(Some(onnx_runtime_memory_governor::MemoryLease::new(
+            tier,
+            bytes,
+            role,
+            holder,
+            Arc::new(CountedWorkspaceRange {
+                granted: std::sync::Mutex::new(granted),
+                books: self.0.clone(),
+            }),
+        )))
     }
     fn available(&self, tier: Tier) -> u64 {
         self.0.inner.available(tier)
@@ -17831,7 +17922,8 @@ fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         128
     );
     assert_eq!(ep.workspace_releases.load(Ordering::Relaxed), 1);
@@ -17888,7 +17980,7 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
         .check(
             executor.workspaces.active_mut().step.as_ref(),
             WorkspaceRequirement {
-                bytes: 64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
                 alignment,
                 lifetime: WorkspaceLifetime::StepScoped,
             },
@@ -17961,7 +18053,7 @@ impl Kernel for OutputWorkspaceProbeKernel {
         );
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                bytes,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
                 alignment: 8,
                 ..WorkspaceRequirement::NONE
             },
@@ -18015,7 +18107,7 @@ impl Kernel for OutputWorkspaceProbeKernel {
         );
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
-                bytes: self.bytes(&actual)?,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(self.bytes(&actual)?),
                 alignment: 8,
                 ..WorkspaceRequirement::NONE
             },
@@ -18102,7 +18194,9 @@ impl Kernel for PrefixBoundOutputKernel {
         *self.final_requirement.lock().unwrap() = Some(requirement);
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Bind(
             WorkspaceRequirement {
-                bytes: requirement.bytes / 2,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    requirement.capacity.minimum() / 2,
+                ),
                 ..requirement
             },
         ))
@@ -18112,7 +18206,7 @@ impl Kernel for PrefixBoundOutputKernel {
         binding: Option<WorkspaceView>,
     ) -> onnx_runtime_ep_api::Result<WorkspaceRequirement> {
         let final_requirement = self.final_requirement.lock().unwrap().unwrap();
-        assert!(binding.is_some_and(|view| view.bytes() as u64 >= final_requirement.bytes / 2));
+        assert!(binding.is_some_and(|view| view.bytes() as u64 >= final_requirement.capacity.minimum() / 2));
         if self
             .inner
             .failure
@@ -18294,7 +18388,7 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
     }
     fn allocate_workspace(
         &self,
-        bytes: usize,
+        capacity: onnx_runtime_ep_api::CapacityRange,
         alignment: usize,
         role: MemoryRole,
     ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
@@ -18307,7 +18401,7 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
                 "forced output workspace admission failure; retry with available capacity".into(),
             ));
         }
-        self.cpu.allocate_workspace(bytes, alignment, role)
+        self.cpu.allocate_workspace(capacity, alignment, role)
     }
     fn deallocate_workspace(&self, owner: WorkspaceAllocation) -> onnx_runtime_ep_api::Result<()> {
         self.cpu.deallocate_workspace(owner)
@@ -18444,7 +18538,10 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
             .unwrap()
             .require_complete()
             .unwrap();
-        assert_eq!(requirement.step().bytes, 8 + capacity as u64 * 32);
+        assert_eq!(
+            requirement.step().capacity.minimum(),
+            8 + capacity as u64 * 32
+        );
         let plans = ep.plans.lock().unwrap().len();
         assert_eq!(
             executor
@@ -18453,8 +18550,9 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
                 .require_complete()
                 .unwrap()
                 .step()
-                .bytes,
-            requirement.step().bytes
+                .capacity
+                .minimum(),
+            requirement.step().capacity.minimum()
         );
         assert_eq!(
             ep.plans.lock().unwrap().len(),
@@ -18503,7 +18601,8 @@ fn output_workspace_metadata_matches_lowered_trailing_outputs() {
             .require_complete()
             .unwrap()
             .step()
-            .bytes,
+            .capacity
+            .minimum(),
         24
     );
     assert_eq!(executor.run(&[]).unwrap()[0].as_bytes(), &[0x5A; 12]);
@@ -18556,7 +18655,8 @@ fn output_workspace_metadata_reaches_nested_control_flow_preparation() {
                 .require_complete()
                 .unwrap()
                 .step()
-                .bytes,
+                .capacity
+                .minimum(),
             24
         );
         assert_eq!(
@@ -19229,7 +19329,7 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
                     .require_complete()
                     .unwrap();
                 assert_eq!(
-                    peak.step().bytes,
+                    peak.step().capacity.minimum(),
                     64,
                     "max(48,64), not sum or signal length"
                 );

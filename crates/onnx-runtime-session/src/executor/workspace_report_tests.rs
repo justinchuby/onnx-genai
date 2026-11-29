@@ -56,8 +56,8 @@ fn mixed_report_fixture() -> (
 fn deferred_report_reserves_known_peak_without_publishing_complete_memo() {
     let (mut executor, _ep, books, pool, manager) = mixed_report_fixture();
     let report = executor.prepare_with_device_bindings(&[], &mut []).unwrap();
-    assert_eq!(report.known().step().bytes, 24);
-    assert_eq!(report.known().persistent().bytes, 0);
+    assert_eq!(report.known().step().capacity.minimum(), 24);
+    assert_eq!(report.known().persistent().capacity.minimum(), 0);
     assert!(
         matches!(&report, WorkspacePreparationReport::Deferred { pending, .. } if pending.len() == 1 && pending[0].contains("node #1"))
     );
@@ -222,7 +222,10 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
             assert!(ep.plans.lock().unwrap().is_empty());
             assert!(executor.workspace_preparation_memo.is_none());
         } else {
-            assert_eq!(report.require_complete().unwrap().step().bytes, 24);
+            assert_eq!(
+                report.require_complete().unwrap().step().capacity.minimum(),
+                24
+            );
             assert!(!ep.plans.lock().unwrap().is_empty());
             assert!(executor.workspace_preparation_memo.is_some());
         }

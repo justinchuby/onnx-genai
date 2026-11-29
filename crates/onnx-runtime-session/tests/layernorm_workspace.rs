@@ -151,7 +151,7 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
                 .require_complete()
                 .unwrap();
             assert_eq!(
-                peak.step().bytes,
+                peak.step().capacity.minimum(),
                 80,
                 "max(48-byte LayerNorm,80-byte Skip), not the sum"
             );
@@ -278,7 +278,7 @@ fn broadcast_affine_shapes_change_without_expanded_workspace_or_stale_coefficien
                 .require_complete()
                 .unwrap();
             assert_eq!(
-                peak.step().bytes,
+                peak.step().capacity.minimum(),
                 112,
                 "only 24 Y + 2 mean + 2 inv floats, independent of affine shapes"
             );
@@ -443,7 +443,8 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
                 .require_complete()
                 .unwrap()
                 .step()
-                .bytes,
+                .capacity
+                .minimum(),
             96
         );
         let outputs = session.run(&inputs).unwrap();

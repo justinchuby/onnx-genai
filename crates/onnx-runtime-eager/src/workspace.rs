@@ -38,10 +38,10 @@ struct WorkspaceOwner {
 
 impl WorkspaceOwner {
     fn allocate(provider: &SynchronousProvider, requirement: WorkspaceRequirement) -> Result<Self> {
-        let bytes = usize::try_from(requirement.bytes).map_err(|_| {
+        let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
             EpError::KernelFailed(format!(
                 "eager workspace requires {} bytes, exceeding addressable capacity; reduce the input shape",
-                requirement.bytes
+                requirement.capacity.minimum()
             ))
         })?;
         Layout::from_size_align(bytes, requirement.alignment).map_err(|_| {
@@ -50,10 +50,11 @@ impl WorkspaceOwner {
                 requirement.alignment
             ))
         })?;
-        let allocation =
-            provider
-                .0
-                .allocate_workspace(bytes, requirement.alignment, requirement.role())?;
+        let allocation = provider.0.allocate_workspace(
+            requirement.capacity,
+            requirement.alignment,
+            requirement.role(),
+        )?;
         Ok(Self {
             provider: provider.clone(),
             allocation: Some(allocation),
@@ -62,18 +63,18 @@ impl WorkspaceOwner {
 
     fn fits(&self, requirement: WorkspaceRequirement) -> bool {
         self.allocation.as_ref().is_some_and(|allocation| {
-            allocation.len() as u64 >= requirement.bytes
+            allocation.len() as u64 >= requirement.capacity.minimum()
                 && allocation.alignment() >= requirement.alignment
         })
     }
 
     fn view(&mut self, requirement: WorkspaceRequirement) -> Result<WorkspaceView> {
         let layout = Layout::from_size_align(
-            usize::try_from(requirement.bytes).map_err(|_| EpError::KernelFailed("eager workspace byte count exceeds usize; reduce the input shape".into()))?,
+            usize::try_from(requirement.capacity.minimum()).map_err(|_| EpError::KernelFailed("eager workspace byte count exceeds usize; reduce the input shape".into()))?,
             requirement.alignment,
         ).map_err(|_| EpError::KernelFailed(format!(
             "eager workspace layout is invalid: {} bytes aligned to {}; correct the kernel workspace requirement",
-            requirement.bytes, requirement.alignment
+            requirement.capacity.minimum(), requirement.alignment
         )))?;
         let allocation = self
             .allocation
@@ -305,7 +306,9 @@ mod tests {
         ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
             Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
                 WorkspaceRequirement {
-                    bytes: self.0.bytes.load(Ordering::Relaxed) as u64,
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                        self.0.bytes.load(Ordering::Relaxed) as u64,
+                    ),
                     alignment: self.0.alignment.load(Ordering::Relaxed),
                     lifetime: self.0.lifetime,
                 },
@@ -405,22 +408,29 @@ mod tests {
         }
         fn allocate_workspace(
             &self,
-            bytes: usize,
+            capacity: onnx_runtime_ep_api::CapacityRange,
             alignment: usize,
             role: MemoryRole,
         ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
+            let bytes = usize::try_from(capacity.minimum()).map_err(|_| {
+                onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                    "workspace minimum {} exceeds usize; reduce workspace dimensions",
+                    capacity.minimum()
+                ))
+            })?;
+
             self.probe.allocations.fetch_add(1, Ordering::Relaxed);
             if self.probe.fail_allocation.swap(false, Ordering::Relaxed) {
                 return Err(EpError::KernelFailed(
                     "injected final workspace admission failure".into(),
                 ));
             }
-            let bytes = if self.probe.short_backing.load(Ordering::Relaxed) {
-                bytes / 2
+            let capacity = if self.probe.short_backing.load(Ordering::Relaxed) {
+                onnx_runtime_ep_api::CapacityRange::exact((bytes / 2) as u64)
             } else {
-                bytes
+                capacity
             };
-            self.cpu.allocate_workspace(bytes, alignment, role)
+            self.cpu.allocate_workspace(capacity, alignment, role)
         }
         fn deallocate_workspace(
             &self,
@@ -515,11 +525,13 @@ mod tests {
         ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation>
         {
             let requirement = WorkspaceRequirement {
-                bytes: if self.warmed.load(Ordering::Relaxed) {
-                    64
-                } else {
-                    16
-                },
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                    if self.warmed.load(Ordering::Relaxed) {
+                        64
+                    } else {
+                        16
+                    },
+                ),
                 alignment: 16,
                 lifetime: self.probe.lifetime,
             };
@@ -546,7 +558,7 @@ mod tests {
                 self.probe.fail_allocation.store(true, Ordering::Relaxed);
             }
             Ok(WorkspaceRequirement {
-                bytes: 64,
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
                 alignment: 16,
                 lifetime: self.probe.lifetime,
             })
@@ -669,7 +681,7 @@ mod tests {
             self.0.bytes.store(bytes, Ordering::Relaxed);
             Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
                 WorkspaceRequirement {
-                    bytes: bytes as u64,
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
                     alignment: 16,
                     lifetime: self.0.lifetime,
                 },
@@ -729,7 +741,7 @@ mod tests {
             self.probe.bytes.store(bytes, Ordering::Relaxed);
             Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
                 WorkspaceRequirement {
-                    bytes: bytes as u64,
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
                     alignment: 16,
                     lifetime: WorkspaceLifetime::SessionPersistent,
                 },

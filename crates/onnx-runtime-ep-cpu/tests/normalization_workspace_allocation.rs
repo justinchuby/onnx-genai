@@ -109,7 +109,7 @@ fn lpnorm_snapshot_has_no_matrix_sized_heap_allocation_and_keeps_one_lane() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(requirement.bytes, bytes as u64);
+        assert_eq!(requirement.capacity.minimum(), bytes as u64);
         let mut backing = vec![0u128; bytes.div_ceil(16)];
         let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), bytes);
         let mut outputs = [y];
@@ -202,7 +202,10 @@ fn mvn_direct_and_snapshot_routes_avoid_matrix_sized_heap_allocations() {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(request.bytes, if strided { bytes as u64 } else { 0 });
+            assert_eq!(
+                request.capacity.minimum(),
+                if strided { bytes as u64 } else { 0 }
+            );
             let workspace = if strided { Some(ws) } else { None };
             k.execute_with_workspace(&[x], std::slice::from_mut(&mut y), workspace)
                 .unwrap();
@@ -298,7 +301,11 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                         .unwrap()
                         .require_ready()
                         .unwrap();
-                    assert_eq!(request.bytes, 1024, "one f32 lane, independent of dtype");
+                    assert_eq!(
+                        request.capacity.minimum(),
+                        1024,
+                        "one f32 lane, independent of dtype"
+                    );
                     let mut backing = vec![0u128; 64];
                     let ws = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 1024);
                     k.execute_with_workspace(&[x], std::slice::from_mut(&mut y), Some(ws))
@@ -416,7 +423,7 @@ fn softmax_direct_float32_output_uses_admitted_sources_without_payload_allocatio
                 .require_ready()
                 .unwrap();
             let borrowed = x.dtype == DataType::Float32 && !strided;
-            assert_eq!(request.bytes, if borrowed { 0 } else { 1024 });
+            assert_eq!(request.capacity.minimum(), if borrowed { 0 } else { 1024 });
             let threshold = 256 * size_of::<T>().min(4);
             assert!(
                 observed(threshold, || {
@@ -505,7 +512,8 @@ fn batchnorm_reuses_one_snapshot_without_input_or_channel_payload_allocations() 
             .unwrap();
         let bytes = 256 * size_of::<T>();
         assert_eq!(
-            request.bytes, bytes as u64,
+            request.capacity.minimum(),
+            bytes as u64,
             "only the X/Y snapshot, with no parameter regions"
         );
         let threshold = 64 * size_of::<T>().min(4);

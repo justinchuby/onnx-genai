@@ -132,7 +132,7 @@ fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
                     ));
                 } else {
                     assert_eq!(
-                        report.require_complete().unwrap().step().bytes,
+                        report.require_complete().unwrap().step().capacity.minimum(),
                         (shape.iter().product::<usize>() * 4) as u64
                     );
                 }

@@ -58,8 +58,10 @@ fn dense_hit_does_not_initialize_or_write_the_projection_region() {
     let f = fixture();
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let req = prepare(&k, &inputs);
-    let mut backing =
-        vec![0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![
+        0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128;
+        (req.capacity.minimum() as usize).div_ceil(16)
+    ];
     let (layout, _) = k
         .execution_workspace_layout(
             2,
@@ -110,7 +112,7 @@ fn streamed_and_q8_results_overwrite_dirty_workspace_on_every_dispatch() {
         let f = fixture();
         let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
         let req = prepare(&k, &inputs);
-        let mut backing = vec![0u128; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
         let mut y = Owned::f32(&[2, 2], &[37.; 4]);
         for poison in [u128::MAX, 0xcccccccccccccccccccccccccccccccc] {
             backing.fill(poison);
@@ -143,7 +145,7 @@ fn full_composite_binding_refuses_before_any_source_materialization() {
                 InputStaging::default(),
             )
             .unwrap();
-        let mut backing = vec![91u128; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![91u128; (req.capacity.minimum() as usize).div_ceil(16)];
         let projection_bytes = layout.bind(Some(view(&mut backing))).unwrap()[0].bytes();
         for offer in 0..4 {
             prepare(&k, &inputs);
@@ -152,7 +154,7 @@ fn full_composite_binding_refuses_before_any_source_materialization() {
                 0 => None,
                 1 => Some(WorkspaceView::new(
                     DevicePtrMut(base.cast()),
-                    req.bytes as usize - 1,
+                    req.capacity.minimum() as usize - 1,
                 )),
                 2 => Some(WorkspaceView::new(
                     DevicePtrMut(base.cast()),
@@ -161,7 +163,7 @@ fn full_composite_binding_refuses_before_any_source_materialization() {
                 // SAFETY: only an address is formed; binding must reject it.
                 _ => Some(WorkspaceView::new(
                     DevicePtrMut(unsafe { base.add(1).cast() }),
-                    req.bytes as usize,
+                    req.capacity.minimum() as usize,
                 )),
             };
             let mut y = Owned::f32(&[2, 2], &[37.; 4]);
@@ -191,7 +193,7 @@ fn partial_q8_conversion_failure_keeps_y_and_retries_with_a_fresh_plan() {
     let bad = Owned::f32(&[2, 32], &bad);
     let inputs = [bad.view(), f[1].view(), f[2].view()];
     let req = prepare(&k, &inputs);
-    let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::f32(&[2, 2], &[37.; 4]);
     let error = k
         .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
@@ -256,7 +258,7 @@ fn output_publication_protects_every_source_under_exact_and_shifted_aliases() {
                     DeviceId::cpu(),
                 );
                 let req = prepare(&k, &inputs);
-                let mut scratch = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+                let mut scratch = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                 k.execute_with_workspace(
                     &inputs,
                     std::slice::from_mut(&mut y),
@@ -299,14 +301,18 @@ fn checked_result_layout_and_empty_execution_keep_shape_guards() {
         let empty = Owned::f32(&[0, 32], &[]);
         let inputs = [empty.view(), f[1].view(), f[2].view()];
         let req = prepare(&k, &inputs);
-        assert_eq!(req.bytes, 0, "zero rows must need no admitted backing");
+        assert_eq!(
+            req.capacity.minimum(),
+            0,
+            "zero rows must need no admitted backing"
+        );
         let mut y = Owned::zeros_f32(&[0, 2]);
         k.execute_with_workspace(&inputs, &mut [y.view_mut()], None)
             .unwrap();
         let mut unreadable = inputs;
         unreadable[1].data = onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(4096));
         unreadable[1].strides = &[68, 68, 2];
-        assert_eq!(prepare(&k, &unreadable).bytes, 0);
+        assert_eq!(prepare(&k, &unreadable).capacity.minimum(), 0);
         k.execute_with_workspace(&unreadable, &mut [y.view_mut()], None)
             .unwrap();
         let (base, _) = k
@@ -358,7 +364,7 @@ fn partial_projection_failure_keeps_y_after_staging_was_written() {
         let bad = Owned::u8(&[2, 1, 34], &packed);
         let inputs = [x.view(), bad.view()];
         let req = prepare(&k, &inputs);
-        let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
         let (layout, _) = k
             .execution_workspace_layout(
                 1,
@@ -431,10 +437,15 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            let base = *contiguous_bytes.get_or_insert(req.bytes);
-            assert_eq!(req.bytes, base + if is_strided { 68 } else { 0 });
-            let mut backing =
-                vec![0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5; (req.bytes as usize).div_ceil(16)];
+            let base = *contiguous_bytes.get_or_insert(req.capacity.minimum());
+            assert_eq!(
+                req.capacity.minimum(),
+                base + if is_strided { 68 } else { 0 }
+            );
+            let mut backing = vec![
+                0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5;
+                (req.capacity.minimum() as usize).div_ceil(16)
+            ];
             let (layout, _) = k
                 .execution_workspace_layout(
                     2,
@@ -484,11 +495,11 @@ fn short_composite_rejects_before_reading_strided_packed_payload() {
     packed.strides = &[68, 68, 2];
     let inputs = [f[0].view(), packed, f[2].view()];
     let req = prepare(&k, &inputs);
-    let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+    let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::f32(&[2, 2], &[37.; 4]);
     let workspace = WorkspaceView::new(
         DevicePtrMut(backing.as_mut_ptr().cast()),
-        req.bytes as usize - 1,
+        req.capacity.minimum() as usize - 1,
     );
     assert!(
         k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
@@ -538,7 +549,7 @@ fn strided_packed_source_can_overlap_final_output_in_either_direction() {
                 DeviceId::cpu(),
             );
             let req = prepare(&k, &inputs);
-            let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+            let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
             k.execute_with_workspace(
                 &inputs,
                 std::slice::from_mut(&mut y),
@@ -626,8 +637,8 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                 } else {
                     (64 + 2) * 4
                 };
-                assert_eq!(req.bytes, base.bytes() as u64 + extra);
-                let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+                assert_eq!(req.capacity.minimum(), base.bytes() as u64 + extra);
+                let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                 let mut y = float_owner(dtype, &[2, 2], &[37.; 4]);
                 let expected = float_owner(dtype, &[2, 2], &[127.5, 126.75, -126.5, -127.25]).bytes;
                 for poison in [u128::MAX, 0xcccccccccccccccccccccccccccccccc] {
@@ -677,11 +688,11 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
         inputs[2].data = onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(8192));
         inputs[2].strides = &[2];
         let req = prepare(&k, &inputs);
-        let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+        let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
         let mut y = float_owner(dtype, &[2, 2], &[37.; 4]);
         let workspace = WorkspaceView::new(
             DevicePtrMut(backing.as_mut_ptr().cast()),
-            req.bytes as usize - 1,
+            req.capacity.minimum() as usize - 1,
         );
         assert!(
             k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
@@ -695,7 +706,7 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
         // Empty output still validates Host descriptors, but never touches the
         // inaccessible activation/bias payload or requests conversion storage.
         inputs[0].shape = &[0, 32];
-        assert_eq!(prepare(&k, &inputs).bytes, 0);
+        assert_eq!(prepare(&k, &inputs).capacity.minimum(), 0);
         let mut empty = float_owner(dtype, &[0, 2], &[]);
         k.execute_with_workspace(&inputs, &mut [empty.view_mut()], None)
             .unwrap();
@@ -768,7 +779,8 @@ fn converted_inputs_keep_exact_and_shifted_output_aliases_safe() {
                         DeviceId::cpu(),
                     );
                     let req = prepare(&k, &inputs);
-                    let mut scratch = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+                    let mut scratch =
+                        vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                     k.execute_with_workspace(
                         &inputs,
                         std::slice::from_mut(&mut y),
@@ -806,7 +818,7 @@ fn cached_metadata_refines_actual_input_layout_and_failed_views_revoke_the_plan(
         .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
         .collect::<Vec<_>>();
     let cached = k.workspace_requirement(&metadata, &[]).unwrap();
-    let base = prepare(&k, &inputs).bytes;
+    let base = prepare(&k, &inputs).capacity.minimum();
     for use_strided in [false, true, false, true] {
         let inputs = [
             if use_strided { strided } else { f[0].view() },
@@ -818,8 +830,11 @@ fn cached_metadata_refines_actual_input_layout_and_failed_views_revoke_the_plan(
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(req.bytes, base + if use_strided { 64 * 4 } else { 0 });
-        let mut backing = vec![u128::MAX; (req.bytes as usize).div_ceil(16)];
+        assert_eq!(
+            req.capacity.minimum(),
+            base + if use_strided { 64 * 4 } else { 0 }
+        );
+        let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
         let mut y = Owned::zeros_f32(&[2, 2]);
         k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
             .unwrap();

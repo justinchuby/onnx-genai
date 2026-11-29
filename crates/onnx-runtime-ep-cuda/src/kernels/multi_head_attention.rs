@@ -470,8 +470,10 @@ impl MhaWorkspace {
 
     fn requirement(&self) -> Result<WorkspaceRequirement> {
         Ok(WorkspaceRequirement {
-            bytes: u64::try_from(self.regions.bytes())
-                .map_err(|_| mha_error("workspace bytes exceed u64; reduce the input shape"))?,
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                u64::try_from(self.regions.bytes())
+                    .map_err(|_| mha_error("workspace bytes exceed u64; reduce the input shape"))?,
+            ),
             alignment: self.regions.alignment(),
             // Deferred device-binding runs retain the funded peak between steps.
             lifetime: WorkspaceLifetime::SessionPersistent,
@@ -2113,7 +2115,10 @@ mod tests {
         let geometry = planned_geometry(DataType::Float32, false, true);
         let layout = MhaWorkspace::new(geometry, [false, true], true, true).unwrap();
         let requirement = layout.requirement().unwrap();
-        assert_eq!(requirement.bytes, layout.regions.bytes() as u64);
+        assert_eq!(
+            requirement.capacity.minimum(),
+            layout.regions.bytes() as u64
+        );
         assert_eq!(requirement.alignment, layout.regions.alignment());
         assert_eq!(requirement.lifetime, WorkspaceLifetime::SessionPersistent);
         assert_eq!(
