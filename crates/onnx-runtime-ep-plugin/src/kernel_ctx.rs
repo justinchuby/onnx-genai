@@ -119,6 +119,27 @@ pub(crate) fn validate_dims(
     Ok((shape, element_count, expected_bytes))
 }
 
+/// A present ORT tensor may have null storage only when its validated shape
+/// has zero elements. Keep null reserved for absent optional values inside the
+/// EP: even a zero-length Rust slice requires a non-null aligned pointer.
+fn present_tensor_data(
+    data: *const c_void,
+    has_zero_elements: bool,
+    context: impl std::fmt::Display,
+) -> Result<*const c_void, String> {
+    if !data.is_null() {
+        return Ok(data);
+    }
+    if has_zero_elements {
+        // All supported raw numeric element alignments fit u128 alignment.
+        // This pointer represents zero accessible bytes and is never dereferenced.
+        return Ok(std::ptr::dangling::<u128>().cast());
+    }
+    Err(format!(
+        "{context} is nonempty but ORT returned a null data pointer; bind accessible tensor storage for this device/EP"
+    ))
+}
+
 /// Owned input tensor data extracted from an `OrtKernelContext`.
 ///
 /// Holds the shape/strides vectors so that `TensorView` references remain valid.
@@ -437,7 +458,7 @@ pub(crate) unsafe fn read_inputs_into(
         // `shape` and `strides` are `DimVec`s, so an ordinary rank costs no
         // allocation at all; only a tensor of rank > `INLINE_RANK` reaches the
         // allocator, and then it is charged below.
-        let (shape, _, _) = validate_dims(dims, dtype, format_args!("input {i}"))?;
+        let (shape, elements, _) = validate_dims(dims, dtype, format_args!("input {i}"))?;
         let strides = contiguous_strides(&shape).map_err(|e| format!("input {i} strides: {e}"))?;
         crate::dispatch_probe::count_n(
             crate::dispatch_probe::Event::DispatchAlloc,
@@ -451,11 +472,11 @@ pub(crate) unsafe fn read_inputs_into(
         if !status.is_null() {
             return Err(format!("GetTensorData failed for input {i}"));
         }
-        if data.is_null() {
-            return Err(format!(
-                "input {i} data pointer is null (device-only memory not supported)"
-            ));
-        }
+        let data = present_tensor_data(
+            data,
+            elements == 0,
+            format_args!("input {i} dtype {dtype:?} shape {shape:?}"),
+        )?;
         let device = unsafe { value_device(api, value, i) }?;
 
         inputs.push(OwnedInput {
@@ -555,11 +576,12 @@ pub(crate) unsafe fn allocate_output(
     if !status.is_null() {
         return Err(format!("GetTensorMutableData failed for output {index}"));
     }
-    if data.is_null() {
-        return Err(format!(
-            "output {index} data pointer is null (device-only memory not supported)"
-        ));
-    }
+    let data = present_tensor_data(
+        data.cast_const(),
+        shape.contains(&0),
+        format_args!("output {index} dtype {dtype:?} shape {shape:?}"),
+    )?
+    .cast_mut();
 
     // Best-effort read of the output's memory info. Used to source a valid
     // device `OrtMemoryInfo` for staging scratch (#982); a null result simply
@@ -950,6 +972,189 @@ mod tests {
         api.GetDimensions = Some(legacy_get_dims);
         api.ReleaseTensorTypeAndShapeInfo = Some(legacy_release_type_shape);
         api
+    }
+
+    static EMPTY_DIMS: [i64; 3] = [2, 0, 3];
+
+    unsafe extern "C" fn empty_shape_reference(
+        _value: *const ort::OrtValue,
+        elem: *mut ort::ONNXTensorElementDataType,
+        dims: *mut *const i64,
+        count: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *elem = ORT_ELEM_FLOAT;
+            *dims = EMPTY_DIMS.as_ptr();
+            *count = EMPTY_DIMS.len();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn empty_dims_count(
+        _info: *const ort::OrtTensorTypeAndShapeInfo,
+        count: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *count = EMPTY_DIMS.len();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn empty_dims(
+        _info: *const ort::OrtTensorTypeAndShapeInfo,
+        out: *mut i64,
+        count: usize,
+    ) -> ort::OrtStatusPtr {
+        assert_eq!(count, EMPTY_DIMS.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(EMPTY_DIMS.as_ptr(), out, count);
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn null_input_data(
+        _value: *const ort::OrtValue,
+        data: *mut *const c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *data = std::ptr::null();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn null_output_data(
+        _value: *mut ort::OrtValue,
+        data: *mut *mut c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *data = std::ptr::null_mut();
+        }
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn present_empty_inputs_normalize_storage_in_both_shape_routes_and_keep_residency() {
+        let _lock = shape_counters_reset();
+        for reference in [false, true] {
+            for cuda in [false, true] {
+                let mut api = api_with_both_shape_routes();
+                api.GetTensorData = Some(null_input_data);
+                api.GetTensorElementTypeAndShapeDataReference =
+                    reference.then_some(empty_shape_reference);
+                api.GetDimensionsCount = Some(empty_dims_count);
+                api.GetDimensions = Some(empty_dims);
+                if cuda {
+                    api.MemoryInfoGetName = Some(fake_cuda_memory_name);
+                    api.MemoryInfoGetId = Some(fake_cuda_memory_id);
+                }
+                let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+                let view = inputs[0].view();
+                assert!(!view.is_absent());
+                assert_eq!(view.dtype, DataType::Float32);
+                assert_eq!(view.shape, [2, 0, 3]);
+                assert_eq!(view.strides, [0, 3, 1]);
+                assert_eq!(
+                    view.device,
+                    if cuda {
+                        DeviceId::cuda(3)
+                    } else {
+                        DeviceId::cpu()
+                    }
+                );
+                assert_eq!((view.data.0 as usize) % std::mem::align_of::<u128>(), 0);
+                view.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nonempty_and_scalar_null_inputs_fail_with_shape_and_binding_context() {
+        let _lock = shape_counters_reset();
+        for scalar in [false, true] {
+            let mut api = api_with_both_shape_routes();
+            api.GetTensorData = Some(null_input_data);
+            if scalar {
+                api.GetTensorElementTypeAndShapeDataReference = Some(scalar_shape_reference);
+            }
+            let error = unsafe { read_inputs(&api, std::ptr::null_mut()) }
+                .err()
+                .expect("nonempty null input must fail");
+            assert!(
+                error.contains("input 0 dtype Float32 shape")
+                    && error.contains("nonempty")
+                    && error.contains("null data pointer")
+                    && error.contains("bind accessible tensor storage"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_optional_value_is_distinct_from_present_empty_storage() {
+        let _lock = shape_counters_reset();
+        unsafe extern "C" fn absent(
+            _ctx: *const ort::OrtKernelContext,
+            _index: usize,
+            value: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *value = std::ptr::null();
+            }
+            std::ptr::null_mut()
+        }
+        let mut api = api_with_both_shape_routes();
+        api.KernelContext_GetInput = Some(absent);
+        api.GetTensorData = Some(null_input_data);
+        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].view().is_absent());
+        assert!(inputs[0].data_ptr.is_null());
+        assert_eq!(SHAPE_REF_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(LEGACY_SHAPE_CALLS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn present_empty_outputs_are_aligned_and_nonempty_null_outputs_still_fail() {
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetOutput = Some(fake_get_output);
+        api.GetTensorMutableData = Some(null_output_data);
+        let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+        for dtype in [
+            DataType::Uint8,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Float64,
+        ] {
+            for shape in [&[0usize][..], &[0, 2][..], &[2, 0, 3][..]] {
+                let mut output =
+                    unsafe { allocate_output(&api, ctx, 7, shape, dtype, false) }.unwrap();
+                assert!(!output.data_ptr.is_null());
+                assert_eq!((output.data_ptr as usize) % std::mem::align_of::<u128>(), 0);
+                assert_eq!(output.view(DeviceId::cpu()).shape, shape);
+                assert!(!output.view(DeviceId::cpu()).is_absent());
+                output.view_mut().validate().unwrap();
+            }
+            for shape in [&[][..], &[1usize][..], &[2, 3][..]] {
+                let error = unsafe { allocate_output(&api, ctx, 7, shape, dtype, false) }
+                    .err()
+                    .expect("nonempty null output must fail");
+                assert!(
+                    error.contains("output 7 dtype")
+                        && error.contains("shape")
+                        && error.contains("nonempty")
+                        && error.contains("bind accessible tensor storage"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalization_preserves_existing_nonnull_storage() {
+        let data = std::ptr::dangling::<u128>().cast::<c_void>();
+        for empty in [false, true] {
+            assert_eq!(
+                present_tensor_data(data, empty, "input storage").unwrap(),
+                data
+            );
+        }
     }
 
     /// The whole point of the change: when ORT offers the API-24 hook, the

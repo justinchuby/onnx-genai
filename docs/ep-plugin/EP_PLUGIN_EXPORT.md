@@ -495,3 +495,28 @@ The `OutboundGraphReader` design enforces this: it reads graph data into owned `
 during `Compile` and the `OrtGraph*` reference is never retained.
 
 
+
+
+## Present empty tensor storage
+
+The outbound adapter distinguishes a missing `OrtValue` from a present tensor
+whose validated shape has zero elements. ORT may return a null data pointer for
+the latter, including CPU tensors it allocates itself. The adapter normalizes
+that pointer to an aligned, non-null, zero-byte placeholder before constructing
+`TensorView` or `TensorMut`. It preserves the dtype, shape, strides and reported
+input residency. The placeholder never authorizes a payload read or transfer.
+
+A missing optional `OrtValue` still produces an absent input. A scalar shape
+`[]` has one element and cannot use the empty-storage exception. A nonempty
+tensor with a null data pointer fails with its input/output index, dtype, shape
+and a binding instruction. The decision uses element count/zero dimensions,
+not an unsupported dtype's zero byte width.
+
+Normalization adds no allocation, quota request or ORT API call. Regression
+coverage includes both input-shape API routes, preserved device markers,
+optional absence, scalar/nonempty refusal and output alignment. Actual CPU
+plugin cases use ORT-owned tensors for Concat (empty input), Slice (empty
+output) and Add (both), check EP assignment with fallback disabled, repeat each
+run and compare the shape and any live output values with plain ORT. These
+cases reproduce null-storage refusal in the previous adapter. They do not
+establish CUDA execution or model-level performance.
