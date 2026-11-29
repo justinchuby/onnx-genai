@@ -3628,3 +3628,19 @@ metadata requirement. A short loan fails before reading source payloads or
 initializing scratch. There are no per-row admission or return calls and no new
 resource owner or EP API. This establishes accounting and alias correctness;
 it does not claim a measured latency improvement.
+
+### Standalone packed decode uses the same overlap rule
+
+`DequantizePacked` now declares Metadata workspace planning. Live origins decide
+whether the decoded output needs staging; disjoint decode still requires zero
+workspace and writes directly. An overlapping output uses one admitted byte
+region, initialized by decoding without a clearing pass, then published after
+all packed source borrows end. Short backing is rejected before payload reads
+or scratch writes. Empty outputs still validate their tensor descriptors.
+
+Standalone and gathered packed decode share checked byte-span overlap analysis
+and float output encoding. Both reject unaddressable spans and refine cached
+metadata preparation from actual origins. No new memory owner or resource API
+is introduced. Host regressions cover every registered packed format, all four
+output dtypes, exact and bidirectional shifted overlaps, stale cached disjoint
+requirements, byte guards, short workspace, and empty/overflow descriptors.

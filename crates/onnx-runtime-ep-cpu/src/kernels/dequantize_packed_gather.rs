@@ -10,7 +10,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::dequantize_packed::Metadata;
 use onnx_runtime_ir::{DataType, DeviceType, Node, dequantize_packed_gather};
 
-use super::dequantize_packed::decoder;
+use super::dequantize_packed::{decoder, packed_output_overlaps, write_values};
 use crate::strided::validate_host_storage;
 
 pub(super) struct Factory;
@@ -73,25 +73,13 @@ impl PackedGatherKernel {
         let bytes = lanes
             .checked_mul(self.metadata.dtype().byte_size())
             .ok_or_else(|| invalid("output byte count overflows; reduce gather dimensions"))?;
-        let span = |base: usize, offset: usize, bytes: usize| -> Result<std::ops::Range<usize>> {
-            let start = base.checked_add(offset).ok_or_else(|| {
-                invalid(
-                    "buffer origin overflows host address space; bind a valid contiguous buffer",
-                )
-            })?;
-            let end = start.checked_add(bytes).filter(|_| bytes <= isize::MAX as usize).ok_or_else(|| invalid("buffer extent overflows host address space; bind a smaller contiguous buffer"))?;
-            Ok(start..end)
-        };
-        let source = span(
-            packed.data.0 as usize,
-            packed.byte_offset,
+        packed_output_overlaps(
+            "DequantizePackedGather",
+            packed,
+            output,
             self.metadata.packed_bytes(),
-        )?;
-        let target = span(output.data.0 as usize, output.byte_offset, bytes)?;
-        Ok(!source.is_empty()
-            && !target.is_empty()
-            && source.start < target.end
-            && target.start < source.end)
+            bytes,
+        )
     }
 }
 
@@ -321,24 +309,6 @@ impl Kernel for PackedGatherKernel {
 
     fn supports_strided_input(&self, input: usize) -> bool {
         input == 1
-    }
-}
-
-fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeUninit<u8>]) {
-    let bytes = dtype.byte_size();
-    for (&value, lane) in values.iter().zip(output.chunks_exact_mut(bytes)) {
-        let mut write = |bytes: &[u8]| {
-            for (out, &byte) in lane.iter_mut().zip(bytes) {
-                out.write(byte);
-            }
-        };
-        match dtype {
-            DataType::Float32 => write(&value.to_ne_bytes()),
-            DataType::Float64 => write(&f64::from(value).to_ne_bytes()),
-            DataType::Float16 => write(&half::f16::from_f32(value).to_ne_bytes()),
-            DataType::BFloat16 => write(&half::bf16::from_f32(value).to_ne_bytes()),
-            _ => unreachable!("Metadata validated output dtype"),
-        }
     }
 }
 
