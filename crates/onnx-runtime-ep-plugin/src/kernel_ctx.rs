@@ -119,6 +119,27 @@ pub(crate) fn validate_dims(
     Ok((shape, element_count, expected_bytes))
 }
 
+/// A present ORT tensor may have null storage only when its validated shape
+/// has zero elements. Keep null reserved for absent optional values inside the
+/// EP: even a zero-length Rust slice requires a non-null aligned pointer.
+fn present_tensor_data(
+    data: *const c_void,
+    shape: &[usize],
+    context: impl std::fmt::Display,
+) -> Result<*const c_void, String> {
+    if !data.is_null() {
+        return Ok(data);
+    }
+    if shape.contains(&0) {
+        // All supported raw numeric element alignments fit u128 alignment.
+        // This pointer represents zero accessible bytes and is never dereferenced.
+        return Ok(std::ptr::dangling::<u128>().cast());
+    }
+    Err(format!(
+        "{context} is nonempty but ORT returned a null data pointer; bind accessible tensor storage for this device/EP"
+    ))
+}
+
 /// Owned input tensor data extracted from an `OrtKernelContext`.
 ///
 /// Holds the shape/strides vectors so that `TensorView` references remain valid.
@@ -222,15 +243,17 @@ pub(crate) unsafe fn device_from_memory_info(
         ));
     }
     let index = raw_id as u32;
-    let normalized = name.trim().to_ascii_lowercase();
-    let device_type = match normalized.as_str() {
-        "cuda" => DeviceType::Cuda,
-        "rocm" => DeviceType::Rocm,
-        "coreml" => DeviceType::CoreMl,
-        "mlx" | "metal" => DeviceType::Mlx,
-        "webgpu" | "webgpu_buffer" => DeviceType::WebGpu,
-        "qnn" => DeviceType::Qnn,
-        "openvino" => DeviceType::OpenVino,
+    let normalized = name.trim();
+    let device_type = match normalized {
+        n if n.eq_ignore_ascii_case("cuda") => DeviceType::Cuda,
+        n if n.eq_ignore_ascii_case("rocm") => DeviceType::Rocm,
+        n if n.eq_ignore_ascii_case("coreml") => DeviceType::CoreMl,
+        n if n.eq_ignore_ascii_case("mlx") || n.eq_ignore_ascii_case("metal") => DeviceType::Mlx,
+        n if n.eq_ignore_ascii_case("webgpu") || n.eq_ignore_ascii_case("webgpu_buffer") => {
+            DeviceType::WebGpu
+        }
+        n if n.eq_ignore_ascii_case("qnn") => DeviceType::Qnn,
+        n if n.eq_ignore_ascii_case("openvino") => DeviceType::OpenVino,
         _ if raw_device_type == ort::OrtMemoryInfoDeviceType_CPU => DeviceType::Cpu,
         _ => DeviceType::Custom(raw_device_type_code(raw_device_type, context)?),
     };
@@ -451,11 +474,11 @@ pub(crate) unsafe fn read_inputs_into(
         if !status.is_null() {
             return Err(format!("GetTensorData failed for input {i}"));
         }
-        if data.is_null() {
-            return Err(format!(
-                "input {i} data pointer is null (device-only memory not supported)"
-            ));
-        }
+        let data = present_tensor_data(
+            data,
+            &shape,
+            format_args!("input {i} dtype {dtype:?} shape {shape:?}"),
+        )?;
         let device = unsafe { value_device(api, value, i) }?;
 
         inputs.push(OwnedInput {
@@ -555,11 +578,12 @@ pub(crate) unsafe fn allocate_output(
     if !status.is_null() {
         return Err(format!("GetTensorMutableData failed for output {index}"));
     }
-    if data.is_null() {
-        return Err(format!(
-            "output {index} data pointer is null (device-only memory not supported)"
-        ));
-    }
+    let data = present_tensor_data(
+        data.cast_const(),
+        shape,
+        format_args!("output {index} dtype {dtype:?} shape {shape:?}"),
+    )?
+    .cast_mut();
 
     // Best-effort read of the output's memory info. Used to source a valid
     // device `OrtMemoryInfo` for staging scratch (#982); a null result simply
@@ -952,6 +976,189 @@ mod tests {
         api
     }
 
+    static EMPTY_DIMS: [i64; 3] = [2, 0, 3];
+
+    unsafe extern "C" fn empty_shape_reference(
+        _value: *const ort::OrtValue,
+        elem: *mut ort::ONNXTensorElementDataType,
+        dims: *mut *const i64,
+        count: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *elem = ORT_ELEM_FLOAT;
+            *dims = EMPTY_DIMS.as_ptr();
+            *count = EMPTY_DIMS.len();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn empty_dims_count(
+        _info: *const ort::OrtTensorTypeAndShapeInfo,
+        count: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *count = EMPTY_DIMS.len();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn empty_dims(
+        _info: *const ort::OrtTensorTypeAndShapeInfo,
+        out: *mut i64,
+        count: usize,
+    ) -> ort::OrtStatusPtr {
+        assert_eq!(count, EMPTY_DIMS.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(EMPTY_DIMS.as_ptr(), out, count);
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn null_input_data(
+        _value: *const ort::OrtValue,
+        data: *mut *const c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *data = std::ptr::null();
+        }
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn null_output_data(
+        _value: *mut ort::OrtValue,
+        data: *mut *mut c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe {
+            *data = std::ptr::null_mut();
+        }
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn present_empty_inputs_normalize_storage_in_both_shape_routes_and_keep_residency() {
+        let _lock = shape_counters_reset();
+        for reference in [false, true] {
+            for cuda in [false, true] {
+                let mut api = api_with_both_shape_routes();
+                api.GetTensorData = Some(null_input_data);
+                api.GetTensorElementTypeAndShapeDataReference =
+                    reference.then_some(empty_shape_reference);
+                api.GetDimensionsCount = Some(empty_dims_count);
+                api.GetDimensions = Some(empty_dims);
+                if cuda {
+                    api.MemoryInfoGetName = Some(fake_cuda_memory_name);
+                    api.MemoryInfoGetId = Some(fake_cuda_memory_id);
+                }
+                let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+                let view = inputs[0].view();
+                assert!(!view.is_absent());
+                assert_eq!(view.dtype, DataType::Float32);
+                assert_eq!(view.shape, [2, 0, 3]);
+                assert_eq!(view.strides, [0, 3, 1]);
+                assert_eq!(
+                    view.device,
+                    if cuda {
+                        DeviceId::cuda(3)
+                    } else {
+                        DeviceId::cpu()
+                    }
+                );
+                assert_eq!((view.data.0 as usize) % std::mem::align_of::<u128>(), 0);
+                view.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nonempty_and_scalar_null_inputs_fail_with_shape_and_binding_context() {
+        let _lock = shape_counters_reset();
+        for scalar in [false, true] {
+            let mut api = api_with_both_shape_routes();
+            api.GetTensorData = Some(null_input_data);
+            if scalar {
+                api.GetTensorElementTypeAndShapeDataReference = Some(scalar_shape_reference);
+            }
+            let error = unsafe { read_inputs(&api, std::ptr::null_mut()) }
+                .err()
+                .expect("nonempty null input must fail");
+            assert!(
+                error.contains("input 0 dtype Float32 shape")
+                    && error.contains("nonempty")
+                    && error.contains("null data pointer")
+                    && error.contains("bind accessible tensor storage"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_optional_value_is_distinct_from_present_empty_storage() {
+        let _lock = shape_counters_reset();
+        unsafe extern "C" fn absent(
+            _ctx: *const ort::OrtKernelContext,
+            _index: usize,
+            value: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *value = std::ptr::null();
+            }
+            std::ptr::null_mut()
+        }
+        let mut api = api_with_both_shape_routes();
+        api.KernelContext_GetInput = Some(absent);
+        api.GetTensorData = Some(null_input_data);
+        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].view().is_absent());
+        assert!(inputs[0].data_ptr.is_null());
+        assert_eq!(SHAPE_REF_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(LEGACY_SHAPE_CALLS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn present_empty_outputs_are_aligned_and_nonempty_null_outputs_still_fail() {
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetOutput = Some(fake_get_output);
+        api.GetTensorMutableData = Some(null_output_data);
+        let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+        for dtype in [
+            DataType::Uint8,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Float64,
+        ] {
+            for shape in [&[0usize][..], &[0, 2][..], &[2, 0, 3][..]] {
+                let mut output =
+                    unsafe { allocate_output(&api, ctx, 7, shape, dtype, false) }.unwrap();
+                assert!(!output.data_ptr.is_null());
+                assert_eq!((output.data_ptr as usize) % std::mem::align_of::<u128>(), 0);
+                assert_eq!(output.view(DeviceId::cpu()).shape, shape);
+                assert!(!output.view(DeviceId::cpu()).is_absent());
+                output.view_mut().validate().unwrap();
+            }
+            for shape in [&[][..], &[1usize][..], &[2, 3][..]] {
+                let error = unsafe { allocate_output(&api, ctx, 7, shape, dtype, false) }
+                    .err()
+                    .expect("nonempty null output must fail");
+                assert!(
+                    error.contains("output 7 dtype")
+                        && error.contains("shape")
+                        && error.contains("nonempty")
+                        && error.contains("bind accessible tensor storage"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalization_preserves_existing_nonnull_storage() {
+        let data = std::ptr::dangling::<u128>().cast::<c_void>();
+        for shape in [&[2usize, 3][..], &[2, 0, 3][..]] {
+            assert_eq!(
+                present_tensor_data(data, shape, "input storage").unwrap(),
+                data
+            );
+        }
+    }
+
     /// The whole point of the change: when ORT offers the API-24 hook, the
     /// per-input, per-`Run` shape read is **one** call and the allocating
     /// five-call sequence is never entered.
@@ -1088,12 +1295,12 @@ mod tests {
         /// still passed (it only asserts the legacy *shape* entry point is
         /// untouched).
         ///
-        /// Three per input: `KernelContext_GetInput`,
+        /// Seven per input: `KernelContext_GetInput`,
         /// `GetTensorElementTypeAndShapeDataReference`, `GetTensorData`, plus
-        /// the one shared `GetInputCount`. The legacy path pinned elsewhere in
-        /// this file costs `1 + 7`.
+        /// four residency queries and the one shared `GetInputCount`. The legacy
+        /// path pinned elsewhere in this file costs `1 + 11`.
         #[test]
-        fn the_reference_hook_path_costs_exactly_three_ort_calls_per_input() {
+        fn the_reference_hook_path_costs_exactly_seven_ort_calls_per_input() {
             let api = api_with_both_shape_routes();
             let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
 
@@ -1106,7 +1313,7 @@ mod tests {
             assert_eq!(inputs.len(), 1);
             assert_eq!(
                 d.event(Event::OrtFfiCall),
-                1 + 3,
+                1 + 7,
                 "per-input FFI round trips on the reference-hook path changed; if \
                  this is an intentional improvement, lower the number -- if it went \
                  up, the batching this PR exists for has regressed"
@@ -1734,254 +1941,6 @@ mod tests {
             );
         }
     }
-}
-
-/// A hand-built `OrtApi` that answers just enough of the C API for
-/// [`read_inputs`] to run, so the FFI-call and allocation counts of a dispatch
-/// can be asserted exactly without a live ONNX Runtime.
-///
-/// This is the regression guard the probe exists for: the numbers below are not
-/// aspirational, they are what the code does today. Any change that adds a
-/// round trip or an allocation to the per-`Run` path has to come here and
-/// change a number, in a diff a reviewer can see.
-#[cfg(all(test, feature = "dispatch_probe"))]
-mod dispatch_cost {
-    use super::*;
-    use crate::dispatch_probe::{self, Event};
-
-    const NDIM: usize = 2;
-    static DIMS: [i64; NDIM] = [2, 3];
-    static DATA: [f32; 6] = [0.0; 6];
-
-    // A non-null token handed back as the "type and shape info" handle. Never
-    // dereferenced — the fake accessors read from the statics above.
-    const INFO: *mut ort::OrtTensorTypeAndShapeInfo = std::ptr::without_provenance_mut(1);
-    const VALUE: *const ort::OrtValue = std::ptr::without_provenance(2);
-
-    unsafe extern "C" fn input_count(
-        _c: *const ort::OrtKernelContext,
-        out: *mut usize,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = 1 };
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn get_input(
-        _c: *const ort::OrtKernelContext,
-        _i: usize,
-        out: *mut *const ort::OrtValue,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = VALUE };
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn type_and_shape(
-        _v: *const ort::OrtValue,
-        out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = INFO };
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn elem_type(
-        _i: *const ort::OrtTensorTypeAndShapeInfo,
-        out: *mut ort::ONNXTensorElementDataType,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = 1 }; // float32
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn dims_count(
-        _i: *const ort::OrtTensorTypeAndShapeInfo,
-        out: *mut usize,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = NDIM };
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn dims(
-        _i: *const ort::OrtTensorTypeAndShapeInfo,
-        out: *mut i64,
-        len: usize,
-    ) -> ort::OrtStatusPtr {
-        assert_eq!(len, NDIM, "read_inputs must size the dims buffer itself");
-        unsafe { std::ptr::copy_nonoverlapping(DIMS.as_ptr(), out, NDIM) };
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn release(_i: *mut ort::OrtTensorTypeAndShapeInfo) {}
-    unsafe extern "C" fn tensor_data(
-        _v: *const ort::OrtValue,
-        out: *mut *const c_void,
-    ) -> ort::OrtStatusPtr {
-        unsafe { *out = DATA.as_ptr().cast() };
-        std::ptr::null_mut()
-    }
-
-    /// `OrtApi` is a large struct of nullable function pointers; zeroing it
-    /// yields `None` in every slot (guaranteed by the null-pointer optimization
-    /// for `Option<extern "C" fn>`), which is exactly "this host offers no
-    /// entry points". We then fill in the handful `read_inputs` uses, so any
-    /// call it makes that this test did not anticipate faults loudly instead of
-    /// silently succeeding.
-    fn fake_api() -> ort::OrtApi {
-        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
-        api.KernelContext_GetInputCount = Some(input_count);
-        api.KernelContext_GetInput = Some(get_input);
-        api.GetTensorTypeAndShape = Some(type_and_shape);
-        api.GetTensorElementType = Some(elem_type);
-        api.GetDimensionsCount = Some(dims_count);
-        api.GetDimensions = Some(dims);
-        api.ReleaseTensorTypeAndShapeInfo = Some(release);
-        api.GetTensorData = Some(tensor_data);
-        api
-    }
-
-    /// Reading one present input costs eight round trips into ORT: one shared
-    /// `GetInputCount`, then seven per input.
-    ///
-    /// Batching these is the point of #1246 and its successors; the count is
-    /// pinned here so a regression cannot quietly restore them one at a time.
-    #[test]
-    fn reading_one_input_costs_exactly_eight_ort_calls() {
-        let api = fake_api();
-        let before = dispatch_probe::snapshot();
-        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
-        let d = dispatch_probe::snapshot().since(&before);
-
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].shape, vec![2, 3]);
-        assert_eq!(
-            d.event(Event::OrtFfiCall),
-            1 + 7,
-            "per-input FFI round trips changed; if this is an intentional \
-             improvement, lower the number — if it went up, justify it"
-        );
-    }
-
-    /// One input of ordinary rank costs **one** heap allocation: the
-    /// `Vec<OwnedInput>`, once per `Run`. Nothing per input at all.
-    ///
-    /// It was five, then four when the error label stopped being built
-    /// eagerly, and now one: `dims`, `shape` and `strides` are [`DimVec`]s
-    /// that keep an ordinary rank in the value itself. That is the counter
-    /// earning its keep — the improvement is a number changing in a test, not
-    /// a claim in a commit message.
-    #[test]
-    fn reading_one_input_of_ordinary_rank_costs_exactly_one_allocation() {
-        let api = fake_api();
-        let before = dispatch_probe::snapshot();
-        let _ = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
-        let d = dispatch_probe::snapshot().since(&before);
-        assert_eq!(
-            d.event(Event::DispatchAlloc),
-            1,
-            "allocations on the per-Run input path changed"
-        );
-    }
-
-    /// The FFI cost must be *per input*, not amortised — three inputs cost
-    /// three times the per-input round trips plus the single shared `Vec`.
-    /// This is what makes the counters usable as a model rather than a single
-    /// data point.
-    ///
-    /// Allocations no longer scale with the input count at ordinary rank,
-    /// which is the whole change: the assertion below is the one that would
-    /// catch a regression back to a `Vec` per operand.
-    #[test]
-    fn per_input_cost_scales_linearly() {
-        unsafe extern "C" fn three(
-            _c: *const ort::OrtKernelContext,
-            out: *mut usize,
-        ) -> ort::OrtStatusPtr {
-            unsafe { *out = 3 };
-            std::ptr::null_mut()
-        }
-        let mut api = fake_api();
-        api.KernelContext_GetInputCount = Some(three);
-
-        let before = dispatch_probe::snapshot();
-        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
-        let d = dispatch_probe::snapshot().since(&before);
-
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(d.event(Event::OrtFfiCall), 1 + 3 * 7);
-        assert_eq!(
-            d.event(Event::DispatchAlloc),
-            1,
-            "the per-input allocations are gone; only the shared `Vec` is left, \
-             and it must not start scaling with the input count"
-        );
-    }
-
-    /// An absent optional input short-circuits: ORT hands back a null value and
-    /// we must not query it further. Optional slots are a documented
-    /// correctness requirement, and this pins the cheap path they take.
-    #[test]
-    fn an_absent_optional_input_short_circuits() {
-        unsafe extern "C" fn absent(
-            _c: *const ort::OrtKernelContext,
-            _i: usize,
-            out: *mut *const ort::OrtValue,
-        ) -> ort::OrtStatusPtr {
-            unsafe { *out = std::ptr::null() };
-            std::ptr::null_mut()
-        }
-        let mut api = fake_api();
-        api.KernelContext_GetInput = Some(absent);
-
-        let before = dispatch_probe::snapshot();
-        let inputs =
-            unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("absent is not an error");
-        let d = dispatch_probe::snapshot().since(&before);
-
-        assert_eq!(inputs.len(), 1);
-        assert!(inputs[0].data_ptr.is_null());
-        assert_eq!(
-            d.event(Event::OrtFfiCall),
-            2,
-            "an absent optional input must cost the input count plus one probe, nothing more"
-        );
-    }
-
-    /// A node with no inputs must not be charged for the `Vec<OwnedInput>`:
-    /// `Vec::with_capacity(0)` does not call the allocator. Counting it anyway
-    /// would make every constant-producing node look one allocation worse than
-    /// it is.
-    #[test]
-    fn a_node_with_no_inputs_allocates_nothing() {
-        unsafe extern "C" fn none(
-            _c: *const ort::OrtKernelContext,
-            out: *mut usize,
-        ) -> ort::OrtStatusPtr {
-            unsafe { *out = 0 };
-            std::ptr::null_mut()
-        }
-        let mut api = fake_api();
-        api.KernelContext_GetInputCount = Some(none);
-
-        let before = dispatch_probe::snapshot();
-        let inputs =
-            unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("zero inputs is fine");
-        let d = dispatch_probe::snapshot().since(&before);
-
-        assert!(inputs.is_empty());
-        assert_eq!(d.event(Event::OrtFfiCall), 1);
-        assert_eq!(
-            d.event(Event::DispatchAlloc),
-            0,
-            "an empty Vec::with_capacity must not be counted as an allocation"
-        );
-    }
-
-    /// The probe must not perturb what it measures: with the counters compiled
-    /// in, `read_inputs` still returns exactly the same tensor description.
-    #[test]
-    fn instrumentation_does_not_change_results() {
-        let api = fake_api();
-        let a = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
-        dispatch_probe::reset();
-        let b = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
-        assert_eq!(a[0].shape, b[0].shape);
-        assert_eq!(a[0].strides, b[0].strides);
-        assert_eq!(a[0].dtype, b[0].dtype);
-        assert_eq!(a[0].data_ptr, b[0].data_ptr);
-    }
-
     #[cfg(target_pointer_width = "64")]
     mod stride_preflight_tests {
         use super::*;
@@ -2069,7 +2028,7 @@ mod dispatch_cost {
                     api.GetDimensions = Some(legacy_get_dims);
                 }
                 let input = unsafe { read_inputs(&api, ctx) }.expect("legal call after refusal");
-                assert_eq!(input[0].shape, [2, 3, 4]);
+                assert_eq!(input[0].shape.as_slice(), &[2, 3, 4]);
                 assert_eq!(INPUT_DATA.with(std::cell::Cell::get), 1);
             }
         }
@@ -2116,7 +2075,7 @@ mod dispatch_cost {
             );
             let out = unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, false) }
                 .expect("legal output after refusal");
-            assert_eq!(out.strides, [2, 1]);
+            assert_eq!(out.strides.as_slice(), &[2, 1]);
             assert_eq!(
                 (
                     OUTPUT_ALLOC.with(std::cell::Cell::get),
@@ -2125,5 +2084,287 @@ mod dispatch_cost {
                 (1, 1)
             );
         }
+    }
+}
+
+/// A hand-built `OrtApi` that answers just enough of the C API for
+/// [`read_inputs`] to run, so the FFI-call and allocation counts of a dispatch
+/// can be asserted exactly without a live ONNX Runtime.
+///
+/// This is the regression guard the probe exists for: the numbers below are not
+/// aspirational, they are what the code does today. Any change that adds a
+/// round trip or an allocation to the per-`Run` path has to come here and
+/// change a number, in a diff a reviewer can see.
+#[cfg(all(test, feature = "dispatch_probe"))]
+mod dispatch_cost {
+    use super::*;
+    use crate::dispatch_probe::{self, Event};
+
+    const NDIM: usize = 2;
+    static DIMS: [i64; NDIM] = [2, 3];
+    static DATA: [f32; 6] = [0.0; 6];
+
+    // A non-null token handed back as the "type and shape info" handle. Never
+    // dereferenced — the fake accessors read from the statics above.
+    const INFO: *mut ort::OrtTensorTypeAndShapeInfo = std::ptr::without_provenance_mut(1);
+    const VALUE: *const ort::OrtValue = std::ptr::without_provenance(2);
+
+    unsafe extern "C" fn input_count(
+        _c: *const ort::OrtKernelContext,
+        out: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 1 };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn get_input(
+        _c: *const ort::OrtKernelContext,
+        _i: usize,
+        out: *mut *const ort::OrtValue,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = VALUE };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn type_and_shape(
+        _v: *const ort::OrtValue,
+        out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = INFO };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn elem_type(
+        _i: *const ort::OrtTensorTypeAndShapeInfo,
+        out: *mut ort::ONNXTensorElementDataType,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 1 }; // float32
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dims_count(
+        _i: *const ort::OrtTensorTypeAndShapeInfo,
+        out: *mut usize,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = NDIM };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dims(
+        _i: *const ort::OrtTensorTypeAndShapeInfo,
+        out: *mut i64,
+        len: usize,
+    ) -> ort::OrtStatusPtr {
+        assert_eq!(len, NDIM, "read_inputs must size the dims buffer itself");
+        unsafe { std::ptr::copy_nonoverlapping(DIMS.as_ptr(), out, NDIM) };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn release(_i: *mut ort::OrtTensorTypeAndShapeInfo) {}
+    unsafe extern "C" fn tensor_data(
+        _v: *const ort::OrtValue,
+        out: *mut *const c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = DATA.as_ptr().cast() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_get_tensor_memory_info(
+        _value: *const ort::OrtValue,
+        out: *mut *const ort::OrtMemoryInfo,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = std::ptr::dangling::<ort::OrtMemoryInfo>() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_memory_device_type(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut ort::OrtMemoryInfoDeviceType,
+    ) {
+        unsafe { *out = ort::OrtMemoryInfoDeviceType_CPU };
+    }
+
+    unsafe extern "C" fn fake_memory_name(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut *const std::ffi::c_char,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = c"Cpu".as_ptr() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_memory_id(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut i32,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 0 };
+        std::ptr::null_mut()
+    }
+
+    /// `OrtApi` is a large struct of nullable function pointers; zeroing it
+    /// yields `None` in every slot (guaranteed by the null-pointer optimization
+    /// for `Option<extern "C" fn>`), which is exactly "this host offers no
+    /// entry points". We then fill in the handful `read_inputs` uses, so any
+    /// call it makes that this test did not anticipate faults loudly instead of
+    /// silently succeeding.
+    fn fake_api() -> ort::OrtApi {
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetInputCount = Some(input_count);
+        api.KernelContext_GetInput = Some(get_input);
+        api.GetTensorTypeAndShape = Some(type_and_shape);
+        api.GetTensorElementType = Some(elem_type);
+        api.GetDimensionsCount = Some(dims_count);
+        api.GetDimensions = Some(dims);
+        api.ReleaseTensorTypeAndShapeInfo = Some(release);
+        api.GetTensorData = Some(tensor_data);
+        api.GetTensorMemoryInfo = Some(fake_get_tensor_memory_info);
+        api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
+        api.MemoryInfoGetName = Some(fake_memory_name);
+        api.MemoryInfoGetId = Some(fake_memory_id);
+        api
+    }
+
+    /// Reading one present input costs twelve round trips into ORT: one shared
+    /// `GetInputCount`, then eleven per input (including four residency queries).
+    ///
+    /// Batching these is the point of #1246 and its successors; the count is
+    /// pinned here so a regression cannot quietly restore them one at a time.
+    #[test]
+    fn reading_one_input_costs_exactly_twelve_ort_calls() {
+        let api = fake_api();
+        let before = dispatch_probe::snapshot();
+        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
+        let d = dispatch_probe::snapshot().since(&before);
+
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].shape, vec![2, 3]);
+        assert_eq!(
+            d.event(Event::OrtFfiCall),
+            1 + 11,
+            "per-input FFI round trips changed; if this is an intentional \
+             improvement, lower the number — if it went up, justify it"
+        );
+    }
+
+    /// One input of ordinary rank costs **one** heap allocation: the
+    /// `Vec<OwnedInput>`, once per `Run`. Nothing per input at all.
+    ///
+    /// It was five, then four when the error label stopped being built
+    /// eagerly, and now one: `dims`, `shape` and `strides` are [`DimVec`]s
+    /// that keep an ordinary rank in the value itself. That is the counter
+    /// earning its keep — the improvement is a number changing in a test, not
+    /// a claim in a commit message.
+    #[test]
+    fn reading_one_input_of_ordinary_rank_costs_exactly_one_allocation() {
+        let api = fake_api();
+        let before = dispatch_probe::snapshot();
+        let _ = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
+        let d = dispatch_probe::snapshot().since(&before);
+        assert_eq!(
+            d.event(Event::DispatchAlloc),
+            1,
+            "allocations on the per-Run input path changed"
+        );
+    }
+
+    /// The FFI cost must be *per input*, not amortised — three inputs cost
+    /// three times the per-input round trips plus the single shared `Vec`.
+    /// This is what makes the counters usable as a model rather than a single
+    /// data point.
+    ///
+    /// Allocations no longer scale with the input count at ordinary rank,
+    /// which is the whole change: the assertion below is the one that would
+    /// catch a regression back to a `Vec` per operand.
+    #[test]
+    fn per_input_cost_scales_linearly() {
+        unsafe extern "C" fn three(
+            _c: *const ort::OrtKernelContext,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = 3 };
+            std::ptr::null_mut()
+        }
+        let mut api = fake_api();
+        api.KernelContext_GetInputCount = Some(three);
+
+        let before = dispatch_probe::snapshot();
+        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
+        let d = dispatch_probe::snapshot().since(&before);
+
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(d.event(Event::OrtFfiCall), 1 + 3 * 11);
+        assert_eq!(
+            d.event(Event::DispatchAlloc),
+            1,
+            "the per-input allocations are gone; only the shared `Vec` is left, \
+             and it must not start scaling with the input count"
+        );
+    }
+
+    /// An absent optional input short-circuits: ORT hands back a null value and
+    /// we must not query it further. Optional slots are a documented
+    /// correctness requirement, and this pins the cheap path they take.
+    #[test]
+    fn an_absent_optional_input_short_circuits() {
+        unsafe extern "C" fn absent(
+            _c: *const ort::OrtKernelContext,
+            _i: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = std::ptr::null() };
+            std::ptr::null_mut()
+        }
+        let mut api = fake_api();
+        api.KernelContext_GetInput = Some(absent);
+
+        let before = dispatch_probe::snapshot();
+        let inputs =
+            unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("absent is not an error");
+        let d = dispatch_probe::snapshot().since(&before);
+
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].data_ptr.is_null());
+        assert_eq!(
+            d.event(Event::OrtFfiCall),
+            2,
+            "an absent optional input must cost the input count plus one probe, nothing more"
+        );
+    }
+
+    /// A node with no inputs must not be charged for the `Vec<OwnedInput>`:
+    /// `Vec::with_capacity(0)` does not call the allocator. Counting it anyway
+    /// would make every constant-producing node look one allocation worse than
+    /// it is.
+    #[test]
+    fn a_node_with_no_inputs_allocates_nothing() {
+        unsafe extern "C" fn none(
+            _c: *const ort::OrtKernelContext,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = 0 };
+            std::ptr::null_mut()
+        }
+        let mut api = fake_api();
+        api.KernelContext_GetInputCount = Some(none);
+
+        let before = dispatch_probe::snapshot();
+        let inputs =
+            unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("zero inputs is fine");
+        let d = dispatch_probe::snapshot().since(&before);
+
+        assert!(inputs.is_empty());
+        assert_eq!(d.event(Event::OrtFfiCall), 1);
+        assert_eq!(
+            d.event(Event::DispatchAlloc),
+            0,
+            "an empty Vec::with_capacity must not be counted as an allocation"
+        );
+    }
+
+    /// The probe must not perturb what it measures: with the counters compiled
+    /// in, `read_inputs` still returns exactly the same tensor description.
+    #[test]
+    fn instrumentation_does_not_change_results() {
+        let api = fake_api();
+        let a = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+        dispatch_probe::reset();
+        let b = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
+        assert_eq!(a[0].shape, b[0].shape);
+        assert_eq!(a[0].strides, b[0].strides);
+        assert_eq!(a[0].dtype, b[0].dtype);
+        assert_eq!(a[0].data_ptr, b[0].data_ptr);
     }
 }

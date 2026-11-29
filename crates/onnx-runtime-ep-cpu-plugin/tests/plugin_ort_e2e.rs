@@ -12307,3 +12307,6 @@ graph {
         conformance_teardown(api, env, options, session, name);
     }
 }
+
+#[path = "support/ort_empty_tensors.rs"]
+mod ort_empty_tensors;
