@@ -105,8 +105,11 @@ impl SlotOperation {
                     let report = storage.save(&filename, |writer| {
                         engine.write_native_slot_state(writer, limits)
                     })?;
+                    // llama.cpp 918fe468 reports the materialized prompt
+                    // tracker for every slot action; private files may also
+                    // retain a pending sampled token in logical history.
                     Ok(
-                        json!({"id_slot":0,"filename":filename.as_str(),"n_saved":report.logical_tokens,"n_written":report.bytes,"timings":{"save_ms":start.elapsed().as_secs_f64()*1000.0}}),
+                        json!({"filename":filename.as_str(),"n_saved":report.materialized_tokens,"n_written":report.bytes,"timings":{"save_ms":start.elapsed().as_secs_f64()*1000.0}}),
                     )
                 }
                 Self::Restore { storage, filename } => {
@@ -118,12 +121,10 @@ impl SlotOperation {
                         engine.restore_native_slot_state(reader, limits)
                     })?;
                     Ok(
-                        json!({"id_slot":0,"filename":filename.as_str(),"n_restored":report.logical_tokens,"n_read":report.bytes,"timings":{"restore_ms":start.elapsed().as_secs_f64()*1000.0}}),
+                        json!({"filename":filename.as_str(),"n_restored":report.materialized_tokens,"n_read":report.bytes,"timings":{"restore_ms":start.elapsed().as_secs_f64()*1000.0}}),
                     )
                 }
-                Self::Erase => {
-                    Ok(json!({"id_slot":0,"n_erased":engine.erase_native_slot_state()?}))
-                }
+                Self::Erase => Ok(json!({"n_erased":engine.erase_native_slot_state()?})),
             }
         }
         #[cfg(not(feature = "native-backend"))]
@@ -135,20 +136,27 @@ impl SlotOperation {
 }
 
 impl crate::driver::EngineDriver {
-    pub(crate) fn slot_status(&self) -> anyhow::Result<SlotSnapshot> {
+    pub(crate) fn slot_status(
+        &self,
+        worker: crate::worker::WorkerId,
+    ) -> anyhow::Result<SlotSnapshot> {
         self.workers
-            .primary_sender()
+            .sender_for(worker)
             .context("Native slot owner is unavailable; reload the model")?;
-        self.native_slot.as_ref().context("this executor has no admitted serial Native slot; use a single-sequence Native decoder")?.snapshot()
+        self.native_slots.get(worker.index()).and_then(Option::as_ref).context("the selected worker has no admitted Native slot; list GET /slots and choose an available ID")?.snapshot()
     }
-    pub(crate) async fn slot_operation(&self, operation: SlotOperation) -> anyhow::Result<Value> {
-        self.slot_status()?;
+    pub(crate) async fn slot_operation(
+        &self,
+        worker: crate::worker::WorkerId,
+        operation: SlotOperation,
+    ) -> anyhow::Result<Value> {
+        self.slot_status(worker)?;
         let permit = Arc::clone(&self.generation_capacity)
             .try_acquire_owned()
             .context("slot action admission is full; retry after current engine requests finish")?;
         let sender = self
             .workers
-            .primary_sender()
+            .sender_for(worker)
             .context("Native slot owner is unavailable; reload the model")?;
         let (response, reply) = tokio::sync::oneshot::channel();
         sender
@@ -159,8 +167,10 @@ impl crate::driver::EngineDriver {
             })
             .await
             .map_err(|_| anyhow::anyhow!("Native slot command channel closed; reload the model"))?;
-        reply
+        let mut value = reply
             .await
-            .context("Native slot worker stopped before replying; reload the model")?
+            .context("Native slot worker stopped before replying; reload the model")??;
+        value["id_slot"] = serde_json::json!(worker.index());
+        Ok(value)
     }
 }

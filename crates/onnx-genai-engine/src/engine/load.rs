@@ -14,27 +14,27 @@ use crate::model_f32_weights::F32WeightAllocator;
 pub enum OrtSessionWorkerLoadError {
     #[error(
         "ORT session workers require the ORT decode backend, but this model resolved to \
-         {backend:?}; set --backend ort or use --ort-session-workers 1"
+         {backend:?}; set --backend ort or use --parallel 1"
     )]
     Backend { backend: EngineDecodeBackend },
     #[error(
         "ORT session workers currently support only a contracted single-decoder workflow; \
-         this package requires interpreted composite execution. Use --ort-session-workers 1."
+         this package requires interpreted composite execution. Use --parallel 1."
     )]
     CompositeWorkflow,
     #[error(
         "ORT session workers do not yet support speculative, draft, MTP, or EAGLE execution; \
-         remove the speculative configuration or use --ort-session-workers 1"
+         remove the speculative configuration or use --parallel 1"
     )]
     Speculative,
     #[error(
         "ORT session workers do not yet support an external KV connector because connector \
-         runtime state is worker-local; use the null connector or --ort-session-workers 1"
+         runtime state is worker-local; use the null connector or --parallel 1"
     )]
     ExternalKvConnector,
     #[error(
         "ORT session workers cannot share the loaded decoder session safely: {reason} \
-         Re-launch with --ort-session-workers 1 or select a provider/configuration that \
+         Re-launch with --parallel 1 or select a provider/configuration that \
          reports concurrent Run support."
     )]
     ConcurrentRunUnsupported { reason: String },
@@ -47,6 +47,72 @@ pub enum OrtSessionWorkerLoadError {
          engine has none"
     )]
     MissingEnvironment,
+}
+
+/// An independently loaded CPU executor. The plan contains no mutable runtime
+/// state: each engine is constructed, used, and dropped on its owner thread.
+/// All allocations use the same server-supplied accounting authority.
+pub struct NativeCpuEngineWorkerFactory {
+    path: std::path::PathBuf,
+    config: EngineConfig,
+    authorities: SharedMemoryAuthorityProvider,
+}
+
+impl NativeCpuEngineWorkerFactory {
+    pub fn build_worker(&self) -> anyhow::Result<Engine> {
+        let engine = Engine::from_dir_with_memory_authority_provider(
+            &self.path,
+            self.config.clone(),
+            Arc::clone(&self.authorities),
+        )
+        .context("load an independently owned Native CPU worker")?;
+        engine.validate_native_cpu_worker()?;
+        Ok(engine)
+    }
+}
+
+impl Engine {
+    fn validate_native_cpu_worker(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
+            "parallel Native workers require a contracted single-decoder Native engine; use --parallel 1 or a supported decoder package"
+        );
+        #[cfg(feature = "native-backend")]
+        {
+            let native = self.native_session.as_ref().context(
+                "parallel Native workers require a loaded Native decoder; use --parallel 1",
+            )?;
+            anyhow::ensure!(
+                native.is_cpu_executor() && native.native_decode_batch() == 1,
+                "parallel Native workers require a CPU single-sequence executor; device/plugin multi-worker execution is not admitted; use --parallel 1 or select Native CPU"
+            );
+            Ok(())
+        }
+        #[cfg(not(feature = "native-backend"))]
+        anyhow::bail!("parallel Native workers require the native-backend build feature")
+    }
+
+    pub fn native_cpu_worker_factory(
+        &self,
+        path: std::path::PathBuf,
+        mut config: EngineConfig,
+        authorities: Arc<dyn MemoryAuthorityProvider>,
+    ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
+        self.validate_native_cpu_worker()?;
+        anyhow::ensure!(
+            matches!(config.kv_connector.backend, KvConnectorBackend::Null),
+            "parallel Native workers do not admit shared external KV connectors; select the null connector or --parallel 1"
+        );
+        // Freeze resolved placement: a later worker cannot change backend/device
+        // because an environment override changed during startup.
+        config.decode_backend = EngineDecodeBackend::Native;
+        config.native_device = Some(crate::NativeDecodeDevice::Cpu);
+        Ok(NativeCpuEngineWorkerFactory {
+            path,
+            config,
+            authorities,
+        })
+    }
 }
 
 struct SessionEnvironment<S, E> {

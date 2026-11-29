@@ -76,7 +76,7 @@ fn query(value: Result<Query<SlotQuery>, QueryRejection>) -> Result<SlotQuery, A
 }
 async fn model(state: &AppState, query: &SlotQuery) -> Result<Arc<ModelHandle>, ApiError> {
     let handle = super::llama::queried_model(state, &query.model).await?;
-    if handle.engine.native_slot.is_none() {
+    if !handle.engine.native_slots.iter().any(Option::is_some) {
         return Err(unsupported(
             "this model executor has no admitted serial Native slot; select a single-sequence Native decoder",
         ));
@@ -90,15 +90,23 @@ pub(crate) async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let query = query(input)?;
     let model = model(&state, &query).await?;
-    let slot = model.engine.slot_status().map_err(operation_error)?;
-    if !query.fail_on_no_slot.is_empty() && slot.is_processing {
+    let mut slots = Vec::new();
+    for (index, native) in model.engine.native_slots.iter().enumerate() {
+        if native.is_none() {
+            continue;
+        }
+        let slot = model
+            .engine
+            .slot_status(crate::worker::WorkerId::new(index))
+            .map_err(operation_error)?;
+        slots.push(json!({"id":index,"is_processing":slot.is_processing,"n_past":slot.n_past,"n_ctx":slot.n_ctx.unwrap_or(0)}));
+    }
+    if !query.fail_on_no_slot.is_empty() && slots.iter().all(|slot| slot["is_processing"] == true) {
         return Err(ApiError::unavailable(
-            "no slot available; retry after the active slot task finishes",
+            "no slot available; retry after an active slot task finishes",
         ));
     }
-    Ok(Json(
-        json!([{"id":0,"is_processing":slot.is_processing,"n_past":slot.n_past,"n_ctx":slot.n_ctx.unwrap_or(0)}]),
-    ))
+    Ok(Json(Value::Array(slots)))
 }
 
 pub(crate) async fn action(
@@ -124,12 +132,12 @@ pub(crate) async fn action(
         )
     })?;
     let model = model(&state, &query).await?;
-    if slot != 0 {
-        return Err(ApiError::invalid_request(format!(
-            "invalid slot id {slot}; this executor exposes slot 0, see GET /slots"
-        )));
-    }
-    let status = model.engine.slot_status().map_err(operation_error)?;
+    let worker = crate::worker::WorkerId::new(slot as usize);
+    let status = model.engine.slot_status(worker).map_err(|error| {
+        ApiError::invalid_request(format!(
+            "invalid slot id {slot}: {error:#}; list GET /slots"
+        ))
+    })?;
     if !status.state_files {
         return Err(unsupported(
             "this slot has no admitted host-state persistence participant; select a host-state Native decoder",
@@ -166,7 +174,7 @@ pub(crate) async fn action(
     Ok(Json(
         model
             .engine
-            .slot_operation(operation)
+            .slot_operation(worker, operation)
             .await
             .map_err(operation_error)?,
     ))

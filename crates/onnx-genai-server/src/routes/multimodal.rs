@@ -199,6 +199,7 @@ pub(crate) async fn audio_transcriptions(
             onnx_genai_engine::ToolCallPolicy::Disabled,
             Some(input),
             crate::driver::GenerationDelivery::from_stream(stream),
+            None,
         )
         .await
         .map_err(map_generate_submit_error)?;

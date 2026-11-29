@@ -360,7 +360,7 @@ impl NativeFinalMetadata {
             tokenizer:handle.tokenizer.clone(), minimum_indent:options.minimum_indent,
             model:handle.id.clone(),
             prompt:handle.tokenizer.decode_with_special_tokens(tokens).map_err(|error| ApiError::invalid_request(format!("native response prompt detokenization failed: {error}; repair the package tokenizer or send valid token IDs")))?,
-            slot:handle.engine.native_slot.as_ref().map(|_| 0),
+            slot:None,
             settings,stops,
         })
     }
@@ -715,7 +715,7 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
         request,
         handle,
         operation,
-        metadata,
+        mut metadata,
     } = prepared;
     let response_fields = Arc::clone(&request.response_fields);
     let (tokens, options, fim_config) = match operation {
@@ -727,9 +727,15 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
         NativeOperation::Prefill(input) => {
             let mut prefill = handle
                 .engine
-                .prefill(input)
+                .prefill_on(input, super::llama::selected_slot(&request.sampling)?)
                 .await
                 .map_err(map_generate_submit_error)?;
+            metadata.slot = handle
+                .engine
+                .native_slots
+                .get(prefill.worker.index())
+                .and_then(Option::as_ref)
+                .map(|_| prefill.worker.index());
             super::completions::await_driver_admission(prefill.admission).await?;
             let return_progress = request
                 .sampling
@@ -803,17 +809,18 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
     let generation = if let Some(fim_config) = fim_config {
         handle
             .engine
-            .generate_fim(
+            .generate_fim_on(
                 tokens,
                 fim_config,
                 options,
                 crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
+                super::llama::selected_slot(&request.sampling)?,
             )
             .await
     } else {
         handle
             .engine
-            .generate(
+            .generate_on(
                 None,
                 GenerateRequest {
                     prompt: GeneratePrompt::TokenIds(tokens),
@@ -822,10 +829,17 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
                 onnx_genai_engine::ToolCallPolicy::Disabled,
                 None,
                 crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
+                super::llama::selected_slot(&request.sampling)?,
             )
             .await
     }
     .map_err(map_generate_submit_error)?;
+    metadata.slot = handle
+        .engine
+        .native_slots
+        .get(generation.worker.index())
+        .and_then(Option::as_ref)
+        .map(|_| generation.worker.index());
     super::completions::await_driver_admission(generation.admission).await?;
     crate::metrics::add_prompt_tokens(prompt_tokens);
     let return_tokens = request.return_tokens;
@@ -871,7 +885,7 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
         let mut published = String::new();
         loop {
             let event = tokio::select! { _ = tx.closed() => break, event = source.recv() => event };
-            let value = match event {
+            let mut value = match event {
                 Some(DriverEvent::Token(token)) => {
                     let content = stop_buffer.push(&token.text);
                     published.push_str(&content);
@@ -957,6 +971,9 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
                     break;
                 }
             };
+            if let Some(slot) = metadata.slot {
+                value["id_slot"] = json!(slot);
+            }
             if tx
                 .send(Ok(Event::default().data(value.to_string())))
                 .await

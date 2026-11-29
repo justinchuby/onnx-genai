@@ -166,6 +166,7 @@ pub(crate) struct SessionStatus {
 /// the model id is part of every observable identity.
 #[derive(Debug, Serialize)]
 pub(crate) struct WorkerStatusInfo {
+    parallel_policy: crate::driver::WorkerPolicyResolution,
     model_id: String,
     worker_id: usize,
     active_turns: usize,
@@ -194,7 +195,8 @@ pub(crate) struct DebugConfigResponse {
     max_output_tokens: usize,
     max_sessions: usize,
     max_queue_depth: usize,
-    ort_session_workers: usize,
+    parallel: usize,
+    parallel_policy: crate::driver::WorkerPolicyResolution,
     model_max_context: Option<usize>,
     workers: Vec<WorkerStatusInfo>,
 }
@@ -840,6 +842,12 @@ async fn close_leased_session(
         );
         return Ok(());
     };
+    if lease.placement().instance() != handle.engine.workers.model_instance() {
+        // No current engine can interpret a retired pool's local ids. An old
+        // in-flight handle retains its own state until that owner is released.
+        tracing::debug!(model=%model,"retired session removed without touching the current model instance");
+        return Ok(());
+    }
     handle.engine.close_session(lease).await.map_err(|err| {
         err.chain()
             .find_map(|source| source.downcast_ref::<crate::worker::WorkerUnavailable>())

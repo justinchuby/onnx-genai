@@ -38,6 +38,8 @@ pub enum ProcessorAllocationRole {
     Output,
     /// Immutable request-compiled grammar payloads shared by cursor clones.
     Program,
+    /// Actual Rust serving-pool vector payload capacities, not allocator/RSS metadata.
+    ServingMetadata,
 }
 impl ProcessorAllocationRole {
     fn holder(self) -> crate::engine::memory_plan::Holder {
@@ -48,6 +50,7 @@ impl ProcessorAllocationRole {
             Self::Probabilities => Holder::ProcessorProbabilities,
             Self::Output => Holder::GenerationOutput,
             Self::Program => Holder::ConstraintProgram,
+            Self::ServingMetadata => Holder::ServingMetadata,
         }
     }
 }
@@ -425,6 +428,16 @@ impl<T: ProcessorElement + std::fmt::Debug> std::fmt::Debug for ProcessorArray<T
 }
 
 impl crate::Engine {
+    /// Capacity-only admission for explicitly caller-owned Host payloads. This
+    /// uses the actual governor/process domain without retaining a Native array
+    /// allocator or claiming that an opaque Rust allocation is managed backing.
+    pub fn external_host_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
+        ProcessorAllocationScope::external_host(
+            Arc::new(self.governor.memory().clone()),
+            &self.governor.process_memory_manager(),
+        )
+    }
+
     /// Construct a processor scope from this Engine's actual immutable Host allocation domain.
     pub fn processor_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
         let memory: Arc<dyn MemoryGovernor + Send + Sync> =

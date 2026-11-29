@@ -67,6 +67,10 @@ pub(crate) async fn fork_session(
                 "session {source_id} belongs to unloaded model '{model}'"
             ))
         })?;
+    handle
+        .engine
+        .validate_session_binding(&binding)
+        .map_err(|error| ApiError::conflict(format!("session {source_id}: {error:#}")))?;
     let child_id = state.sessions.next_client_id().map_err(|error| {
         ApiError::internal(format!("forked session id generation failed: {error}"))
     })?;

@@ -34,7 +34,9 @@
         "hf_cli_environment",
         "hf_cli_local_native",
         "hf_argv_boundaries",
-        "reasoning_defaults_cli"
+        "reasoning_defaults_cli",
+        "native_parallel_cli",
+        "native_parallel_auto"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
@@ -54,7 +56,8 @@
         "aliases_counts",
         "counts_media",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "native_parallel_props_total_slots"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -81,7 +84,19 @@
         "native_stream_publication_identity",
         "native_stream_publication_worker",
         "native_stream_publication_entry",
-        "probability_context_native_retry"
+        "probability_context_native_retry",
+        "native_parallel_tcp",
+        "native_parallel_transactions",
+        "native_parallel_incarnation",
+        "native_parallel_shutdown",
+        "native_parallel_startup_rollback",
+        "native_parallel_nbits_tcp",
+        "native_parallel_shutdown_regression",
+        "native_parallel_cross_model_lease",
+        "native_parallel_cross_model_refusal",
+        "native_parallel_cross_model_delete",
+        "native_parallel_cross_model_eviction",
+        "native_parallel_stopped_worker_error"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -166,7 +181,8 @@
         "deferred_template_parts",
         "deferred_disabled_history",
         "deferred_native_http",
-        "deferred_native_refusal"
+        "deferred_native_refusal",
+        "tool_history_content_schema"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
@@ -272,7 +288,15 @@
         "numeric_probability_native_retry",
         "numeric_probability_native_sampler",
         "numeric_probability_native_owner",
-        "numeric_probability_identity"
+        "numeric_probability_identity",
+        "native_parallel_tcp",
+        "native_parallel_mtp",
+        "native_parallel_host_authority",
+        "native_parallel_quota",
+        "native_parallel_backing",
+        "native_parallel_authority_initialization",
+        "native_parallel_authority_conflict",
+        "native_parallel_nbits_tcp"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
@@ -345,10 +369,38 @@
         "peft_patterns_cache",
         "peft_patterns_signed",
         "peft_patterns_governor",
-        "peft_patterns_http"
+        "peft_patterns_http",
+        "native_parallel_slots",
+        "native_parallel_auto",
+        "native_parallel_quota",
+        "native_parallel_transactions",
+        "native_parallel_slot_actions",
+        "native_parallel_incarnation",
+        "native_parallel_shutdown",
+        "native_parallel_mtp",
+        "native_parallel_adapter",
+        "native_parallel_cli",
+        "native_parallel_startup_rollback",
+        "native_parallel_host_authority",
+        "native_parallel_giant_count",
+        "native_parallel_queue_arithmetic",
+        "native_parallel_backing",
+        "native_parallel_backing_overflow",
+        "native_parallel_tcp",
+        "native_parallel_authority_initialization",
+        "native_parallel_authority_conflict",
+        "native_parallel_nbits_tcp",
+        "native_parallel_shutdown_regression",
+        "native_parallel_cross_model_lease",
+        "native_parallel_cross_model_refusal",
+        "native_parallel_cross_model_delete",
+        "native_parallel_cross_model_eviction",
+        "native_parallel_ort_composite_refusal",
+        "native_parallel_stopped_worker_error",
+        "native_parallel_props_total_slots"
       ],
       "remaining": [
-        "Device/multi-sequence persistence and additional Native workers remain open. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work.",
+        "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work.",
         "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching, discovery and broader model/storage permutations remain open. Linked definitions require fresh revision-bound execution."
       ]
     },
@@ -4326,6 +4378,193 @@
         "probability_text_capability_checks_identity_before_publication_and_clones_without_redecoding"
       ]
     },
+    "native_parallel_slots": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::multiple_native_cpu_workers_have_distinct_physical_slots",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Distinct real Native CPU engine owners and physical slots.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_auto": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_owners",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Default Auto preserves an existing audio profile at one owner and admits four declared Native CPU owners.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_quota": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load_retries",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Real managed Weights from explicit metadata-driven MTP heads contend in one Host authority; Auto never silently shrinks; failed cohort rolls back and same request retries after unload.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_transactions": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_parallel_session_slot_conflict_and_failed_selection_roll_back_only_the_owner",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Persistent placement rejects conflicting slots and actual sampler failure restores only its owner, allowing independent retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_slot_actions": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_parallel_slot_actions_mutate_only_the_selected_owner_and_report_its_id",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Save/restore preserve distinct logical history and materialized cursor with the pending token intact; selected-owner erase/restore and slot receipts preserve the other owner.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_incarnation": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_same_name_reload_local_id_collisions_cannot_resolve_close_or_evict_new_sessions",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Same model/worker/local-id collision across real unload/reload cannot authorize old-session reads, generation, close or eviction against the new instance; retained old handles keep their own state.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_shutdown": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_real_turns",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Two actual Native owner threads execute held turns; shutdown withdraws entire pool before drain/join and releases retained metadata at final owner drop.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_mtp": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_plain_oracle",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Two actual Native MTP heads report proposals and match independent non-speculative Native outputs without changing fixture distribution guarantees.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::lora_http::automatic_composite_adapter_profile_preserves_defaults_and_refuses_unproved_owners",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Auto preserves composite adapter defaults and request overrides at one owner; explicit two-owner request refuses undeclared capability.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_cli": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "target": "lib",
+      "test": "cli::tests::parallel_policy_is_auto_by_default_and_explicit_counts_are_bounded",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Pinned signed i32 domain, negative Auto, zero/overflow/fraction refusal, shared -np normalizer and official environment declaration.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_startup_rollback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/driver.rs",
+      "target": "lib",
+      "test": "driver::admission_tests::native_partial_startup_joins_owner_and_releases_canonical_memory",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Injected additional-owner failure joins already-running Native owner on its thread and refunds canonical Host usage.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_host_authority": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/registry.rs",
+      "target": "lib",
+      "test": "registry::tests::native_workers_and_models_share_preload_host_disk_books_but_servers_are_isolated",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Same-server models and workers share pre-load Host/Disk ledgers, usage is not summed repeatedly, independent servers are isolated and unload refunds actual allocations.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_giant_count": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/driver.rs",
+      "target": "lib",
+      "test": "driver::admission_tests::i32_max_owners_are_refused_by_real_host_backing_before_additional_workers",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Valid i32-max count fails real canonical Host payload admission before extra owners or uncontrolled vector allocation.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_queue_arithmetic": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/driver.rs",
+      "target": "lib",
+      "test": "driver::admission_tests::queued_command_product_and_tokio_capacity_refuse_before_engine_construction",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Checked count-derived queue arithmetic and Tokio capacity validation reject before model construction.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_backing": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/worker_backing.rs",
+      "target": "lib",
+      "test": "worker_backing::tests::real_vector_capacity_is_funded_before_allocation_and_refunded_after_drop",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Real vector backing capacity is preadmitted and retained until actual memory owner destruction; no opaque RSS claim.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_backing_overflow": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/worker_backing.rs",
+      "target": "lib",
+      "test": "worker_backing::tests::count_layout_overflow_refuses_before_payload_allocation",
+      "execution_contract": "Source-linked Native CPU development definition; fresh final-revision runtime receipt required. This inventory is not a test result.",
+      "assertions": "Count/layout overflow rejects before payload allocation.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_tcp": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/native_parallel_http.rs",
+      "target": "test:native_parallel_http",
+      "test": "native_cpu_two_owners_overlap_and_disconnect_isolates_other_slot",
+      "execution_contract": "Real localhost TCP Native CPU SSE, two distinct executing owner threads, actual disconnect and owner-local retry; requires revision-bound elevated execution.",
+      "assertions": "Both slots physically execute before release; disconnecting slot zero leaves slot one held/active, actual slot IDs and shared metrics reflect real work, and a buffered retry returns exact period-three tokens.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
     "tool_result_response_parts": {
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/routes/transports.rs",
@@ -4377,6 +4616,39 @@
       "test": "tool_protocol::tests::declared_adapters_admit_typed_result_content_without_weakening_call_identity",
       "execution_contract": "Both declared protocol adapters; source definition requires fresh execution",
       "assertions": "Typed result parts and empty/null results pass history admission without dropping images; unknown result call IDs, duplicate results and missing call IDs still reject. Model media capability validation stays separate.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_authority_initialization": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/governor.rs",
+      "target": "lib",
+      "test": "engine::governor::tests::host_authority_initialization_errors_preserve_type_and_source",
+      "execution_contract": "Source-linked typed authority error test; requires fresh exact final-revision execution, not a runtime receipt.",
+      "assertions": "Provider Host/Disk policy conflict and poisoned-lock failures retain Initialization classification and the original typed source chain, never arithmetic-overflow classification.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_parallel_authority_conflict": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/governor.rs",
+      "target": "lib",
+      "test": "engine::governor::tests::preplanned_host_limit_changes_are_configuration_conflicts",
+      "execution_contract": "Source-linked typed authority error test; requires fresh exact final-revision execution, not a runtime receipt.",
+      "assertions": "Changing Host limits after planning produces an explicit planned/resolved configuration conflict and releases original authority/process reservations.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "native_parallel_nbits_tcp": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/native_parallel_http.rs",
+      "target": "test:native_parallel_http",
+      "test": "native_cpu_quantized_two_owners_overlap_and_disconnect_isolates_other_slot",
+      "execution_contract": "Real localhost TCP Native CPU SSE, two distinct executing owner threads, actual disconnect and owner-local retry; requires revision-bound elevated execution.",
+      "assertions": "Exact coefficient-preserving 4-bit MatMulNBits cycle head executes under two real independent Native CPU owners over TCP SSE. Both threads physically execute, actual slots/metrics are checked, disconnect is owner-local and retry matches the full period-three oracle. This executes the integrated Native CPU quantized decode path; it does not claim mutable-initializer override coverage or all model/device combinations.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -4476,6 +4748,105 @@
       "test": "native_invalid_deferred_flags_and_unknown_references_refuse_before_sse_then_retry",
       "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
       "assertions": "Invalid flags and undeclared references refuse before SSE; same-router valid requests retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_shutdown_regression": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/driver.rs",
+      "target": "lib",
+      "test": "driver::admission_tests::shutdown_joins_the_engine_worker_and_is_idempotent",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "Real owner construction/destruction thread identity, idempotent join and typed stopped-owner rejection with an exact reload remedy.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_cross_model_lease": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::a_lease_from_one_model_cannot_close_another_models_session",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "Equal worker/local session numbers retain distinct model-instance authorities; a foreign close refuses and leaves the rightful conversation executable.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_cross_model_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::a_session_bound_to_one_model_is_refused_on_another",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "HTTP session continuation on another model returns conflict while preserving the foreign model binding.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_cross_model_delete": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::deleting_a_session_closes_it_on_the_model_that_owns_it",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "DELETE closes the actual owning model session; a repeated close returns NotFound and the other numerically colliding conversation survives.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_cross_model_eviction": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::eviction_across_models_skips_live_conversations_and_refuses_when_all_are_busy",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "LRU skips live sessions across model instances, enforces the exact registry bound and closes each evicted conversation only on its real owner.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_ort_composite_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::multiple_ort_workers_fail_closed_for_composite_workflows",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "Explicit ORT reference selection rejects declared composite multi-owner capability before unrelated missing-asset I/O; no implicit single-owner fallback.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_stopped_worker_error": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/worker.rs",
+      "target": "lib",
+      "test": "worker::tests::a_stopped_worker_reports_a_stopped_driver",
+      "execution_contract": "Source-linked regression definition; fresh final-revision exact discovery/execution required. This inventory is not a runtime receipt.",
+      "assertions": "OS worker shutdown reports the exact typed stopped worker and actionable error; this pure worker fixture makes no inference execution claim.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "tool_history_content_schema": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/http.rs",
+      "target": "test:http",
+      "test": "tool_result_history_rejections_are_actionable_before_generation",
+      "execution_contract": "HTTP schema/protocol rejection regression; requires fresh exact-revision execution. No inference success is claimed by these invalid requests.",
+      "assertions": "Strict orphan/duplicate/missing-result/function-name/argument history failures remain before inference. Unknown content types and non-string text fields return actionable schema errors before context admission. Legal text-part arrays remain supported and have separate Native rich-content success evidence.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_parallel_props_total_slots": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::model_props_total_slots_reports_real_owner_pool_and_native_slot_capability",
+      "execution_contract": "Native CPU Auto4/Fixed2/Fixed1, serial audio fallback and explicitly selected ORT reference HTTP property/capability regression; fresh revision-bound runtime required.",
+      "assertions": "Model props total_slots equals actual admitted owner count and resolved policy. Native rows have exactly IDs 0..N-1; no-Native-lane audio/ORT profiles expose endpoint_slots false and actionable 501 rather than fabricated state slots.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -4653,7 +5024,8 @@
       "evidence": [
         "discovery",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "native_parallel_props_total_slots"
       ],
       "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -4666,7 +5038,10 @@
       "path": "/slots",
       "scope": "server",
       "evidence": [
-        "slot_status"
+        "slot_status",
+        "native_parallel_slots",
+        "native_parallel_slot_actions",
+        "native_parallel_tcp"
       ],
       "assertions": "Actual serial Native lane busy/owner state.",
       "remaining": [
@@ -4784,7 +5159,8 @@
       "evidence": [
         "chat",
         "tool_roundtrip",
-        "grammar_native"
+        "grammar_native",
+        "tool_history_content_schema"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output.",
       "remaining": [
@@ -5176,7 +5552,8 @@
         "empty_replace_http_tools",
         "probability_context_legacy",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "tool_history_content_schema"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [

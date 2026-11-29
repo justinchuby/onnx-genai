@@ -218,14 +218,19 @@ impl HostPlanningDomain {
     ) -> anyhow::Result<Self> {
         let capacities = capacity_providers_for_device(limits, cuda_device_index);
         let resolved = limits.resolve(&capacities)?;
-        let local = onnx_runtime_memory_governor::LedgerGovernor::new(
-            onnx_runtime_memory_governor::LeaseLedger::new_for_device(
-                onnx_runtime_memory_api::DeviceKey::HOST,
-                0,
+        let local = match provider {
+            Some(provider) => provider
+                .host_authority(
+                    resolved.host_ram_bytes,
+                    resolved.disk_spill_bytes.unwrap_or(0),
+                )?
+                .governor(),
+            None => crate::HostMemoryAuthority::new(
                 resolved.host_ram_bytes,
                 resolved.disk_spill_bytes.unwrap_or(0),
-            ),
-        );
+            )
+            .governor(),
+        };
         let manager = match provider {
             Some(provider) => provider.process_memory_manager(),
             None => onnx_runtime_memory_governor::ProcessMemoryManager::new()?,
@@ -507,9 +512,11 @@ impl EngineResourceGovernor {
                 let device = match (provider, domain) {
                     (Some(provider), Some(domain)) => provider
                         .authority(domain, device_ceiling_bytes)
-                        .map_err(|error| ResourceError::BudgetArithmeticOverflow {
-                            operation: "acquiring the shared device memory authority",
-                            reason: error.to_string(),
+                        .map_err(|error| {
+                            ResourceError::initialization(
+                                "acquiring the shared device memory authority",
+                                error.into_boxed_dyn_error(),
+                            )
                         })?,
                     (None, Some(domain)) => {
                         DeviceMemoryAuthority::new(domain.clone(), device_ceiling_bytes)
@@ -527,9 +534,11 @@ impl EngineResourceGovernor {
                         || planning.resolved.disk_spill_bytes
                             != snapshot.resolved_limits.disk_spill_bytes
                     {
-                        return Err(ResourceError::BudgetArithmeticOverflow {
-                            operation:"preserving pre-admitted Host planning domain",
-                            reason:"resolved Host/Disk limits changed after planning; construct the model with one immutable limit configuration".into(),
+                        return Err(ResourceError::AuthorityConfigurationConflict {
+                            planned_host: planning.resolved.host_ram_bytes,
+                            planned_disk: planning.resolved.disk_spill_bytes,
+                            resolved_host: snapshot.resolved_limits.host_ram_bytes,
+                            resolved_disk: snapshot.resolved_limits.disk_spill_bytes,
                         });
                     }
                     (
@@ -537,17 +546,35 @@ impl EngineResourceGovernor {
                         planning.manager,
                     )
                 } else {
-                    let memory = EngineMemoryGovernor::new(
-                        device,
-                        snapshot.resolved_limits.host_ram_bytes,
-                        snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
-                    );
+                    let memory = match provider {
+                        Some(provider) => {
+                            let host = provider
+                                .host_authority(
+                                    snapshot.resolved_limits.host_ram_bytes,
+                                    snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
+                                )
+                                .map_err(|error| {
+                                    ResourceError::initialization(
+                                        "acquiring canonical Host/Disk authority",
+                                        error.into_boxed_dyn_error(),
+                                    )
+                                })?;
+                            EngineMemoryGovernor::with_local(device, host.governor())
+                        }
+                        None => EngineMemoryGovernor::new(
+                            device,
+                            snapshot.resolved_limits.host_ram_bytes,
+                            snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
+                        ),
+                    };
                     let process_memory_manager = match provider {
                         Some(provider) => provider.process_memory_manager(),
                         None => onnx_runtime_memory_governor::ProcessMemoryManager::new().map_err(
-                            |error| ResourceError::BudgetArithmeticOverflow {
-                                operation: "constructing the local process memory manager",
-                                reason: error.to_string(),
+                            |error| {
+                                ResourceError::initialization(
+                                    "constructing the local process memory manager",
+                                    Box::new(error),
+                                )
                             },
                         )?,
                     };
@@ -637,9 +664,11 @@ impl EngineResourceGovernor {
                 &process_memory_manager,
                 Arc::new(memory.clone()),
             )
-            .map_err(|source| ResourceError::BudgetArithmeticOverflow {
-                operation: "construct shared Host execution workspace resources",
-                reason: source.to_string(),
+            .map_err(|source| {
+                ResourceError::initialization(
+                    "construct shared Host execution workspace resources",
+                    Box::new(source),
+                )
             })?,
         )
         .map_err(|source| {
@@ -1288,6 +1317,120 @@ pub(crate) fn component_governor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_authority_initialization_errors_preserve_type_and_source() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("{0}")]
+        struct HostPolicyFailure(&'static str);
+        struct RefusingHost {
+            reason: &'static str,
+            manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+        }
+        impl crate::MemoryAuthorityProvider for RefusingHost {
+            fn validate_limit(
+                &self,
+                _: &DeviceCompatibilityDomain,
+                _: ResourceLimit,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+                self.manager.clone()
+            }
+            fn host_authority(&self, _: u64, _: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
+                Err(anyhow::Error::new(HostPolicyFailure(self.reason))
+                    .context("initialize operator Host/Disk books"))
+            }
+            fn authority(
+                &self,
+                domain: &DeviceCompatibilityDomain,
+                bytes: u64,
+            ) -> anyhow::Result<DeviceMemoryAuthority> {
+                Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
+            }
+        }
+        for reason in [
+            "Host/Disk limit policy conflicts with the existing authority",
+            "Host authority publication lock is poisoned",
+        ] {
+            let provider: SharedMemoryAuthorityProvider = Arc::new(RefusingHost {
+                reason,
+                manager: onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap(),
+            });
+            let error = match EngineResourceGovernor::new_with_authority(
+                ResourceLimits {
+                    vram_limit: ResourceLimit::Bytes(1024),
+                    host_ram_limit: ResourceLimit::Bytes(128),
+                    disk_spill_limit: None,
+                },
+                false,
+                governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
+                0,
+                None,
+                Some(&provider),
+                Some(&DeviceCompatibilityDomain::Host),
+            ) {
+                Ok(_) => panic!("refused Host initialization must not fabricate an authority"),
+                Err(error) => error,
+            };
+            assert!(matches!(
+                &error,
+                ResourceError::Initialization {
+                    operation: "acquiring canonical Host/Disk authority",
+                    ..
+                }
+            ));
+            assert!(!error.to_string().contains("overflow"));
+            let mut cause: &(dyn std::error::Error + 'static) = &error;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            assert_eq!(cause.downcast_ref::<HostPolicyFailure>().unwrap().0, reason);
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn preplanned_host_limit_changes_are_configuration_conflicts() {
+        use onnx_runtime_memory_governor::MemoryGovernor;
+
+        let mut limits = ResourceLimits {
+            vram_limit: ResourceLimit::Bytes(1024),
+            host_ram_limit: ResourceLimit::Bytes(32),
+            disk_spill_limit: None,
+        };
+        let planning = HostPlanningDomain::resolve(&limits, None, None).unwrap();
+        let books = planning.local.clone();
+        let manager = planning.manager.clone();
+        limits.host_ram_limit = ResourceLimit::Bytes(64);
+        let error = match EngineResourceGovernor::new_with_authority_and_reservation(
+            limits,
+            false,
+            governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
+            0,
+            0,
+            None,
+            None,
+            Some(&DeviceCompatibilityDomain::Host),
+            Some(planning),
+        ) {
+            Ok(_) => panic!("changing planned authority limits must refuse construction"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            ResourceError::AuthorityConfigurationConflict {
+                planned_host: 32,
+                planned_disk: None,
+                resolved_host: 64,
+                resolved_disk: None
+            }
+        ));
+        assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(manager.process_used(onnx_runtime_memory_api::Tier::Host), 0);
+    }
+
     #[cfg(feature = "native-backend")]
     #[test]
     fn preplanning_mapping_and_final_governor_use_identical_host_books_and_manager()

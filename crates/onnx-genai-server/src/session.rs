@@ -531,7 +531,11 @@ mod tests {
     ) -> ModelSessionPlacement {
         ModelSessionPlacement::new(
             ModelKey::new(model),
-            SessionPlacement::new(WorkerId::PRIMARY, engine_session_id),
+            SessionPlacement::new(
+                WorkerId::PRIMARY,
+                engine_session_id,
+                crate::worker::ModelInstanceId::for_test(),
+            ),
         )
     }
 

@@ -21,6 +21,16 @@ struct RealProcessPolicy {
     device_creations: AtomicUsize,
 }
 impl MemoryAuthorityProvider for RealProcessPolicy {
+    fn host_authority(
+        &self,
+        host_bytes: u64,
+        disk_bytes: u64,
+    ) -> anyhow::Result<onnx_genai_engine::HostMemoryAuthority> {
+        Ok(onnx_genai_engine::HostMemoryAuthority::new(
+            host_bytes, disk_bytes,
+        ))
+    }
+
     fn process_memory_manager(&self) -> ProcessMemoryManager {
         self.manager.clone()
     }

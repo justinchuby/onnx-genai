@@ -2938,6 +2938,14 @@ mod tests {
         use prost::Message;
         struct Policy(ProcessMemoryManager);
         impl MemoryAuthorityProvider for Policy {
+            fn host_authority(
+                &self,
+                host_bytes: u64,
+                disk_bytes: u64,
+            ) -> anyhow::Result<crate::HostMemoryAuthority> {
+                Ok(crate::HostMemoryAuthority::new(host_bytes, disk_bytes))
+            }
+
             fn process_memory_manager(&self) -> ProcessMemoryManager {
                 self.0.clone()
             }

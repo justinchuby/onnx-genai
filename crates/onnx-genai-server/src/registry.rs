@@ -2324,4 +2324,190 @@ mod tests {
             "registry lock poisoned"
         );
     }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_workers_and_models_share_preload_host_disk_books_but_servers_are_isolated() {
+        use onnx_genai_engine::MemoryAuthorityProvider;
+        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        let package = crate::tests::external_weight_mtp_worker_fixture();
+        let path = package.path().to_path_buf();
+        let make_config = || {
+            let mut config = ServerConfig {
+                parallel: crate::ParallelWorkerCount::new(2).unwrap(),
+                engine_config: crate::tests::explicit_native_mtp_worker_config(&path),
+                ..Default::default()
+            };
+            config.engine_config.limits.host_ram_limit =
+                onnx_genai_engine::ResourceLimit::Bytes(32 * 1024 * 1024);
+            config.engine_config.limits.disk_spill_limit =
+                Some(onnx_genai_engine::ResourceLimit::Bytes(1024 * 1024));
+            config
+        };
+        let spec = |id: &str| ModelSpec {
+            preset: None,
+            id: id.into(),
+            path: path.clone().into(),
+            package_variant: None,
+            eager: false,
+            warmup: false,
+        };
+        let registry =
+            ModelRegistry::from_sources(&[spec("alpha"), spec("beta")], Vec::new(), make_config())
+                .unwrap();
+        // The authority exists before any planning/model payload is opened.
+        let canonical = registry
+            .authority_provider
+            .host_authority(32 * 1024 * 1024, 1024 * 1024)
+            .unwrap();
+        let manager = registry.authority_provider.process_memory_manager();
+        let alpha = registry.load("alpha").await.unwrap();
+        let a = alpha.engine.memory_accounting.as_ref().unwrap().clone();
+        assert_eq!(alpha.engine.native_slots.len(), 2);
+        assert!(alpha.engine.native_slots.iter().all(Option::is_some));
+        assert_eq!(a.host_authority_id(), canonical.host_authority_id());
+        assert_eq!(a.disk_authority_id(), canonical.disk_authority_id());
+        let weights = |manager: &onnx_runtime_memory_governor::ProcessMemoryManager| {
+            manager
+                .snapshot()
+                .unwrap()
+                .external_capacities
+                .iter()
+                .filter(|allocation| {
+                    allocation.tier == Tier::Host && allocation.role == MemoryRole::Weights
+                })
+                .map(|allocation| allocation.bytes)
+                .sum::<u64>()
+        };
+        let two_weights = weights(&manager);
+        assert!(
+            two_weights > 0,
+            "two Native MTP owners must load real governed CPU weights"
+        );
+        let beta = registry.load("beta").await.unwrap();
+        let b = beta.engine.memory_accounting.as_ref().unwrap().clone();
+        assert_eq!(b.host_authority_id(), a.host_authority_id());
+        assert_eq!(b.disk_authority_id(), a.disk_authority_id());
+        assert_eq!(
+            weights(&manager),
+            two_weights.checked_mul(2).unwrap(),
+            "four independently loaded CPU owners must charge the actual managed weight copies"
+        );
+        let snapshot = manager.snapshot().unwrap();
+        assert!(
+            snapshot
+                .allocations
+                .iter()
+                .filter(|allocation| allocation.tier == Tier::Host)
+                .all(
+                    |allocation| allocation.memory_authority == Some(canonical.host_authority_id())
+                ),
+            "Native planning, weights and runtime backing must use the original Host books"
+        );
+        for external in snapshot
+            .external_capacities
+            .iter()
+            .filter(|allocation| allocation.tier == Tier::Host)
+        {
+            let authority = snapshot
+                .authority_snapshots
+                .iter()
+                .find(|authority| authority.authority == external.authority)
+                .unwrap();
+            assert_eq!(
+                authority.memory_authority,
+                Some(canonical.host_authority_id())
+            );
+        }
+        let both = a.host_snapshot().used;
+        assert_eq!(both, b.host_snapshot().used);
+        let mut plan_holders = Vec::new();
+        for handle in [&alpha, &beta] {
+            for worker in 0..handle.engine.worker_statuses().len() {
+                let (reply, received) = tokio::sync::oneshot::channel();
+                handle
+                    .engine
+                    .workers
+                    .sender_for(crate::worker::WorkerId::new(worker))
+                    .unwrap()
+                    .send(crate::driver::DriverCommand::MemoryPlanHoldings(reply))
+                    .await
+                    .unwrap();
+                plan_holders.extend(
+                    received
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(|(_, tier, _)| *tier == Tier::Host),
+                );
+            }
+        }
+        // load.rs reserves the full declared Native context up front; this is
+        // future KV capacity, not currently materialized process backing.
+        assert_eq!(plan_holders.len(), 4);
+        assert!(
+            plan_holders.iter().all(
+                |(holder, tier, bytes)| *holder == "native decode KV tensors"
+                    && *tier == Tier::Host
+                    && *bytes > 0
+            ),
+            "unexpected non-process Host charge: {plan_holders:?}"
+        );
+        let kv_capacity = plan_holders
+            .iter()
+            .try_fold(0_u64, |sum, (_, _, bytes)| sum.checked_add(*bytes))
+            .unwrap();
+        assert_eq!(
+            both,
+            manager
+                .process_used(Tier::Host)
+                .checked_add(kv_capacity)
+                .unwrap(),
+            "canonical Host includes exactly actual process-owned payload plus each real owner's declared full-context KV reservation"
+        );
+        assert_eq!(
+            registry
+                .aggregate_resource_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .host_ram
+                .used,
+            both,
+            "shared Host books must be read once, not summed once per model/worker"
+        );
+        let independent =
+            ModelRegistry::from_sources(&[spec("gamma")], Vec::new(), make_config()).unwrap();
+        let gamma = independent.load("gamma").await.unwrap();
+        let c = gamma.engine.memory_accounting.as_ref().unwrap().clone();
+        assert_ne!(a.host_authority_id(), c.host_authority_id());
+        assert_ne!(a.disk_authority_id(), c.disk_authority_id());
+        assert!(c.host_snapshot().used > 0);
+        drop(gamma);
+        let retiring = independent.clone();
+        tokio::task::spawn_blocking(move || retiring.unload("gamma"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.host_snapshot().used, 0);
+        assert_eq!(
+            a.host_snapshot().used,
+            both,
+            "another server cannot release this server's owners"
+        );
+        drop(alpha);
+        let retiring = registry.clone();
+        tokio::task::spawn_blocking(move || retiring.unload("alpha"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(b.host_snapshot().used > 0 && b.host_snapshot().used < both);
+        drop(beta);
+        let retiring = registry.clone();
+        tokio::task::spawn_blocking(move || retiring.unload("beta"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.host_snapshot().used, 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
 }

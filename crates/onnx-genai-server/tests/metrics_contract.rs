@@ -105,6 +105,7 @@ fn fixture(speculative: bool) -> tempfile::TempDir {
 }
 fn config(backend: EngineDecodeBackend) -> ServerConfig {
     ServerConfig {
+        parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: EngineConfig {
             decode_backend: backend,
             native_device: Some(NativeDecodeDevice::Cpu),

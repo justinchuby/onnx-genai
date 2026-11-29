@@ -22,10 +22,12 @@ use crate::image_generation::{ImageExecutionRequest, ProducedImage};
 use crate::lease::{ModelKey, ModelSessionPlacement, SessionLeaseGuard};
 use crate::metrics::GenerationMetrics;
 use crate::multimodal::MultimodalInput;
+use crate::worker::ModelInstanceId;
 use crate::worker::{
     SessionCloseAccounting, SessionPlacement, SessionPlacementReservation, WorkerHandle, WorkerId,
     WorkerPool, WorkerStartError, WorkerStatusSnapshot, WorkerTurnGuard, WorkerUnavailable,
 };
+use crate::worker_backing::WorkerBacking;
 
 /// The wire request's publication mode, carried independently of callbacks.
 /// A token callback is also used to collect buffered results and cannot select
@@ -51,14 +53,85 @@ const MICROBATCH_MAX_WAIT: Duration = Duration::from_millis(12);
 const MICROBATCH_SETTLE_WAIT: Duration = Duration::from_millis(1);
 const MICROBATCH_POLL_WAIT: Duration = Duration::from_micros(250);
 
+pub(crate) enum OwnerEngineWorkerFactory {
+    Ort(Arc<OrtEngineWorkerFactory>),
+    NativeCpu(Box<onnx_genai_engine::NativeCpuEngineWorkerFactory>),
+    Serial { reason: String },
+}
+impl OwnerEngineWorkerFactory {
+    fn build_worker(&self) -> anyhow::Result<Engine> {
+        match self {
+            Self::Ort(factory) => factory.build_worker(),
+            Self::NativeCpu(factory) => factory.build_worker(),
+            Self::Serial { reason } => {
+                anyhow::bail!("this profile admits one owner: {reason}; use --parallel 1")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct PoolBackingReport {
+    pub(crate) retained_payload_bytes: u64,
+    pub(crate) startup_readiness_payload_bytes: u64,
+    // Addressable Vec payload grants do not establish physical allocator/RSS
+    // facts. Opaque channel/Arc/runtime metadata and OS stacks stay unknown.
+    physical_bytes: Option<u64>,
+    opaque_runtime_bytes: Option<u64>,
+}
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct WorkerPolicyResolution {
+    pub(crate) requested: crate::ParallelWorkerCount,
+    pub(crate) resolved: usize,
+    pub(crate) reason: String,
+    pub(crate) backing: Option<PoolBackingReport>,
+}
+impl WorkerPolicyResolution {
+    fn resolve(
+        requested: crate::ParallelWorkerCount,
+        factory: Option<&OwnerEngineWorkerFactory>,
+    ) -> anyhow::Result<Self> {
+        let (independent_owners, reason) = match factory {
+            Some(OwnerEngineWorkerFactory::Ort(_)) => (true, "ORT reference owners share admitted immutable sessions and own distinct mutable runtime state".to_owned()),
+            Some(OwnerEngineWorkerFactory::NativeCpu(_)) => (true,"Native CPU owners load independent engines and charge each allocation to the canonical server quota; no shared KV or shared-weight claim".to_owned()),
+            Some(OwnerEngineWorkerFactory::Serial { reason }) => (false,reason.clone()),
+            None => (false,"one independently owned executor was explicitly requested".to_owned()),
+        };
+        let resolved = match requested {
+            crate::ParallelWorkerCount::Auto => {
+                if independent_owners {
+                    requested.get()
+                } else {
+                    1
+                }
+            }
+            crate::ParallelWorkerCount::Fixed(count) => {
+                anyhow::ensure!(
+                    count.get() == 1 || independent_owners,
+                    "--parallel {} requires independent owner capability that this profile does not declare: {reason}; use --parallel 1",
+                    count.get()
+                );
+                count.get()
+            }
+        };
+        Ok(Self {
+            requested,
+            resolved,
+            reason,
+            backing: None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct EngineDriver {
-    /// The worker threads that own the engine. Exactly one today; every command
+    /// The owner threads that execute the model. Every command
     /// names the worker it must reach rather than assuming there is only one.
     pub(crate) workers: WorkerPool,
+    pub(crate) parallel_policy: WorkerPolicyResolution,
     execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     pub(crate) adapters: Option<Arc<crate::lora::LoraState>>,
-    pub(crate) native_slot: Option<Arc<crate::slots::NativeSlot>>,
+    pub(crate) native_slots: Arc<WorkerBacking<Option<Arc<crate::slots::NativeSlot>>>>,
     /// Which model this engine was loaded as, bound once by
     /// [`ModelHandle::new`](crate::registry::ModelHandle::new).
     ///
@@ -93,7 +166,7 @@ pub(crate) struct EngineDriver {
     pub(crate) realtime: Option<Arc<onnx_genai_metadata::realtime::RealtimeContract>>,
     /// One lock-free KV mirror per worker. The legacy aggregate fields continue
     /// to report worker 0; debug/status expose this full list.
-    pub(crate) worker_kv_telemetry: Arc<Vec<Arc<KvTelemetry>>>,
+    pub(crate) worker_kv_telemetry: Arc<WorkerBacking<Arc<KvTelemetry>>>,
 }
 
 /// The serialized workflow, as an operator-facing summary.
@@ -104,8 +177,9 @@ pub(crate) struct WorkflowFacts {
     pub(crate) declares_generation_loop: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct WorkerRuntimeStatus {
+    pub(crate) parallel_policy: WorkerPolicyResolution,
     pub(crate) worker: WorkerStatusSnapshot,
     pub(crate) kv: onnx_genai_engine::KvTelemetrySnapshot,
 }
@@ -150,6 +224,7 @@ impl BatchingReport {
 
 /// Receiver lifetime cancels provisional prompt work through its control probe.
 pub(crate) struct SubmittedPrefill {
+    pub(crate) worker: WorkerId,
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
     pub(crate) progress: DriverEventReceiver,
     pub(crate) result: oneshot::Receiver<Result<onnx_genai_engine::PrefillResult, DriverFailure>>,
@@ -265,6 +340,10 @@ pub(crate) enum DriverCommand {
     },
     #[cfg(test)]
     ResourceSnapshot(tokio::sync::oneshot::Sender<anyhow::Result<GovernorSnapshot>>),
+    #[cfg(test)]
+    MemoryPlanHoldings(
+        tokio::sync::oneshot::Sender<Vec<(&'static str, onnx_runtime_memory_api::Tier, u64)>>,
+    ),
     SetVramLimit {
         limit: ResourceLimit,
         reply: tokio::sync::oneshot::Sender<
@@ -471,6 +550,7 @@ impl onnx_genai_engine::TokenBatchSink for NativeBatchSink {
 }
 
 pub(crate) struct DriverGeneration {
+    pub(crate) worker: WorkerId,
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
     pub(crate) events: DriverEventReceiver,
 }
@@ -581,7 +661,7 @@ pub(crate) enum GenerateSubmitError {
 fn generate_submit_worker_error(error: WorkerUnavailable) -> GenerateSubmitError {
     match error {
         WorkerUnavailable::Busy(_) => GenerateSubmitError::Overloaded,
-        WorkerUnavailable::Failed(_) => {
+        WorkerUnavailable::Failed(_) | WorkerUnavailable::ForeignInstance { .. } => {
             GenerateSubmitError::Failed(DriverFailure::from_worker_unavailable(error))
         }
         WorkerUnavailable::Unknown { .. } | WorkerUnavailable::Stopped(_) => {
@@ -690,6 +770,71 @@ struct EngineWorkerReady {
 }
 
 /// Owned scheduling and observation authority installed on an engine worker.
+struct WorkerPoolStorage {
+    handles: WorkerBacking<Arc<WorkerHandle>>,
+    ready: WorkerBacking<EngineWorkerReady>,
+    telemetry: WorkerBacking<Arc<KvTelemetry>>,
+    slots: WorkerBacking<Option<Arc<crate::slots::NativeSlot>>>,
+    report: PoolBackingReport,
+}
+impl WorkerPoolStorage {
+    fn allocate(engine: &Engine, count: usize) -> anyhow::Result<Self> {
+        let scope = engine.external_host_allocation_scope().context(
+            "obtain the loaded Engine's canonical Host/process scope for serving metadata",
+        )?;
+        // Admit the complete real backing cohort before allocating any of it.
+        let handles = WorkerBacking::admit(&scope, count, "worker handle table")?;
+        let ready = WorkerBacking::admit(&scope, count, "worker readiness table")?;
+        let telemetry = WorkerBacking::admit(&scope, count, "worker KV observation table")?;
+        let slots = WorkerBacking::admit(&scope, count, "physical Native slot table")?;
+        let retained_payload_bytes = handles
+            .bytes()
+            .checked_add(telemetry.bytes())
+            .and_then(|bytes| bytes.checked_add(slots.bytes()))
+            .context("worker pool retained payload arithmetic overflow; reduce --parallel")?;
+        let report = PoolBackingReport {
+            retained_payload_bytes,
+            startup_readiness_payload_bytes: ready.bytes(),
+            physical_bytes: None,
+            opaque_runtime_bytes: None,
+        };
+        Ok(Self {
+            handles: handles.allocate()?,
+            ready: ready.allocate()?,
+            telemetry: telemetry.allocate()?,
+            slots: slots.allocate()?,
+            report,
+        })
+    }
+}
+struct StartingWorkers(Option<WorkerBacking<Arc<WorkerHandle>>>, ModelInstanceId);
+impl StartingWorkers {
+    fn push(&mut self, worker: Arc<WorkerHandle>) -> anyhow::Result<()> {
+        if let Err(error) = self
+            .0
+            .as_mut()
+            .expect("startup backing retained until commit")
+            .push(Arc::clone(&worker))
+        {
+            worker.shutdown();
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn commit(mut self) -> WorkerPool {
+        WorkerPool::new(self.0.take().expect("startup backing commits once"), self.1)
+    }
+}
+impl Drop for StartingWorkers {
+    fn drop(&mut self) {
+        if let Some(handles) = self.0.take()
+            && !handles.is_empty()
+        {
+            WorkerPool::new(handles, self.1).shutdown();
+        }
+    }
+}
+
 struct EngineWorkerConfig {
     max_batch: usize,
     max_queue_depth: usize,
@@ -760,9 +905,7 @@ fn prepare_engine_worker<DropProbe>(
     let resource_snapshot = Arc::new(Mutex::new(Some(engine.resource_snapshot())));
     let runtime_sampling = engine.supports_runtime_sampling();
     #[cfg(feature = "native-backend")]
-    let native_slot = (worker_count == 1)
-        .then(|| crate::slots::NativeSlot::from_engine(&engine))
-        .flatten();
+    let native_slot = crate::slots::NativeSlot::from_engine(&engine);
     #[cfg(not(feature = "native-backend"))]
     let native_slot = None;
     let ready = EngineWorkerReady {
@@ -827,7 +970,9 @@ impl EngineDriver {
         EngineDriver {
             execution_metrics: Arc::new(Default::default()),
             adapters: None,
-            native_slot: None,
+            native_slots: Arc::new(WorkerBacking::for_test(vec![])),
+            parallel_policy: WorkerPolicyResolution::resolve(crate::ParallelWorkerCount::ONE, None)
+                .unwrap(),
             reranking: None,
             decision: None,
             transcription: None,
@@ -852,7 +997,7 @@ impl EngineDriver {
             // asserted not-applicable: nothing here has determined a
             // decode path, and "pending" is the only claim that holds.
             kv_telemetry: Default::default(),
-            worker_kv_telemetry: Arc::new(vec![Default::default()]),
+            worker_kv_telemetry: Arc::new(WorkerBacking::for_test(vec![Default::default()])),
             resource_snapshot: Default::default(),
             memory_strategy_plan: Arc::new(onnx_genai_engine::MemoryStrategyPlan::unknown(
                 0,
@@ -886,7 +1031,7 @@ impl EngineDriver {
                 let (engine, ready) = build_engine()?;
                 Ok((engine, ready, None))
             },
-            1,
+            crate::ParallelWorkerCount::ONE,
             max_batch,
             max_queue_depth,
             (),
@@ -898,16 +1043,16 @@ impl EngineDriver {
     /// Start an opt-in pool whose first worker loads the shared immutable ORT
     /// resources and whose remaining workers construct only worker-local state
     /// from that factory.
-    pub(crate) fn start_ort_workers<Ready, Build>(
+    pub(crate) fn start_workers<Ready, Build>(
         build_engine: Build,
-        worker_count: usize,
+        worker_policy: crate::ParallelWorkerCount,
         max_batch: usize,
         max_queue_depth: usize,
         execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
-        Build: FnOnce() -> anyhow::Result<(Engine, Ready, Arc<OrtEngineWorkerFactory>)>
+        Build: FnOnce() -> anyhow::Result<(Engine, Ready, Arc<OwnerEngineWorkerFactory>)>
             + Send
             + 'static,
     {
@@ -916,7 +1061,7 @@ impl EngineDriver {
                 let (engine, ready, factory) = build_engine()?;
                 Ok((engine, ready, Some(factory)))
             },
-            worker_count,
+            worker_policy,
             max_batch,
             max_queue_depth,
             (),
@@ -927,7 +1072,7 @@ impl EngineDriver {
 
     fn start_inner<Ready, Build, DropProbe>(
         build_engine: Build,
-        worker_count: usize,
+        worker_policy: crate::ParallelWorkerCount,
         max_batch: usize,
         max_queue_depth: usize,
         drop_probe: DropProbe,
@@ -936,51 +1081,82 @@ impl EngineDriver {
     ) -> anyhow::Result<(Self, Ready)>
     where
         Ready: Send + 'static,
-        Build: FnOnce() -> anyhow::Result<(Engine, Ready, Option<Arc<OrtEngineWorkerFactory>>)>
+        Build: FnOnce() -> anyhow::Result<(Engine, Ready, Option<Arc<OwnerEngineWorkerFactory>>)>
             + Send
             + 'static,
         DropProbe: Send + 'static,
     {
-        anyhow::ensure!(worker_count > 0, "engine worker count must be nonzero");
+        anyhow::ensure!(
+            max_queue_depth > 0 && max_queue_depth <= Semaphore::MAX_PERMITS,
+            "max_queue_depth {max_queue_depth} is outside Tokio's supported nonzero admission range; choose 1..={}",
+            Semaphore::MAX_PERMITS
+        );
+        worker_policy.get().checked_mul(max_queue_depth).context("--parallel multiplied by max_queue_depth overflows queued command capacity; reduce workers or queue depth")?;
+        let model_instance = ModelInstanceId::allocate()?;
         let (commands, rx) = mpsc::channel(max_queue_depth);
         let generation_capacity = Arc::new(Semaphore::new(max_queue_depth));
         let driver_capacity = generation_capacity.clone();
         let worker_id = WorkerId::PRIMARY;
         let primary_metrics = Arc::clone(&execution_metrics);
-        let (worker, (ready_payload, factory, worker_ready)) = WorkerHandle::spawn(
-            worker_id,
-            format!("onnx-genai-batch-driver-{worker_id}"),
-            commands,
-            move || -> anyhow::Result<_> {
-                let (engine, ready_payload, factory) = build_engine()
-                    .with_context(|| format!("failed to construct engine on worker {worker_id}"))?;
-                let (state, worker_ready) = prepare_engine_worker(
-                    engine,
-                    rx,
-                    drop_probe,
-                    EngineWorkerConfig {
-                        max_batch,
-                        max_queue_depth,
-                        generation_capacity: driver_capacity,
-                        worker_count,
-                        observation:
-                            onnx_genai_engine::execution_metrics::ExecutionObservation::Enabled(
-                                primary_metrics,
-                            ),
-                    },
-                )?;
-                Ok((state, (ready_payload, factory, worker_ready)))
-            },
-            run_engine_driver,
-        )
-        .map_err(worker_start_error)
-        .with_context(|| format!("failed to start engine worker {worker_id}"))?;
-        let mut worker_handles = vec![worker];
-        let mut worker_readies = vec![worker_ready];
+        let (worker, (ready_payload, factory, worker_ready, parallel_policy, storage)) =
+            WorkerHandle::spawn(
+                worker_id,
+                format!("onnx-genai-batch-driver-{worker_id}"),
+                commands,
+                move || -> anyhow::Result<_> {
+                    let (engine, ready_payload, factory) = build_engine().with_context(|| {
+                        format!("failed to construct engine on worker {worker_id}")
+                    })?;
+                    let mut parallel_policy =
+                        WorkerPolicyResolution::resolve(worker_policy, factory.as_deref())?;
+                    let worker_count = parallel_policy.resolved;
+                    let storage = WorkerPoolStorage::allocate(&engine, worker_count)?;
+                    parallel_policy.backing = Some(storage.report.clone());
+                    let (state, worker_ready) = prepare_engine_worker(
+                        engine,
+                        rx,
+                        drop_probe,
+                        EngineWorkerConfig {
+                            max_batch,
+                            max_queue_depth,
+                            generation_capacity: driver_capacity,
+                            worker_count,
+                            observation:
+                                onnx_genai_engine::execution_metrics::ExecutionObservation::Enabled(
+                                    primary_metrics,
+                                ),
+                        },
+                    )?;
+                    Ok((
+                        state,
+                        (
+                            ready_payload,
+                            factory,
+                            worker_ready,
+                            parallel_policy,
+                            storage,
+                        ),
+                    ))
+                },
+                run_engine_driver,
+            )
+            .map_err(worker_start_error)
+            .with_context(|| format!("failed to start engine worker {worker_id}"))?;
+        let worker_count = parallel_policy.resolved;
+        let WorkerPoolStorage {
+            handles,
+            ready: mut worker_readies,
+            telemetry: mut telemetry_backing,
+            slots: mut slot_backing,
+            report: _,
+        } = storage;
+        let mut worker_handles = StartingWorkers(Some(handles), model_instance);
+        worker_handles.push(worker)?;
+        worker_readies.push(worker_ready)?;
         if worker_count > 1 {
             let factory = factory.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "ORT worker factory was not returned for requested worker count {worker_count}"
+                    "owner-thread worker factory was not returned for requested worker count {worker_count}"
                 )
             })?;
             for index in 1..worker_count {
@@ -997,7 +1173,7 @@ impl EngineDriver {
                     move || -> anyhow::Result<_> {
                         before_additional_worker(worker_id)?;
                         let engine = factory.build_worker().with_context(|| {
-                            format!("failed to construct ORT engine on worker {worker_id}")
+                            format!("failed to construct engine on worker {worker_id}")
                         })?;
                         prepare_engine_worker(
                             engine,
@@ -1015,14 +1191,14 @@ impl EngineDriver {
                 .with_context(|| format!("failed to start engine worker {worker_id}"));
                 match started {
                     Ok((worker, ready)) => {
-                        worker_handles.push(worker);
-                        worker_readies.push(ready);
+                        worker_handles.push(worker)?;
+                        worker_readies.push(ready)?;
                     }
                     Err(error) => {
-                        WorkerPool::new(worker_handles).shutdown();
+                        drop(worker_handles);
                         return Err(error.context(format!(
-                            "ORT worker-pool startup was rolled back after {index} of \
-                             {worker_count} worker(s) became ready"
+                            "owner-thread worker-pool startup was rolled back after {index} of \
+                             {worker_count} worker(s) became ready; reduce --parallel to fit the canonical server memory quota or increase that quota"
                         )));
                     }
                 }
@@ -1040,9 +1216,9 @@ impl EngineDriver {
                 || ready.workflow_facts.graph_components
                     != first_ready.workflow_facts.graph_components
             {
-                WorkerPool::new(worker_handles).shutdown();
+                drop(worker_handles);
                 anyhow::bail!(
-                    "ORT worker {index} resolved capabilities that differ from worker 0; \
+                    "engine worker {index} resolved capabilities that differ from worker 0; \
                      all workers were shut down and the model was not loaded"
                 );
             }
@@ -1054,17 +1230,14 @@ impl EngineDriver {
             reason = %first_ready.batching.reason,
             "resolved batching capability",
         );
-        let worker_kv_telemetry = Arc::new(
-            worker_readies
-                .iter()
-                .map(|ready| Arc::clone(&ready.kv_telemetry))
-                .collect::<Vec<_>>(),
-        );
-        let first_ready = worker_readies
-            .into_iter()
-            .next()
-            .expect("at least one worker reported ready");
-        let workers = WorkerPool::new(worker_handles);
+        for ready in worker_readies.iter() {
+            telemetry_backing.push(Arc::clone(&ready.kv_telemetry))?;
+            slot_backing.push(ready.native_slot.clone())?;
+        }
+        let worker_kv_telemetry = Arc::new(telemetry_backing);
+        let native_slots = Arc::new(slot_backing);
+        let first_ready = worker_readies.remove_first()?;
+        let workers = worker_handles.commit();
         tracing::info!(workers = workers.len(), "engine worker pool started",);
         Ok((
             Self {
@@ -1072,9 +1245,10 @@ impl EngineDriver {
                 // knows the id this engine was loaded as.
                 model: ModelKey::new(""),
                 workers,
+                parallel_policy,
                 execution_metrics,
                 adapters: first_ready.adapters,
-                native_slot: first_ready.native_slot,
+                native_slots,
                 generation_capacity,
                 generation_capacity_size: u32::try_from(max_queue_depth).unwrap_or(u32::MAX),
                 kv_telemetry: Arc::clone(&first_ready.kv_telemetry),
@@ -1112,7 +1286,7 @@ impl EngineDriver {
                 let (engine, ready) = build_engine()?;
                 Ok((engine, ready, None))
             },
-            1,
+            crate::ParallelWorkerCount::ONE,
             max_batch,
             max_queue_depth,
             drop_probe,
@@ -1127,7 +1301,7 @@ impl EngineDriver {
     /// `spawn_blocking`, because this waits for the worker to finish whatever
     /// it is running. When it returns, the engine's ORT sessions, KV pages, and
     /// device allocations have been released on the thread that created them,
-    /// and every later command fails with the usual "engine driver stopped".
+    /// and later commands report the stopped owner with a reload remedy.
     pub(crate) fn shutdown(&self) {
         self.workers.shutdown();
     }
@@ -1138,6 +1312,7 @@ impl EngineDriver {
         &self,
         session: SessionPlacement,
     ) -> Result<mpsc::Sender<DriverCommand>, WorkerUnavailable> {
+        self.workers.validate_placement(session)?;
         self.workers.sender_for(session.worker)
     }
 
@@ -1149,10 +1324,26 @@ impl EngineDriver {
     fn reserve_stateless_command(
         &self,
     ) -> Result<(mpsc::Sender<DriverCommand>, WorkerPermit), GenerateSubmitError> {
-        let (worker, turn) = self
-            .workers
-            .reserve_stateless_turn()
-            .map_err(generate_submit_worker_error)?;
+        self.reserve_command_on(None)
+            .map(|(_, commands, permit)| (commands, permit))
+    }
+
+    fn reserve_command_on(
+        &self,
+        selected: Option<WorkerId>,
+    ) -> Result<(WorkerId, mpsc::Sender<DriverCommand>, WorkerPermit), GenerateSubmitError> {
+        let (worker, turn) = match selected {
+            Some(worker) => (
+                worker,
+                self.workers
+                    .reserve_turn(worker)
+                    .map_err(generate_submit_worker_error)?,
+            ),
+            None => self
+                .workers
+                .reserve_stateless_turn()
+                .map_err(generate_submit_worker_error)?,
+        };
         let admission = self
             .generation_capacity
             .clone()
@@ -1163,6 +1354,7 @@ impl EngineDriver {
             .sender_for(worker)
             .map_err(generate_submit_worker_error)?;
         Ok((
+            worker,
             commands,
             WorkerPermit::new(admission, turn, &self.execution_metrics),
         ))
@@ -1174,6 +1366,7 @@ impl EngineDriver {
             .into_iter()
             .enumerate()
             .map(|(index, worker)| WorkerRuntimeStatus {
+                parallel_policy: self.parallel_policy.clone(),
                 worker,
                 kv: self.worker_kv_telemetry[index].snapshot(),
             })
@@ -1212,8 +1405,19 @@ impl EngineDriver {
     }
 
     /// The model whose sessions this engine owns.
-    pub(crate) fn model_key(&self) -> &ModelKey {
-        &self.model
+    pub(crate) fn validate_session_binding(
+        &self,
+        binding: &ModelSessionPlacement,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            binding.model() == &self.model,
+            "session belongs to model '{}' and cannot be continued on model '{}'",
+            binding.model(),
+            self.model
+        );
+        self.workers
+            .validate_placement(binding.placement())
+            .map_err(anyhow::Error::new)
     }
 
     /// A conversation in *this* engine, as the globally unique key the routing
@@ -1227,7 +1431,14 @@ impl EngineDriver {
     /// The placement, not the bare id, is what a caller stores: an engine
     /// session id means nothing away from the worker that issued it.
     pub(crate) async fn create_session(&self) -> anyhow::Result<SessionPlacement> {
-        let pending = self.enqueue_session_creation().await?;
+        self.create_session_on(None).await
+    }
+
+    pub(crate) async fn create_session_on(
+        &self,
+        worker: Option<WorkerId>,
+    ) -> anyhow::Result<SessionPlacement> {
+        let pending = self.enqueue_session_creation_on(worker).await?;
         let engine_session_id = pending
             .response
             .await
@@ -1236,7 +1447,11 @@ impl EngineDriver {
             .acknowledgement
             .send(())
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
-        Ok(SessionPlacement::new(pending.worker, engine_session_id))
+        Ok(SessionPlacement::new(
+            pending.worker,
+            engine_session_id,
+            self.workers.model_instance(),
+        ))
     }
 
     /// Fork a session on its owning worker while holding the source lease.
@@ -1251,6 +1466,7 @@ impl EngineDriver {
             source.model(),
             self.model,
         );
+        self.validate_session_binding(source.binding())?;
         let placement = source.placement();
         let reservation = self
             .workers
@@ -1276,14 +1492,22 @@ impl EngineDriver {
         acknowledgement
             .send(())
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
-        Ok(SessionPlacement::new(placement.worker, child))
+        Ok(SessionPlacement::new(
+            placement.worker,
+            child,
+            self.workers.model_instance(),
+        ))
     }
 
-    async fn enqueue_session_creation(&self) -> anyhow::Result<PendingSessionCreation> {
-        let reservation = self
-            .workers
-            .reserve_session_placement()
-            .map_err(anyhow::Error::new)?;
+    async fn enqueue_session_creation_on(
+        &self,
+        worker: Option<WorkerId>,
+    ) -> anyhow::Result<PendingSessionCreation> {
+        let reservation = match worker {
+            Some(worker) => self.workers.reserve_session_on(worker),
+            None => self.workers.reserve_session_placement(),
+        }
+        .map_err(anyhow::Error::new)?;
         let worker = reservation.worker();
         let (response, rx) = tokio::sync::oneshot::channel();
         let (acknowledgement, acknowledgement_rx) = std::sync::mpsc::sync_channel(1);
@@ -1327,6 +1551,7 @@ impl EngineDriver {
             lease.model(),
             self.model,
         );
+        self.validate_session_binding(lease.binding())?;
         let session = lease.placement();
         let accounting = self
             .workers
@@ -1399,19 +1624,34 @@ impl EngineDriver {
         tool_call_policy: ToolCallPolicy,
         input: Option<MultimodalInput>,
         delivery_mode: GenerationDelivery,
+        selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
-        self.generate(session, request, tool_call_policy, input, delivery_mode)
-            .await
+        self.generate_on(
+            session,
+            request,
+            tool_call_policy,
+            input,
+            delivery_mode,
+            selected_worker,
+        )
+        .await
     }
 
-    pub(crate) async fn generate(
+    pub(crate) async fn generate_on(
         &self,
         session: Option<SessionLeaseGuard>,
         mut request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         input: Option<MultimodalInput>,
         delivery_mode: GenerationDelivery,
+        selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
+        if let Some(lease) = session.as_ref() {
+            self.validate_session_binding(lease.binding())
+                .map_err(|error| {
+                    GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error))
+                })?;
+        }
         self.apply_adapter_defaults(&mut request).map_err(|error| {
             GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error))
         })?;
@@ -1424,6 +1664,17 @@ impl EngineDriver {
             "a turn's lease names the engine it runs on",
         );
         let placement = session.as_ref().map(SessionLeaseGuard::placement);
+        if let (Some(slot), Some(placement)) = (selected_worker, placement)
+            && slot != placement.worker
+        {
+            return Err(GenerateSubmitError::Failed(
+                DriverFailure::from_engine_error(&anyhow::anyhow!(
+                    "id_slot={} conflicts with this session's owner slot {}; retain its slot or start a new session",
+                    slot.index(),
+                    placement.worker.index()
+                )),
+            ));
+        }
         let (worker, turn) = match placement {
             Some(placement) => (
                 placement.worker,
@@ -1431,10 +1682,18 @@ impl EngineDriver {
                     .reserve_turn(placement.worker)
                     .map_err(generate_submit_worker_error)?,
             ),
-            None => self
-                .workers
-                .reserve_stateless_turn()
-                .map_err(generate_submit_worker_error)?,
+            None => match selected_worker {
+                Some(worker) => (
+                    worker,
+                    self.workers
+                        .reserve_turn(worker)
+                        .map_err(generate_submit_worker_error)?,
+                ),
+                None => self
+                    .workers
+                    .reserve_stateless_turn()
+                    .map_err(generate_submit_worker_error)?,
+            },
         };
         let admission_permit = self
             .generation_capacity
@@ -1472,6 +1731,7 @@ impl EngineDriver {
             return Err(GenerateSubmitError::DriverStopped);
         }
         Ok(DriverGeneration {
+            worker,
             admission: admission_rx,
             events: rx,
         })
@@ -1667,11 +1927,12 @@ impl EngineDriver {
         Ok(())
     }
 
-    pub(crate) async fn prefill(
+    pub(crate) async fn prefill_on(
         &self,
         request: onnx_genai_engine::PrefillRequest,
+        selected: Option<WorkerId>,
     ) -> Result<SubmittedPrefill, GenerateSubmitError> {
-        let (commands, permit) = self.reserve_stateless_command()?;
+        let (worker, commands, permit) = self.reserve_command_on(selected)?;
         let (events, progress) = driver_event_channel(16);
         let control = generation_control_for_events(&events);
         let (reply, result) = oneshot::channel();
@@ -1687,20 +1948,44 @@ impl EngineDriver {
             .await
             .map_err(|_| GenerateSubmitError::DriverStopped)?;
         Ok(SubmittedPrefill {
+            worker,
             admission: admitted,
             progress,
             result,
         })
     }
 
-    pub(crate) async fn generate_fim(
+    pub(crate) async fn generate_fim_on(
         &self,
         tokens: Vec<u32>,
         fim_config: FimConfig,
         options: GenerateOptions,
         delivery_mode: GenerationDelivery,
+        selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
-        let (commands, permit) = self.reserve_stateless_command()?;
+        let (worker, turn) = match selected_worker {
+            Some(worker) => (
+                worker,
+                self.workers
+                    .reserve_turn(worker)
+                    .map_err(generate_submit_worker_error)?,
+            ),
+            None => self
+                .workers
+                .reserve_stateless_turn()
+                .map_err(generate_submit_worker_error)?,
+        };
+        let admission = self
+            .generation_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GenerateSubmitError::Overloaded)?;
+        let permit = WorkerPermit::new(admission, turn, &self.execution_metrics);
+        let commands = self
+            .workers
+            .sender_for(worker)
+            .map_err(generate_submit_worker_error)?;
+
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
@@ -1721,6 +2006,7 @@ impl EngineDriver {
             return Err(GenerateSubmitError::DriverStopped);
         }
         Ok(DriverGeneration {
+            worker,
             admission: admission_rx,
             events: rx,
         })
@@ -2893,6 +3179,10 @@ fn handle_driver_command(
             let result = Ok(engine.resource_snapshot());
             complete_driver_reply(engine, completion, reply, result, ());
         }
+        #[cfg(test)]
+        DriverCommand::MemoryPlanHoldings(reply) => {
+            let _ = reply.send(engine.governor().leased_breakdown());
+        }
         DriverCommand::SetVramLimit { limit, reply } => {
             let result = engine
                 .set_vram_limit(limit)
@@ -3388,7 +3678,7 @@ mod admission_tests {
             ..onnx_genai_engine::EngineConfig::default()
         };
         let build_config = config.clone();
-        let (driver, ()) = EngineDriver::start_ort_workers(
+        let (driver, ()) = EngineDriver::start_workers(
             move || {
                 let engine = Engine::from_dir(&model_dir, build_config.clone())?;
                 let factory = Arc::new(
@@ -3396,9 +3686,9 @@ mod admission_tests {
                         .ort_worker_factory(model_directory, build_config)
                         .expect("CPU ORT session supports concurrent Run"),
                 );
-                Ok((engine, (), factory))
+                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
             },
-            2,
+            crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
@@ -3472,7 +3762,7 @@ mod admission_tests {
             ..onnx_genai_engine::EngineConfig::default()
         };
         let build_config = config.clone();
-        let (driver, ()) = EngineDriver::start_ort_workers(
+        let (driver, ()) = EngineDriver::start_workers(
             move || {
                 let engine = Engine::from_dir(&model_dir, build_config.clone())?;
                 let factory = Arc::new(
@@ -3480,21 +3770,27 @@ mod admission_tests {
                         .ort_worker_factory(model_directory, build_config)
                         .expect("CPU ORT session supports concurrent Run"),
                 );
-                Ok((engine, (), factory))
+                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
             },
-            2,
+            crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
         .expect("start two ORT workers");
 
-        let worker0_at_ready = driver
+        let mut worker0_at_ready = driver
             .resource_snapshot
             .lock()
             .unwrap()
             .clone()
             .expect("worker 0 readiness snapshot");
+        let backing = driver.parallel_policy.backing.as_ref().unwrap().clone();
+        worker0_at_ready.host_ram.used = worker0_at_ready
+            .host_ram
+            .used
+            .checked_sub(backing.startup_readiness_payload_bytes)
+            .unwrap();
         let both_workers = driver.resource_snapshot().await.unwrap();
         assert!(
             both_workers.host_ram.used > worker0_at_ready.host_ram.used,
@@ -3524,8 +3820,18 @@ mod admission_tests {
 
         driver.shutdown();
         let after_teardown = driver.resource_snapshot().await.unwrap();
-        assert_eq!(after_teardown.host_ram.used, 0);
+        assert_eq!(
+            after_teardown.host_ram.used, backing.retained_payload_bytes,
+            "only the actual live driver metadata may remain funded after Engines stop"
+        );
         assert_eq!(after_teardown.vram.used, 0);
+        let accounting = driver.memory_accounting.clone().unwrap();
+        drop(driver);
+        assert_eq!(
+            accounting.host_snapshot().used,
+            0,
+            "final driver metadata destruction must refund its real backing"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3539,7 +3845,7 @@ mod admission_tests {
             ..onnx_genai_engine::EngineConfig::default()
         };
         let build_config = config.clone();
-        let (driver, ()) = EngineDriver::start_ort_workers(
+        let (driver, ()) = EngineDriver::start_workers(
             move || {
                 let engine = Engine::from_dir(&model_dir, build_config.clone())?;
                 let factory = Arc::new(
@@ -3547,9 +3853,9 @@ mod admission_tests {
                         .ort_worker_factory(model_directory, build_config)
                         .expect("CPU ORT session supports concurrent Run"),
                 );
-                Ok((engine, (), factory))
+                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
             },
-            2,
+            crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
@@ -3584,12 +3890,13 @@ mod admission_tests {
             .expect("the failed worker cannot strand the routing lease");
         assert!(matches!(
             driver
-                .generate(
+                .generate_on(
                     Some(lease),
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
                     GenerationDelivery::Buffered,
+                    None,
                 )
                 .await,
             Err(GenerateSubmitError::Failed(DriverFailure {
@@ -3640,7 +3947,7 @@ mod admission_tests {
         // Cancellation after enqueue drops the acknowledgement and response.
         // The worker creates, closes, and releases the pending reservation.
         let create_release = block_worker(&driver).await;
-        let pending_create = driver.enqueue_session_creation().await.unwrap();
+        let pending_create = driver.enqueue_session_creation_on(None).await.unwrap();
         drop(pending_create);
         create_release.send(()).unwrap();
         wait_for_prior_commands(&driver).await;
@@ -3648,7 +3955,7 @@ mod admission_tests {
 
         // Even after the response was delivered, ownership is not transferred
         // until the submitting future sends its non-awaiting acknowledgement.
-        let mut delivered_create = driver.enqueue_session_creation().await.unwrap();
+        let mut delivered_create = driver.enqueue_session_creation_on(None).await.unwrap();
         (&mut delivered_create.response).await.unwrap().unwrap();
         drop(delivered_create);
         wait_for_prior_commands(&driver).await;
@@ -3689,6 +3996,154 @@ mod admission_tests {
         driver.shutdown();
     }
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
+        use onnx_genai_engine::MemoryAuthorityProvider;
+        use onnx_runtime_memory_api::Tier;
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-scalar-gqa");
+        let mut config = onnx_genai_engine::EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        };
+        config.limits.host_ram_limit = ResourceLimit::Bytes(32 * 1024 * 1024);
+        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
+            config.limits.vram_limit,
+        ));
+        let manager = provider.process_memory_manager();
+        let additions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = additions.clone();
+        let error = match EngineDriver::start_inner(
+            move || {
+                let engine = Engine::from_dir_with_memory_authority_provider(
+                    &path,
+                    config.clone(),
+                    provider.clone(),
+                )?;
+                let factory = engine.native_cpu_worker_factory(path, config, provider)?;
+                Ok((
+                    engine,
+                    (),
+                    Some(Arc::new(OwnerEngineWorkerFactory::NativeCpu(Box::new(
+                        factory,
+                    )))),
+                ))
+            },
+            crate::ParallelWorkerCount::new(i32::MAX as usize).unwrap(),
+            1,
+            1,
+            (),
+            Arc::new(move |_| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+            Arc::new(Default::default()),
+        ) {
+            Ok(_) => {
+                panic!("giant owner layout must not allocate outside the canonical Host budget")
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("worker handle table") && error.contains("--parallel"),
+            "{error}"
+        );
+        assert_eq!(additions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            0,
+            "failed pre-allocation cohort must refund every reservation and primary Engine"
+        );
+    }
+
+    #[test]
+    fn queued_command_product_and_tokio_capacity_refuse_before_engine_construction() {
+        for depth in [0, usize::MAX, Semaphore::MAX_PERMITS] {
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = called.clone();
+            let result = EngineDriver::start_inner(
+                move || -> anyhow::Result<(Engine, (), Option<Arc<OwnerEngineWorkerFactory>>)> {
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("engine construction must not run for invalid queue layout")
+                },
+                crate::ParallelWorkerCount::new(i32::MAX as usize).unwrap(),
+                1,
+                depth,
+                (),
+                Arc::new(|_| Ok(())),
+                Arc::new(Default::default()),
+            );
+            assert!(result.is_err());
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_partial_startup_joins_owner_and_releases_canonical_memory() {
+        use onnx_genai_engine::MemoryAuthorityProvider;
+        use onnx_runtime_memory_api::Tier;
+        let package = crate::tests::external_weight_mtp_worker_fixture();
+        let path = package.path().to_path_buf();
+        let config = crate::tests::explicit_native_mtp_worker_config(&path);
+        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
+            config.limits.vram_limit,
+        ));
+        let manager = provider.process_memory_manager();
+        let observed = manager.clone();
+        let caller = thread::current().id();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
+        let error = match EngineDriver::start_inner(
+            move || {
+                let engine = Engine::from_dir_with_memory_authority_provider(
+                    &path,
+                    config.clone(),
+                    provider.clone(),
+                )?;
+                let factory = engine.native_cpu_worker_factory(path, config, provider)?;
+                Ok((
+                    engine,
+                    (),
+                    Some(Arc::new(OwnerEngineWorkerFactory::NativeCpu(Box::new(
+                        factory,
+                    )))),
+                ))
+            },
+            crate::ParallelWorkerCount::new(2).unwrap(),
+            1,
+            8,
+            EngineDropThread(dropped_tx),
+            Arc::new(move |_| {
+                anyhow::ensure!(
+                    observed.process_used(Tier::Host) > 0,
+                    "the first Native owner must really allocate before the injected failure"
+                );
+                anyhow::bail!("injected additional Native owner failure")
+            }),
+            Arc::new(Default::default()),
+        ) {
+            Ok(_) => panic!("additional owner failure must roll back startup"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("startup was rolled back after 1 of 2"),
+            "{error:#}"
+        );
+        assert_ne!(
+            dropped_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the ready owner must be joined"),
+            caller
+        );
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            0,
+            "rollback must release Native allocations on their actual owner"
+        );
+    }
+
     #[test]
     fn partial_worker_startup_rolls_back_and_joins_ready_workers() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3711,9 +4166,13 @@ mod admission_tests {
                         .ort_worker_factory(model_directory, build_config)
                         .expect("CPU ORT session supports concurrent Run"),
                 );
-                Ok((engine, (), Some(factory)))
+                Ok((
+                    engine,
+                    (),
+                    Some(Arc::new(OwnerEngineWorkerFactory::Ort(factory))),
+                ))
             },
-            2,
+            crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             EngineDropThread(dropped_tx),
@@ -3959,7 +4418,9 @@ mod admission_tests {
             .expect("fill command queue");
         let driver = EngineDriver {
             adapters: None,
-            native_slot: None,
+            native_slots: Arc::new(WorkerBacking::for_test(vec![])),
+            parallel_policy: WorkerPolicyResolution::resolve(crate::ParallelWorkerCount::ONE, None)
+                .unwrap(),
             reranking: None,
             decision: None,
             transcription: None,
@@ -3976,7 +4437,9 @@ mod admission_tests {
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
             kv_telemetry: Arc::new(KvTelemetry::default()),
-            worker_kv_telemetry: Arc::new(vec![Arc::new(KvTelemetry::default())]),
+            worker_kv_telemetry: Arc::new(WorkerBacking::for_test(vec![Arc::new(
+                KvTelemetry::default(),
+            )])),
             resource_snapshot: Arc::new(Mutex::new(Some(snapshot.clone()))),
             memory_strategy_plan: Arc::new(engine.memory_strategy_plan().clone()),
             memory_accounting: None,
@@ -4422,22 +4885,27 @@ mod admission_tests {
             .create_session()
             .await
             .expect_err("a stopped driver opens no sessions");
-        assert_eq!(error.to_string(), "engine driver stopped");
+        assert_eq!(
+            error.to_string(),
+            "engine driver stopped for worker 0; reload the model before submitting another request"
+        );
         assert!(matches!(
             driver
-                .generate(
+                .generate_on(
                     None,
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
-                    GenerationDelivery::Buffered
+                    GenerationDelivery::Buffered,
+                    None,
                 )
                 .await,
             Err(GenerateSubmitError::DriverStopped)
         ));
         assert!(matches!(
             driver.session_token_count(session).await,
-            Err(error) if error.to_string() == "engine driver stopped"
+            Err(error) if matches!(error.downcast_ref::<WorkerUnavailable>(), Some(WorkerUnavailable::Stopped(worker)) if *worker == WorkerId::PRIMARY)
+                && error.to_string() == "engine driver stopped for worker 0; reload the model before submitting another request"
         ));
     }
 
@@ -4470,7 +4938,9 @@ mod admission_tests {
         let (commands, _rx) = mpsc::channel(1);
         let driver = EngineDriver {
             adapters: None,
-            native_slot: None,
+            native_slots: Arc::new(WorkerBacking::for_test(vec![])),
+            parallel_policy: WorkerPolicyResolution::resolve(crate::ParallelWorkerCount::ONE, None)
+                .unwrap(),
             reranking: None,
             decision: None,
             transcription: None,
@@ -4487,7 +4957,9 @@ mod admission_tests {
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
             kv_telemetry: Arc::new(KvTelemetry::default()),
-            worker_kv_telemetry: Arc::new(vec![Arc::new(KvTelemetry::default())]),
+            worker_kv_telemetry: Arc::new(WorkerBacking::for_test(vec![Arc::new(
+                KvTelemetry::default(),
+            )])),
             resource_snapshot: Arc::new(Mutex::new(None)),
             memory_strategy_plan: Arc::new(onnx_genai_engine::MemoryStrategyPlan::unknown(
                 0,
@@ -4497,7 +4969,7 @@ mod admission_tests {
             memory_accounting: None,
             batching: Arc::new(BatchingReport::single_sequence_stub()),
         };
-        let elsewhere = SessionPlacement::new(WorkerId::new(4), 1);
+        let elsewhere = SessionPlacement::new(WorkerId::new(4), 1, driver.workers.model_instance());
 
         let leases = crate::lease::SessionLeases::with_shards(1);
         let lease = leases
@@ -4530,7 +5002,9 @@ mod admission_tests {
         let (commands, rx) = mpsc::channel(1);
         let driver = EngineDriver {
             adapters: None,
-            native_slot: None,
+            native_slots: Arc::new(WorkerBacking::for_test(vec![])),
+            parallel_policy: WorkerPolicyResolution::resolve(crate::ParallelWorkerCount::ONE, None)
+                .unwrap(),
             reranking: None,
             decision: None,
             transcription: None,
@@ -4548,7 +5022,9 @@ mod admission_tests {
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
             kv_telemetry: Arc::new(KvTelemetry::default()),
-            worker_kv_telemetry: Arc::new(vec![Arc::new(KvTelemetry::default())]),
+            worker_kv_telemetry: Arc::new(WorkerBacking::for_test(vec![Arc::new(
+                KvTelemetry::default(),
+            )])),
             resource_snapshot: Arc::new(Mutex::new(None)),
             memory_strategy_plan: Arc::new(onnx_genai_engine::MemoryStrategyPlan::unknown(
                 0,
@@ -4558,7 +5034,7 @@ mod admission_tests {
             memory_accounting: None,
             batching: Arc::new(BatchingReport::single_sequence_stub()),
         };
-        let session = SessionPlacement::new(WorkerId::PRIMARY, 7);
+        let session = SessionPlacement::new(WorkerId::PRIMARY, 7, driver.workers.model_instance());
         let leases = crate::lease::SessionLeases::with_shards(1);
 
         // 1. Refused by the admission gate, before a command is ever built.
@@ -4571,12 +5047,13 @@ mod admission_tests {
         assert!(leases.is_held(&driver.binding(session)));
         assert!(matches!(
             driver
-                .generate(
+                .generate_on(
                     Some(lease),
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
                     GenerationDelivery::Buffered,
+                    None,
                 )
                 .await,
             Err(GenerateSubmitError::Overloaded)
@@ -4594,12 +5071,13 @@ mod admission_tests {
             .expect("still leasable");
         assert!(matches!(
             driver
-                .generate(
+                .generate_on(
                     Some(lease),
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
                     GenerationDelivery::Buffered,
+                    None,
                 )
                 .await,
             Err(GenerateSubmitError::DriverStopped)
