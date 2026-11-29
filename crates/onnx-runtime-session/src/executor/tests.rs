@@ -19245,3 +19245,231 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }
+
+#[test]
+fn captured_external_initializer_skips_materialization_from_the_first_branch_run() {
+    let path = weightstream_tmp_dir().join("control_flow_shared_bank.bin");
+    let values: Vec<f32> = (0..129).map(|index| index as f32 - 32.).collect();
+    std::fs::write(&path, f32_le(&values)).unwrap();
+    let mut weights = WeightStore::new();
+    weights.map_external(&path).unwrap();
+    let weights = Arc::new(weights);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let bank = graph.create_named_value("bank", DataType::Float32, static_shape([values.len()]));
+    graph.set_initializer(
+        bank,
+        WeightRef::External {
+            path: path.clone(),
+            offset: 0,
+            length: values.len() * 4,
+            dtype: DataType::Float32,
+            dims: vec![values.len()],
+        },
+    );
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let output =
+        graph.create_named_value("output", DataType::Float32, static_shape([values.len()]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let captured =
+            body.create_named_value("bank", DataType::Float32, static_shape([values.len()]));
+        let out = body.create_named_value(
+            "child_output",
+            DataType::Float32,
+            static_shape([values.len()]),
+        );
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(captured)],
+            vec![out],
+        ));
+        body.add_output(out);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let ep = auto_detect_cpu_ep().unwrap();
+    let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
+    let resolved = HashMap::from([(bank, vec![values.len()])]);
+    let external = ExternalBindings::default();
+    // Positive control: the former capture-materialization path really copies
+    // this bank; pointer checks below would catch retaining that path.
+    let copied = executor.value_tensor(bank, &resolved, &external).unwrap();
+    let source = weights
+        .bytes(&executor.graph.initializers[&bank])
+        .unwrap()
+        .as_ptr();
+    assert_ne!(copied.as_bytes().as_ptr(), source);
+    assert_eq!(copied.as_bytes().len(), values.len() * 4);
+    for name in ["then_branch", "else_branch"] {
+        let prepared = executor
+            .prepare_subgraph(node, name, &resolved, &HashMap::new(), &external)
+            .unwrap();
+        assert!(
+            prepared.captures.is_empty(),
+            "immutable bank never enters the copying path, including the first call"
+        );
+        let child = &executor.subgraph_execs[&prepared.key];
+        assert!(Arc::ptr_eq(&child.weights, &weights));
+        assert!(Arc::ptr_eq(&child.ep, &ep));
+    }
+    let expected: Vec<f32> = values.iter().map(|value| value.max(0.)).collect();
+    for predicate in [1, 0, 1, 0] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[predicate]).unwrap();
+        assert_eq!(
+            executor.run(&[("condition", &condition)]).unwrap()[0].to_vec_f32(),
+            expected
+        );
+        for child in executor.subgraph_execs.values() {
+            for plan in &child.compiled {
+                let (id, weight) = plan
+                    .exec
+                    .graph
+                    .initializers
+                    .iter()
+                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .unwrap();
+                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.exec.buffers[id].is_borrowed());
+                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+            }
+        }
+    }
+    assert_eq!(
+        executor.control_flow_stats.subgraph_runs, 4,
+        "do not broaden If memoization"
+    );
+    drop(executor);
+    drop(weights);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn captured_external_initializer_is_shared_in_loop_and_scan() {
+    let path = weightstream_tmp_dir().join("control_flow_loop_scan_bank.bin");
+    std::fs::write(&path, f32_le(&[1., 2.])).unwrap();
+    let mut store = WeightStore::new();
+    store.map_external(&path).unwrap();
+    let weights = Arc::new(store);
+    for op in ["Loop", "Scan"] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        let bank = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
+        graph.set_initializer(
+            bank,
+            WeightRef::External {
+                path: path.clone(),
+                offset: 0,
+                length: 8,
+                dtype: DataType::Float32,
+                dims: vec![2],
+            },
+        );
+        let mut body = Graph::new();
+        if op == "Loop" {
+            for (name, dtype) in [("iteration", DataType::Int64), ("continue", DataType::Bool)] {
+                let input = body.create_named_value(name, dtype, static_shape([]));
+                body.add_input(input);
+            }
+            body.add_output(body.inputs[1]);
+        }
+        let value = body.create_named_value("value", DataType::Float32, static_shape([2]));
+        body.add_input(value);
+        let capture = body.create_named_value("bank", DataType::Float32, static_shape([2]));
+        let sum = body.create_named_value("sum", DataType::Float32, static_shape([2]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(value), Some(capture)],
+            vec![sum],
+        ));
+        body.add_output(sum);
+        let input_shape = if op == "Loop" { vec![2] } else { vec![3, 2] };
+        let input = graph.create_named_value(
+            "input",
+            DataType::Float32,
+            static_shape(input_shape.clone()),
+        );
+        graph.add_input(input);
+        let mut inputs = Vec::new();
+        if op == "Loop" {
+            for (name, dtype, bytes) in [
+                ("trip_count", DataType::Int64, 3i64.to_le_bytes().to_vec()),
+                ("condition", DataType::Bool, vec![1]),
+            ] {
+                let id = graph.create_named_value(name, dtype, static_shape([]));
+                graph.set_initializer(
+                    id,
+                    WeightRef::Inline(
+                        onnx_runtime_ir::TensorData::from_raw(dtype, vec![], bytes).into(),
+                    ),
+                );
+                inputs.push(Some(id));
+            }
+        }
+        inputs.push(Some(input));
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            static_shape(input_shape.clone()),
+        );
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+        if op == "Scan" {
+            node.attributes
+                .insert("num_scan_inputs".into(), Attribute::Int(1));
+        }
+        let node = graph.insert_node(node);
+        graph.subgraphs.insert((node, "body".into()), body);
+        let ep = auto_detect_cpu_ep().unwrap();
+        let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
+        let source = weights
+            .bytes(&executor.graph.initializers[&bank])
+            .unwrap()
+            .as_ptr();
+        let input =
+            Tensor::from_f32(&input_shape, &vec![0.; input_shape.iter().product()]).unwrap();
+        let expected = if op == "Loop" {
+            vec![3., 6.]
+        } else {
+            vec![1., 2., 1., 2., 1., 2.]
+        };
+        for run in 1..=2 {
+            assert_eq!(
+                executor.run(&[("input", &input)]).unwrap()[0].to_vec_f32(),
+                expected,
+                "{op}"
+            );
+            let child = &executor.subgraph_execs[&(node, "body".into())];
+            assert!(
+                child.capture_names.is_empty(),
+                "{op} bank is not a run-scoped capture"
+            );
+            assert!(Arc::ptr_eq(&child.weights, &weights));
+            assert!(Arc::ptr_eq(&child.ep, &ep));
+            assert_eq!(child.stats().runs, run * 3, "{op} executes every iteration");
+            for plan in &child.compiled {
+                let (id, weight) = plan
+                    .exec
+                    .graph
+                    .initializers
+                    .iter()
+                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .unwrap();
+                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.exec.buffers[id].is_borrowed());
+                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+            }
+        }
+    }
+    drop(weights);
+    std::fs::remove_file(path).unwrap();
+}
