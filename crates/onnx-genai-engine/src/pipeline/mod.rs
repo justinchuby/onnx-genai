@@ -42,6 +42,7 @@ mod output;
 mod row_state;
 mod runtime_state;
 pub mod speculative;
+mod stream_control;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
@@ -69,6 +70,10 @@ pub use output::{
     TypedRevisionEnvelope, TypedRevisionOperation, WorkflowOutputPublication,
 };
 pub use row_state::{RowPlan, RowScopedState, RowTable, check_selection, gather_rows};
+pub use stream_control::{
+    CommittedStreamingQuantum, CompletedStreamingResponse, StreamingControlError,
+    StreamingGenerationControl, StreamingQuantum, StreamingQuantumCommit, StreamingQuantumId,
+};
 pub use tool_protocol::{
     GenerationStopReason, StagedOutputCheckpoint, StagedOutputObservation,
     StagedOutputObservationError, ToolCallStagedOutputObserver,
@@ -162,6 +167,7 @@ pub struct PromptProgress {
 #[derive(Clone)]
 pub struct GenerationControl {
     state: Arc<AtomicU8>,
+    streaming: Option<stream_control::StreamingControlHandle>,
     prompt_progress:
         Option<Arc<dyn Fn(PromptProgress) -> anyhow::Result<()> + Send + Sync + 'static>>,
     cancellation_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -174,6 +180,7 @@ impl std::fmt::Debug for GenerationControl {
         formatter
             .debug_struct("GenerationControl")
             .field("state", &self.state.load(Ordering::Acquire))
+            .field("streaming", &self.streaming)
             .field("has_cancellation_probe", &self.cancellation_probe.is_some())
             .field("has_checkpoint", &self.checkpoint.is_some())
             .field("has_prompt_progress", &self.prompt_progress.is_some())
@@ -185,6 +192,7 @@ impl Default for GenerationControl {
     fn default() -> Self {
         Self {
             state: Arc::new(AtomicU8::new(GENERATION_ACTIVE)),
+            streaming: None,
             prompt_progress: None,
             cancellation_probe: None,
             checkpoint: None,
@@ -195,6 +203,13 @@ impl Default for GenerationControl {
 impl GenerationControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Move an exclusively owned request control into an authority supporting
+    /// multiple committed streaming quanta. Convert before cloning handles:
+    /// every later cancellation handle must share the streaming commit race.
+    pub fn into_streaming(self) -> Result<StreamingGenerationControl, StreamingControlError> {
+        StreamingGenerationControl::from_generation_control(self)
     }
 
     /// Observe an existing cancellation authority, such as a closed response
@@ -238,9 +253,14 @@ impl GenerationControl {
         Ok(())
     }
 
-    /// Request cancellation. Returns true only when cancellation wins the
-    /// linearization race against semantic commit.
+    /// Request cancellation. In whole-response mode, returns true only when
+    /// cancellation wins the race against semantic commit. A streaming bridge
+    /// instead latches the first cancellation for all subsequent quanta even
+    /// when the currently committing quantum already won its own race.
     pub fn cancel(&self) -> bool {
+        if let Some(streaming) = &self.streaming {
+            return streaming.cancel();
+        }
         self.state
             .compare_exchange(
                 GENERATION_ACTIVE,
@@ -252,6 +272,22 @@ impl GenerationControl {
     }
 
     pub(crate) fn observe(&self, boundary: GenerationBoundary) -> anyhow::Result<bool> {
+        if let Some(streaming) = &self.streaming {
+            if let Some(cancelled) = streaming.resolved_observation() {
+                return Ok(cancelled);
+            }
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint(boundary)?;
+            }
+            if self
+                .cancellation_probe
+                .as_ref()
+                .is_some_and(|probe| probe())
+            {
+                streaming.cancel();
+            }
+            return Ok(streaming.execution_cancelled());
+        }
         match self.state.load(Ordering::Acquire) {
             GENERATION_CANCELLED => return Ok(true),
             GENERATION_COMMITTING | GENERATION_COMMITTED => return Ok(false),
@@ -288,6 +324,9 @@ impl GenerationControl {
     }
 
     pub(crate) fn begin_commit(&self) -> anyhow::Result<bool> {
+        if self.streaming.is_some() {
+            return Err(StreamingControlError::WholeResponseCommitUnavailable.into());
+        }
         if self.observe(GenerationBoundary::BeforeSemanticCommit)? {
             return Ok(false);
         }
@@ -331,6 +370,21 @@ impl GenerationControl {
         &self,
         boundary: GenerationBoundary,
     ) -> anyhow::Result<bool> {
+        if let Some(streaming) = &self.streaming {
+            // Delivery remains observable after semantic commit. A failure here
+            // cannot undo the winner, but must still stop subsequent delivery.
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint(boundary)?;
+            }
+            let probe_cancelled = self
+                .cancellation_probe
+                .as_ref()
+                .is_some_and(|probe| probe());
+            if probe_cancelled {
+                streaming.cancel();
+            }
+            return Ok(streaming.delivery_cancelled() || probe_cancelled);
+        }
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint(boundary)?;
         }
@@ -3098,3 +3152,6 @@ mod state_split_contracts {
         Ok(())
     }
 }
+
+#[cfg(feature = "native-backend")]
+pub(crate) use workflow::PreparedNativePublications;

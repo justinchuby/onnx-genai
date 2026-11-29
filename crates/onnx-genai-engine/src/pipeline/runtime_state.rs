@@ -286,6 +286,10 @@ pub(crate) struct WorkerRuntimeState {
     /// stay pass-local until the enclosing transaction commits.
     pub(crate) session_outputs:
         RefCell<HashMap<(String, String, super::OutputStreamId), CommittedOutputState>>,
+    /// Keeps deferred publication owners bound to this exact worker, including
+    /// across runtime moves and after its allocation would otherwise be reused.
+    #[cfg(feature = "native-backend")]
+    pub(crate) publication_origin: Rc<()>,
     /// Ordered transport-neutral publications from the last committed pass.
     /// This worker is thread-bound, so the execution plan can take the journal
     /// immediately without a second synchronization protocol.
@@ -357,6 +361,8 @@ impl Default for WorkerRuntimeState {
             session_state: RefCell::new(HashMap::new()),
             session_effects: RefCell::new(HashMap::new()),
             session_outputs: RefCell::new(HashMap::new()),
+            #[cfg(feature = "native-backend")]
+            publication_origin: Rc::new(()),
             last_output_publications: RefCell::new(Vec::new()),
             last_candidate_tree_block_traces: RefCell::new(Vec::new()),
             last_dflash_block_traces: RefCell::new(Vec::new()),

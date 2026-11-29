@@ -27,6 +27,24 @@ use crate::worker::{
     WorkerPool, WorkerStartError, WorkerStatusSnapshot, WorkerTurnGuard, WorkerUnavailable,
 };
 
+/// The wire request's publication mode, carried independently of callbacks.
+/// A token callback is also used to collect buffered results and cannot select
+/// the transaction or cancellation strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GenerationDelivery {
+    Buffered,
+    Streaming,
+}
+impl GenerationDelivery {
+    pub(crate) fn from_stream(stream: bool) -> Self {
+        if stream {
+            Self::Streaming
+        } else {
+            Self::Buffered
+        }
+    }
+}
+
 const DRIVER_OUTPUT_BUFFER: usize = 16;
 const MICROBATCH_MIN_WAIT: Duration = Duration::from_millis(2);
 const MICROBATCH_MAX_WAIT: Duration = Duration::from_millis(12);
@@ -187,6 +205,7 @@ pub(crate) enum DriverCommand {
         lease: Option<SessionLeaseGuard>,
         request: Box<GenerateRequest>,
         tool_call_policy: ToolCallPolicy,
+        delivery_mode: GenerationDelivery,
         input: Option<MultimodalInput>,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
         events: mpsc::Sender<DriverEvent>,
@@ -209,6 +228,7 @@ pub(crate) enum DriverCommand {
         tokens: Vec<u32>,
         fim_config: FimConfig,
         options: Box<GenerateOptions>,
+        delivery_mode: GenerationDelivery,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
         events: mpsc::Sender<DriverEvent>,
         permit: WorkerPermit,
@@ -426,6 +446,7 @@ struct DriverRoute {
 struct PendingGeneration {
     request: GenerateRequest,
     tool_call_policy: ToolCallPolicy,
+    delivery_mode: GenerationDelivery,
     lease: Option<SessionLeaseGuard>,
     admission: oneshot::Sender<Result<(), DriverFailure>>,
     events: mpsc::Sender<DriverEvent>,
@@ -1125,8 +1146,9 @@ impl EngineDriver {
         request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         input: Option<MultimodalInput>,
+        delivery_mode: GenerationDelivery,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
-        self.generate(session, request, tool_call_policy, input)
+        self.generate(session, request, tool_call_policy, input, delivery_mode)
             .await
     }
 
@@ -1136,6 +1158,7 @@ impl EngineDriver {
         mut request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         input: Option<MultimodalInput>,
+        delivery_mode: GenerationDelivery,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
         self.apply_adapter_defaults(&mut request).map_err(|error| {
             GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error))
@@ -1180,6 +1203,7 @@ impl EngineDriver {
         // forget on the one exit path that never reaches the worker.
         if commands
             .send(DriverCommand::Generate {
+                delivery_mode,
                 session_id: placement.map(|placement| placement.engine_session_id),
                 lease: session,
                 request: Box::new(request),
@@ -1227,6 +1251,7 @@ impl EngineDriver {
         let (events, mut receiver) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
+            delivery_mode: GenerationDelivery::Buffered,
             session_id: None,
             lease: None,
             request: Box::new(request),
@@ -1421,6 +1446,7 @@ impl EngineDriver {
         tokens: Vec<u32>,
         fim_config: FimConfig,
         options: GenerateOptions,
+        delivery_mode: GenerationDelivery,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
         let (commands, permit) = self.reserve_stateless_command()?;
         let (events, rx) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
@@ -1428,6 +1454,7 @@ impl EngineDriver {
         crate::metrics::generation_queued();
         if commands
             .send(DriverCommand::GenerateFim {
+                delivery_mode,
                 tokens,
                 fim_config,
                 options: Box::new(options),
@@ -1613,6 +1640,7 @@ fn run_static_engine_driver(
 
         match first {
             DriverCommand::Generate {
+                delivery_mode,
                 session_id: None,
                 lease,
                 request,
@@ -1634,6 +1662,7 @@ fn run_static_engine_driver(
                     },
                     resource_snapshot,
                     PendingGeneration {
+                        delivery_mode,
                         request: *request,
                         tool_call_policy,
                         lease,
@@ -1678,6 +1707,7 @@ fn run_static_batch_until_idle(
         while initial.len() < max_batch {
             match deferred.pop_front() {
                 Some(DriverCommand::Generate {
+                    delivery_mode,
                     session_id: None,
                     lease,
                     request,
@@ -1688,6 +1718,7 @@ fn run_static_batch_until_idle(
                     permit,
                 }) if !tool_call_policy.observes_output() => {
                     initial.push(PendingGeneration {
+                        delivery_mode,
                         request: *request,
                         tool_call_policy,
                         lease,
@@ -1707,6 +1738,7 @@ fn run_static_batch_until_idle(
         while initial.len() < max_batch {
             match rx.try_recv() {
                 Ok(DriverCommand::Generate {
+                    delivery_mode,
                     session_id: None,
                     lease,
                     request,
@@ -1717,6 +1749,7 @@ fn run_static_batch_until_idle(
                     permit,
                 }) if !tool_call_policy.observes_output() => {
                     initial.push(PendingGeneration {
+                        delivery_mode,
                         request: *request,
                         tool_call_policy,
                         lease,
@@ -1829,6 +1862,7 @@ fn run_static_batch_until_idle(
         while routes.len() + abandoned.len() < manager.max_batch() {
             match deferred.pop_front() {
                 Some(DriverCommand::Generate {
+                    delivery_mode,
                     session_id: None,
                     lease,
                     request,
@@ -1843,6 +1877,7 @@ fn run_static_batch_until_idle(
                         &mut routes,
                         &mut abandoned,
                         PendingGeneration {
+                            delivery_mode,
                             request: *request,
                             tool_call_policy,
                             lease,
@@ -1862,6 +1897,7 @@ fn run_static_batch_until_idle(
         while let Ok(command) = rx.try_recv() {
             match command {
                 DriverCommand::Generate {
+                    delivery_mode,
                     session_id: None,
                     lease,
                     request,
@@ -1873,6 +1909,7 @@ fn run_static_batch_until_idle(
                 } => {
                     if tool_call_policy.observes_output() {
                         deferred.push_back(DriverCommand::Generate {
+                            delivery_mode,
                             session_id: None,
                             lease,
                             request,
@@ -1888,6 +1925,7 @@ fn run_static_batch_until_idle(
                             &mut routes,
                             &mut abandoned,
                             PendingGeneration {
+                                delivery_mode,
                                 request: *request,
                                 tool_call_policy,
                                 lease,
@@ -1898,6 +1936,7 @@ fn run_static_batch_until_idle(
                         );
                     } else {
                         deferred.push_back(DriverCommand::Generate {
+                            delivery_mode,
                             session_id: None,
                             lease,
                             request,
@@ -2116,6 +2155,7 @@ fn submit_to_continuous_manager(
     pending: PendingGeneration,
 ) {
     let PendingGeneration {
+        delivery_mode: _delivery_mode,
         request,
         tool_call_policy,
         lease,
@@ -2123,6 +2163,9 @@ fn submit_to_continuous_manager(
         events,
         permit,
     } = pending;
+    // The continuous manager retains its declared per-row publication and
+    // cancellation semantics. Carrying the wire mode to this boundary does not
+    // make it a Native per-quantum streaming executor.
     debug_assert!(!tool_call_policy.observes_output());
     match manager.submit(request) {
         Ok(handle) => {
@@ -2400,6 +2443,7 @@ fn handle_driver_command(
             complete_driver_reply(engine, completion, response, result, ());
         }
         DriverCommand::Generate {
+            delivery_mode,
             session_id,
             lease,
             request,
@@ -2414,6 +2458,7 @@ fn handle_driver_command(
             session_id,
             input,
             PendingGeneration {
+                delivery_mode,
                 request: *request,
                 tool_call_policy,
                 lease,
@@ -2423,6 +2468,7 @@ fn handle_driver_command(
             },
         ),
         DriverCommand::GenerateFim {
+            delivery_mode,
             tokens,
             fim_config,
             options,
@@ -2435,6 +2481,7 @@ fn handle_driver_command(
             tokens,
             fim_config,
             *options,
+            delivery_mode,
             (admission, events, permit),
         ),
         // Speech and image are workflow outputs: the package either declares
@@ -2744,6 +2791,7 @@ fn run_generation(
     pending: PendingGeneration,
 ) {
     let PendingGeneration {
+        delivery_mode,
         request,
         tool_call_policy,
         lease,
@@ -2771,6 +2819,9 @@ fn run_generation(
             return;
         }
     };
+    // Tensor-bound requests keep their declared workflow transaction. Plain
+    // Native streams select a committed decoder cursor explicitly below.
+    let _ = delivery_mode; // Also consumed by reference-only feature builds.
     let generation_control = generation_control_for_events(&events);
     let bound = bound.map(|request| request.with_generation_control(generation_control.clone()));
     let mut admission = Some(admission);
@@ -2798,6 +2849,25 @@ fn run_generation(
                 Some(&mut admitted),
                 Some(&mut callback),
             ),
+            #[cfg(feature = "native-backend")]
+            (None, session)
+                if matches!(delivery_mode, GenerationDelivery::Streaming)
+                    && engine.has_native_decode_session() =>
+            {
+                generation_control
+                    .into_streaming()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|authority| {
+                        engine.generate_committed_stream_with_tool_policy_callbacks(
+                            session,
+                            request,
+                            tool_call_policy,
+                            authority,
+                            Some(&mut admitted),
+                            Some(&mut callback),
+                        )
+                    })
+            }
             (None, Some(session_id)) => engine.generate_in_session_with_tool_policy_callbacks(
                 session_id,
                 request,
@@ -2872,12 +2942,14 @@ fn run_fim_generation(
     tokens: Vec<u32>,
     fim_config: FimConfig,
     options: GenerateOptions,
+    delivery_mode: GenerationDelivery,
     delivery: (
         oneshot::Sender<Result<(), DriverFailure>>,
         mpsc::Sender<DriverEvent>,
         WorkerPermit,
     ),
 ) {
+    let _ = delivery_mode; // Reference-only builds retain their existing strategy.
     let (admission, events, permit) = delivery;
     let mut metrics = GenerationMetrics::start();
     let mut admission = Some(admission);
@@ -2892,16 +2964,47 @@ fn run_fim_generation(
                 let _ = sender.send(Ok(()));
             }
         };
-        engine.generate_fim_request_with_config_and_callbacks(
-            GenerateRequest {
-                prompt: onnx_genai_engine::GeneratePrompt::TokenIds(tokens),
-                options,
-            },
-            &fim_config,
-            Some(control),
-            Some(&mut admitted),
-            Some(&mut callback),
-        )
+        let request = GenerateRequest {
+            prompt: onnx_genai_engine::GeneratePrompt::TokenIds(tokens),
+            options,
+        };
+        #[cfg(feature = "native-backend")]
+        {
+            if matches!(delivery_mode, GenerationDelivery::Streaming)
+                && engine.has_native_decode_session()
+            {
+                control
+                    .into_streaming()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|authority| {
+                        engine.generate_fim_committed_stream_with_callbacks(
+                            request,
+                            &fim_config,
+                            authority,
+                            Some(&mut admitted),
+                            Some(&mut callback),
+                        )
+                    })
+            } else {
+                engine.generate_fim_request_with_config_and_callbacks(
+                    request,
+                    &fim_config,
+                    Some(control),
+                    Some(&mut admitted),
+                    Some(&mut callback),
+                )
+            }
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            engine.generate_fim_request_with_config_and_callbacks(
+                request,
+                &fim_config,
+                Some(control),
+                Some(&mut admitted),
+                Some(&mut callback),
+            )
+        }
     };
     publish_slot_completion(engine, completion);
     drop(permit);
@@ -3185,6 +3288,7 @@ mod admission_tests {
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
+                    GenerationDelivery::Buffered,
                 )
                 .await,
             Err(GenerateSubmitError::Failed(DriverFailure {
@@ -3675,6 +3779,7 @@ mod admission_tests {
             None,
             Some(input),
             PendingGeneration {
+                delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
                 lease: None,
@@ -3727,6 +3832,7 @@ mod admission_tests {
             None,
             None,
             PendingGeneration {
+                delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
                 lease: None,
@@ -3786,6 +3892,7 @@ mod admission_tests {
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             (
                 PendingGeneration {
+                    delivery_mode: GenerationDelivery::Buffered,
                     request,
                     tool_call_policy: ToolCallPolicy::Disabled,
                     lease: None,
@@ -4013,7 +4120,13 @@ mod admission_tests {
         assert_eq!(error.to_string(), "engine driver stopped");
         assert!(matches!(
             driver
-                .generate(None, warmup_request(), ToolCallPolicy::Disabled, None,)
+                .generate(
+                    None,
+                    warmup_request(),
+                    ToolCallPolicy::Disabled,
+                    None,
+                    GenerationDelivery::Buffered
+                )
                 .await,
             Err(GenerateSubmitError::DriverStopped)
         ));
@@ -4155,6 +4268,7 @@ mod admission_tests {
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
+                    GenerationDelivery::Buffered,
                 )
                 .await,
             Err(GenerateSubmitError::Overloaded)
@@ -4177,6 +4291,7 @@ mod admission_tests {
                     warmup_request(),
                     ToolCallPolicy::Disabled,
                     None,
+                    GenerationDelivery::Buffered,
                 )
                 .await,
             Err(GenerateSubmitError::DriverStopped)

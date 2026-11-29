@@ -139,6 +139,20 @@ explicit nxrt settings.
   remain ordinary history. `dry_penalty_last_n` bounds prompt/generated history,
   with -1 for full history and 0 to disable DRY.
 
+For ordinary runtime-owned Native decoder requests, HTTP `stream=true` uses
+committed workflow iterations: each token prefix becomes durable before delivery,
+while RNG, constraints, text decoding and tool syntax persist across iterations.
+A later execution error or cancellation restores only the unpublished iteration;
+it does not replay or retract an already committed prefix. Buffered Native requests
+keep their whole-response atomic contract. Final typed workflow publications remain
+response-level output and are released only after their response succeeds.
+
+The linked acceptance fixtures establish this behavior on synthetic Native CPU
+graphs. Tensor-bound workflows, reference execution and realtime retain their own
+declared transaction/publication paths. Speculative blocks, whole-pass bindings,
+additional model/device cohorts and general workflow state need separate participant
+coverage; these checks do not establish unrestricted streaming parity.
+
 Reasoning budgets use `reasoning_budget_tokens` or its upstream
 `thinking_budget_tokens` spelling; the former takes precedence if both are sent.
 `-1` leaves the counter unlimited, and `0` forces a close as soon as a declared

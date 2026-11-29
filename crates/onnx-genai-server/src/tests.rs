@@ -4352,6 +4352,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
         .primary_sender()
         .expect("driver worker is running")
         .send(DriverCommand::Generate {
+            delivery_mode: crate::driver::GenerationDelivery::Buffered,
             input: None,
             session_id: None,
             lease: None,
@@ -4369,6 +4370,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
             build_generate_request(&fast_request, &fixture_tokenizer()).unwrap(),
             onnx_genai_engine::ToolCallPolicy::Disabled,
             None,
+            crate::driver::GenerationDelivery::Buffered,
         )
         .await
         .unwrap();
@@ -4423,6 +4425,7 @@ async fn native_driver_sessions_generate_through_server_path() {
             request,
             onnx_genai_engine::ToolCallPolicy::Disabled,
             None,
+            crate::driver::GenerationDelivery::Buffered,
         )
         .await
         .unwrap();

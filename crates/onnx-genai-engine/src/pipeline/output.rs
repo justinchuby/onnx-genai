@@ -1022,6 +1022,41 @@ impl OutputPublicationJournal {
         Ok(())
     }
 
+    /// Prepare the actual publication payloads while the enclosing physical
+    /// participant can still roll back. Materializing only the SSA output map
+    /// does not update earlier journal-owned device views or retained heads.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn materialize_payloads(
+        &mut self,
+        mut materialize: impl FnMut(&Value) -> Result<Value>,
+    ) -> Result<()> {
+        self.ensure_open("materialize staged output publication payloads")?;
+        for publication in &mut self.publications {
+            match publication {
+                WorkflowOutputPublication::Materialized { payload, .. }
+                | WorkflowOutputPublication::Event { payload, .. } => {
+                    *payload = materialize(payload)?;
+                }
+                WorkflowOutputPublication::Revision(envelope) => {
+                    if let Some(payload) = envelope.payload.as_mut() {
+                        *payload = materialize(payload)?;
+                    }
+                }
+                WorkflowOutputPublication::TransactionCommitted { .. }
+                | WorkflowOutputPublication::AbortToBaseline { .. } => {}
+            }
+        }
+        for state in self.materialized.values_mut() {
+            if let Some(payload) = state.payload.as_mut() {
+                *payload = materialize(payload)?;
+            }
+        }
+        for payload in self.revision_payloads.values_mut().flatten() {
+            *payload = materialize(payload)?;
+        }
+        Ok(())
+    }
+
     /// Record the committed transaction after its state/effect/output writes
     /// succeed. This record is the finality authority for provisional output.
     pub(crate) fn record_commit(&mut self, outcome: &TurnTransactionOutcome) -> Result<()> {
