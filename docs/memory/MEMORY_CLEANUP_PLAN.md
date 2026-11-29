@@ -3608,3 +3608,23 @@ behavior. A governed all-strided case warms one owner, then verifies zero issuer
 calls for repeated operation borrow/return and no repeated metadata-prefix
 planning. Those counters establish accounting behavior, not a throughput or
 end-to-end latency result.
+
+### Packed row gather borrows one operation workspace
+
+`DequantizePackedGather` declares metadata workspace planning and refines the
+complete requirement against live buffer origins. Normalized `usize` indices
+occupy one admitted region; no dense integer payload or coordinate vector is
+allocated during dispatch. All indices, including negative indices and indices
+for zero-width rows, are validated before any packed payload read or output
+write. Contiguous indices use linear addressing; strided indices need no
+rank-sized payload allocation.
+
+Disjoint packed/output buffers retain direct block decoding into output. Only
+exact or shifted overlap adds an output byte region in the same operation loan.
+That region is initialized by decoding, without a clearing pass, and published
+after every packed read has finished. Indices may alias output because their
+normalization finishes first. Address-dependent overlap never enters the cached
+metadata requirement. A short loan fails before reading source payloads or
+initializing scratch. There are no per-row admission or return calls and no new
+resource owner or EP API. This establishes accounting and alias correctness;
+it does not claim a measured latency improvement.
