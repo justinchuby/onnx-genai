@@ -1,5 +1,5 @@
 use super::*;
-use onnx_runtime_ep_api::{DeviceBuffer, WorkspaceAllocation, WorkspaceContextKey};
+use onnx_runtime_ep_api::{DeviceBuffer, WorkspaceAllocation};
 
 struct ContextCountingCpu {
     cpu: CpuExecutionProvider,
@@ -244,115 +244,13 @@ fn same_shapes_reprepare_workspace_when_selected_pool_changes() {
     let routing = (6 * (selection + index) + 13 * index + 16)
         .next_multiple_of(std::mem::align_of::<(usize, f32)>())
         + 2 * selection;
-    check_context_repreparation(
+    check_live_context(
         qmoe_context_graph(),
         &[3, 16],
+        16,
         512.,
-        Some((1408 + routing as u64, 1664 + routing as u64)),
+        Some((1408 + routing, 1664 + routing)),
     );
-}
-
-fn check_context_repreparation(
-    graph: Graph,
-    input_shape: &[usize],
-    expected: f32,
-    bounds: Option<(u64, u64)>,
-) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let ep = Arc::new(ContextCountingCpu {
-        cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
-        metadata_queries: calls.clone(),
-        workspace_calls: Arc::default(),
-    });
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
-    let one = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let four = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    let mut previous = None;
-    for target in [&one, &four, &one, &four] {
-        let width = target.current_num_threads();
-        let before = calls.load(Ordering::SeqCst);
-        let executor = &mut executor;
-        let calls = &calls;
-        let bytes = target.install(move || {
-            let x = Tensor::from_f32(input_shape, &vec![1.; input_shape.iter().product()]).unwrap();
-            let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
-            let inputs = [("x", &x), ("router", &router)];
-            let req = executor
-                .prepare_with_device_bindings(&inputs, &mut [])
-                .unwrap()
-                .require_complete()
-                .unwrap();
-            if let Some((one, four)) = bounds {
-                assert_eq!(
-                    req.step().capacity.minimum(),
-                    if width == 1 { one } else { four }
-                );
-            }
-            assert!(req.step().capacity.minimum() > 0);
-            assert_eq!(
-                executor
-                    .workspace_preparation_memo
-                    .as_ref()
-                    .unwrap()
-                    .context,
-                WorkspaceContextKey::new(width as u64)
-            );
-            assert!(
-                calls.load(Ordering::SeqCst) > before,
-                "a changed context must not return the old same-shape memo"
-            );
-            let planned = calls.load(Ordering::SeqCst);
-            assert_eq!(
-                executor
-                    .prepare_with_device_bindings(&inputs, &mut [])
-                    .unwrap()
-                    .require_complete()
-                    .unwrap()
-                    .step()
-                    .capacity
-                    .minimum(),
-                req.step().capacity.minimum()
-            );
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                planned,
-                "unchanged context must preserve the warm metadata hit"
-            );
-            for _ in 0..2 {
-                let result = executor.run(&inputs).unwrap();
-                assert!(result[0].to_vec_f32().iter().all(|x| *x == expected));
-            }
-            // Execution may prime a specialization. Re-publish against those
-            // actual cache counters before testing the next context transition.
-            executor
-                .prepare_with_device_bindings(&inputs, &mut [])
-                .unwrap()
-                .require_complete()
-                .unwrap();
-            let stable = calls.load(Ordering::SeqCst);
-            executor
-                .prepare_with_device_bindings(&inputs, &mut [])
-                .unwrap()
-                .require_complete()
-                .unwrap();
-            assert_eq!(calls.load(Ordering::SeqCst), stable);
-            req.step().capacity.minimum()
-        });
-        if let Some((previous_width, previous_bytes)) = previous {
-            assert_ne!(previous_width, width);
-            assert_ne!(
-                previous_bytes, bytes,
-                "these fixtures must expose the width-dependent demand"
-            );
-        }
-        previous = Some((width, bytes));
-    }
 }
 
 fn block_context_graph(experts: bool) -> Graph {
@@ -434,27 +332,27 @@ fn block_context_graph(experts: bool) -> Graph {
 
 #[test]
 fn block_matmul_same_shapes_reprepare_when_selected_pool_changes() {
-    check_block_live_context(false, 32.);
+    check_live_context(block_context_graph(false), &[3, 32], 64, 32., None);
 }
 #[test]
 fn block_moe_same_shapes_reprepare_when_selected_pool_changes() {
-    check_block_live_context(true, 2048.);
+    check_live_context(block_context_graph(true), &[3, 32], 32, 2048., None);
 }
 
-fn check_block_live_context(experts: bool, expected: f32) {
+fn check_live_context(
+    graph: Graph,
+    input_shape: &[usize],
+    output_width: usize,
+    expected: f32,
+    exact_bytes: Option<(usize, usize)>,
+) {
     let calls = Arc::new(WorkspaceCallCounts::default());
     let ep = Arc::new(ContextCountingCpu {
         cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
         metadata_queries: Arc::default(),
         workspace_calls: calls.clone(),
     });
-    let mut executor = Executor::build(
-        block_context_graph(experts),
-        Arc::new(WeightStore::new()),
-        ep,
-        None,
-    )
-    .unwrap();
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
     let one = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -469,7 +367,7 @@ fn check_block_live_context(experts: bool, expected: f32) {
         let executor = &mut executor;
         let calls = &calls;
         let bytes = target.install(move || {
-            let x = Tensor::from_f32(&[3, 32], &[1.; 96]).unwrap();
+            let x = Tensor::from_f32(input_shape, &vec![1.; input_shape.iter().product()]).unwrap();
             let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
             let inputs = [("x", &x), ("router", &router)];
             let report = executor
@@ -487,10 +385,7 @@ fn check_block_live_context(experts: bool, expected: f32) {
             let mut requirement = None;
             for iteration in 1..=2 {
                 let result = executor.run(&inputs).unwrap();
-                assert_eq!(
-                    result[0].to_vec_f32(),
-                    vec![expected; 3 * if experts { 32 } else { 64 }]
-                );
+                assert_eq!(result[0].to_vec_f32(), vec![expected; 3 * output_width]);
                 assert_eq!(
                     calls.snapshot(),
                     (
@@ -501,6 +396,9 @@ fn check_block_live_context(experts: bool, expected: f32) {
                 );
                 let bytes = calls.last_request_bytes.load(Ordering::Relaxed);
                 assert!(bytes > 0);
+                if let Some((one, four)) = exact_bytes {
+                    assert_eq!(bytes, if width == 1 { one } else { four });
+                }
                 assert_eq!(
                     *requirement.get_or_insert(bytes),
                     bytes,
