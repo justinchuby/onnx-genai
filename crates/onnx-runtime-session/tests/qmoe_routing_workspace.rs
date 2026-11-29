@@ -126,24 +126,26 @@ fn exact_routing_composite_refuses_short_budget_and_reuses_one_owner() {
                         if aggregation {
                             inputs.push(("aggregation", &a));
                         }
-                        if budget < exact {
-                            assert!(
-                                session
-                                    .prepare_with_device_bindings(&inputs, &mut [])
-                                    .is_err()
+                        let report = session
+                            .prepare_with_device_bindings(&inputs, &mut [])
+                            .unwrap();
+                        if rows == 0 {
+                            assert_eq!(
+                                report.require_complete().unwrap().step().capacity.minimum(),
+                                0
                             );
+                        } else {
+                            assert!(matches!(
+                                report,
+                                onnx_runtime_session::WorkspacePreparationReport::Deferred { .. }
+                            ));
+                        }
+                        if budget < exact {
                             assert!(session.run(&inputs).is_err());
                             assert_eq!(books.used(Tier::Host), 0);
                             assert!(manager.snapshot().unwrap().allocations.is_empty());
                             break;
                         }
-                        let report = session
-                            .prepare_with_device_bindings(&inputs, &mut [])
-                            .unwrap();
-                        assert_eq!(
-                            report.require_complete().unwrap().step().capacity.minimum(),
-                            bytes(rows, aggregation)
-                        );
                         for _ in 0..3 {
                             let y = session.run(&inputs).unwrap();
                             assert_eq!(
