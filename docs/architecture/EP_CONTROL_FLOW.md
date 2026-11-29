@@ -67,6 +67,18 @@ outbound reader closes only such a callback root using the enclosing node's
 implicit-input descriptors. Recursively imported bodies keep their ONNX formal
 arity and lexical links.
 
+## Runtime input loans
+
+A run scope holds the executor borrow until every temporary input alias has been
+removed. Normal execution reports cleanup failures explicitly; unwinding also
+restores parked input buffers before caller tensors or prepared child captures
+can be released. Parent and child runs each own this scope, and the original
+kernel panic continues to propagate. An unwound run leaves workspace completion
+pending. Cleanup drains all remaining loans even if deallocating a replaced
+parked allocation reports an error, then returns the first cleanup failure.
+The scope adds no allocation, memory-governor request or provider callback to an
+already-clean run.
+
 ## Runtime output shapes
 
 Known-rank metadata and unknown rank remain distinct: `Some([])` is a scalar;
