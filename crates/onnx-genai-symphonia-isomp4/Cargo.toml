@@ -1,0 +1,20 @@
+[package]
+name = "onnx-genai-symphonia-isomp4"
+version.workspace = true
+edition.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+description = "Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation"
+readme = "README.md"
+include = ["src/**", "tests/**", "LICENSE", "README.md", "UPSTREAM.json", "CHANGES.md", "upstream/**", "verify_upstream.py", "build.rs", "NOTICE.md", "verify_distribution.py", "!**/__pycache__/**", "!**/*.pyc"]
+
+[dependencies]
+log = "0.4"
+symphonia-core = "=0.6.1"
+symphonia-common = "=0.6.1"
+symphonia-metadata = { version = "=0.6.1", default-features = false }
+
+onnx-genai-symphonia-mkv = { workspace = true }
+
+[lints]
+workspace = true

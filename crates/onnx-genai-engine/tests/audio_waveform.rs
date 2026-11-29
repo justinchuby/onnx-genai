@@ -127,7 +127,7 @@ fn native_opus_presentation_survives_authored_decode_resample_and_head() {
         ("celt-2", 2),
         ("mapping1-6", 6),
     ] {
-        for suffix in ["ogg", "webm"] {
+        for suffix in ["ogg", "webm", "mp4"] {
             let bytes = std::fs::read(root.join(format!("audio/opus/{name}.{suffix}"))).unwrap();
             let reference = std::fs::read(root.join(format!("audio/opus/{name}.reference.f32")))
                 .unwrap()
@@ -196,6 +196,8 @@ fn native_opus_presentation_survives_authored_decode_resample_and_head() {
         package.path(),
         EngineConfig {
             audio_decode_limits: onnx_genai_preprocess::audio::AudioDecodeLimits {
+                mp4_packet_staging:
+                    onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
                 max_decoded_bytes: std::num::NonZeroUsize::new(1024).unwrap(),
             },
             ..EngineConfig::default()
@@ -304,5 +306,81 @@ fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head()
             (score - features.iter().sum::<f32>() / 8.0).abs() < 1e-6,
             "{name}: actual Native waveform head"
         );
+    }
+}
+
+#[path = "../../onnx-genai-symphonia-isomp4/tests/support.rs"]
+mod mp4_support;
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head() {
+    use onnx_genai_engine::{EngineDecodeBackend, NativeDecodeDevice};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let package = opus_waveform_package(&root);
+    let mut engine = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let source = std::fs::read(root.join("audio/opus/celt-2.mp4")).unwrap();
+    let reference = std::fs::read(root.join("audio/opus/celt-2.reference.f32"))
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let request = |bytes: Vec<u8>| {
+        let count = bytes.len() as i64;
+        PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: GenerateOptions {
+                max_new_tokens: 0,
+                ..Default::default()
+            },
+        })
+        .with_input(
+            "encoded",
+            Value::from_raw_bytes(bytes, &[count], DataType::Uint8).unwrap(),
+        )
+    };
+    let rejected = mp4_support::edit(&source, -1, 11520);
+    let error = engine
+        .run_pipeline_outputs(request(rejected))
+        .err()
+        .expect("unsupported edit must fail");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("MP4 Opus") && text.contains("component 'audio'"),
+        "{text}"
+    );
+    for source in [
+        mp4_support::edit(&source, 2520, 9120),
+        mp4_support::double_media_clock(&mp4_support::edit(&source, 2520, 9120)),
+    ] {
+        let output = engine.run_pipeline_outputs(request(source)).unwrap();
+        let raw = output.aggregate("audio.raw").unwrap();
+        assert_eq!(raw.shape(), [1, 9120]);
+        let raw = raw.to_vec_f32().unwrap();
+        for (a, frame) in raw.iter().zip(reference[2400 * 2..].chunks_exact(2)) {
+            let expected = ((f64::from(frame[0]) + f64::from(frame[1])) / 2.0) as f32;
+            assert!((a - expected).abs() <= 1.0 / 32768.0);
+        }
+        let scaled = output
+            .aggregate("audio.scaled")
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        assert_eq!(scaled, raw.iter().map(|n| n * 2.0).collect::<Vec<_>>());
+        let features = output
+            .aggregate("audio.features")
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let score = output.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+        assert!((score - features.iter().sum::<f32>() / 8.0).abs() < 1e-6);
     }
 }

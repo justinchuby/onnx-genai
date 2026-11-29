@@ -31,8 +31,8 @@ values/shape, authored rescaling/resampling and actual ONNX head output.
 
 The same CELT stereo packets are remuxed unchanged into `unsupported-opus.webm`
 and `unsupported-opus.mp4`; ffprobe confirms Opus, 48 kHz, two channels in actual
-Matroska/WebM and ISO MP4 containers. Tests require explicit presentation-capability
-rejection before decoder construction. Their actual stream-copy commands and
+Matroska/WebM and ISO MP4 containers. The historical MP4 fixture is now a positive exact single-edit presentation
+regression; unsupported timeline profiles still reject before decoder construction. Their actual stream-copy commands and
 SHA-256 hashes are recorded in `manifest.json`.
 
 This small synthetic matrix establishes these numerical paths; it does not
@@ -45,4 +45,14 @@ timestamps and final BlockDuration remain intact. `webm-manifest.json` records
 actual hashes and independent libopus decode comparisons against unchanged
 full-channel references (fixed 1/32768 tolerance). The historical filename
 `unsupported-opus.webm` is retained as an additional original-producer positive
-regression fixture; MP4 remains unsupported for its distinct header/edit convention.
+regression fixture. MP4 now has its own bounded single-edit contract.
+
+`generate_mp4.py` creates actual stream-copy SILK/hybrid/CELT mono/stereo and
+family-1 surround MP4 fixtures. `mp4-manifest.json` records hashes and independent
+full-channel libopus comparisons. FFmpeg raw decoding retains last-packet padding,
+so its output is explicitly bounded by ffprobe's exact complete edit duration
+before comparing against the original independent PCM references. The candidate
+Rust runtime never supplies oracle lengths or samples. Additional authored
+metadata mutations exercise media_time != preSkip, v1 edits, exact clocks,
+signed gain, malformed/capability rejection and retry. A legacy AAC-first/unused
+Opus recording and its AAC-only packet copy test unchanged default selection.

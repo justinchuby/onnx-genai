@@ -2277,6 +2277,7 @@ dependencies = [
  "hound",
  "image",
  "onnx-genai-metadata",
+ "onnx-genai-symphonia-isomp4",
  "onnx-genai-symphonia-mkv",
  "onnx-genai-symphonia-ogg",
  "rustfft",
@@ -2379,6 +2380,17 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "onnx-genai-symphonia-isomp4"
+version = "0.1.0-dev.6"
+dependencies = [
+ "log",
+ "onnx-genai-symphonia-mkv",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]

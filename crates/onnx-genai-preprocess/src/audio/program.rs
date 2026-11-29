@@ -511,6 +511,7 @@ impl AudioProgram {
                 )
             })?;
         let limits = AudioDecodeLimits {
+            mp4_packet_staging: limits.mp4_packet_staging,
             max_decoded_bytes: NonZeroUsize::new(limits.max_decoded_bytes.get()/decodes.max(1)).ok_or_else(||invalid(format!("audio preprocessing's {decodes} decode invocations exceed max_decoded_bytes={}; reduce the batch/decode steps or raise the caller PCM budget",limits.max_decoded_bytes)))?,
         };
         let mut values = Vec::with_capacity(self.steps.len());

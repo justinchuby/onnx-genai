@@ -197,8 +197,9 @@ jobs:
           publish_crate onnx-genai-metadata
           publish_crate onnx-runtime-session
           publish_crate onnx-runtime-capi
-          publish_crate onnx-genai-symphonia-ogg
           publish_crate onnx-genai-symphonia-mkv
+          publish_crate onnx-genai-symphonia-isomp4
+          publish_crate onnx-genai-symphonia-ogg
           publish_crate onnx-genai-preprocess
           publish_crate onnx-genai-router
           publish_crate onnx-genai-genai-config
@@ -360,6 +361,7 @@ jobs:
       - name: Check GenAI source distribution notices and corresponding reader source
         run: |
           python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory dist
+          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory dist
       - name: Publish onnx-genai source distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -467,6 +469,7 @@ jobs:
       - name: Check wheel notices and corresponding reader source
         run: |
           python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
           python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload wheel
