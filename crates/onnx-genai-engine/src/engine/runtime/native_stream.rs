@@ -188,6 +188,7 @@ impl Engine {
                     .native_session
                     .as_mut()
                     .context("Native streaming decoder session is unavailable")?;
+                native.prepare_request_conditioning()?;
                 native.reset()?;
                 native.bind_logical_state(identity)?;
                 self.native_active_session = Some(id);

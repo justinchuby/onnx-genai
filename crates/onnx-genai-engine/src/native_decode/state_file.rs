@@ -105,6 +105,10 @@ impl NativePastSnapshot {
     ) -> anyhow::Result<u64> {
         limits.validate()?;
         anyhow::ensure!(
+            self.conditioning_identity.is_none(),
+            "Native state files do not yet encode request-static conditioning; save an unconditioned session or retain the in-memory request-owned snapshot"
+        );
+        anyhow::ensure!(
             tokens.len() <= limits.max_tokens && self.len <= tokens.len(),
             "Native state has {} logical and {} materialized tokens, exceeding file token limit {}; increase the limit or save a shorter state",
             tokens.len(),
@@ -393,6 +397,7 @@ impl NativeDecodeSession {
                 bytes: payload_len,
                 last_hidden,
                 cpu_kv,
+                conditioning_identity: None,
             },
             leases: vec![lease, metadata_lease],
             encoded_bytes: total,
