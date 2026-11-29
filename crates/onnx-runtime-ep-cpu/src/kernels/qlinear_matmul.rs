@@ -1,5 +1,9 @@
 //! `QLinearMatMul`: integer matrix multiplication with linear quantization.
 
+mod output_workspace;
+#[cfg(test)]
+mod output_workspace_tests;
+
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView, WorkspaceLayout,
     WorkspaceRequirement, WorkspaceView,
@@ -18,9 +22,9 @@ use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 #[cfg(feature = "mlas")]
 use std::sync::{Arc, Mutex};
-use std::{alloc::Layout, mem::MaybeUninit};
 
 /// The payload is dropped before its Host grant, including after cache eviction.
 #[cfg(feature = "mlas")]
@@ -213,34 +217,6 @@ thread_local! {
     static BORROWED_INPUT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Where a batch's requantized output bytes are written.
-///
-/// A contiguous, host-accessible output view is written **in place**: MLAS
-/// requantizes straight into the caller's tensor, so the kernel neither
-/// allocates a staging buffer, nor zeroes it, nor copies it back. A strided or
-/// non-host view cannot be handed to MLAS at all, so it is staged and
-/// scattered once at the end through `write_dense_bytes`, which is what every
-/// path did before.
-enum OutputSink<'a> {
-    Direct(&'a mut [u8]),
-    Staged(Vec<u8>),
-}
-
-impl OutputSink<'_> {
-    /// The `len` bytes this batch owns, starting at `base` in the result.
-    fn region(&mut self, base: usize, len: usize) -> &mut [u8] {
-        match self {
-            Self::Direct(bytes) => &mut bytes[base..base + len],
-            Self::Staged(bytes) => {
-                // The staged path grows batch by batch exactly as the previous
-                // `Vec` did, so a partially-filled result is byte-identical.
-                bytes.resize(base + len, 0);
-                &mut bytes[base..]
-            }
-        }
-    }
-}
-
 /// Multiply-accumulate count below which the integer accumulation runs on the
 /// calling thread. A rayon fork costs on the order of microseconds; this is the
 /// point where the accumulation itself is comfortably past that, so the guard
@@ -334,10 +310,7 @@ impl KernelFactory for QLinearMatMulFactory {
 
 impl QLinearMatMulKernel {
     fn accumulator_layout(geometry: &Geometry) -> Result<WorkspaceLayout<1>> {
-        let layout = Layout::array::<i32>(geometry.tile_len).map_err(|_| EpError::KernelFailed(format!(
-            "QLinearMatMul accumulator [{}, {}] exceeds addressable i32 workspace; reduce the matrix dimensions", geometry.m, geometry.n
-        )))?;
-        WorkspaceLayout::new([layout])
+        WorkspaceLayout::new([output_workspace::accumulator_region(geometry)?])
     }
 
     fn new(retain_caches: bool, weight_memory: DerivedWeightMemory) -> Self {
@@ -687,13 +660,26 @@ impl Kernel for QLinearMatMulKernel {
                 WorkspaceRequirement::NONE,
             ));
         }
-        let layout = Self::accumulator_layout(&geometry)?;
-        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
-                alignment: layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
+        // Validate the known accumulator bound, but output origins/strides
+        // decide whether the complete result must be staged. Metadata alone
+        // cannot promise a stable upper bound for this execution layout.
+        Self::accumulator_layout(&geometry)?;
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred)
+    }
+
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        check_arity("QLinearMatMul", inputs, outputs, 8, 8, 1)?;
+        let geometry = Geometry::new(inputs[0].shape, inputs[3].shape)?;
+        let publication = output_workspace::Plan::new(&geometry, inputs, &outputs[0])?;
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            publication.requirement(),
         ))
     }
 
@@ -749,13 +735,10 @@ impl QLinearMatMulKernel {
         .map_err(|reason| EpError::KernelFailed(format!("QLinearMatMul: {reason}")))?;
 
         let geometry = Geometry::new(a.shape, b.shape)?;
-        if outputs[0].shape != geometry.output_shape.as_slice() {
-            return Err(EpError::KernelFailed(format!(
-                "QLinearMatMul: output shape {:?} must be {:?}",
-                outputs[0].shape, geometry.output_shape
-            )));
-        }
-        let [region] = Self::accumulator_layout(&geometry)?.bind(workspace)?;
+        let publication = output_workspace::Plan::new(&geometry, inputs, &outputs[0])?;
+        // Bind the complete accumulator and optional publication stage before
+        // reading any operand or quantization parameter payload.
+        let [region, stage] = publication.bind(workspace)?;
         let products_storage: &mut [MaybeUninit<i32>] = if region.bytes() == 0 {
             &mut []
         } else {
@@ -851,30 +834,26 @@ impl QLinearMatMulKernel {
         #[cfg(not(feature = "mlas"))]
         let packed: Option<&()> = None;
         let (m, k, n) = (geometry.m, geometry.k, geometry.n);
-        // Requantizing into the caller's tensor removes a `result_len`
-        // allocation, its zero-fill, and the copy back out of it, per call.
         let out_dtype = outputs[0].dtype;
-        let direct_output = outputs[0].device.is_host_accessible() && outputs[0].is_contiguous();
-        if direct_output {
-            outputs[0].validate()?;
-        }
-        let mut sink = if direct_output {
-            #[cfg(test)]
-            DIRECT_OUTPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
-            // SAFETY: the executor provides an exclusive, in-bounds output
-            // buffer (ep-api safety invariant #1); `validate` accepted the
-            // shape/stride pair, `is_contiguous` means the `result_len` bytes
-            // are consecutive from the byte origin, and the shape was checked
-            // to equal `geometry.output_shape` above. Both supported output
-            // dtypes are one byte wide, so `result_len` bytes is the whole
-            // tensor.
-            OutputSink::Direct(unsafe {
-                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<u8>(), geometry.result_len)
-            })
-        } else {
+        let sink: &mut [u8] = if publication.staged() {
             #[cfg(test)]
             STAGED_OUTPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
-            OutputSink::Staged(Vec::with_capacity(geometry.result_len))
+            // SAFETY: the checked complete layout lends an exclusive Host
+            // stage of result_len bytes. Initialize before forming a slice;
+            // no source read can observe this separate workspace region.
+            unsafe {
+                let pointer = stage.ptr().as_ptr::<u8>();
+                pointer.write_bytes(0, geometry.result_len);
+                std::slice::from_raw_parts_mut(pointer, geometry.result_len)
+            }
+        } else {
+            #[cfg(test)]
+            DIRECT_OUTPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
+            // SAFETY: the plan proves matching byte geometry, a contiguous
+            // Host output and disjointness from every validated input span.
+            unsafe {
+                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<u8>(), geometry.result_len)
+            }
         };
         let mut batch_index = vec![0; geometry.batch_shape.len()];
         // Hoisted out of the batch loop: both are re-filled per batch, so a
@@ -925,7 +904,8 @@ impl QLinearMatMulKernel {
                 // maps it to the zero point -- keeps a call off this path.
                 #[cfg(feature = "mlas")]
                 if let Some(scale) = fused {
-                    let region = sink.region(batch * geometry.tile_len, geometry.tile_len);
+                    let region =
+                        &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len];
                     plan.run_requantized(
                         m,
                         n,
@@ -981,7 +961,7 @@ impl QLinearMatMulKernel {
                     y_scale,
                     y_zero_point,
                     out_dtype,
-                    sink.region(batch * geometry.tile_len, geometry.tile_len),
+                    &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len],
                 )?;
                 if batch + 1 < geometry.batch_count {
                     next_index(&geometry.batch_shape, &mut batch_index);
@@ -1027,17 +1007,17 @@ impl QLinearMatMulKernel {
                 y_scale,
                 y_zero_point,
                 out_dtype,
-                sink.region(batch * geometry.tile_len, geometry.tile_len),
+                &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len],
             )?;
             if batch + 1 < geometry.batch_count {
                 next_index(&geometry.batch_shape, &mut batch_index);
             }
         }
-        match sink {
-            // The direct sink already wrote every byte the caller asked for.
-            OutputSink::Direct(_) => Ok(()),
-            OutputSink::Staged(bytes) => write_dense_bytes(&mut outputs[0], &bytes),
+        if publication.staged() {
+            // Publish only after every batch has consumed all borrowed sources.
+            write_dense_bytes(&mut outputs[0], sink)?;
         }
+        Ok(())
     }
 }
 
@@ -2842,16 +2822,18 @@ mod tests {
             let mut metadata = [TensorMetadata::new(DataType::Uint8, &[], true); 8];
             metadata[0].shape = a;
             metadata[3].shape = b;
-            kernel
-                .workspace_requirement(&metadata, &[])
-                .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
+            kernel.workspace_requirement(&metadata, &[])
         };
         for batches in [1, 2, 64] {
+            assert!(matches!(
+                requirement(&[batches, 2, 3], &[3, 4]).unwrap(),
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            ));
+            let geometry = Geometry::new(&[batches, 2, 3], &[3, 4]).unwrap();
             assert_eq!(
-                requirement(&[batches, 2, 3], &[3, 4])
+                QLinearMatMulKernel::accumulator_layout(&geometry)
                     .unwrap()
-                    .capacity
-                    .minimum(),
+                    .bytes(),
                 32
             );
         }
@@ -2864,13 +2846,23 @@ mod tests {
                 vec![0, usize::MAX, usize::MAX],
             ),
         ] {
-            assert_eq!(requirement(&a, &b).unwrap(), WorkspaceRequirement::NONE);
+            assert_eq!(
+                requirement(&a, &b).unwrap(),
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(WorkspaceRequirement::NONE)
+            );
         }
-        assert_eq!(
-            requirement(&[2, 0], &[0, 3]).unwrap().capacity.minimum(),
-            24
-        );
-        assert_eq!(requirement(&[3], &[3]).unwrap().capacity.minimum(), 4);
+        for (a, b, accumulator) in [(&[2, 0][..], &[0, 3][..], 24), (&[3][..], &[3][..], 4)] {
+            assert!(matches!(
+                requirement(a, b).unwrap(),
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            ));
+            assert_eq!(
+                QLinearMatMulKernel::accumulator_layout(&Geometry::new(a, b).unwrap())
+                    .unwrap()
+                    .bytes(),
+                accumulator
+            );
+        }
         for (a, b) in [
             (vec![usize::MAX, 2], vec![2, 3]),
             (vec![isize::MAX as usize, 2, 0], vec![0, 2]),
@@ -2936,8 +2928,20 @@ mod tests {
         let data = workspace_inputs(2);
         let inputs = data.each_ref().map(|value| value.view());
         let metadata = inputs.map(|input| TensorMetadata::new(input.dtype, input.shape, true));
+        let mut output = Owned::zeros(DataType::Uint8, &[2, 2, 2]);
+        let cached = kernel.workspace_requirement(&metadata, &[]).unwrap();
+        assert!(matches!(
+            cached,
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        ));
         let request = kernel
-            .workspace_requirement(&metadata, &[])
+            .workspace_requirement_for_execution(
+                &inputs,
+                &[output.view_mut()],
+                &metadata,
+                &[],
+                Some(cached),
+            )
             .unwrap()
             .require_ready()
             .unwrap();
@@ -2950,7 +2954,6 @@ mod tests {
             )
             .unwrap();
         let identity = allocation.managed_owner().unwrap().identity();
-        let mut output = Owned::zeros(DataType::Uint8, &[2, 2, 2]);
         let workspace = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(allocation.as_mut_ptr()),
             allocation.len(),
