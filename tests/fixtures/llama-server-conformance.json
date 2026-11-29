@@ -108,7 +108,10 @@
         "audio_static_recurrent_snapshot",
         "audio_kv_detector",
         "audio_native_waveform_http",
-        "audio_native_cancel_http"
+        "audio_native_cancel_http",
+        "audio_state_file_identity",
+        "audio_state_file_mismatch",
+        "audio_state_file_http"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -413,7 +416,10 @@
         "native_parallel_cross_model_eviction",
         "native_parallel_ort_composite_refusal",
         "native_parallel_stopped_worker_error",
-        "native_parallel_props_total_slots"
+        "native_parallel_props_total_slots",
+        "audio_state_file_identity",
+        "audio_state_file_mismatch",
+        "audio_state_file_http"
       ],
       "remaining": [
         "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work.",
@@ -544,7 +550,10 @@
         "audio_native_stream_http",
         "audio_native_template_stream_http",
         "audio_native_cancel_http",
-        "audio_native_without_ort_http"
+        "audio_native_without_ort_http",
+        "audio_state_file_identity",
+        "audio_state_file_mismatch",
+        "audio_state_file_http"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -5133,6 +5142,45 @@
       "source_markers": [
         "native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_process"
       ]
+    },
+    "audio_state_file_identity": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/state_file_tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::state_file::tests::conditioned_state_file_cross_restart_retains_identity_and_changed_audio_resets_kv",
+      "execution_contract": "Fresh Native CPU Engine objects and real audio-feature decoder; bounded v2 file and physical/logical state comparison; exact-revision runtime receipt required.",
+      "assertions": "A file preserves the actual conditioning identity and complete state after source Engine drop. Matching inputs continue world; changed features reset stale KV and select hello rather than the detector token.",
+      "source_markers": [
+        "conditioned_state_file_cross_restart_retains_identity_and_changed_audio_resets_kv"
+      ]
+    },
+    "audio_state_file_mismatch": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/state_file_tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::state_file::tests::conditioned_state_file_active_mismatch_refuses_before_payload_and_retries",
+      "execution_contract": "Actual Native CPU conditioning scopes and finite file reader; exact-revision runtime receipt required.",
+      "assertions": "A different active conditioning refuses after header/manifest and before tensor payload input or live state mutation; matching-scope retry restores and continues world.",
+      "source_markers": [
+        "conditioned_state_file_active_mismatch_refuses_before_payload_and_retries"
+      ]
+    },
+    "audio_state_file_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_slot_file_survives_server_reload_and_changed_waveform",
+      "execution_contract": "Real WAV, fixed Native CPU physical slot0, private bounded storage and fresh AppState after dropping the old router; exact-revision runtime receipt required.",
+      "assertions": "HTTP save produces a nonempty v2 file with conditioning identity; a reloaded server restores materialized cursor and exact bytes, matching silence selects world and changed waveform selects hello with one usage token each.",
+      "source_markers": [
+        "native_audio_slot_file_survives_server_reload_and_changed_waveform"
+      ]
     }
   },
   "routes": [
@@ -5745,7 +5793,10 @@
       "scope": "server",
       "evidence": [
         "slot_roundtrip",
-        "slot_errors"
+        "slot_errors",
+        "audio_state_file_identity",
+        "audio_state_file_mismatch",
+        "audio_state_file_http"
       ],
       "assertions": "CPU cache files round-trip and continue real generation; unsafe/corrupt requests fail.",
       "remaining": [

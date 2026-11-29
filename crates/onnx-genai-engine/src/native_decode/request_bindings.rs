@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::ops::{Deref, DerefMut};
 
 /// Identity of the actual, frozen conditioning bytes, never an allocation address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeConditioningIdentity([u8; 32]);
 
 /// Portable logical inputs. Binding copies their payload once into the selected
