@@ -1052,7 +1052,7 @@ pub(super) fn shape_inference_reads_runtime_values(
 }
 
 /// Preserve each output's own type. An omitted operand has no SSA value, so
-/// only the imported type fact for that exact schema/slot can type its scratch.
+/// only a declared or inferred type fact for that exact schema/slot can type its scratch.
 fn compiled_output_dtypes(
     node: &onnx_runtime_ir::Node,
     graph: &onnx_runtime_ir::Graph,
@@ -1068,29 +1068,15 @@ fn compiled_output_dtypes(
             return Ok(dtype);
         }
         Err(format!(
-            "node #{} ('{}::{}') absent output slot {slot} has no declared element type; expose this slot's ORT type information before compiling scratch storage",
+            "node #{} ('{}::{}') absent output slot {slot} has no resolved element type; expose this slot's ORT type information or add a schema inference rule before compiling scratch storage",
             node.id.0, node.domain, node.op_type,
         ))
     }).collect()
 }
 
-fn supports_schema_inferred_absent_output_dtype(
-    node: &onnx_runtime_ir::Node,
-    graph: &onnx_runtime_ir::Graph,
-    slot: usize,
-) -> bool {
-    match (node.domain.as_str(), node.op_type.as_str(), slot) {
-        ("", "LayerNormalization", 1 | 2) | ("ai.onnx", "LayerNormalization", 1 | 2) => {
-            graph.effective_opset(node).is_some_and(|opset| opset >= 17)
-        }
-        ("com.microsoft", "SkipLayerNormalization", 1..=3) => true,
-        _ => false,
-    }
-}
-
+/// ORT's exact slot declaration wins; otherwise use a resolved schema fact.
+/// Neither an unknown rule nor an unresolved tensor type can type scratch.
 fn resolve_absent_output_dtype(
-    node: &onnx_runtime_ir::Node,
-    graph: &onnx_runtime_ir::Graph,
     slot: usize,
     declared: Option<DataType>,
     inferred: Option<&[Option<DataType>]>,
@@ -1098,15 +1084,12 @@ fn resolve_absent_output_dtype(
     declared
         .filter(|&dtype| dtype != DataType::Undefined)
         .or_else(|| {
-            supports_schema_inferred_absent_output_dtype(node, graph, slot)
-                .then(|| {
-                    inferred
-                        .and_then(|dtypes| dtypes.get(slot))
-                        .copied()
-                        .flatten()
-                })
+            inferred
+                .and_then(|dtypes| dtypes.get(slot))
+                .copied()
                 .flatten()
         })
+        .filter(|&dtype| dtype != DataType::Undefined)
 }
 
 /// Compile: for each claimed subgraph, create kernels and wrap them as
@@ -1367,28 +1350,11 @@ fn ep_compile_inner(
                     let needs_inferred_output_dtype = require_known_absent_output_dtype
                         && node.outputs.iter().enumerate().any(|(slot, output)| {
                             output.is_none()
-                                && supports_schema_inferred_absent_output_dtype(
-                                    node, ir_graph, slot,
-                                )
                                 && reader
                                     .absent_output_dtype(node, slot)
                                     .is_none_or(|dtype| dtype == DataType::Undefined)
                         });
                     let inferred_output_dtypes = if needs_inferred_output_dtype {
-                        if node.is_default_domain()
-                            && node.op_type == "LayerNormalization"
-                            && node.local_opset().unwrap_or_else(|| {
-                                ir_graph.opset_imports.get("").copied().unwrap_or(1)
-                            }) >= 17
-                            && node
-                                .attr("stash_type")
-                                .is_some_and(|attribute| attribute.as_int() != Some(1))
-                        {
-                            cleanup_partial_infos(out_infos, i);
-                            return fail_status(
-                                "Compile: native LayerNormalization can materialize absent Mean/InvStdDev outputs only with FLOAT stash_type=1; use stash_type=1 or route this node to an EP that implements the requested stash precision",
-                            );
-                        }
                         match crate::shared_shapes::infer_node_output_dtypes(ir_graph, node) {
                             Ok(dtypes) => Some(dtypes),
                             Err(error) => {
@@ -1408,8 +1374,6 @@ fn ep_compile_inner(
                         require_known_absent_output_dtype,
                         |slot| {
                             resolve_absent_output_dtype(
-                                node,
-                                ir_graph,
                                 slot,
                                 reader.absent_output_dtype(node, slot),
                                 inferred_output_dtypes.as_deref(),
@@ -2566,7 +2530,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_fallback_is_limited_to_normalization_outputs() {
+    fn absent_output_dtype_resolution_uses_slot_facts_without_operator_allowlists() {
         let (mut graph, id) = graph_with_node(
             "Dropout",
             "",
@@ -2577,35 +2541,35 @@ mod tests {
         let node = graph.node(id);
         let inferred = [Some(DataType::Float32), Some(DataType::Bool)];
         assert_eq!(
-            resolve_absent_output_dtype(node, &graph, 1, None, Some(&inferred)),
+            compiled_output_dtypes(node, &graph, true, |slot| {
+                resolve_absent_output_dtype(slot, None, Some(&inferred))
+            })
+            .unwrap(),
+            vec![DataType::Float32, DataType::Bool]
+        );
+        assert_eq!(
+            resolve_absent_output_dtype(1, Some(DataType::Float16), Some(&inferred)),
+            Some(DataType::Float16)
+        );
+        assert_eq!(
+            resolve_absent_output_dtype(1, Some(DataType::Undefined), Some(&inferred)),
+            Some(DataType::Bool)
+        );
+        assert_eq!(
+            resolve_absent_output_dtype(
+                1,
+                None,
+                Some(&[Some(DataType::Float32), Some(DataType::Undefined)])
+            ),
             None
         );
         let error = compiled_output_dtypes(node, &graph, true, |slot| {
-            resolve_absent_output_dtype(node, &graph, slot, None, Some(&inferred))
+            resolve_absent_output_dtype(slot, None, None)
         })
         .unwrap_err();
         assert!(
             error.contains("Dropout") && error.contains("absent output slot 1"),
             "{error}"
-        );
-
-        let (mut graph, id) = graph_with_node(
-            "LayerNormalization",
-            "",
-            &[DataType::Float16],
-            &[DataType::Float16, DataType::Float32, DataType::Float32],
-        );
-        graph.opset_imports.insert(String::new(), 17);
-        graph.node_mut(id).outputs[1] = None;
-        let node = graph.node(id);
-        let inferred = [
-            Some(DataType::Float16),
-            Some(DataType::Float32),
-            Some(DataType::Float32),
-        ];
-        assert_eq!(
-            resolve_absent_output_dtype(node, &graph, 1, None, Some(&inferred)),
-            Some(DataType::Float32)
         );
     }
 

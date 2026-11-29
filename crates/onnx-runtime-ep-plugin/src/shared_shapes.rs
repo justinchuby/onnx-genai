@@ -163,16 +163,13 @@ pub(crate) fn infer_native_node(
     imports.insert(normalize_domain(&node.domain).to_string(), opset);
     let mut interner = SymbolInterner::new(0x8000_0000);
 
-    static REGISTRY: OnceLock<InferenceRegistry> = OnceLock::new();
-    let outputs = match REGISTRY
-        .get_or_init(InferenceRegistry::default_registry)
-        .infer_node(
-            node,
-            &imports,
-            input_ios,
-            MergePolicy::Permissive,
-            &mut interner,
-        ) {
+    let outputs = match registry().infer_node(
+        node,
+        &imports,
+        input_ios,
+        MergePolicy::Permissive,
+        &mut interner,
+    ) {
         Ok(outputs) => outputs,
         Err(error) => return SharedShapeResult::Rejected(error.to_string()),
     };
@@ -200,6 +197,11 @@ pub(crate) fn infer_native_node(
     }
 }
 
+fn registry() -> &'static InferenceRegistry {
+    static REGISTRY: OnceLock<InferenceRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(InferenceRegistry::default_registry)
+}
+
 pub(crate) fn infer_node_output_dtypes(
     graph: &Graph,
     node: &Node,
@@ -215,25 +217,28 @@ pub(crate) fn infer_node_output_dtypes(
             let value = graph
                 .values
                 .get(*value_id)
-                .ok_or_else(|| format!("input value {value_id:?} is missing from the graph"))?;
-            let shape = value
-                .shape
+                .ok_or_else(|| format!("input value {value_id:?} is missing from the graph; reconnect the input to a live value before compiling"))?;
+            let (Some(dtype), Some(shape)) = (value.tensor_dtype(), value.tensor_shape()) else {
+                return Ok(NodeIo::default());
+            };
+            let shape = shape
                 .iter()
                 .map(|dim| match dim {
                     Dim::Static(extent) => i64::try_from(*extent)
                         .map(DimExpr::constant)
-                        .map_err(|_| format!("input extent {extent} exceeds i64::MAX")),
+                        .map_err(|_| format!("input extent {extent} exceeds i64::MAX; reduce the dimension before compiling")),
                     Dim::Symbolic(symbol) => {
                         max_symbol = max_symbol.max(symbol.0);
                         Ok(DimExpr::symbol(*symbol))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(NodeIo::typed(TypeInfo::new(value.dtype, shape)))
+            Ok(NodeIo::typed(TypeInfo::new(dtype, shape)))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut interner = SymbolInterner::new(max_symbol.saturating_add(1));
-    let outputs = InferenceRegistry::default_registry()
+    let next_symbol = max_symbol.checked_add(1).ok_or_else(|| "input symbolic dimension IDs exhaust u32; re-intern dimensions before inferring absent output types".to_string())?;
+    let mut interner = SymbolInterner::new(next_symbol);
+    let outputs = registry()
         .infer_node(
             node,
             &graph.opset_imports,
@@ -256,9 +261,11 @@ fn node_io(input: &TensorView<'_>, read_operand: bool) -> Result<NodeIo, String>
         .shape
         .iter()
         .map(|&extent| {
-            i64::try_from(extent)
-                .map(DimExpr::constant)
-                .map_err(|_| format!("input extent {extent} exceeds i64::MAX"))
+            i64::try_from(extent).map(DimExpr::constant).map_err(|_| {
+                format!(
+                    "input extent {extent} exceeds i64::MAX; reduce the dimension before compiling"
+                )
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let type_info = TypeInfo::new(input.dtype, shape);
@@ -382,6 +389,43 @@ mod tests {
                 Some(DataType::Float32),
                 Some(DataType::Float16)
             ]
+        );
+    }
+
+    #[test]
+    fn absent_dtype_adapter_preserves_mixed_types_and_leaves_unknown_metadata_unresolved() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let x = graph.create_value(DataType::Float16, static_shape([2, 4]));
+        let mut node = Node::new(NodeId(0), "Dropout", vec![Some(x)], vec![]);
+        node.outputs = vec![Some(ValueId(100)), None];
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &node).unwrap(),
+            vec![Some(DataType::Float16), Some(DataType::Bool)]
+        );
+        let mut unknown = node.clone();
+        unknown.op_type = "NotRegistered".into();
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &unknown).unwrap(),
+            vec![None, None]
+        );
+        graph.mark_value_shape_unknown(x);
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &node).unwrap(),
+            vec![None, None]
+        );
+        graph.mark_value_shape_known(x);
+        graph.mark_value_type_unknown(x);
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &node).unwrap(),
+            vec![None, None]
+        );
+        graph.mark_value_type_known(x);
+        node.inputs[0] = Some(ValueId(999));
+        let error = infer_node_output_dtypes(&graph, &node).unwrap_err();
+        assert!(
+            error.contains("999") && error.contains("missing"),
+            "{error}"
         );
     }
 

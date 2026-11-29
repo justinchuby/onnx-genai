@@ -42,6 +42,13 @@ pub struct LayerNormKernel {
 pub struct LayerNormFactory;
 impl KernelFactory for LayerNormFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if let Some(attribute) = node.attr("stash_type")
+            && attribute.as_int() != Some(1)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "LayerNormalization: stash_type {attribute:?} is unsupported by this kernel; use FLOAT stash_type=1 or select an EP that implements the requested accumulation precision"
+            )));
+        }
         Ok(Box::new(LayerNormKernel {
             axis: node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1),
             epsilon: node
@@ -545,6 +552,38 @@ fn layer_norm_into(
 mod tests {
     use super::*;
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
+
+    #[test]
+    fn layernorm_factory_rejects_unsupported_stash_even_when_stats_are_omitted() {
+        for outputs in [1, 3] {
+            let mut node = Node::new(
+                onnx_runtime_ir::NodeId(0),
+                "LayerNormalization",
+                vec![],
+                vec![],
+            );
+            node.outputs = vec![None; outputs];
+            for attribute in [
+                onnx_runtime_ir::Attribute::Int(16),
+                onnx_runtime_ir::Attribute::Int(11),
+                onnx_runtime_ir::Attribute::Float(1.0),
+            ] {
+                node.attributes.insert("stash_type".into(), attribute);
+                let error = LayerNormFactory
+                    .create(&node, &[])
+                    .err()
+                    .expect("unsupported accumulation precision must not compile")
+                    .to_string();
+                assert!(
+                    error.contains("stash_type") && error.contains("FLOAT stash_type=1"),
+                    "{error}"
+                );
+            }
+            node.attributes
+                .insert("stash_type".into(), onnx_runtime_ir::Attribute::Int(1));
+            assert!(LayerNormFactory.create(&node, &[]).is_ok());
+        }
+    }
 
     #[test]
     fn layernorm_last_axis_matches_reference() {

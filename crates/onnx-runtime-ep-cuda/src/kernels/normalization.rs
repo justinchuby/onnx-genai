@@ -1696,6 +1696,13 @@ pub struct LayerNormFactory {
 
 impl KernelFactory for LayerNormFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if let Some(attribute) = node.attr("stash_type")
+            && attribute.as_int() != Some(1)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "LayerNormalization: stash_type {attribute:?} is unsupported by this kernel; use FLOAT stash_type=1 or select an EP that implements the requested accumulation precision"
+            )));
+        }
         let axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1);
         let epsilon = node
             .attr("epsilon")

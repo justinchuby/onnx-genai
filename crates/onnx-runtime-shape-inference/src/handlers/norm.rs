@@ -11,6 +11,30 @@ use onnx_runtime_ir::DataType;
 /// `LayerNormalization`: output 0 is the input shape; optional `Mean` and
 /// `InvStdDev` outputs are the input shape with the normalised axes set to `1`.
 pub fn layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let stats_dtype = match ctx.node.attr("stash_type") {
+        None | Some(onnx_runtime_ir::Attribute::Int(1)) => DataType::Float32,
+        Some(onnx_runtime_ir::Attribute::Int(16)) => DataType::BFloat16,
+        Some(attribute) => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.op().into(),
+                detail: format!(
+                    "stash_type {attribute:?} is invalid; expected FLOAT (1) or BFLOAT16 (16)"
+                ),
+            });
+        }
+    };
+    layer_norm_shapes(ctx, Some(stats_dtype))
+}
+
+/// Contributed and pre-standard rules use activation-typed statistics.
+fn activation_stats_layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    layer_norm_shapes(ctx, None)
+}
+
+fn layer_norm_shapes(
+    ctx: &mut InferenceContext,
+    stats_dtype: Option<DataType>,
+) -> Result<(), ShapeInferError> {
     let Some(x) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -22,25 +46,7 @@ pub fn layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     for d in reduced.iter_mut().skip(axis) {
         *d = DimExpr::constant(1);
     }
-    let stats_dtype = if ctx.node.op_type == "LayerNormalization"
-        && ctx.node.is_default_domain()
-        && ctx.opset("") >= 17
-    {
-        match ctx.node.attr("stash_type").and_then(|attr| attr.as_int()) {
-            None | Some(1) => DataType::Float32,
-            Some(16) => DataType::BFloat16,
-            Some(raw) => {
-                return Err(ShapeInferError::Invalid {
-                    op: ctx.op().into(),
-                    detail: format!(
-                        "stash_type {raw} is invalid; expected FLOAT (1) or BFLOAT16 (16)"
-                    ),
-                });
-            }
-        }
-    } else {
-        x.dtype
-    };
+    let stats_dtype = stats_dtype.unwrap_or(x.dtype);
     if ctx.num_outputs() > 1 {
         ctx.set_output(1, stats_dtype, reduced.clone());
     }
@@ -67,20 +73,10 @@ pub fn skip_layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
         *d = DimExpr::constant(1);
     }
     if ctx.num_outputs() > 1 {
-        let dtype = if ctx.node.outputs.get(1).is_some_and(Option::is_none) {
-            DataType::Float32
-        } else {
-            x.dtype
-        };
-        ctx.set_output(1, dtype, reduced.clone());
+        ctx.set_output(1, DataType::Float32, reduced.clone());
     }
     if ctx.num_outputs() > 2 {
-        let dtype = if ctx.node.outputs.get(2).is_some_and(Option::is_none) {
-            DataType::Float32
-        } else {
-            x.dtype
-        };
-        ctx.set_output(2, dtype, reduced);
+        ctx.set_output(2, DataType::Float32, reduced);
     }
     if ctx.num_outputs() > 3 {
         ctx.set_output_type(3, x);
@@ -297,11 +293,17 @@ pub fn reduce(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// Register the normalisation/reduction family.
 pub fn register(reg: &mut InferenceRegistry) {
-    reg.register("", "LayerNormalization", 1, layer_norm);
+    reg.register("", "LayerNormalization", 1, activation_stats_layer_norm);
+    reg.register("", "LayerNormalization", 17, layer_norm);
     // The optimizer emits fused `LayerNormalization` in the `com.microsoft`
     // contrib domain; register the same rule there so the fused op's shape
     // still resolves (identical output-shape semantics as the standard op).
-    reg.register("com.microsoft", "LayerNormalization", 1, layer_norm);
+    reg.register(
+        "com.microsoft",
+        "LayerNormalization",
+        1,
+        activation_stats_layer_norm,
+    );
     reg.register(
         "com.microsoft",
         "SkipLayerNormalization",
@@ -318,9 +320,14 @@ pub fn register(reg: &mut InferenceRegistry) {
         "com.microsoft",
         "SimplifiedLayerNormalization",
         1,
-        layer_norm,
+        activation_stats_layer_norm,
     );
-    reg.register("", "SimplifiedLayerNormalization", 1, layer_norm);
+    reg.register(
+        "",
+        "SimplifiedLayerNormalization",
+        1,
+        activation_stats_layer_norm,
+    );
     reg.register("", "Softmax", 1, softmax);
     reg.register("", "LogSoftmax", 1, softmax);
     reg.register("", "BatchNormalization", 9, batch_norm);

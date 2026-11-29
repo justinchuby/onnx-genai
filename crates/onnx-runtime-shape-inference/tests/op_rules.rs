@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        308,
+        309,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -4037,8 +4037,8 @@ fn skip_layer_norm_emits_x_shaped_skip_bias_sum() {
         1,
     );
     assert_eq!(outs[0].type_info.as_ref().unwrap().dtype, DataType::Float16);
-    assert_eq!(outs[1].type_info.as_ref().unwrap().dtype, DataType::Float16);
-    assert_eq!(outs[2].type_info.as_ref().unwrap().dtype, DataType::Float16);
+    assert_eq!(outs[1].type_info.as_ref().unwrap().dtype, DataType::Float32);
+    assert_eq!(outs[2].type_info.as_ref().unwrap().dtype, DataType::Float32);
     assert_eq!(outs[3].type_info.as_ref().unwrap().dtype, DataType::Float16);
 
     let mut absent = n;
@@ -4055,6 +4055,34 @@ fn skip_layer_norm_emits_x_shaped_skip_bias_sum() {
     );
     assert_eq!(outs[1].type_info.as_ref().unwrap().dtype, DataType::Float32);
     assert_eq!(outs[2].type_info.as_ref().unwrap().dtype, DataType::Float32);
+}
+
+#[test]
+fn contributed_normalization_stat_types_do_not_depend_on_omitted_outputs() {
+    for op in ["SkipLayerNormalization", "SkipSimplifiedLayerNormalization"] {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for absent in [false, true] {
+                let mut n = with_domain(node(op, 3, 4), "com.microsoft");
+                if absent {
+                    n.outputs[1] = None;
+                    n.outputs[2] = None;
+                }
+                let outs = run(
+                    &n,
+                    vec![
+                        tin(dtype, vec![c(2), c(4)]),
+                        tin(dtype, vec![c(2), c(4)]),
+                        tin(dtype, vec![c(4)]),
+                    ],
+                    1,
+                );
+                assert_eq!(outs[0].type_info.as_ref().unwrap().dtype, dtype);
+                assert_eq!(outs[1].type_info.as_ref().unwrap().dtype, DataType::Float32);
+                assert_eq!(outs[2].type_info.as_ref().unwrap().dtype, DataType::Float32);
+                assert_eq!(outs[3].type_info.as_ref().unwrap().dtype, dtype);
+            }
+        }
+    }
 }
 
 fn gqa_inputs(past_capacity: i64, total: Option<i64>) -> Vec<NodeIo> {
@@ -8005,6 +8033,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "LSTM", 1),
     ("", "LSTM", 14),
     ("", "LayerNormalization", 1),
+    ("", "LayerNormalization", 17),
     ("", "LeakyRelu", 1),
     ("", "Less", 1),
     ("", "LessOrEqual", 12),
