@@ -1,93 +1,31 @@
 //! One borrowed layout for external float conversion and final output staging.
 //! Original weight views keep cache identity; this owns no backing or policy.
-use std::{alloc::Layout, ops::Range};
+use std::alloc::Layout;
 
 use onnx_runtime_ep_api::{Result, TensorMut, TensorView, WorkspaceLayout, WorkspaceRequirement};
 use onnx_runtime_ir::DataType;
 
-use super::error;
+use super::dense_inputs::DenseInputSources;
+use super::{MatMulNBitsKernel, error};
 use crate::kernels::projection_input::ProjectionInput;
+use crate::strided::validate_host_storage;
 
 pub(super) struct FloatingWorkspace<'a> {
     pub(super) activation: ProjectionInput<'a>,
     pub(super) bias: Option<ProjectionInput<'a>>,
-    pub(super) layout: WorkspaceLayout<3>,
+    pub(super) layout: WorkspaceLayout<7>,
+    pub(super) weights: DenseInputSources<'a>,
     pub(super) direct_output: bool,
     pub(super) output_elements: usize,
 }
 
-/// Descriptor-only checked span. Strided gaps conservatively count as overlap;
-/// actual allocation bounds and initialized logical values belong to the owner.
-fn storage_span(name: &str, view: &TensorView) -> Result<Option<Range<usize>>> {
-    view.validate().map_err(|source| {
-        error(format!(
-            "{name} descriptor is invalid: {source}; bind valid Host storage"
-        ))
-    })?;
-    if !view.device.is_host_accessible() {
-        return Err(error(format!(
-            "{name} must be Host-accessible, got {:?}; explicitly transfer it to CPU",
-            view.device
-        )));
-    }
-    if view.shape.contains(&0) {
-        return Ok(None);
-    }
-    let bytes = view.dtype.byte_size();
-    if bytes == 0 {
-        return Err(error(format!(
-            "{name} has unsupported zero-width dtype {:?}; bind a supported numeric tensor",
-            view.dtype
-        )));
-    }
-    let invalid = || {
-        error(format!(
-            "{name} shape {:?}, strides {:?}, byte_offset {} has an unaddressable byte span; bind valid Host storage with representable strides and offsets",
-            view.shape, view.strides, view.byte_offset
-        ))
-    };
-    let (mut low, mut high) = (0i128, 0i128);
-    for (&dim, &stride) in view.shape.iter().zip(view.strides) {
-        let extent = ((dim - 1) as i128)
-            .checked_mul(i128::from(stride))
-            .ok_or_else(invalid)?;
-        if extent < 0 {
-            low = low.checked_add(extent).ok_or_else(invalid)?;
-        } else {
-            high = high.checked_add(extent).ok_or_else(invalid)?;
-        }
-    }
-    let low = low.checked_mul(bytes as i128).ok_or_else(invalid)?;
-    let high = high
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(bytes as i128))
-        .ok_or_else(invalid)?;
-    if high
-        .checked_sub(low)
-        .filter(|&n| n <= isize::MAX as i128)
-        .is_none()
-    {
-        return Err(invalid());
-    }
-    let origin = (view.data.0 as usize)
-        .checked_add(view.byte_offset)
-        .ok_or_else(invalid)?;
-    let address = |offset| {
-        isize::try_from(offset)
-            .ok()
-            .and_then(|offset| origin.checked_add_signed(offset))
-            .ok_or_else(invalid)
-    };
-    Ok(Some(address(low)?..address(high)?))
-}
-
 impl<'a> FloatingWorkspace<'a> {
     pub(super) fn new(
-        k: usize,
-        n: usize,
+        kernel: &MatMulNBitsKernel,
         inputs: &'a [TensorView<'a>],
         output: &TensorMut,
     ) -> Result<Self> {
+        let (k, n) = (kernel.k, kernel.n);
         if !(3..=6).contains(&inputs.len()) {
             return Err(error(
                 "float workspace needs 3..=6 input slots; bind complete MatMulNBits inputs",
@@ -117,11 +55,6 @@ impl<'a> FloatingWorkspace<'a> {
                 output.dtype, output.device
             )));
         }
-        let output_elements = onnx_runtime_ir::checked_numel(output.shape)
-            .ok_or_else(|| error("Y element count overflows; reduce output dimensions"))?;
-        let output_layout = Layout::array::<f32>(output_elements).map_err(|_| {
-            error("Y exceeds addressable f32 compute capacity; reduce output dimensions")
-        })?;
         let output_view = TensorView::new(
             onnx_runtime_ep_api::DevicePtr(output.data.0.cast_const()),
             output.dtype,
@@ -130,26 +63,20 @@ impl<'a> FloatingWorkspace<'a> {
             output.device,
         )
         .with_byte_offset(output.byte_offset);
-        let output_span = storage_span("Y", &output_view)?;
-        let mut direct_output = output.dtype == DataType::Float32
-            && output.is_contiguous()
-            && output_span
-                .as_ref()
-                .is_none_or(|span| span.start.is_multiple_of(align_of::<f32>()));
-        const NAMES: [&str; 6] = ["A", "B", "scales", "zero_points", "g_idx", "bias"];
-        for (index, input) in inputs
-            .iter()
-            .enumerate()
-            .filter(|(_, input)| !input.is_absent())
-        {
-            let source = storage_span(NAMES[index], input)?;
-            if let (Some(source), Some(target)) = (source, &output_span)
-                && source.start < target.end
-                && target.start < source.end
-            {
-                direct_output = false;
+        let output_geometry = match output.dtype {
+            DataType::Float32 => validate_host_storage::<f32>("MatMulNBits", "Y", &output_view)?,
+            DataType::Float16 => {
+                validate_host_storage::<half::f16>("MatMulNBits", "Y", &output_view)?
             }
-        }
+            DataType::BFloat16 => {
+                validate_host_storage::<half::bf16>("MatMulNBits", "Y", &output_view)?
+            }
+            _ => unreachable!("validated output dtype"),
+        };
+        let output_elements = output_geometry.elements();
+        let output_layout = Layout::array::<f32>(output_elements).map_err(|_| {
+            error("Y exceeds addressable f32 compute capacity; reduce output dimensions")
+        })?;
         let activation = ProjectionInput::new("MatMulNBits", "A", &inputs[0])?;
         let bias = inputs
             .get(5)
@@ -171,32 +98,51 @@ impl<'a> FloatingWorkspace<'a> {
                 ))
             })
         };
-        let layout = WorkspaceLayout::new([
-            region(
-                "A",
-                if output_elements == 0 {
-                    0
+        let weights = DenseInputSources::new(
+            kernel,
+            &inputs[1],
+            &inputs[2],
+            inputs.get(3).filter(|v| !v.is_absent()),
+            inputs.get(4).filter(|v| !v.is_absent()),
+        )?;
+        let direct_output = output.dtype == DataType::Float32
+            && output.is_contiguous()
+            && (output_elements == 0 || output_view.data_ptr::<f32>().is_aligned())
+            && !activation.geometry().overlaps(output_geometry)
+            && !bias
+                .as_ref()
+                .is_some_and(|v| v.geometry().overlaps(output_geometry))
+            && !weights.overlaps(output_geometry);
+        let layout = if output_elements == 0
+            || (direct_output
+                && activation.staging_elements() == 0
+                && bias.as_ref().is_none_or(|v| v.staging_elements() == 0)
+                && !weights.needs_snapshot())
+        {
+            WorkspaceLayout::EMPTY
+        } else {
+            let [packed, scales, zero_points, groups] = weights.regions()?;
+            WorkspaceLayout::new([
+                region("A", activation.staging_elements())?,
+                region(
+                    "bias",
+                    bias.as_ref().map_or(0, ProjectionInput::staging_elements),
+                )?,
+                if direct_output {
+                    Layout::new::<[f32; 0]>()
                 } else {
-                    activation.staging_elements()
+                    output_layout
                 },
-            )?,
-            region(
-                "bias",
-                if output_elements == 0 {
-                    0
-                } else {
-                    bias.as_ref().map_or(0, ProjectionInput::staging_elements)
-                },
-            )?,
-            if direct_output {
-                Layout::new::<[f32; 0]>()
-            } else {
-                output_layout
-            },
-        ])?;
+                packed,
+                scales,
+                zero_points,
+                groups,
+            ])?
+        };
         Ok(Self {
             activation,
             bias,
+            weights,
             layout,
             direct_output,
             output_elements,

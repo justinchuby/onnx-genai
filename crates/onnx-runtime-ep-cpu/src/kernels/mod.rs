@@ -21,8 +21,6 @@
 //! strides and byte offset) into a dense row-major buffer. This keeps the
 //! per-kernel `unsafe` surface to the two element accessors in this module.
 
-use std::borrow::Cow;
-
 use onnx_runtime_ep_api::{EpError, OpKey, OpRegistry, Result, TensorMut, TensorView};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_ir::opset26::{BIT_CAST_TYPES, CUM_PROD_TYPES};
@@ -2482,42 +2480,6 @@ pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
         }
     }
     Ok(out)
-}
-
-/// Borrow contiguous packed input; strided storage needs only a packed copy.
-pub(super) fn quantized_input_bytes<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u8]>> {
-    if view.is_contiguous() {
-        Ok(Cow::Borrowed(contiguous_u8_slice(view)?))
-    } else {
-        Ok(Cow::Owned(to_dense_bytes(view)?))
-    }
-}
-
-/// Borrow a contiguous host `Uint8` tensor without materializing it.
-pub(crate) fn contiguous_u8_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [u8]> {
-    view.validate()?;
-    require_dtype(view.dtype, DataType::Uint8, "u8 kernel input")?;
-    if !view.device.is_host_accessible() || !view.is_contiguous() {
-        return Err(EpError::InvalidTensorView {
-            reason: "direct u8 slice requires a contiguous host-accessible tensor".into(),
-        });
-    }
-    let elements = view
-        .shape
-        .iter()
-        .try_fold(1usize, |count, &dim| count.checked_mul(dim));
-    let len = elements.ok_or_else(|| EpError::InvalidTensorView {
-        reason: "direct u8 slice element count overflow".into(),
-    })?;
-    if len > isize::MAX as usize {
-        return Err(EpError::InvalidTensorView {
-            reason: "direct u8 slice exceeds isize::MAX".into(),
-        });
-    }
-    // SAFETY: the validated host-accessible contiguous view describes `len`
-    // readable bytes from its element origin; the owning EP bounds-checks the
-    // view against its allocation before kernel dispatch.
-    Ok(unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), len) })
 }
 
 /// Borrow a contiguous host `Float32` tensor without materializing it.

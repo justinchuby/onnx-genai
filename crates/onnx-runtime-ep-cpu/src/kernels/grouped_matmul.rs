@@ -41,7 +41,8 @@ impl<'view, 'storage> RouteSource<'view, 'storage> {
                     ),
                 ));
             }
-        };
+        }
+        .elements();
         std::alloc::Layout::array::<usize>(count).map_err(|_| {
             fail(
                 op,

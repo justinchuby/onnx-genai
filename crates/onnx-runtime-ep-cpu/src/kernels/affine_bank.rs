@@ -20,7 +20,8 @@ struct Storage<'a, T> {
 }
 impl<'a, T: NumericElem> Storage<'a, T> {
     fn new(name: &str, view: &'a TensorView<'_>) -> Result<Self> {
-        let count = crate::strided::validate_host_storage::<T>("Affine expert bank", name, view)?;
+        let count = crate::strided::validate_host_storage::<T>("Affine expert bank", name, view)?
+            .elements();
         let &[experts, width, columns] = view.shape else {
             return Err(error(format!(
                 "{name} shape {:?} must have rank three [experts, rows, columns]",
