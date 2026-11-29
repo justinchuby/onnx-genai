@@ -3,6 +3,16 @@ use super::*;
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};
 
+enum NativeStreamDelivery<'a, 'callback> {
+    Tokens(Option<&'a mut GenerateTokenCallback<'callback>>),
+    Batches(&'a mut dyn crate::TokenBatchSink),
+}
+
+enum PreparedNativeDelivery<'a, 'b, 'callback> {
+    Tokens(&'a mut Option<&'b mut GenerateTokenCallback<'callback>>),
+    Batch(Box<dyn crate::TokenBatchPermit>),
+}
+
 impl Engine {
     /// Whether plain token requests are served by the Native decoder participant.
     /// Authored suspension eligibility is checked separately before admission.
@@ -40,8 +50,48 @@ impl Engine {
         request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         authority: StreamingGenerationControl,
+        admission_callback: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_committed_native_stream(
+            session_id,
+            request,
+            tool_call_policy,
+            authority,
+            admission_callback,
+            NativeStreamDelivery::Tokens(callback),
+        )
+    }
+
+    /// Atomically admit each verified Native block to a pre-reserved bounded
+    /// sink. A committed batch remains durable if the receiver later cancels.
+    pub fn generate_committed_batches_with_tool_policy_sink(
+        &mut self,
+        session_id: Option<SessionId>,
+        request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        authority: StreamingGenerationControl,
+        admission_callback: Option<&mut dyn FnMut()>,
+        sink: &mut dyn crate::TokenBatchSink,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_committed_native_stream(
+            session_id,
+            request,
+            tool_call_policy,
+            authority,
+            admission_callback,
+            NativeStreamDelivery::Batches(sink),
+        )
+    }
+
+    fn generate_committed_native_stream(
+        &mut self,
+        session_id: Option<SessionId>,
+        request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        authority: StreamingGenerationControl,
         mut admission_callback: Option<&mut dyn FnMut()>,
-        mut callback: Option<&mut GenerateTokenCallback<'_>>,
+        mut delivery: NativeStreamDelivery<'_, '_>,
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.discard_committed_output_publications();
         self.require_workflow_execution_admitted()?;
@@ -52,6 +102,14 @@ impl Engine {
         );
         NativeGenerationCursor::validate(&self.workflow)?;
         let mut options = request.options;
+        if options.speculative_mode.is_none()
+            && matches!(
+                self.speculative_mode,
+                SpeculativeMode::NgramSimple(_) | SpeculativeMode::PromptLookup { .. }
+            )
+        {
+            options.speculative_mode = Some(self.speculative_mode.clone());
+        }
         options.validate()?;
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
@@ -63,10 +121,34 @@ impl Engine {
         );
         let chain = self.build_governed_processor_chain(&options, false)?;
         let observer = self.tool_call_observer(&tool_call_policy, &options)?;
-        anyhow::ensure!(
-            native_speculation_plan(&options, &chain).is_none(),
-            "this committed streaming cursor requires a complete single-token authored iteration; select ordinary decoding until the declared speculative block has an admitted streaming commit participant"
-        );
+        // Legacy per-token callbacks retain their single-token durable boundary.
+        let plan = if matches!(delivery, NativeStreamDelivery::Batches(_)) && observer.is_none() {
+            native_speculation_plan(&options, &chain)
+        } else {
+            None
+        };
+        let speculation = match plan.as_ref().map(|plan| (plan.kind, plan.width)) {
+            Some((NativeSpeculationKind::NgramSimple(config), width)) => Some(
+                crate::native_speculative::NativeSpeculativeExecution::ngram_simple(config, width),
+            ),
+            Some((NativeSpeculationKind::PromptLookup { ngram, max_tokens }, width)) => Some(
+                crate::native_speculative::NativeSpeculativeExecution::prompt_lookup(
+                    ngram, max_tokens, width,
+                )?,
+            ),
+            Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
+                "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
+            ),
+            None => None,
+        };
+        let runtime = if speculation.is_some() {
+            Some(self.workflow.iteration_runtime(
+                onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+            )?)
+        } else {
+            None
+        };
+        NativeGenerationCursor::validate(runtime.as_deref().unwrap_or(&self.workflow))?;
         let target = match session_id {
             Some(id) => NativeSessionTarget::Conversation(id),
             None => NativeSessionTarget::CachedRequest(self.default_native_session()?),
@@ -142,6 +224,7 @@ impl Engine {
                 self.native_session
                     .as_mut()
                     .context("Native streaming decoder session is unavailable")?,
+                runtime.as_deref().unwrap_or(&self.workflow),
                 &self.workflow,
                 self.tokenizer
                     .as_deref()
@@ -153,17 +236,33 @@ impl Engine {
                 chain,
                 observer,
                 &authority,
+                speculation,
             )?;
             loop {
+                // Own queue capacity before decoder work and physical commit.
+                // The permit's publish operation cannot allocate, wait or fail.
+                let prepared_delivery = match &mut delivery {
+                    NativeStreamDelivery::Batches(sink) => {
+                        PreparedNativeDelivery::Batch(sink.reserve()?)
+                    }
+                    NativeStreamDelivery::Tokens(callback) => {
+                        PreparedNativeDelivery::Tokens(callback)
+                    }
+                };
                 let pending = cursor.advance(
                     self.native_session
                         .as_mut()
                         .context("Native streaming decoder session is unavailable")?,
-                    &self.workflow,
+                    runtime.as_deref().unwrap_or(&self.workflow),
                     self.tokenizer
                         .as_deref()
                         .context("Native streaming requires the package tokenizer")?,
                     &quantum,
+                    turn.as_ref()
+                        .context(
+                            "Native streaming lost its admitted physical authority before advance",
+                        )?
+                        .output_authority(),
                 )?;
                 // Materialize the complete replacement while physical rollback
                 // remains possible. Previous immutable history stays funded.
@@ -171,8 +270,10 @@ impl Engine {
                     pending.prompt_tokens(),
                     pending.generated_tokens(),
                 )?;
+                let speculative_stats = pending.speculative_stats();
                 let commit = quantum.begin_commit()?;
-                turn.take()
+                let physical = turn
+                    .take()
                     .context("Native streaming lost its admitted physical quantum")?
                     .commit()
                     .context("commit Native streaming physical state")?;
@@ -184,28 +285,46 @@ impl Engine {
                 state.tokens = history;
                 state.last_access = stamp;
                 self.native_active_session = Some(id);
-                let committed = pending.commit(commit.finish())?;
+                let committed = pending.commit(commit.finish(), physical)?;
+                self.last_speculative_stats = speculative_stats;
                 let (events, continuation) = committed.into_parts();
-                // Delivery happens after both physical and logical state commit.
-                // An error here must never invoke the preceding turn's rollback.
-                for event in events {
-                    if authority
-                        .generation_control()
-                        .observe_after_commit(GenerationBoundary::BeforeOutputPublication)?
-                    {
-                        return Err(GenerationCancelled {
-                            boundary: GenerationBoundary::BeforeOutputPublication,
+                // The whole queue-admitted batch is durable. Per-frame/network
+                // cancellation cannot retroactively split its physical commit.
+                match prepared_delivery {
+                    PreparedNativeDelivery::Batch(permit) => {
+                        #[cfg(any(test, feature = "test-output-staging"))]
+                        let published_count = events.len();
+                        permit.publish(events);
+                        #[cfg(any(test, feature = "test-output-staging"))]
+                        if let Some(gate) = &self.native_stream_test_gate {
+                            gate.after_batch(
+                                published_count,
+                                authority.generation_control().clone(),
+                            );
                         }
-                        .into());
                     }
-                    if let Some(deliver) = callback.as_deref_mut() {
-                        deliver(event).context("deliver a committed Native streaming quantum; the published prefix remains durable")?;
+                    PreparedNativeDelivery::Tokens(callback) => {
+                        for event in events {
+                            if authority
+                                .generation_control()
+                                .observe_after_commit(GenerationBoundary::BeforeOutputPublication)?
+                            {
+                                return Err(GenerationCancelled {
+                                    boundary: GenerationBoundary::BeforeOutputPublication,
+                                }
+                                .into());
+                            }
+                            if let Some(deliver) = callback.as_deref_mut() {
+                                deliver(event).context("deliver a committed Native streaming quantum; the published prefix remains durable")?;
+                            }
+                        }
                     }
                 }
                 match continuation {
                     NativeQuantumContinuation::Terminal(response) => {
                         let completed = authority.finish_response()?;
-                        let mut result = response.complete(&self.workflow, completed)?;
+                        let mut result = response
+                            .complete(runtime.as_deref().unwrap_or(&self.workflow), completed)?;
                         result.budget_cap = budget_cap;
                         result.retained_cache_tokens = self
                             .native_session
@@ -220,7 +339,10 @@ impl Engine {
                         self.evict_native_sessions(id);
                         return Ok(result);
                     }
-                    NativeQuantumContinuation::Continue(next) => cursor = next,
+                    NativeQuantumContinuation::Continue(next) => {
+                        self.last_speculative_stats = next.speculative_stats();
+                        cursor = next;
+                    }
                 }
                 quantum = authority.begin_quantum()?;
                 let context = self
@@ -709,6 +831,775 @@ mod tests {
                 "retry must retain exact selected and contextual alternative text"
             );
             same_physical_state(&mut engine, &mut reference)?;
+        }
+        Ok(())
+    }
+    mod ngram_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_ngram_decoder.rs"
+        ));
+    }
+    fn ngram_engine(root: &Path, enabled: bool) -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            root,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                speculative_mode: if enabled {
+                    SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(1, 2, 7)?)
+                } else {
+                    SpeculativeMode::None
+                },
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    }
+    struct RecordedBatchSink {
+        batches: Arc<std::sync::Mutex<Vec<crate::CommittedTokenBatch>>>,
+        cancel: Option<StreamingGenerationControl>,
+        reserve_count: usize,
+        fail_at: Option<usize>,
+    }
+    struct RecordedBatchPermit {
+        batches: Arc<std::sync::Mutex<Vec<crate::CommittedTokenBatch>>>,
+        cancel: Option<StreamingGenerationControl>,
+    }
+    impl crate::TokenBatchPermit for RecordedBatchPermit {
+        fn publish(self: Box<Self>, batch: crate::CommittedTokenBatch) {
+            self.batches.lock().unwrap().push(batch);
+            if let Some(control) = self.cancel {
+                control.cancel();
+            }
+        }
+    }
+    impl crate::TokenBatchSink for RecordedBatchSink {
+        fn reserve(&mut self) -> anyhow::Result<Box<dyn crate::TokenBatchPermit>> {
+            self.reserve_count += 1;
+            anyhow::ensure!(
+                self.fail_at != Some(self.reserve_count),
+                "intentional precommit batch queue refusal"
+            );
+            Ok(Box::new(RecordedBatchPermit {
+                batches: self.batches.clone(),
+                cancel: self.cancel.clone(),
+            }))
+        }
+    }
+    #[test]
+    fn native_ngram_batch_cancel_queue_refusal_and_forward_error_preserve_named_and_cached_prefix()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let token = cycle[0];
+        for named in [false, true] {
+            for mode in ["cancel", "queue", "forward", "verify_cancel"] {
+                let mut engine = ngram_engine(root.path(), true)?;
+                let mut reference = ngram_engine(root.path(), false)?;
+                let session = named.then(|| engine.create_session()).transpose()?;
+                let reference_session = named.then(|| reference.create_session()).transpose()?;
+                if let (Some(id), Some(reference_id)) = (session, reference_session) {
+                    let mut warm = request(vec![token], 1, false);
+                    warm.options.speculative_mode = Some(SpeculativeMode::None);
+                    engine.generate_in_session(id, warm.clone())?;
+                    reference.generate_in_session(reference_id, warm)?;
+                }
+                let forwards = Arc::new(AtomicUsize::new(0));
+                let observed = forwards.clone();
+                let fail_forward = mode == "forward";
+                let cancel_verifier = mode == "verify_cancel";
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let probe = cancelled.clone();
+                let authority = crate::GenerationControl::from_cancellation_probe(move || {
+                    probe.load(Ordering::Acquire)
+                })
+                .with_checkpoint(move |boundary| {
+                    if boundary == GenerationBoundary::AfterDecoderForward {
+                        let number = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                        anyhow::ensure!(
+                            !fail_forward || number != 2,
+                            "intentional second block Native forward fault"
+                        );
+                    }
+                    if cancel_verifier
+                        && boundary == GenerationBoundary::AfterVerifier
+                        && observed.load(Ordering::SeqCst) == 2
+                    {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                })
+                .into_streaming()?;
+                let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut sink = RecordedBatchSink {
+                    batches: batches.clone(),
+                    cancel: (mode == "cancel").then(|| authority.clone()),
+                    reserve_count: 0,
+                    fail_at: (mode == "queue").then_some(2),
+                };
+                let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+                let error = engine.generate_committed_batches_with_tool_policy_sink(session, request(prompt.clone(), 6, false), ToolCallPolicy::Disabled, authority, None, &mut sink).expect_err("interrupted second quantum must stop without rolling back its durable first batch");
+                match mode {
+                    "cancel" | "verify_cancel" => assert!(
+                        error.downcast_ref::<GenerationCancelled>().is_some(),
+                        "{error:#}"
+                    ),
+                    "queue" => assert!(
+                        format!("{error:#}").contains("batch queue refusal"),
+                        "{error:#}"
+                    ),
+                    _ => assert!(
+                        format!("{error:#}").contains("second block Native forward fault"),
+                        "{error:#}"
+                    ),
+                }
+                let batches = batches.lock().unwrap();
+                assert_eq!(batches.len(), 1, "only one complete durable batch");
+                assert!(
+                    batches[0].len() > 1,
+                    "must exercise a real verified multi-token block"
+                );
+                let ids = batches[0]
+                    .events()
+                    .iter()
+                    .map(|event| event.token_id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    ids,
+                    vec![cycle[0], cycle[1], cycle[2], cycle[0]],
+                    "N=1 M=2 accepts guaranteed + two copied tokens + bonus"
+                );
+                assert!(
+                    engine.last_speculative_stats().accepted_tokens > 1,
+                    "single-token callbacks cannot satisfy this test"
+                );
+                let expected = match reference_session {
+                    Some(id) => reference
+                        .generate_in_session(id, request(prompt.clone(), ids.len(), false))?,
+                    None => reference.generate(request(prompt.clone(), ids.len(), false))?,
+                };
+                assert_eq!(ids.as_slice(), expected.token_ids.as_ref());
+                let logical = session.map_or_else(
+                    || {
+                        engine
+                            .native_sessions
+                            .values()
+                            .find(|state| !state.tokens.is_empty())
+                            .unwrap()
+                            .tokens
+                            .clone()
+                    },
+                    |id| engine.native_sessions[&id].tokens.clone(),
+                );
+                let mut expected_history = prompt.clone();
+                expected_history.extend_from_slice(&ids);
+                assert_eq!(logical.as_ref(), expected_history.as_slice());
+                let mut oracle =
+                    cycle_physical_oracle(root.path(), cycle, named, &prompt, 3, 3, false)?;
+                same_physical_state(&mut engine, &mut oracle)?;
+                assert!(
+                    engine.take_committed_workflow_publications().is_empty(),
+                    "an interrupted response has no final publications"
+                );
+                drop(batches);
+                let mut continuation = expected_history;
+                continuation.push(token);
+                let mut retry = request(continuation, 1, false);
+                retry.options.speculative_mode = Some(SpeculativeMode::None);
+                let actual = match session {
+                    Some(id) => engine.generate_in_session(id, retry.clone())?,
+                    None => engine.generate(retry.clone())?,
+                };
+                let control = match reference_session {
+                    Some(id) => reference.generate_in_session(id, retry)?,
+                    None => reference.generate(retry)?,
+                };
+                assert_eq!(actual.token_ids, control.token_ids);
+                assert_eq!(actual.text, control.text);
+                let past = oracle.native_session.as_ref().unwrap().current_len();
+                oracle
+                    .native_session
+                    .as_mut()
+                    .unwrap()
+                    .decode(&[cycle[0], token], past)?;
+                same_physical_state(&mut engine, &mut oracle)?;
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn native_ngram_intermediate_budget_refusal_after_forward_has_no_batch_and_recovers_state()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let token = ngram_fixture::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        // Forward scratch can retire after pressure is installed. Give the
+        // selected token a real, bounded publication payload larger than those
+        // scratch credits; do not assume every already-funded batch must fail.
+        let piece_bytes = 16 * 1024;
+        let tokenizer_path = root.path().join("tokenizer.json");
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path)?)?;
+        let vocab = tokenizer["model"]["vocab"]
+            .as_object_mut()
+            .context("publication pressure fixture requires its declared vocabulary")?;
+        let spelling = vocab
+            .iter()
+            .find(|(_, id)| id.as_u64() == Some(u64::from(token)))
+            .map(|(spelling, _)| spelling.clone())
+            .context("publication pressure fixture's selected token is absent")?;
+        vocab.remove(&spelling);
+        vocab.insert("q".repeat(piece_bytes), serde_json::Value::from(token));
+        std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer)?)?;
+        for named in [false, true] {
+            let mut engine = ngram_engine(root.path(), true)?;
+            let mut reference = ngram_engine(root.path(), true)?;
+            let session = named.then(|| engine.create_session()).transpose()?;
+            let reference_session = named.then(|| reference.create_session()).transpose()?;
+            if let (Some(id), Some(reference_id)) = (session, reference_session) {
+                let mut warm = request(vec![token], 1, false);
+                warm.options.speculative_mode = Some(SpeculativeMode::None);
+                engine.generate_in_session(id, warm.clone())?;
+                reference.generate_in_session(reference_id, warm)?;
+            }
+            let baseline = session.map(|id| engine.native_sessions[&id].tokens.clone());
+            let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let scope = engine.processor_allocation_scope()?;
+            let pressure = Arc::new(std::sync::Mutex::new(None));
+            let held = pressure.clone();
+            let forwards = Arc::new(AtomicUsize::new(0));
+            let observed = forwards.clone();
+            let authority = crate::GenerationControl::new()
+                .with_checkpoint(move |boundary| {
+                    if boundary == GenerationBoundary::AfterDecoderForward {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Verification may release earlier forward scratch. Apply
+                    // real quota pressure after that work and before selection.
+                    if boundary == GenerationBoundary::AfterVerifier {
+                        let available = scope
+                            .memory_governor()
+                            .available(onnx_runtime_memory_api::Tier::Host);
+                        anyhow::ensure!(available > 0, "pressure fixture needs positive real canonical headroom before it can exhaust it");
+                        *held.lock().unwrap() = Some(scope.reserve_external(
+                            available,
+                            crate::ProcessorAllocationRole::Scratch,
+                        )?);
+                        anyhow::ensure!(scope.memory_governor().available(onnx_runtime_memory_api::Tier::Host) == 0, "real canonical Host headroom must be exhausted before publication admission");
+                    }
+                    Ok(())
+                })
+                .into_streaming()?;
+            let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut sink = RecordedBatchSink {
+                batches: batches.clone(),
+                cancel: None,
+                reserve_count: 0,
+                fail_at: None,
+            };
+            let mut generation = request(vec![token; 6], 6, false);
+            generation.options.max_constraint_bytes = piece_bytes * 8;
+            let error = engine
+                .generate_committed_batches_with_tool_policy_sink(
+                    session,
+                    generation.clone(),
+                    ToolCallPolicy::Disabled,
+                    authority,
+                    None,
+                    &mut sink,
+                )
+                .expect_err("real governed pressure after forward must refuse unpublished work");
+            assert_eq!(forwards.load(Ordering::SeqCst), 1, "{error:#}");
+            let diagnostic = format!("{error:#}");
+            assert!(
+                diagnostic.contains("shared Host/process capacity before allocation")
+                    && diagnostic.contains("headroom"),
+                "must refuse real governed capacity admission, not a synthetic checkpoint error: {diagnostic}"
+            );
+            let published = batches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|batch| {
+                    batch
+                        .events()
+                        .iter()
+                        .map(|event| event.token_id)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                published.is_empty(),
+                "named={named}: quota refusal must precede every batch; published={published:?}; stats={:?}; {diagnostic}",
+                engine.last_speculative_stats()
+            );
+            assert!(
+                pressure.lock().unwrap().is_some(),
+                "the real pressure owner must be acquired before the subsequent publication refusal: {error:#}"
+            );
+            if let Some(id) = session {
+                assert_eq!(engine.native_sessions[&id].tokens, baseline.unwrap());
+                assert!(engine.native_sessions[&id].poison.is_none());
+            } else {
+                assert!(
+                    engine
+                        .native_sessions
+                        .values()
+                        .all(|state| state.tokens.is_empty())
+                );
+            }
+            drop(pressure.lock().unwrap().take());
+            let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.host_contents(), after.host_contents());
+            assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+            let actual = match session {
+                Some(id) => engine.generate_in_session(id, generation.clone())?,
+                None => engine.generate(generation.clone())?,
+            };
+            let expected = match reference_session {
+                Some(id) => reference.generate_in_session(id, generation)?,
+                None => reference.generate(generation)?,
+            };
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.text, expected.text);
+            same_physical_state(&mut engine, &mut reference)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn metadata_mtp_default_stream_stays_single_token_and_explicit_none_disables_proposer_execution()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        ngram_fixture::copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full"),
+            root.path(),
+        )?;
+        let path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+        // The synthetic target is still independently verified greedily. This
+        // authored opt-in exercises automatic loading, not a named-model rule.
+        metadata["speculative"]["distribution_preserving"] = serde_yaml::Value::Bool(true);
+        std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+        let load = |auto_enable_mtp| {
+            Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    auto_enable_mtp,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut enabled = load(true)?;
+        let mut disabled = load(false)?;
+        assert!(
+            enabled.mtp.is_some() && matches!(enabled.speculative_mode, SpeculativeMode::Mtp(_)),
+            "the control must actually auto-load a declared MTP head"
+        );
+        assert!(
+            disabled.mtp.is_none() && disabled.speculative_mode == SpeculativeMode::None,
+            "explicit none must disable auto-loading, not merely hide its counters"
+        );
+        let generation = request(vec![0, 1], 3, false);
+        let expected = disabled.generate(generation.clone())?;
+        assert_eq!(
+            disabled.last_speculative_stats(),
+            SpeculativeStats::default()
+        );
+        enabled.generate(generation.clone())?;
+        assert!(
+            enabled.last_speculative_stats().verification_steps > 0,
+            "positive control must run the real MTP verifier"
+        );
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = RecordedBatchSink {
+            batches: batches.clone(),
+            cancel: None,
+            reserve_count: 0,
+            fail_at: None,
+        };
+        let actual = enabled.generate_committed_batches_with_tool_policy_sink(
+            None,
+            generation,
+            ToolCallPolicy::Disabled,
+            StreamingGenerationControl::new(),
+            None,
+            &mut sink,
+        )?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(
+            enabled.last_speculative_stats(),
+            SpeculativeStats::default(),
+            "ordinary streaming must not silently select unsupported MTP block commits"
+        );
+        let batches = batches.lock().unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(crate::CommittedTokenBatch::len)
+                .sum::<usize>(),
+            actual.token_ids.len()
+        );
+        assert!(
+            batches.iter().all(|batch| batch.len() <= 1),
+            "unchanged MTP-model ordinary streaming retains M=1 durability"
+        );
+        Ok(())
+    }
+    #[test]
+    fn native_ngram_buffered_and_streamed_final_publications_reach_only_engine_owner_after_success()
+    -> anyhow::Result<()> {
+        use crate::pipeline::{OutputFinality, WorkflowOutputPublication};
+        let root = tempfile::tempdir()?;
+        let token = ngram_fixture::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        for stream in [false, true] {
+            for named in [false, true] {
+                let mut engine = ngram_engine(root.path(), true)?;
+                assert!(
+                    matches!(engine.resolved_speculative_mode(), SpeculativeMode::NgramSimple(config) if config.size_n() == 1 && config.size_m() == 2 && config.min_hits() == 7)
+                );
+                let session = named.then(|| engine.create_session()).transpose()?;
+                let generation = request(vec![token; 6], 6, false);
+                let result = if stream {
+                    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let mut sink = RecordedBatchSink {
+                        batches: batches.clone(),
+                        cancel: None,
+                        reserve_count: 0,
+                        fail_at: None,
+                    };
+                    let result = engine.generate_committed_batches_with_tool_policy_sink(
+                        session,
+                        generation,
+                        ToolCallPolicy::Disabled,
+                        StreamingGenerationControl::new(),
+                        None,
+                        &mut sink,
+                    )?;
+                    assert!(batches.lock().unwrap().iter().any(|batch| batch.len() > 1));
+                    result
+                } else {
+                    match session {
+                        Some(id) => engine.generate_in_session(id, generation)?,
+                        None => engine.generate(generation)?,
+                    }
+                };
+                assert_eq!(result.token_ids.as_ref(), vec![token; 6].as_slice());
+                assert!(engine.last_speculative_stats().verification_steps > 0);
+                let publications = engine.take_committed_workflow_publications();
+                assert!(
+                    !publications.is_empty(),
+                    "variant response finality must not be stranded in an inaccessible child queue"
+                );
+                let mut tokens = Vec::new();
+                for publication in publications {
+                    match publication {
+                        WorkflowOutputPublication::Materialized {
+                            output,
+                            payload,
+                            finality,
+                            ..
+                        }
+                        | WorkflowOutputPublication::Event {
+                            output,
+                            payload,
+                            finality,
+                            ..
+                        } => {
+                            assert_eq!(
+                                finality,
+                                OutputFinality::Final,
+                                "commit-only outputs must not advertise provisional finality"
+                            );
+                            if output == onnx_genai_metadata::decoder_workflow::TOKENS_OUTPUT {
+                                tokens.extend(payload.to_vec_i64()?);
+                            }
+                        }
+                        other => anyhow::bail!(
+                            "unexpected publication after successful stateless Native response: {other:?}"
+                        ),
+                    }
+                }
+                assert_eq!(
+                    tokens,
+                    vec![i64::from(token); 6],
+                    "real emitted block payloads must retain all selected IDs in authored order"
+                );
+                assert!(
+                    engine.take_committed_workflow_publications().is_empty(),
+                    "final output ownership transfers once"
+                );
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn native_ngram_prepared_buffered_output_rejects_unrelated_physical_turn_receipt()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mut engine = ngram_engine(root.path(), true)?;
+        let mut foreign = ngram_engine(root.path(), true)?;
+        let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+        let own_id = engine.default_native_session()?;
+        let foreign_id = foreign.default_native_session()?;
+        let turn = NativeDecoderTurnParticipant::admit_reset(
+            &mut engine,
+            NativeSessionTarget::CachedRequest(own_id),
+            &prompt,
+        )?;
+        let other = NativeDecoderTurnParticipant::admit_reset(
+            &mut foreign,
+            NativeSessionTarget::CachedRequest(foreign_id),
+            &prompt,
+        )?;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let options = request(prompt.clone(), 4, true).options;
+        let chain = engine.build_governed_processor_chain(&options, false)?;
+        let runtime = engine.workflow.iteration_runtime(
+            onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+        )?;
+        let mut stats = SpeculativeStats::default();
+        let staged = crate::native_speculative::NativeSpeculativeDriver::new_ngram_simple(
+            engine.native_session.as_mut().unwrap(),
+            crate::NgramSimpleConfig::new(1, 2, 1)?,
+            3,
+        )
+        .generate(
+            &prompt,
+            &options,
+            &chain,
+            engine.tokenizer.as_ref().unwrap(),
+            runtime,
+            &engine.workflow,
+            &turn.output_authority,
+            &mut stats,
+            None,
+            None,
+        )?;
+        assert!(
+            stats.multi_token_accepts > 0,
+            "the prepared owner must contain actual Native verified output"
+        );
+        assert!(
+            engine.take_committed_workflow_publications().is_empty(),
+            "physical commit has not yet authorized final output"
+        );
+        let unrelated = other.commit()?;
+        let error = staged.complete(unrelated).expect_err(
+            "a successful foreign physical turn cannot authorize these workflow outputs",
+        );
+        assert!(
+            format!("{error:#}").contains("another physical turn"),
+            "{error:#}"
+        );
+        assert!(engine.take_committed_workflow_publications().is_empty());
+        turn.abort(
+            &mut engine,
+            crate::pipeline::TurnAbortReason::ExecutionFailure,
+        )?;
+        let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.host_contents(), after.host_contents());
+        assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+        Ok(())
+    }
+    fn ngram_cycle_fixture() -> anyhow::Result<(tempfile::TempDir, [TokenId; 3])> {
+        let root = tempfile::tempdir()?;
+        let ids = ngram_fixture::build_cycle(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        Ok((root, ids))
+    }
+
+    /// Independent physical oracle: explicit known token rows, no proposer,
+    /// cursor, acceptance, stop parser or production prefix-restoration helper.
+    fn cycle_physical_oracle(
+        root: &Path,
+        cycle: [TokenId; 3],
+        named: bool,
+        prompt: &[TokenId],
+        verify_width: usize,
+        retained: usize,
+        rewrite_last: bool,
+    ) -> anyhow::Result<Engine> {
+        let mut oracle = ngram_engine(root, false)?;
+        if named {
+            let id = oracle.create_session()?;
+            let mut warm = request(vec![cycle[0]], 1, false);
+            warm.options.speculative_mode = Some(SpeculativeMode::None);
+            oracle.generate_in_session(id, warm)?;
+        }
+        let native = oracle.native_session.as_mut().unwrap();
+        let past = native.current_len();
+        native.decode(&prompt[past..], past)?;
+        let draft = cycle
+            .iter()
+            .copied()
+            .cycle()
+            .take(verify_width)
+            .collect::<Vec<_>>();
+        native.decode_verify(&draft, prompt.len())?;
+        if rewrite_last {
+            native.rewind(prompt.len() + retained - 1)?;
+            native.decode(&draft[retained - 1..retained], prompt.len() + retained - 1)?;
+        } else if retained < verify_width {
+            native.rewind(prompt.len() + retained)?;
+        }
+        Ok(oracle)
+    }
+    #[test]
+    fn native_ngram_multi_token_eos_stop_and_context_cuts_restore_exact_retained_prefix_and_continue_session()
+    -> anyhow::Result<()> {
+        for mode in ["eos", "stop", "context"] {
+            let (root, ids) = ngram_cycle_fixture()?;
+            if mode == "context" {
+                // GenerateOptions::max_context is a fallback only when the
+                // package omits its model bound. Keep the real graph's declared
+                // position table so a subsequent uncapped request can continue.
+                let path = root.path().join("inference_metadata.yaml");
+                let mut metadata: serde_yaml::Value =
+                    serde_yaml::from_slice(&std::fs::read(&path)?)?;
+                metadata["model"]
+                    .as_mapping_mut()
+                    .context("context fixture requires its declared model metadata")?
+                    .remove(serde_yaml::Value::String("max_sequence_length".into()));
+                std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+            }
+            let mut engine = ngram_engine(root.path(), true)?;
+            let mut reference = ngram_engine(root.path(), false)?;
+            let session = engine.create_session()?;
+            let control_session = reference.create_session()?;
+            let mut warm = request(vec![ids[0]], 1, false);
+            warm.options.speculative_mode = Some(SpeculativeMode::None);
+            engine.generate_in_session(session, warm.clone())?;
+            reference.generate_in_session(control_session, warm)?;
+            let prompt = ids.iter().copied().cycle().take(6).collect::<Vec<_>>();
+            let mut generation = request(prompt.clone(), 6, false);
+            match mode {
+                "eos" => {
+                    generation.options.stop_on_eos = true;
+                    generation.options.eos_token_id = Some(ids[1]);
+                }
+                "stop" => {
+                    generation.options.stop_sequences =
+                        vec![crate::StopSequence::Tokens(vec![ids[0], ids[1]])]
+                }
+                _ => generation.options.max_context = Some(prompt.len() + 2),
+            }
+            if mode == "context" {
+                assert_eq!(
+                    engine.effective_max_context(&generation.options),
+                    Some(prompt.len() + 2)
+                );
+                assert_eq!(
+                    reference.effective_max_context(&generation.options),
+                    Some(prompt.len() + 2)
+                );
+            }
+            let expected = reference.generate_in_session(control_session, generation.clone())?;
+            let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut sink = RecordedBatchSink {
+                batches: batches.clone(),
+                cancel: None,
+                reserve_count: 0,
+                fail_at: None,
+            };
+            let actual = engine.generate_committed_batches_with_tool_policy_sink(
+                Some(session),
+                generation,
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                &mut sink,
+            )?;
+            assert_eq!(actual.token_ids, expected.token_ids, "{mode}");
+            assert_eq!(actual.text, expected.text, "{mode}");
+            assert_eq!(actual.finish_reason, expected.finish_reason, "{mode}");
+            assert_eq!(
+                actual.token_ids.as_ref(),
+                &ids[..2],
+                "a real wider verify must cut before the third accepted candidate or bonus: {mode}"
+            );
+            let statistics = engine.last_speculative_stats();
+            assert!(
+                statistics.verification_steps > 0 && statistics.proposed_tokens > 0,
+                "{mode}: must execute actual Native speculative verification"
+            );
+            let batches = batches.lock().unwrap();
+            let selected = batches
+                .iter()
+                .flat_map(|batch| batch.events())
+                .map(|event| event.token_id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                selected,
+                ids[..2],
+                "no rejected/stop-tail/bonus token can escape: {mode}"
+            );
+            assert_eq!(batches.iter().filter(|batch| !batch.is_empty()).count(), 1);
+            assert_eq!(
+                batches
+                    .iter()
+                    .find(|batch| !batch.is_empty())
+                    .unwrap()
+                    .len(),
+                2,
+                "must publish an actual multi-token accepted batch: {mode}"
+            );
+            let mut history = prompt.clone();
+            history.extend_from_slice(&ids[..2]);
+            assert_eq!(
+                engine.native_sessions[&session].tokens.as_ref(),
+                history.as_slice()
+            );
+            assert_eq!(
+                reference.native_sessions[&control_session].tokens.as_ref(),
+                history.as_slice()
+            );
+            assert_eq!(
+                engine.native_session.as_ref().unwrap().current_len(),
+                history.len(),
+                "physical rejected suffix must be gone at the exact retained stop boundary: {mode}"
+            );
+            let mut oracle = cycle_physical_oracle(
+                root.path(),
+                ids,
+                true,
+                &prompt,
+                if mode == "context" { 2 } else { 3 },
+                2,
+                mode != "context",
+            )?;
+            same_physical_state(&mut engine, &mut oracle)?;
+            drop(batches);
+            history.push(ids[0]);
+            let mut continuation = request(history, 1, false);
+            continuation.options.speculative_mode = Some(SpeculativeMode::None);
+            let actual = engine.generate_in_session(session, continuation.clone())?;
+            let expected = reference.generate_in_session(control_session, continuation)?;
+            assert_eq!(
+                actual.token_ids, expected.token_ids,
+                "same named session continuation after {mode}"
+            );
+            assert_eq!(actual.text, expected.text);
+            let past = oracle.native_session.as_ref().unwrap().current_len();
+            oracle
+                .native_session
+                .as_mut()
+                .unwrap()
+                .decode(&[ids[0]], past)?;
+            same_physical_state(&mut engine, &mut oracle)?;
         }
         Ok(())
     }

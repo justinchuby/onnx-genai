@@ -28,9 +28,27 @@ use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, ResourceLimit, parse_
 #[cfg(feature = "native-backend")]
 use onnx_genai_engine::NativeDecodeDevice;
 
+/// Implemented pinned llama.cpp server speculative strategies.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum SpeculationType {
+    None,
+    NgramSimple,
+}
+
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    /// Speculative strategy. Other upstream strategies need their own execution participants.
+    #[arg(long = "spec-type", value_enum)]
+    pub spec_type: Option<SpeculationType>,
+    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_simple_size_n: Option<u16>,
+    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_simple_size_m: Option<u16>,
+    /// Retained for pinned CLI compatibility; ngram-simple does not use min-hits.
+    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
+    pub spec_ngram_simple_min_hits: Option<u32>,
+
     /// Decoder backend: native by default; ort/auto are reference test modes.
     #[arg(
         long,
@@ -147,7 +165,7 @@ pub fn parse_limit(input: &str) -> Result<ResourceLimit, String> {
 
 impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
-    pub fn to_config(&self) -> EngineConfig {
+    pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
         let mut config = EngineConfig {
             decode_backend: self.backend,
             ..EngineConfig::default()
@@ -159,7 +177,25 @@ impl EngineArgs {
             config.limits.host_ram_limit = limit;
         }
         self.apply_device(&mut config);
-        config
+        let has_ngram_options = self.spec_ngram_simple_size_n.is_some()
+            || self.spec_ngram_simple_size_m.is_some()
+            || self.spec_ngram_simple_min_hits.is_some();
+        anyhow::ensure!(
+            !has_ngram_options || matches!(self.spec_type, Some(SpeculationType::NgramSimple)),
+            "--spec-ngram-simple-* options require --spec-type ngram-simple; select that strategy or remove its parameters"
+        );
+        config.auto_enable_mtp = !matches!(self.spec_type, Some(SpeculationType::None));
+        config.speculative_mode = match self.spec_type {
+            None | Some(SpeculationType::None) => onnx_genai_engine::SpeculativeMode::None,
+            Some(SpeculationType::NgramSimple) => onnx_genai_engine::SpeculativeMode::NgramSimple(
+                onnx_genai_engine::NgramSimpleConfig::new(
+                    self.spec_ngram_simple_size_n.unwrap_or(12),
+                    self.spec_ngram_simple_size_m.unwrap_or(48),
+                    self.spec_ngram_simple_min_hits.unwrap_or(1),
+                )?,
+            ),
+        };
+        Ok(config)
     }
 
     /// Naming a device implies the native backend.
@@ -230,6 +266,88 @@ impl CpuArgs {
 mod tests {
     use super::*;
 
+    #[derive(clap::Parser)]
+    struct NgramCli {
+        #[command(flatten)]
+        engine: EngineArgs,
+    }
+    #[test]
+    fn pinned_ngram_simple_flags_resolve_all_parameters_and_refuse_unknown_strategies()
+    -> anyhow::Result<()> {
+        use clap::Parser;
+        let parsed = NgramCli::try_parse_from([
+            "test",
+            "--spec-type",
+            "ngram-simple",
+            "--spec-ngram-simple-size-n",
+            "1",
+            "--spec-ngram-simple-size-m",
+            "3",
+            "--spec-ngram-simple-min-hits",
+            "7",
+        ])?;
+        let mode = parsed.engine.to_config()?.speculative_mode;
+        let onnx_genai_engine::SpeculativeMode::NgramSimple(config) = mode else {
+            anyhow::bail!("real CLI flags did not resolve the requested strategy")
+        };
+        assert_eq!(
+            (config.size_n(), config.size_m(), config.min_hits()),
+            (1, 3, 7)
+        );
+        let diagnostic = config.compatibility_diagnostic();
+        assert!(
+            diagnostic.contains("min-hits=7")
+                && diagnostic.contains("uses only n/m")
+                && diagnostic.contains("does not change proposals"),
+            "{diagnostic}"
+        );
+        for kind in ["draft", "ngram-map-k", "ngram-simple,ngram-map-k", "typo"] {
+            let error = NgramCli::try_parse_from(["test", "--spec-type", kind])
+                .err()
+                .expect("unknown/unsupported upstream strategy must not be accepted then ignored");
+            assert!(error.to_string().contains("--spec-type"));
+        }
+        for (flag, value) in [
+            ("--spec-ngram-simple-size-n", "0"),
+            ("--spec-ngram-simple-size-m", "1025"),
+            ("--spec-ngram-simple-min-hits", "0"),
+            ("--spec-ngram-simple-min-hits", "2147483648"),
+        ] {
+            assert!(
+                NgramCli::try_parse_from(["test", "--spec-type", "ngram-simple", flag, value])
+                    .is_err(),
+                "{flag}={value}"
+            );
+        }
+        assert!(NgramCli::try_parse_from(["test", "--spec-ngram-simple-size-n", "1"]).is_err());
+        let unused = NgramCli::try_parse_from([
+            "test",
+            "--spec-type",
+            "none",
+            "--spec-ngram-simple-size-m",
+            "2",
+        ])?;
+        assert!(
+            unused.engine.to_config().is_err(),
+            "a parameter for an unselected strategy must not silently disappear"
+        );
+        let default = NgramCli::try_parse_from(["test"])?;
+        assert_eq!(
+            default.engine.to_config()?.speculative_mode,
+            onnx_genai_engine::SpeculativeMode::None
+        );
+        assert!(
+            default.engine.to_config()?.auto_enable_mtp,
+            "an omitted flag preserves the metadata default"
+        );
+        let none = NgramCli::try_parse_from(["test", "--spec-type", "none"])?;
+        assert!(
+            !none.engine.to_config()?.auto_enable_mtp,
+            "explicit none must disable the canonical automatic proposer"
+        );
+        Ok(())
+    }
+
     /// `--device` exists because `--backend native` alone silently ran on the CPU
     /// on a GPU machine: device selection came only from the model's declared
     /// execution providers, and typical exports declare none (#1064). Measured
@@ -276,7 +394,11 @@ mod tests {
     #[test]
     fn the_device_flag_reaches_the_engine_config() {
         assert!(
-            EngineArgs::default().to_config().native_device.is_none(),
+            EngineArgs::default()
+                .to_config()
+                .unwrap()
+                .native_device
+                .is_none(),
             "an absent --device must not override the model's declared providers"
         );
 
@@ -284,14 +406,14 @@ mod tests {
             device: Some(DeviceChoice::Auto),
             ..EngineArgs::default()
         };
-        assert!(auto.to_config().native_device.is_none());
+        assert!(auto.to_config().unwrap().native_device.is_none());
 
         let cuda = EngineArgs {
             device: Some(DeviceChoice::Cuda(Some(1))),
             ..EngineArgs::default()
         };
         assert_eq!(
-            cuda.to_config().native_device,
+            cuda.to_config().unwrap().native_device,
             Some(NativeDecodeDevice::Cuda { index: Some(1) })
         );
 
@@ -299,7 +421,10 @@ mod tests {
             device: Some(DeviceChoice::Cpu),
             ..EngineArgs::default()
         };
-        assert_eq!(cpu.to_config().native_device, Some(NativeDecodeDevice::Cpu));
+        assert_eq!(
+            cpu.to_config().unwrap().native_device,
+            Some(NativeDecodeDevice::Cpu)
+        );
     }
 
     #[test]

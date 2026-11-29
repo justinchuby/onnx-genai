@@ -295,7 +295,16 @@ pub struct ServeArgs {
 }
 
 fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
-    let mut engine_config = args.engine.to_config();
+    let mut engine_config = args.engine.to_config()?;
+    if let onnx_genai_engine::SpeculativeMode::NgramSimple(config) = engine_config.speculative_mode
+    {
+        eprintln!("{}", config.compatibility_diagnostic());
+    } else if matches!(
+        args.engine.spec_type,
+        Some(crate::runtime_args::SpeculationType::None)
+    ) {
+        eprintln!("spec-type resolved: none; automatic canonical MTP loading is disabled");
+    }
     engine_config.kv_cache_dtype = args.kv_cache_dtype;
     // #1064: `--max-batch N` is what *requests* the native persistent decode
     // batch extent. Previously the extent could only be turned on by

@@ -42,6 +42,34 @@ use crate::speculative::{
 use anyhow::Context;
 use onnx_genai_ort::Tokenizer;
 
+/// The response result cannot leave this owner until the matching physical
+/// whole-turn participant commits. All output payloads were prepared earlier.
+pub(crate) struct PreparedNativeBufferedGeneration {
+    result: GenerateResult,
+    publications: crate::pipeline::PreparedNativePublications,
+    authority: crate::engine::NativeTurnOutputAuthority,
+    runtime: std::rc::Rc<crate::pipeline::WorkflowRuntime>,
+}
+impl PreparedNativeBufferedGeneration {
+    pub(crate) fn result(&self) -> &GenerateResult {
+        &self.result
+    }
+    pub(crate) fn result_mut(&mut self) -> &mut GenerateResult {
+        &mut self.result
+    }
+    pub(crate) fn complete(
+        self,
+        committed: crate::engine::NativeCommittedTurn,
+    ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            self.authority.matches(&committed),
+            "Native buffered output belongs to another physical turn; retain its admitted Native participant until successful completion"
+        );
+        self.publications.publish(&self.runtime)?;
+        Ok(self.result)
+    }
+}
+
 pub(crate) fn verification_width(
     draft_width: usize,
     remaining_tokens: usize,
@@ -58,6 +86,12 @@ pub(crate) fn verification_width(
 /// backend contract is one token per step.
 pub(crate) struct NativeSpeculativeDriver<'a> {
     session: &'a mut NativeDecodeSession,
+    execution: NativeSpeculativeExecution,
+}
+
+/// Persistent proposer and phase counters. It owns no physical session borrow;
+/// a streaming quantum borrows the session only while advancing its block.
+pub(crate) struct NativeSpeculativeExecution {
     proposer: NativeProposer,
     /// Maximum draft width proposed per verify pass.
     draft_width: usize,
@@ -73,8 +107,96 @@ pub(crate) struct NativeSpeculativeDriver<'a> {
     n_verify: usize,
 }
 
+impl NativeSpeculativeExecution {
+    pub(crate) fn prompt_lookup(
+        ngram: usize,
+        max_tokens: usize,
+        draft_width: usize,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            proposer: NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
+            draft_width,
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        })
+    }
+    pub(crate) fn ngram_simple(config: crate::config::NgramSimpleConfig, width: usize) -> Self {
+        Self {
+            proposer: NativeProposer::NgramSimple(crate::speculative::NgramSimpleProposer::new(
+                config,
+            )),
+            draft_width: width.min(config.size_m() + 1).max(1),
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        }
+    }
+    pub(crate) fn event_bound(&self) -> anyhow::Result<usize> {
+        self.draft_width
+            .checked_add(1)
+            .context("ngram-simple batch width overflow; reduce size-m")
+    }
+}
+
+/// Existing opaque proposers keep their exact backing funded until the draft
+/// is dropped. The ngram-simple path uses governed primitive storage directly.
+struct OpaqueNativeProposal {
+    tokens: Vec<TokenId>,
+    _admission: crate::ProcessorExternalAdmission,
+}
+enum NativeProposal {
+    Owned(crate::TokenIds),
+    Opaque(OpaqueNativeProposal),
+}
+impl std::ops::Deref for NativeProposal {
+    type Target = [TokenId];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(tokens) => tokens,
+            Self::Opaque(proposal) => &proposal.tokens,
+        }
+    }
+}
+fn admit_opaque_native_proposal(
+    chain: &ProcessorChain,
+    width: usize,
+) -> anyhow::Result<crate::ProcessorExternalAdmission> {
+    let bytes = width
+        .checked_mul(std::mem::size_of::<TokenId>())
+        .context("Native proposal payload overflow; reduce draft width")?;
+    chain.allocation_scope().reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::Scratch).context("admit Native opaque proposal backing before allocation/physical commit; reduce draft width or release Host headroom")
+}
+fn own_opaque_native_proposal(
+    tokens: Vec<TokenId>,
+    mut admission: crate::ProcessorExternalAdmission,
+) -> anyhow::Result<NativeProposal> {
+    let bytes = tokens
+        .capacity()
+        .checked_mul(std::mem::size_of::<TokenId>())
+        .context("Native proposal actual capacity overflow")?;
+    anyhow::ensure!(
+        u64::try_from(bytes)? <= admission.bytes(),
+        "Native opaque proposer capacity {} exceeded its admitted {} bytes; retain its bounded-width contract",
+        bytes,
+        admission.bytes()
+    );
+    admission.shrink_to(u64::try_from(bytes)?);
+    Ok(NativeProposal::Opaque(OpaqueNativeProposal {
+        tokens,
+        _admission: admission,
+    }))
+}
+
 enum NativeProposer {
     PromptLookup(NgramProposer),
+    NgramSimple(crate::speculative::NgramSimpleProposer),
     /// MTP self-speculation: the generic [`MtpProposer`] (ORT MTP head +
     /// shared target embedding / LM head) proposes `guaranteed + K` tokens from
     /// the native target's last hidden state. `hidden_size` is the expected
@@ -96,15 +218,37 @@ impl<'a> NativeSpeculativeDriver<'a> {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             session,
-            proposer: NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
+            execution: NativeSpeculativeExecution {
+                proposer: NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
+                draft_width: draft_width.max(1),
+                t_base: 0.0,
+                t_propose: 0.0,
+                t_verify: 0.0,
+                t_commit: 0.0,
+                n_base: 0,
+                n_verify: 0,
+            },
         })
+    }
+
+    pub(crate) fn new_ngram_simple(
+        session: &'a mut NativeDecodeSession,
+        config: crate::config::NgramSimpleConfig,
+        width: usize,
+    ) -> Self {
+        Self {
+            session,
+            execution: NativeSpeculativeExecution::ngram_simple(config, width),
+        }
+    }
+    pub(crate) fn from_execution(
+        session: &'a mut NativeDecodeSession,
+        execution: NativeSpeculativeExecution,
+    ) -> Self {
+        Self { session, execution }
+    }
+    pub(crate) fn into_execution(self) -> NativeSpeculativeExecution {
+        self.execution
     }
 
     /// Build an MTP self-speculative driver over `session`.
@@ -124,18 +268,122 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         Ok(Self {
             session,
-            proposer: NativeProposer::Mtp {
-                proposer: Box::new(proposer),
-                hidden_size,
+            execution: NativeSpeculativeExecution {
+                proposer: NativeProposer::Mtp {
+                    proposer: Box::new(proposer),
+                    hidden_size,
+                },
+                draft_width: draft_width.max(1),
+                t_base: 0.0,
+                t_propose: 0.0,
+                t_verify: 0.0,
+                t_commit: 0.0,
+                n_base: 0,
+                n_verify: 0,
             },
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
         })
+    }
+
+    /// Setup does not reset or prefill: the Engine's admitted participant owns
+    /// physical prefix preparation, including rollback of setup failures.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_stream_cursor(
+        &mut self,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        publication_destination: &crate::pipeline::WorkflowRuntime,
+        prompt: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+        tokenizer: &Tokenizer,
+        state: DecodeLoopState,
+        pending: Vec<TokenId>,
+        stats: &mut SpeculativeStats,
+        control: &crate::GenerationControl,
+    ) -> anyhow::Result<(
+        crate::pipeline::WorkflowGenerationCursor,
+        DecodeLoopState,
+        Vec<TokenId>,
+    )> {
+        let mut block = NativeSpeculativeBlock {
+            prompt_tokens: prompt,
+            options,
+            chain,
+            tokenizer,
+            prompt_len: prompt.len(),
+            phase_profile: false,
+            state,
+            pending,
+            stats,
+            control: Some(control),
+            callback: None,
+        };
+        let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(prompt.to_vec()),
+            options: options.clone(),
+        });
+        let mut host = NativeSpeculativeBlockHost {
+            driver: self,
+            block: &mut block,
+            finished: None,
+        };
+        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
+        let cursor = crate::pipeline::WorkflowGenerationCursor::start_native_publications(
+            runtime,
+            request,
+            crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
+            &mut node,
+            publication_destination,
+        )?;
+        anyhow::ensure!(
+            host.finished.is_none() && host.block.state.generated_tokens.is_empty(),
+            "ngram-simple setup must not select tokens outside an admitted block; declare proposal work in the loop body"
+        );
+        drop(host);
+        Ok((cursor, block.state, block.pending))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_stream_cursor(
+        &mut self,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        cursor: &mut crate::pipeline::WorkflowGenerationCursor,
+        prompt: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+        tokenizer: &Tokenizer,
+        state: DecodeLoopState,
+        pending: Vec<TokenId>,
+        stats: &mut SpeculativeStats,
+        control: &crate::GenerationControl,
+        callback: &mut GenerateTokenCallback<'_>,
+    ) -> anyhow::Result<(DecodeLoopState, Vec<TokenId>, Option<FinishReason>)> {
+        let mut block = NativeSpeculativeBlock {
+            prompt_tokens: prompt,
+            options,
+            chain,
+            tokenizer,
+            prompt_len: prompt.len(),
+            phase_profile: false,
+            state,
+            pending,
+            stats,
+            control: Some(control),
+            callback: Some(callback),
+        };
+        let mut host = NativeSpeculativeBlockHost {
+            driver: self,
+            block: &mut block,
+            finished: None,
+        };
+        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
+        let ran = cursor.advance(runtime, &mut node)?;
+        let reason = host
+            .finished
+            .take()
+            .map(|result| result.finish_reason)
+            .or_else(|| (!ran).then_some(FinishReason::MaxTokens));
+        drop(host);
+        Ok((block.state, block.pending, reason))
     }
 
     /// Drive greedy speculative generation, streaming committed tokens to
@@ -165,16 +413,70 @@ impl<'a> NativeSpeculativeDriver<'a> {
         options: &GenerateOptions,
         chain: &ProcessorChain,
         tokenizer: &Tokenizer,
-        runtime: &crate::pipeline::WorkflowRuntime,
+        runtime: std::rc::Rc<crate::pipeline::WorkflowRuntime>,
+        publication_destination: &crate::pipeline::WorkflowRuntime,
+        authority: &crate::engine::NativeTurnOutputAuthority,
         stats: &mut SpeculativeStats,
         control: Option<&crate::GenerationControl>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-    ) -> anyhow::Result<GenerateResult> {
+    ) -> anyhow::Result<PreparedNativeBufferedGeneration> {
+        authority.ensure_native(self.session)?;
         if prompt_tokens.is_empty() {
             anyhow::bail!("native speculative generation requires at least one prompt token");
         }
         self.session.reset()?;
 
+        self.generate_prepared(
+            prompt_tokens,
+            crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
+            options,
+            chain,
+            tokenizer,
+            runtime,
+            publication_destination,
+            authority,
+            stats,
+            control,
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_prepared(
+        &mut self,
+        prompt_tokens: &[TokenId],
+        prefix: crate::decode_loop::PreparedPrompt,
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+        tokenizer: &Tokenizer,
+        runtime: std::rc::Rc<crate::pipeline::WorkflowRuntime>,
+        publication_destination: &crate::pipeline::WorkflowRuntime,
+        authority: &crate::engine::NativeTurnOutputAuthority,
+        stats: &mut SpeculativeStats,
+        control: Option<&crate::GenerationControl>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<PreparedNativeBufferedGeneration> {
+        authority.begin_staging(self.session)?;
+        anyhow::ensure!(
+            !prompt_tokens.is_empty() && prefix.tokens() < prompt_tokens.len(),
+            "prepared speculative prompt requires a nonempty pending suffix; retain the Engine prefix admission proof"
+        );
+        anyhow::ensure!(
+            self.session.current_len() >= prefix.tokens(),
+            "prepared speculative physical prefix is shorter than its admitted proof; restore/reset the session before proposal execution"
+        );
+        if prefix.tokens() == 0 {
+            self.session.reset()?;
+        } else if self.session.current_len() > prefix.tokens() {
+            self.session.rewind(prefix.tokens())?;
+        }
+        let mut state = DecodeLoopState::new(
+            prefix.cached_tokens(),
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
+        state.clock.prepare_prompt(prefix);
         // Option-c native MTP verify capture: install the fixed-M (=k+1) padded
         // verify bindings + Verify graph slot ONCE per generation so the M=K
         // verify forward is captured and replayed instead of recaptured every
@@ -182,8 +484,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // is an MTP proposer over a graph-enabled hybrid recurrent CUDA session
         // (`configure_verify_capture` self-guards on all of those). Greedy /
         // prompt-lookup / pure-attention / CPU paths are entirely unaffected.
-        if matches!(self.proposer, NativeProposer::Mtp { .. }) {
-            self.session.configure_verify_capture(self.draft_width)?;
+        if matches!(self.execution.proposer, NativeProposer::Mtp { .. }) {
+            self.session
+                .configure_verify_capture(self.execution.draft_width)?;
         }
 
         // Env-gated per-phase timing to ground the base-decode-fusion analysis.
@@ -199,22 +502,17 @@ impl<'a> NativeSpeculativeDriver<'a> {
             tokenizer,
             prompt_len: prompt_tokens.len(),
             phase_profile,
-            state: DecodeLoopState::new(
-                0,
-                options.seed,
-                options.top_logprobs,
-                chain.allocation_scope().clone(),
-            ),
+            state,
             // Committed tokens not yet folded into the device KV cache. Mirrors
             // `NativeLoopAdapter::pending_tokens`: the plain loop also trails the
             // KV by one committed token.
-            pending: prompt_tokens.to_vec(),
+            pending: prompt_tokens[prefix.tokens()..].to_vec(),
             stats,
             control,
             callback,
         };
         let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(vec![0]),
+            prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
             options: options.clone(),
         });
         let mut host = NativeSpeculativeBlockHost {
@@ -224,16 +522,17 @@ impl<'a> NativeSpeculativeDriver<'a> {
         };
         let mut cursor = {
             let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-            crate::pipeline::WorkflowGenerationCursor::start(
-                runtime,
+            crate::pipeline::WorkflowGenerationCursor::start_native_publications(
+                &runtime,
                 request,
                 crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
                 &mut node,
+                publication_destination,
             )?
         };
         while {
             let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-            cursor.advance(runtime, &mut node)?
+            cursor.advance(&runtime, &mut node)?
         } {}
         let finished = host.finished.take();
         // Reported from the drive rather than from a block, because a block does
@@ -244,7 +543,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.report_phase_profile();
         }
         crate::pipeline::generation::verify_emitted_tokens(
-            runtime,
+            &runtime,
             &cursor,
             &block.state.generated_tokens,
         )?;
@@ -254,15 +553,21 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 tokenizer,
                 &block.state.generated_tokens,
                 FinishReason::MaxTokens,
-                0,
+                block.state.prefix_cache_hit_len,
                 block.state.logprobs.as_deref(),
                 options,
                 crate::publication_decoder::PublicationContext::from_chain(chain),
             ),
         };
-        result.map(|mut result| {
+        result.and_then(|mut result| {
             result.timings = block.state.clock.snapshot();
-            result
+            let publications = cursor.finish_native_publications(&runtime)?;
+            Ok(PreparedNativeBufferedGeneration {
+                result,
+                publications,
+                authority: authority.clone(),
+                runtime,
+            })
         })
     }
 
@@ -271,14 +576,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         eprintln!(
             "spec_phases: base={:.1}ms/{} propose={:.1}ms verify={:.1}ms/{} commit={:.1}ms | \
              per_base={:.3}ms per_verify={:.3}ms",
-            self.t_base,
-            self.n_base,
-            self.t_propose,
-            self.t_verify,
-            self.n_verify,
-            self.t_commit,
-            self.t_base / self.n_base.max(1) as f64,
-            self.t_verify / self.n_verify.max(1) as f64,
+            self.execution.t_base,
+            self.execution.n_base,
+            self.execution.t_propose,
+            self.execution.t_verify,
+            self.execution.n_verify,
+            self.execution.t_commit,
+            self.execution.t_base / self.execution.n_base.max(1) as f64,
+            self.execution.t_verify / self.execution.n_verify.max(1) as f64,
         );
     }
 
@@ -313,7 +618,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 tokenizer,
                 &state.generated_tokens,
                 FinishReason::MaxTokens,
-                0,
+                state.prefix_cache_hit_len,
                 state.logprobs.as_deref(),
                 options,
                 crate::publication_decoder::PublicationContext::from_chain(chain),
@@ -325,7 +630,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 tokenizer,
                 &state.generated_tokens,
                 FinishReason::Length,
-                0,
+                state.prefix_cache_hit_len,
                 state.logprobs.as_deref(),
                 options,
                 crate::publication_decoder::PublicationContext::from_chain(chain),
@@ -336,11 +641,17 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // target's next-token distribution for the first uncommitted position.
         let first_forward = !state.clock.has_finished_prompt();
         if first_forward && let Some(control) = control {
-            control.report_prompt_progress(state.clock.initial_progress(prompt_len, 0))?;
+            control.report_prompt_progress(
+                state
+                    .clock
+                    .initial_progress(prompt_len, state.prefix_cache_hit_len),
+            )?;
             control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
         }
         let past = self.session.current_len();
-        state.clock.begin_forward(prompt_len, 0);
+        state
+            .clock
+            .begin_forward(prompt_len, state.prefix_cache_hit_len);
         let t0 = phase_profile.then(std::time::Instant::now);
         let base_logits = self
             .session
@@ -352,8 +663,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
             "native speculative target returned an empty logits vocabulary for its base forward; export nonempty next-token logits"
         );
         if let Some(t0) = t0 {
-            self.t_base += t0.elapsed().as_secs_f64() * 1e3;
-            self.n_base += 1;
+            self.execution.t_base += t0.elapsed().as_secs_f64() * 1e3;
+            self.execution.n_base += 1;
         }
         state.clock.finish_forward();
         state.clock.pause_work();
@@ -362,7 +673,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             if first_forward {
                 control.report_prompt_progress(crate::pipeline::PromptProgress {
                     total: prompt_len,
-                    cache: 0,
+                    cache: state.prefix_cache_hit_len,
                     processed: prompt_len,
                     elapsed: state
                         .clock
@@ -385,17 +696,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .max_context
             .map(|limit| limit.saturating_sub(context_len))
             .unwrap_or(remaining_tokens);
-        let width = verification_width(self.draft_width, remaining_tokens, remaining_context);
+        let width = verification_width(
+            self.execution.draft_width,
+            remaining_tokens,
+            remaining_context,
+        );
         debug_assert!(width > 0);
 
-        let context_tokens: Vec<TokenId> = prompt_tokens
-            .iter()
-            .copied()
-            .chain(state.generated_tokens.iter().copied())
-            .collect();
+        let context_tokens = crate::TokenIds::copy_from_slices(
+            chain.allocation_scope().clone(),
+            prompt_tokens,
+            &state.generated_tokens,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
         let tp = phase_profile.then(std::time::Instant::now);
-        let mut draft = match &mut self.proposer {
+        let counts_guaranteed_seed =
+            matches!(self.execution.proposer, NativeProposer::NgramSimple(_));
+        let draft = match &mut self.execution.proposer {
             NativeProposer::PromptLookup(proposer) => {
+                let admission = admit_opaque_native_proposal(chain, width)?;
                 let proposer_context = SpeculativeProposerContext {
                     width,
                     context_tokens: &context_tokens,
@@ -408,12 +727,45 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     target_hidden_layers: None,
                     guaranteed_token: None,
                 };
-                proposer.propose(&proposer_context)?.tokens
+                own_opaque_native_proposal(proposer.propose(&proposer_context)?.tokens, admission)?
+            }
+            NativeProposer::NgramSimple(proposer) => {
+                let guaranteed = sample_greedy(&base_logits);
+                let seeded = crate::TokenIds::copy_from_slices(
+                    chain.allocation_scope().clone(),
+                    &context_tokens,
+                    &[guaranteed],
+                    crate::ProcessorAllocationRole::Scratch,
+                )?;
+                let context = SpeculativeProposerContext {
+                    width: width.saturating_sub(1),
+                    context_tokens: &seeded,
+                    generated_tokens: &state.generated_tokens,
+                    generated_text: &state.generated_text,
+                    first_step: state.step,
+                    options,
+                    chain,
+                    target_hidden: None,
+                    target_hidden_layers: None,
+                    guaranteed_token: Some(guaranteed),
+                };
+                let proposal = proposer.proposal_tokens(&context);
+                NativeProposal::Owned(if proposal.is_empty() {
+                    crate::TokenIds::empty()
+                } else {
+                    crate::TokenIds::copy_from_slices(
+                        chain.allocation_scope().clone(),
+                        &[guaranteed],
+                        proposal,
+                        crate::ProcessorAllocationRole::Scratch,
+                    )?
+                })
             }
             NativeProposer::Mtp {
                 proposer,
                 hidden_size,
             } => {
+                let admission = admit_opaque_native_proposal(chain, width)?;
                 let target_hidden = self.session.last_hidden().with_context(|| {
                     "native MTP proposer requires the target decoder's declared hidden output; the target forward produced no hidden state"
                 })?;
@@ -440,12 +792,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     target_hidden_layers: None,
                     guaranteed_token: Some(guaranteed),
                 };
-                proposer.propose(&proposer_context)?.tokens
+                own_opaque_native_proposal(proposer.propose(&proposer_context)?.tokens, admission)?
             }
         };
-        draft.truncate(width);
+        anyhow::ensure!(
+            draft.len() <= width,
+            "Native proposal exceeds its admitted verification width; retain the declared bounded-width proposer contract"
+        );
         if let Some(tp) = tp {
-            self.t_propose += tp.elapsed().as_secs_f64() * 1e3;
+            self.execution.t_propose += tp.elapsed().as_secs_f64() * 1e3;
         }
         state.clock.pause_work();
         if let Some(control) = control {
@@ -472,7 +827,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     tokenizer,
                     &state.generated_tokens,
                     reason,
-                    0,
+                    state.prefix_cache_hit_len,
                     state.logprobs.as_deref(),
                     options,
                     crate::publication_decoder::PublicationContext::from_chain(chain),
@@ -483,7 +838,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
 
         stats.verification_steps += 1;
-        stats.proposed_tokens += draft.len();
+        let guaranteed_prefix = usize::from(counts_guaranteed_seed);
+        stats.proposed_tokens += draft.len().saturating_sub(guaranteed_prefix);
 
         // A hybrid decoder's Gated-DeltaNet recurrent (SSM) + conv1d state is
         // a destructive rolling cache with no per-step history to prefix-slice,
@@ -518,8 +874,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
             );
         }
         if let Some(tv) = tv {
-            self.t_verify += tv.elapsed().as_secs_f64() * 1e3;
-            self.n_verify += 1;
+            self.execution.t_verify += tv.elapsed().as_secs_f64() * 1e3;
+            self.execution.n_verify += 1;
         }
         state.clock.pause_work();
         if let Some(control) = control {
@@ -536,10 +892,18 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // over the [K+1, vocab] device logits, returning these K+1 ids without
         // copying host logits. The accept / rewind / commit logic below is
         // unchanged and does not need to know which side produced the ids.
-        let mut target_tokens = Vec::with_capacity(rows.len() + 1);
-        target_tokens.push(sample_greedy(&base_logits));
+        let target_count = rows
+            .len()
+            .checked_add(1)
+            .context("Native verify target count overflow; reduce draft width")?;
+        let mut target_tokens = crate::TokenIdsBuilder::new(
+            chain.allocation_scope().clone(),
+            target_count,
+            crate::ProcessorAllocationRole::Scratch,
+        );
+        target_tokens.push(sample_greedy(&base_logits))?;
         for row in &rows {
-            target_tokens.push(sample_greedy(row));
+            target_tokens.push(sample_greedy(row))?;
         }
 
         let mut accepted = 0usize;
@@ -551,8 +915,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // yields at position base + K).
         let bonus = target_tokens[accepted];
 
-        stats.accepted_tokens += accepted;
-        if accepted >= 2 {
+        let speculative_accepted = accepted.saturating_sub(guaranteed_prefix);
+        stats.accepted_tokens += speculative_accepted;
+        if speculative_accepted >= 2 {
             stats.multi_token_accepts += 1;
         }
         state.clock.record_speculative(*stats);
@@ -595,7 +960,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             }
         }
         if let Some(tc) = tc {
-            self.t_commit += tc.elapsed().as_secs_f64() * 1e3;
+            self.execution.t_commit += tc.elapsed().as_secs_f64() * 1e3;
         }
 
         // Commit accepted draft tokens followed by the bonus, honoring the
@@ -661,7 +1026,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     tokenizer,
                     &state.generated_tokens,
                     reason,
-                    0,
+                    state.prefix_cache_hit_len,
                     state.logprobs.as_deref(),
                     options,
                     crate::publication_decoder::PublicationContext::from_chain(chain),

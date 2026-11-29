@@ -1215,6 +1215,7 @@ impl NativeDecodeSession {
         }
         Ok(Self {
             state_identity: None,
+            physical_output_origin: Arc::new(()),
             session,
             step_inputs,
             logits,

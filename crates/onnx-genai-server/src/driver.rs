@@ -150,7 +150,7 @@ impl BatchingReport {
 /// Receiver lifetime cancels provisional prompt work through its control probe.
 pub(crate) struct SubmittedPrefill {
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
-    pub(crate) progress: mpsc::Receiver<DriverEvent>,
+    pub(crate) progress: DriverEventReceiver,
     pub(crate) result: oneshot::Receiver<Result<onnx_genai_engine::PrefillResult, DriverFailure>>,
 }
 
@@ -208,7 +208,7 @@ pub(crate) enum DriverCommand {
         delivery_mode: GenerationDelivery,
         input: Option<MultimodalInput>,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
-        events: mpsc::Sender<DriverEvent>,
+        events: DriverEventSender,
         permit: WorkerPermit,
     },
     SynthesizeSpeech {
@@ -230,7 +230,7 @@ pub(crate) enum DriverCommand {
         options: Box<GenerateOptions>,
         delivery_mode: GenerationDelivery,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
-        events: mpsc::Sender<DriverEvent>,
+        events: DriverEventSender,
         permit: WorkerPermit,
     },
     Prefill {
@@ -313,9 +313,165 @@ pub(crate) struct DriverFailure {
     pub(crate) kind: DriverFailureKind,
 }
 
+/// Queue item and route-visible frame are distinct: one slot owns an entire
+/// committed block, while the receiver retains its funding during SSE framing.
+#[derive(Debug)]
+pub(crate) enum QueuedDriverEvent {
+    Frame(DriverEvent),
+    #[cfg(feature = "native-backend")]
+    Batch(onnx_genai_engine::CommittedTokenBatch),
+}
+impl From<DriverEvent> for QueuedDriverEvent {
+    fn from(frame: DriverEvent) -> Self {
+        Self::Frame(frame)
+    }
+}
+#[derive(Clone)]
+pub(crate) struct DriverEventSender(mpsc::Sender<QueuedDriverEvent>);
+impl DriverEventSender {
+    pub(crate) fn try_send(
+        &self,
+        event: impl Into<QueuedDriverEvent>,
+    ) -> Result<(), mpsc::error::TrySendError<Box<QueuedDriverEvent>>> {
+        // Keep the entire failed queue owner available for retry without a
+        // large Result stack slot; boxing does not unwrap or release its grant.
+        self.0.try_send(event.into()).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(event) => {
+                mpsc::error::TrySendError::Full(Box::new(event))
+            }
+            mpsc::error::TrySendError::Closed(event) => {
+                mpsc::error::TrySendError::Closed(Box::new(event))
+            }
+        })
+    }
+    #[cfg(test)]
+    pub(crate) async fn send(
+        &self,
+        event: DriverEvent,
+    ) -> Result<(), mpsc::error::SendError<Box<QueuedDriverEvent>>> {
+        self.0
+            .send(event.into())
+            .await
+            .map_err(|error| mpsc::error::SendError(Box::new(error.0)))
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+    #[cfg(test)]
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await;
+    }
+}
+pub(crate) struct DriverEventReceiver {
+    receiver: mpsc::Receiver<QueuedDriverEvent>,
+    pending: Option<onnx_genai_engine::CommittedTokenEvents>,
+}
+impl DriverEventReceiver {
+    fn pending_token(&mut self) -> Option<DriverEvent> {
+        let token = self.pending.as_mut().and_then(Iterator::next);
+        if token.is_none() {
+            self.pending = None;
+        }
+        token.map(DriverEvent::Token)
+    }
+    pub(crate) async fn recv(&mut self) -> Option<DriverEvent> {
+        loop {
+            if let Some(token) = self.pending_token() {
+                return Some(token);
+            }
+            match self.receiver.recv().await? {
+                QueuedDriverEvent::Frame(frame) => return Some(frame),
+                #[cfg(feature = "native-backend")]
+                QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
+            }
+        }
+    }
+    pub(crate) fn blocking_recv(&mut self) -> Option<DriverEvent> {
+        loop {
+            if let Some(token) = self.pending_token() {
+                return Some(token);
+            }
+            match self.receiver.blocking_recv()? {
+                QueuedDriverEvent::Frame(frame) => return Some(frame),
+                #[cfg(feature = "native-backend")]
+                QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Result<DriverEvent, mpsc::error::TryRecvError> {
+        loop {
+            if let Some(token) = self.pending_token() {
+                return Ok(token);
+            }
+            match self.receiver.try_recv()? {
+                QueuedDriverEvent::Frame(frame) => return Ok(frame),
+                #[cfg(feature = "native-backend")]
+                QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
+            }
+        }
+    }
+}
+pub(crate) fn driver_event_channel(capacity: usize) -> (DriverEventSender, DriverEventReceiver) {
+    let (sender, receiver) = mpsc::channel(capacity);
+    (
+        DriverEventSender(sender),
+        DriverEventReceiver {
+            receiver,
+            pending: None,
+        },
+    )
+}
+
+#[cfg(feature = "native-backend")]
+struct NativeBatchSink {
+    events: DriverEventSender,
+    metrics: std::sync::Arc<std::sync::Mutex<GenerationMetrics>>,
+}
+#[cfg(feature = "native-backend")]
+struct NativeBatchPermit {
+    permit: mpsc::OwnedPermit<QueuedDriverEvent>,
+    metrics: std::sync::Arc<std::sync::Mutex<GenerationMetrics>>,
+}
+#[cfg(feature = "native-backend")]
+impl onnx_genai_engine::TokenBatchPermit for NativeBatchPermit {
+    fn publish(self: Box<Self>, batch: onnx_genai_engine::CommittedTokenBatch) {
+        if !batch.is_empty() {
+            self.metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .token();
+        }
+        self.permit.send(QueuedDriverEvent::Batch(batch));
+    }
+}
+#[cfg(feature = "native-backend")]
+impl onnx_genai_engine::TokenBatchSink for NativeBatchSink {
+    fn reserve(&mut self) -> anyhow::Result<Box<dyn onnx_genai_engine::TokenBatchPermit>> {
+        let deadline = Instant::now() + DELIVERY_GRACE;
+        loop {
+            match self.events.0.clone().try_reserve_owned() {
+                Ok(permit) => {
+                    return Ok(Box::new(NativeBatchPermit {
+                        permit,
+                        metrics: self.metrics.clone(),
+                    }));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(DriverDeliveryError::Disconnected.into());
+                }
+                Err(mpsc::error::TrySendError::Full(_)) if Instant::now() >= deadline => {
+                    return Err(DriverDeliveryError::Stalled.into());
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => thread::sleep(DELIVERY_RETRY_INTERVAL),
+            }
+        }
+    }
+}
+
 pub(crate) struct DriverGeneration {
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
-    pub(crate) events: mpsc::Receiver<DriverEvent>,
+    pub(crate) events: DriverEventReceiver,
 }
 
 struct PendingSessionCreation {
@@ -435,7 +591,7 @@ fn generate_submit_worker_error(error: WorkerUnavailable) -> GenerateSubmitError
 
 struct DriverRoute {
     admission: Option<oneshot::Sender<Result<(), DriverFailure>>>,
-    events: mpsc::Sender<DriverEvent>,
+    events: DriverEventSender,
     _permit: WorkerPermit,
     /// Held for as long as the row is: a route that is retired, rejected, or
     /// abandoned mid-stream drops it, and the session is leasable again.
@@ -449,7 +605,7 @@ struct PendingGeneration {
     delivery_mode: GenerationDelivery,
     lease: Option<SessionLeaseGuard>,
     admission: oneshot::Sender<Result<(), DriverFailure>>,
-    events: mpsc::Sender<DriverEvent>,
+    events: DriverEventSender,
     permit: WorkerPermit,
 }
 
@@ -1194,7 +1350,7 @@ impl EngineDriver {
             .workers
             .sender_for(worker)
             .map_err(generate_submit_worker_error)?;
-        let (events, rx) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+        let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         // The guard moves into the command, and the command moves into `send`.
@@ -1248,7 +1404,7 @@ impl EngineDriver {
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("generation capacity exceeded"))?;
         let permit = WorkerPermit::new(admission_permit, turn);
-        let (events, mut receiver) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+        let (events, mut receiver) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
             delivery_mode: GenerationDelivery::Buffered,
@@ -1420,7 +1576,7 @@ impl EngineDriver {
         request: onnx_genai_engine::PrefillRequest,
     ) -> Result<SubmittedPrefill, GenerateSubmitError> {
         let (commands, permit) = self.reserve_stateless_command()?;
-        let (events, progress) = mpsc::channel(16);
+        let (events, progress) = driver_event_channel(16);
         let control = generation_control_for_events(&events);
         let (reply, result) = oneshot::channel();
         let (admission, admitted) = oneshot::channel();
@@ -1449,7 +1605,7 @@ impl EngineDriver {
         delivery_mode: GenerationDelivery,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
         let (commands, permit) = self.reserve_stateless_command()?;
-        let (events, rx) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+        let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         if commands
@@ -2664,7 +2820,7 @@ const DELIVERY_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// wait is bounded by `grace` so a consumer that has genuinely stopped reading
 /// still loses its route and cannot wedge other rows.
 fn deliver_driver_event(
-    events: &mpsc::Sender<DriverEvent>,
+    events: &DriverEventSender,
     event: DriverEvent,
     grace: Duration,
 ) -> Result<(), DriverDeliveryError> {
@@ -2681,7 +2837,7 @@ fn deliver_driver_event(
             return Err(DriverDeliveryError::Stalled);
         }
         thread::sleep(DELIVERY_RETRY_INTERVAL);
-        pending = match events.try_send(pending) {
+        pending = match events.try_send(*pending) {
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Full(event)) => event,
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2696,7 +2852,7 @@ fn deliver_driver_event(
 /// The solo paths own their channel outright and have nothing to report a
 /// typed stall to, so they take the default grace and surface either failure as
 /// an ordinary error that ends the generation.
-fn deliver_event(events: &mpsc::Sender<DriverEvent>, event: DriverEvent) -> anyhow::Result<()> {
+fn deliver_event(events: &DriverEventSender, event: DriverEvent) -> anyhow::Result<()> {
     deliver_driver_event(events, event, DELIVERY_GRACE).map_err(anyhow::Error::new)
 }
 
@@ -2774,7 +2930,7 @@ impl std::error::Error for DriverDeliveryError {}
 /// bound tensors are what the request arrived with, and a request carrying them
 /// is bound as a workflow request because that is the only way to deliver them.
 /// Neither branch asks what kind of package is loaded.
-fn generation_control_for_events(events: &mpsc::Sender<DriverEvent>) -> GenerationControl {
+fn generation_control_for_events(events: &DriverEventSender) -> GenerationControl {
     let cancellation_events = events.clone();
     let progress_events = events.clone();
     GenerationControl::from_cancellation_probe(move || cancellation_events.is_closed())
@@ -2799,7 +2955,7 @@ fn run_generation(
         events,
         permit,
     } = pending;
-    let mut metrics = GenerationMetrics::start();
+    let metrics = GenerationMetrics::start();
     let bound = match input
         .map(|input| {
             input.bind(
@@ -2825,8 +2981,12 @@ fn run_generation(
     let generation_control = generation_control_for_events(&events);
     let bound = bound.map(|request| request.with_generation_control(generation_control.clone()));
     let mut admission = Some(admission);
+    let metrics = std::sync::Arc::new(std::sync::Mutex::new(metrics));
     let mut callback = |token: GenerateToken| -> anyhow::Result<()> {
-        metrics.token();
+        metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .token();
         deliver_event(&events, DriverEvent::Token(token))
     };
     let result = {
@@ -2858,13 +3018,16 @@ fn run_generation(
                     .into_streaming()
                     .map_err(anyhow::Error::from)
                     .and_then(|authority| {
-                        engine.generate_committed_stream_with_tool_policy_callbacks(
+                        engine.generate_committed_batches_with_tool_policy_sink(
                             session,
                             request,
                             tool_call_policy,
                             authority,
                             Some(&mut admitted),
-                            Some(&mut callback),
+                            &mut NativeBatchSink {
+                                events: events.clone(),
+                                metrics: metrics.clone(),
+                            },
                         )
                     })
             }
@@ -2900,7 +3063,10 @@ fn run_generation(
     drop(permit);
     match result {
         Ok(result) => {
-            metrics.result(result.token_ids.len(), result.prefix_cache_hit_len);
+            metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .result(result.token_ids.len(), result.prefix_cache_hit_len);
             let publications = engine.take_committed_workflow_publications();
             if !publications.is_empty() {
                 let encoded = publications
@@ -2945,7 +3111,7 @@ fn run_fim_generation(
     delivery_mode: GenerationDelivery,
     delivery: (
         oneshot::Sender<Result<(), DriverFailure>>,
-        mpsc::Sender<DriverEvent>,
+        DriverEventSender,
         WorkerPermit,
     ),
 ) {
@@ -3443,10 +3609,10 @@ mod admission_tests {
     fn pending_route() -> (
         DriverRoute,
         oneshot::Receiver<Result<(), DriverFailure>>,
-        mpsc::Receiver<DriverEvent>,
+        DriverEventReceiver,
     ) {
         let (admission, admission_rx) = oneshot::channel();
-        let (events, events_rx) = mpsc::channel(1);
+        let (events, events_rx) = driver_event_channel(1);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         (
             DriverRoute {
@@ -3770,7 +3936,7 @@ mod admission_tests {
         request.options.stop_on_eos = false;
 
         let (admission, admission_rx) = oneshot::channel();
-        let (events, _events_rx) = mpsc::channel(64);
+        let (events, _events_rx) = driver_event_channel(64);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
 
         run_generation(
@@ -3820,7 +3986,7 @@ mod admission_tests {
         let capacity = Arc::new(Semaphore::new(1));
         let mut completion = Some(slot.begin());
         let (admission, _admission_rx) = oneshot::channel();
-        let (events, mut receiver) = mpsc::channel(64);
+        let (events, mut receiver) = driver_event_channel(64);
         let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
         request.options.max_new_tokens = 3;
         request.options.temperature = 0.0;
@@ -3885,10 +4051,10 @@ mod admission_tests {
         ) -> (
             PendingGeneration,
             oneshot::Receiver<Result<(), DriverFailure>>,
-            mpsc::Receiver<DriverEvent>,
+            DriverEventReceiver,
         ) {
             let (admission, admission_rx) = oneshot::channel();
-            let (events, events_rx) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+            let (events, events_rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             (
                 PendingGeneration {
@@ -4454,7 +4620,7 @@ mod driver_delivery_tests {
     /// owns its channel, so the driver must wait for capacity instead.
     #[test]
     fn a_generation_longer_than_the_output_buffer_still_delivers_every_event() {
-        let (events, mut rx) = mpsc::channel(DRIVER_OUTPUT_BUFFER);
+        let (events, mut rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let produced = DRIVER_OUTPUT_BUFFER * 3;
         let sender = thread::spawn(move || {
             for _ in 0..produced {
@@ -4488,7 +4654,7 @@ mod driver_delivery_tests {
     /// disconnected client stops the generation instead of blocking it forever.
     #[test]
     fn a_dropped_receiver_is_reported_as_a_closed_stream() {
-        let (events, rx) = mpsc::channel::<DriverEvent>(DRIVER_OUTPUT_BUFFER);
+        let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         drop(rx);
         let error = deliver_event(&events, DriverEvent::Token(token(0)))
             .expect_err("a dropped receiver cannot accept events");
@@ -4501,7 +4667,7 @@ mod driver_delivery_tests {
     /// It is reported as stalled, not as closed, because those differ.
     #[test]
     fn a_receiver_that_never_reads_is_abandoned_within_the_budget() {
-        let (events, _held) = mpsc::channel::<DriverEvent>(1);
+        let (events, _held) = driver_event_channel(1);
         deliver_event(&events, DriverEvent::Token(token(0))).expect("the first event fits");
 
         let started = Instant::now();
@@ -4517,8 +4683,8 @@ mod driver_delivery_tests {
         );
     }
 
-    fn route(capacity: usize) -> (DriverRoute, mpsc::Receiver<DriverEvent>) {
-        let (events, events_rx) = mpsc::channel(capacity);
+    fn route(capacity: usize) -> (DriverRoute, DriverEventReceiver) {
+        let (events, events_rx) = driver_event_channel(capacity);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         (
             DriverRoute {
@@ -4537,7 +4703,7 @@ mod driver_delivery_tests {
         // Regression: a generation longer than the bounded channel used to abort
         // with "stream receiver closed: no available capacity" even though the
         // consumer was alive and reading.
-        let (events, mut events_rx) = mpsc::channel(2);
+        let (events, mut events_rx) = driver_event_channel(2);
         let producer = tokio::task::spawn_blocking(move || {
             for id in 0..8 {
                 deliver_driver_event(&events, DriverEvent::Token(token(id)), DELIVERY_GRACE)
@@ -4555,7 +4721,7 @@ mod driver_delivery_tests {
 
     #[tokio::test]
     async fn dropped_consumer_reports_disconnect() {
-        let (events, events_rx) = mpsc::channel(1);
+        let (events, events_rx) = driver_event_channel(1);
         drop(events_rx);
         let failed = tokio::task::spawn_blocking(move || {
             deliver_driver_event(&events, DriverEvent::Token(token(0)), DELIVERY_GRACE).is_err()
@@ -4718,5 +4884,316 @@ mod driver_delivery_tests {
 
         assert!(routes.is_empty(), "a dead consumer loses its route");
         assert_eq!(abandoned.len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_batch_queue_tests {
+    use super::*;
+    use onnx_genai_engine::TokenBatchSink;
+    #[test]
+    fn native_batch_queue_reservation_refuses_full_and_closed_receivers_before_commit() {
+        let (events, receiver) = driver_event_channel(1);
+        events
+            .try_send(DriverEvent::Error(DriverFailure::internal(
+                "held queue fixture",
+            )))
+            .unwrap();
+        crate::metrics::generation_queued();
+        let metrics = std::sync::Arc::new(std::sync::Mutex::new(GenerationMetrics::start()));
+        let mut sink = NativeBatchSink {
+            events: events.clone(),
+            metrics: metrics.clone(),
+        };
+        let before = Instant::now();
+        let error = sink
+            .reserve()
+            .err()
+            .expect("a full bounded queue cannot provide a commit permit");
+        assert!(
+            error.downcast_ref::<DriverDeliveryError>().is_some(),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains("stream consumer stalled"),
+            "{error:#}"
+        );
+        assert!(before.elapsed() >= DELIVERY_GRACE);
+        drop(receiver);
+        let before = Instant::now();
+        let error = sink
+            .reserve()
+            .err()
+            .expect("a closed receiver cannot reserve a batch slot");
+        assert!(
+            error.to_string().contains("stream receiver closed"),
+            "{error:#}"
+        );
+        assert!(before.elapsed() < DELIVERY_GRACE);
+    }
+    mod fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_ngram_decoder.rs"
+        ));
+    }
+    fn actual_ngram_engine(root: &std::path::Path) -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            root,
+            onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                speculative_mode: onnx_genai_engine::SpeculativeMode::NgramSimple(
+                    onnx_genai_engine::NgramSimpleConfig::new(1, 2, 1)?,
+                ),
+                limits: onnx_genai_engine::ResourceLimits {
+                    host_ram_limit: onnx_genai_engine::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    }
+    struct CaptureSink {
+        batches: Arc<Mutex<Vec<onnx_genai_engine::CommittedTokenBatch>>>,
+        control: onnx_genai_engine::pipeline::StreamingGenerationControl,
+    }
+    struct CapturePermit {
+        batches: Arc<Mutex<Vec<onnx_genai_engine::CommittedTokenBatch>>>,
+        control: onnx_genai_engine::pipeline::StreamingGenerationControl,
+    }
+    impl onnx_genai_engine::TokenBatchPermit for CapturePermit {
+        fn publish(self: Box<Self>, batch: onnx_genai_engine::CommittedTokenBatch) {
+            let mut batches = self.batches.lock().unwrap();
+            assert!(
+                batches.is_empty() && batches.capacity() >= 1,
+                "test sink must reserve its whole owner slot before commit"
+            );
+            batches.push(batch);
+            drop(batches);
+            self.control.cancel();
+        }
+    }
+    impl TokenBatchSink for CaptureSink {
+        fn reserve(&mut self) -> anyhow::Result<Box<dyn onnx_genai_engine::TokenBatchPermit>> {
+            Ok(Box::new(CapturePermit {
+                batches: self.batches.clone(),
+                control: self.control.clone(),
+            }))
+        }
+    }
+    fn actual_committed_batch() -> anyhow::Result<(
+        onnx_genai_engine::CommittedTokenBatch,
+        onnx_genai_engine::EngineMemoryAccounting,
+    )> {
+        let root = tempfile::tempdir()?;
+        let cycle = fixture::build_cycle(
+            root.path(),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        let mut engine = actual_ngram_engine(root.path())?;
+        let accounting = engine.governor().memory_accounting();
+        let control = onnx_genai_engine::pipeline::StreamingGenerationControl::new();
+        let batches = Arc::new(Mutex::new(Vec::with_capacity(1)));
+        let mut sink = CaptureSink {
+            batches: batches.clone(),
+            control: control.clone(),
+        };
+        let mut request = GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(
+            cycle.iter().copied().cycle().take(6).collect(),
+        ));
+        request.options.max_new_tokens = 6;
+        request.options.greedy = true;
+        request.options.temperature = 0.;
+        request.options.stop_on_eos = false;
+        let error = engine
+            .generate_committed_batches_with_tool_policy_sink(
+                None,
+                request,
+                ToolCallPolicy::Disabled,
+                control,
+                None,
+                &mut sink,
+            )
+            .expect_err("cancel only after the actual first multi-token physical commit");
+        assert!(
+            error
+                .downcast_ref::<onnx_genai_engine::pipeline::GenerationCancelled>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert!(engine.last_speculative_stats().verification_steps > 0);
+        let batch = batches.lock().unwrap().remove(0);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(
+            batch
+                .events()
+                .iter()
+                .map(|event| event.token_id)
+                .collect::<Vec<_>>(),
+            vec![cycle[0], cycle[1], cycle[2], cycle[0]]
+        );
+        drop(engine);
+        assert!(
+            accounting.host_snapshot().used > 0,
+            "the real output owner must outlive its engine"
+        );
+        Ok((batch, accounting))
+    }
+    fn native_sink(events: DriverEventSender) -> NativeBatchSink {
+        crate::metrics::generation_queued();
+        NativeBatchSink {
+            events,
+            metrics: Arc::new(Mutex::new(GenerationMetrics::start())),
+        }
+    }
+    #[test]
+    fn native_batch_queue_first_token_drop_releases_actual_unread_owner_and_capacity()
+    -> anyhow::Result<()> {
+        let (batch, accounting) = actual_committed_batch()?;
+        let before = accounting.host_snapshot().used;
+        let (events, mut receiver) = driver_event_channel(1);
+        let mut sink = native_sink(events.clone());
+        let permit = sink.reserve()?;
+        assert_eq!(
+            events.0.capacity(),
+            0,
+            "the actual queue position must be reserved before physical publication"
+        );
+        permit.publish(batch);
+        let token = match receiver.try_recv()? {
+            DriverEvent::Token(token) => token,
+            other => anyhow::bail!("batch receiver exposed an unexpected frame: {other:?}"),
+        };
+        assert!(!token.text.is_empty());
+        drop(token);
+        let retained = accounting.host_snapshot().used;
+        assert!(
+            retained > 0 && retained < before,
+            "unread records and actual vector backing stay funded after the first record is released"
+        );
+        assert_eq!(
+            events.0.capacity(),
+            1,
+            "one queue slot represents a whole accepted owner, not four fake callbacks"
+        );
+        drop(receiver);
+        assert_eq!(
+            accounting.host_snapshot().used,
+            0,
+            "dropping a partial SSE consumer must release every unread output/backing grant"
+        );
+        Ok(())
+    }
+    #[test]
+    fn native_batch_queue_reserved_publish_survives_close_and_refunds_after_receiver_drop()
+    -> anyhow::Result<()> {
+        for dropped in [false, true] {
+            let (batch, accounting) = actual_committed_batch()?;
+            let (events, mut receiver) = driver_event_channel(1);
+            let mut sink = native_sink(events.clone());
+            let permit = sink.reserve()?;
+            if dropped {
+                drop(receiver);
+                permit.publish(batch);
+                drop(sink);
+                drop(events);
+            } else {
+                receiver.receiver.close();
+                assert!(sink.reserve().is_err(), "closing rejects new reservations");
+                permit.publish(batch);
+                assert!(
+                    matches!(receiver.try_recv()?, DriverEvent::Token(_)),
+                    "the existing permit can still transfer the already committed batch"
+                );
+                drop(receiver);
+            }
+            assert_eq!(
+                accounting.host_snapshot().used,
+                0,
+                "reserved publication on a closed channel must eventually destroy the actual backing, not strand its funding"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn native_batch_queue_reservation_returns_on_actual_advance_error_and_same_engine_retries()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let token = fixture::build(
+            root.path(),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        let mut engine = actual_ngram_engine(root.path())?;
+        let accounting = engine.governor().memory_accounting();
+        let (events, mut receiver) = driver_event_channel(1);
+        let mut sink = native_sink(events.clone());
+        let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwards = observed.clone();
+        let queue = events.clone();
+        let control = GenerationControl::new()
+            .with_checkpoint(move |boundary| {
+                if boundary == onnx_genai_engine::pipeline::GenerationBoundary::AfterDecoderForward
+                {
+                    assert_eq!(
+                        queue.0.capacity(),
+                        0,
+                        "the real NativeBatchSink permit must precede actual decoder execution"
+                    );
+                    forwards.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!(
+                        "injected real Native advance error with reserved queue capacity"
+                    );
+                }
+                Ok(())
+            })
+            .into_streaming()?;
+        let mut request =
+            GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![token; 6]));
+        request.options.max_new_tokens = 6;
+        request.options.greedy = true;
+        request.options.temperature = 0.;
+        request.options.stop_on_eos = false;
+        let error = engine
+            .generate_committed_batches_with_tool_policy_sink(
+                None,
+                request.clone(),
+                ToolCallPolicy::Disabled,
+                control,
+                None,
+                &mut sink,
+            )
+            .expect_err("actual advance error must drop its precommit queue permit");
+        assert!(
+            format!("{error:#}").contains("injected real Native advance error"),
+            "{error:#}"
+        );
+        assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(events.0.capacity(), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            engine.native_slot_state().unwrap().materialized_tokens,
+            0,
+            "failed first quantum must restore the cached physical baseline"
+        );
+        request.options.max_new_tokens = 1;
+        let result = engine.generate_committed_batches_with_tool_policy_sink(
+            None,
+            request,
+            ToolCallPolicy::Disabled,
+            onnx_genai_engine::pipeline::StreamingGenerationControl::new(),
+            None,
+            &mut sink,
+        )?;
+        assert_eq!(result.token_ids.as_ref(), &[token]);
+        assert!(matches!(receiver.try_recv()?, DriverEvent::Token(_)));
+        drop(receiver);
+        drop(result);
+        drop(engine);
+        assert_eq!(accounting.host_snapshot().used, 0);
+        Ok(())
     }
 }

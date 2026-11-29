@@ -114,7 +114,7 @@ struct Transcriber {
 impl Transcriber {
     fn load(model_dir: &Path, args: &TranscribeArgs) -> anyhow::Result<Self> {
         let max_new_tokens=args.max_new_tokens.map(|value|std::num::NonZeroUsize::new(value).context("--max-new-tokens must be positive for transcription; use at least one committed output token")).transpose()?;
-        let mut config = args.engine.to_config();
+        let mut config = args.engine.to_config()?;
         config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
             mp4_packet_staging:
                 onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,

@@ -305,7 +305,7 @@ async fn transcript_event(
         .is_ok()
 }
 fn transcription_stream(
-    mut events: mpsc::Receiver<DriverEvent>,
+    mut events: crate::driver::DriverEventReceiver,
     input_tokens: usize,
     mut output: onnx_genai_engine::transcription::generative::TranscriptRenderer,
 ) -> Response {
@@ -361,7 +361,7 @@ mod tests {
     use tokio_stream::StreamExt;
     #[tokio::test]
     async fn transcript_deltas_publish_before_completion_and_disconnect_releases_driver_receiver() {
-        let (driver, events) = mpsc::channel(1);
+        let (driver, events) = crate::driver::driver_event_channel(1);
         let response = transcription_stream(
             events,
             3,

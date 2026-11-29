@@ -882,7 +882,7 @@ mod tests {
             Commands::Generate(args) => {
                 assert_eq!(args.engine.backend, EngineDecodeBackend::Native);
                 assert_eq!(
-                    args.engine.to_config().decode_backend,
+                    args.engine.to_config().unwrap().decode_backend,
                     EngineDecodeBackend::Native
                 );
             }
@@ -1168,7 +1168,7 @@ mod webui_cli_tests {
         assert_eq!(args.cpu.cpu_cores.map(NonZeroUsize::get), Some(2));
         assert_eq!(args.engine.backend, EngineDecodeBackend::Native);
         assert_eq!(
-            args.engine.to_config().decode_backend,
+            args.engine.to_config().unwrap().decode_backend,
             EngineDecodeBackend::Native
         );
     }

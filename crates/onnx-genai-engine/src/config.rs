@@ -424,6 +424,63 @@ pub struct Eagle3Config {
     pub num_speculative_tokens: usize,
 }
 
+/// Resolved pinned llama.cpp ngram-simple parameters. `min_hits` is retained
+/// for inspectable CLI compatibility; the pinned simple proposer uses only N/M.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NgramSimpleConfig {
+    size_n: u16,
+    size_m: u16,
+    min_hits: u32,
+}
+impl NgramSimpleConfig {
+    pub fn new(size_n: u16, size_m: u16, min_hits: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=1024).contains(&size_n),
+            "--spec-ngram-simple-size-n must be between 1 and 1024; choose a positive lookup width"
+        );
+        anyhow::ensure!(
+            (1..=1024).contains(&size_m),
+            "--spec-ngram-simple-size-m must be between 1 and 1024; choose a positive draft width"
+        );
+        anyhow::ensure!(
+            (1..=i32::MAX as u32).contains(&min_hits),
+            "--spec-ngram-simple-min-hits must be positive; pinned ngram-simple retains it for CLI compatibility but does not use it in proposal selection"
+        );
+        Ok(Self {
+            size_n,
+            size_m,
+            min_hits,
+        })
+    }
+    pub fn size_n(self) -> usize {
+        usize::from(self.size_n)
+    }
+    pub fn size_m(self) -> usize {
+        usize::from(self.size_m)
+    }
+    pub fn min_hits(self) -> u32 {
+        self.min_hits
+    }
+    /// Startup diagnostic for the pinned compatibility behavior.
+    pub fn compatibility_diagnostic(self) -> String {
+        format!(
+            "ngram-simple resolved: size-n={}, size-m={}, min-hits={}; pinned llama.cpp simple proposal uses only n/m; min-hits is retained for CLI compatibility and does not change proposals",
+            self.size_n(),
+            self.size_m(),
+            self.min_hits()
+        )
+    }
+}
+impl Default for NgramSimpleConfig {
+    fn default() -> Self {
+        Self {
+            size_n: 12,
+            size_m: 48,
+            min_hits: 1,
+        }
+    }
+}
+
 /// Built-in speculative candidate source.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SpeculativeMode {
@@ -439,6 +496,8 @@ pub enum SpeculativeMode {
         /// Maximum copied continuation length per verification step.
         max_tokens: usize,
     },
+    /// Pinned llama.cpp ngram-simple self-speculation.
+    NgramSimple(NgramSimpleConfig),
     /// Propose from a target hidden state with an external MTP head.
     Mtp(MtpConfig),
     /// Propose autoregressively from fused low/middle/high target hidden states.
@@ -859,9 +918,52 @@ pub enum NativeStateFilePolicy {
     Required,
 }
 
+/// Deterministic dependent-crate test gate after an actual queue-admitted
+/// Native batch. Absent from production feature sets and never substitutes
+/// token output or physical execution.
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct NativeStreamTestGate(
+    std::sync::Arc<dyn Fn(usize, NativeStreamTestCancellation) + Send + Sync>,
+);
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+impl NativeStreamTestGate {
+    pub fn new(gate: impl Fn(usize, NativeStreamTestCancellation) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(gate))
+    }
+    pub(crate) fn after_batch(&self, count: usize, control: crate::pipeline::GenerationControl) {
+        (self.0)(count, NativeStreamTestCancellation(control));
+    }
+}
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+impl std::fmt::Debug for NativeStreamTestGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeStreamTestGate")
+    }
+}
+
+/// Test-only observation of the real request cancellation probe. This handle
+/// cannot synthesize cancellation or commit a generation.
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct NativeStreamTestCancellation(crate::pipeline::GenerationControl);
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+impl NativeStreamTestCancellation {
+    pub fn observe(&self) -> anyhow::Result<bool> {
+        self.0
+            .observe(crate::pipeline::GenerationBoundary::BeforeOutputPublication)
+    }
+}
+
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[doc(hidden)]
+    pub native_stream_test_gate: Option<NativeStreamTestGate>,
+
     /// Native is the production default; ORT and Auto are explicit reference
     /// modes for tests and comparisons.
     /// Decoder execution backend. [`EngineDecodeBackend::Auto`] preserves ORT
@@ -909,6 +1011,10 @@ pub struct EngineConfig {
     /// Default speculative source. For compatibility, a configured
     /// `draft_model` selects `DraftModel` when this remains `None`.
     pub speculative_mode: SpeculativeMode,
+    /// Allow a distribution-preserving canonical MTP contract to load its
+    /// default proposer when no strategy was explicitly selected. Explicit
+    /// CLI --spec-type none sets this false; the default preserves metadata policy.
+    pub auto_enable_mtp: bool,
     /// Storage dtype for the host-side paged KV cache mirror.
     ///
     /// Controls how KV tensors are stored in the paged cache after being
@@ -948,6 +1054,8 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            native_stream_test_gate: None,
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
             native_device: None,
@@ -960,6 +1068,7 @@ impl Default for EngineConfig {
             draft_model: None,
             num_speculative_tokens: 4,
             speculative_mode: SpeculativeMode::None,
+            auto_enable_mtp: true,
             kv_cache_dtype: KvDType::F32,
             kv_connector: KvConnectorConfig::default(),
             limits: ResourceLimits::default(),
