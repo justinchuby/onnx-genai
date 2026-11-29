@@ -1,0 +1,28 @@
+[
+  {
+    "control": -0.2,
+    "expected": "reduction",
+    "actual": "reduction"
+  },
+  {
+    "control": 0,
+    "expected": "unresolved",
+    "actual": "unresolved"
+  },
+  {
+    "control": 0.2,
+    "expected": "increase",
+    "actual": "increase"
+  },
+  {
+    "control": "impossible CPU physical bound",
+    "expected": "unqualified",
+    "actual": "unqualified"
+  },
+  {
+    "control": "actual incomplete stage1 receipt",
+    "exit_code": 1,
+    "diagnostic": "incomplete/invalid comparison; do not interpret",
+    "no_analysis_created": true
+  }
+]

@@ -1,0 +1,170 @@
+{
+  "host-analysis.json": {
+    "bytes": 14597,
+    "sha256": "5d1b0b2987ebff2758152defa0187f050be5ddc57dded47aea724d60b0d6b293"
+  },
+  "codegen.stdout": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "dot4-probe.s": {
+    "bytes": 6198,
+    "sha256": "1e044b7fa1316994e0cc083cf0f5a99e0cc07e6325d66dd5c4016691f6a7f7b4"
+  },
+  "processes.tar.gz.manifest.json": {
+    "bytes": 352803,
+    "sha256": "215a99afd4ea8af1030304c5b7bea9f8e65cbb2597a3e5640b1cde5401689300"
+  },
+  "source.tar.gz": {
+    "bytes": 257052,
+    "sha256": "c565a97dcb8267f2636c8b0f1d6b760c7a4ab600976f2ec1e89e6d708f0fb46f"
+  },
+  "codegen.stderr": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "README.md": {
+    "bytes": 5694,
+    "sha256": "dfa6fcedb806362944319758779685292daab53b8f73d6e8bcff8d02bc44e5dd"
+  },
+  "source.tar.gz.manifest.json": {
+    "bytes": 5333,
+    "sha256": "e272d65d9c50be58060ab480993e1b41584872c7050aa25219847c5bf42f9f67"
+  },
+  "analysis.json": {
+    "bytes": 22259,
+    "sha256": "a1b76155b5afd830ebf74c0e84401655cb38e885a7ce968328b8921d72add29e"
+  },
+  "processes.tar.gz": {
+    "bytes": 4105340,
+    "sha256": "475c0b43f28df27aaa983ad81c92cfcd569f390f9037e6bb42b5f0047e529dc8"
+  },
+  "receipt.json": {
+    "bytes": 285836,
+    "sha256": "2cd6421eacbaa54b1571eb8ada4c333ef851eeb6052a3d14fb83f91aafe5e1db"
+  },
+  "candidate/reconstruct.patch": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "candidate/build.stderr": {
+    "bytes": 573,
+    "sha256": "d74574bd5a38e8ce414da43e64f7eff18578a9de835fe3685971691858dc35f1"
+  },
+  "candidate/optimized-helper.stdout": {
+    "bytes": 326,
+    "sha256": "7192aac263365e4dee5c16d833d5006bba5eeefe2501b6e3358bb55f3a940b5e"
+  },
+  "candidate/build.jsonl": {
+    "bytes": 144688,
+    "sha256": "65d1a4da19fe9cf29a533a44b39dd46b850eaf7ba6c20ebbdaab99a83f462d97"
+  },
+  "candidate/optimized-helper.stderr": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "reproduce/nxrt-dot4-codegen-probe.rs": {
+    "bytes": 438,
+    "sha256": "8fb90f25b0a9f48c56c3ccc8b65fe749b15f928b673d25b9aab51235f575362f"
+  },
+  "reproduce/nxrt-occurrence-coarse-study.py": {
+    "bytes": 12249,
+    "sha256": "23aefa4c9de65c358578db1a5af5d0db8b5baf52b0619b72dc4154dbbd59c243"
+  },
+  "reproduce/nxrt-occurrence-coarse-protocol.txt": {
+    "bytes": 5083,
+    "sha256": "643f603075d26b0463aa45f172d49353a769b513a59eb97a97d77d2b31ab9275"
+  },
+  "reproduce/nxrt-serial-runner.py": {
+    "bytes": 557,
+    "sha256": "39133ee79f6777c020340f02fe297e23bd49c15f55efafbfb56f1d1fe47c038e"
+  },
+  "reproduce/nxrt-analyze-occurrence-stage1.py": {
+    "bytes": 2967,
+    "sha256": "9aaab9e4bb210efc251b7f18813360a13d85a6cd218b2ec4781b65268f36e27d"
+  },
+  "reproduce/nxrt-occurrence-coarse-inputs.json": {
+    "bytes": 269,
+    "sha256": "003cfeaf92d830225f4b42e2235d8be76507ed34f52dcb83f9608f03b472db96"
+  },
+  "baseline/reconstruct.patch": {
+    "bytes": 9929,
+    "sha256": "1b235a74eccd349633b14253144184ba3ffe716b7f99aa8423d18ba41f887b01"
+  },
+  "baseline/build.stderr": {
+    "bytes": 561,
+    "sha256": "09ce3ec32d5e5666dd0abf6d54397eb3258b08708f31658bf64ef14a702394c5"
+  },
+  "baseline/build.jsonl": {
+    "bytes": 144517,
+    "sha256": "b85be0028a05ac382c79798802d49fb77becaa5ba92e473f8cc63328de673fc0"
+  },
+  "validation/nxrt-occurrence-coarse-launch.py": {
+    "bytes": 1648,
+    "sha256": "662e2033710c3e4cf1ecc69a88ab7e4e187564be7e2fbc5a9919b17b0bab5255"
+  },
+  "validation/nxrt-occurrence-coarse-preflight.json": {
+    "bytes": 2457,
+    "sha256": "1225b0a249816996a3bc74f5be2e2a0fc974e69fabdfb147316a0a2c7f96f3f4"
+  },
+  "validation/nxrt-packed-dot4-coarse-1.log": {
+    "bytes": 636,
+    "sha256": "44bfd7b4254a3a4d75e09a324055705290a82ad9d612e02886354e87585219db"
+  },
+  "validation/nxrt-packed-dot4-coarse-0.log": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "validation/nxrt-packed-dot4-coarse-2.log": {
+    "bytes": 498,
+    "sha256": "c16bc54c6fe1dd93dc90d8a08aca6f4d3a2b76dea5ddf60bc32cc1d2dd6d628f"
+  },
+  "validation/nxrt-packed-dot4-coarse-3.log": {
+    "bytes": 2357,
+    "sha256": "700b09acf0edaff17890fa7dbc2df9ae1fdaf6dd9130b266c5c86735e6e9c663"
+  },
+  "validation/nxrt-packed-dot4-coarse-7.log": {
+    "bytes": 303,
+    "sha256": "706935a319728256bf83bb3256c1c09386dcbd3004d2fcebb9fd85975496d7d0"
+  },
+  "validation/nxrt-packed-dot4-coarse-6.log": {
+    "bytes": 2605,
+    "sha256": "4397300dffa899117a53ef0870edd1966deb68909be0c4d77b27af93598ddb18"
+  },
+  "validation/nxrt-packed-dot4-coarse-validation.json": {
+    "bytes": 10165,
+    "sha256": "dbb103780875a2b80c1670910d41ca0a0b0e4a87b260099e44ed0429f79ce26f"
+  },
+  "validation/nxrt-packed-dot4-coarse-4.log": {
+    "bytes": 2707,
+    "sha256": "c0be324b54fd4a88371600cc9de2b3d86ae1c54c1b595eb5274175b032b0aa5c"
+  },
+  "validation/nxrt-packed-dot4-coarse-5.log": {
+    "bytes": 2227,
+    "sha256": "d0392cb31d0d2b539a7e75c2a11c135427b01b6a1862b9c3ce638dd1f6e354ef"
+  },
+  "validation/nxrt-occurrence-coarse-edit.py": {
+    "bytes": 5491,
+    "sha256": "8a97258eef9cfcc006eac6a5246c7104a2963941c8de00d9d532a2693eed2e04"
+  },
+  "validation/nxrt-input-presence-validation.py": {
+    "bytes": 3386,
+    "sha256": "f9dd41882563482eee2410af3c146abba0a9024b553f2aeb1c3c975f1441b8a5"
+  },
+  "validation/nxrt-occurrence-analyzer-controls.json": {
+    "bytes": 551,
+    "sha256": "23343825655c4172d19493f0bc07f61e03285e4c136259f1f4ecb690b5ff4c9a"
+  },
+  "validation/nxrt-packed-dot4-coarse-validation.py": {
+    "bytes": 2562,
+    "sha256": "270ecdfea58daae0bb4d83653d7d1c316048ee5e5c5383031dc0584447c45b9b"
+  },
+  "validation/nxrt-occurrence-coarse-preflight-0.log": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "validation/nxrt-occurrence-coarse-preflight-1.log": {
+    "bytes": 303,
+    "sha256": "3881488681f0bd61948f7a92746f6d5558030b60a9f55ca442a32caed3431075"
+  }
+}

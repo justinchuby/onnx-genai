@@ -1,0 +1,23 @@
+    Finished `test` profile [unoptimized] target(s) in 0.12s
+     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_cpu-d7c0f567211e4c44)
+kernels::grouped_matmul::packed::tests::every_profile_and_strided_x_routes_match_previous_accumulation_bits: test
+kernels::grouped_matmul::packed::tests::metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometry: test
+kernels::grouped_matmul::packed::tests::one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly: test
+kernels::grouped_matmul::packed::tests::packed_occurrence_whole_process: test
+kernels::grouped_matmul::packed::tests::preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank: test
+kernels::grouped_matmul::packed::tests::repeated_expert_occurrences_preserve_all_lanes_and_nonfinite_accumulation_bits: test
+kernels::grouped_matmul::packed::tests::repeated_occurrence_tiles_and_tails_preserve_scalar_bits_for_every_format: test
+kernels::grouped_matmul::packed::tests::short_or_misaligned_lane_refuses_before_value_reads_or_initialization: test
+kernels::grouped_matmul::packed::tests::single_occurrence_needs_only_the_normalized_route_slot: test
+kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab: test
+kernels::grouped_matmul::packed::tests::snapshot_tiles_keep_minimum_and_bound_preference_across_partial_and_tail_tiles: test
+kernels::grouped_matmul::packed::tests::snapshot_tiles_publish_after_all_shifted_alias_sources_and_tail_reads: test
+kernels::grouped_matmul::packed::tests::unique_experts_keep_original_output_order_and_accumulation_bits: test
+kernels::grouped_matmul::packed::tests::unsupported_packed_stride_and_invalid_routes_never_publish_output: test
+kernels::grouped_matmul::packed::tests::y_publication_follows_all_three_aliased_sources_and_keeps_padding_untouched: test
+kernels::grouped_matmul::packed::tests::zero_k_still_checks_routes_and_host_access_without_reading_empty_banks: test
+kernels::grouped_matmul::packed::tests::zero_lanes_remain_read_free_without_admission_even_with_nonempty_bad_routes: test
+kernels::grouped_matmul::packed::tiles::tests::optional_tiles_use_the_largest_layout_within_the_extra_byte_ceiling: test
+kernels::grouped_matmul::packed::tiles::tests::wide_rows_keep_the_original_minimum_without_an_optional_tile: test
+
+19 tests, 0 benchmarks
