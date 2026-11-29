@@ -3991,3 +3991,39 @@ with pair range -0.69 to +0.06 us; a sign reversal prevents a resolved benefit.
 Single-expert CPU is also unresolved. This does not prove zero overhead or model
 throughput. The separate allocator witness establishes selected FC backing
 allocations dropping from eight to two, not a whole-operation allocation count.
+
+
+### QLinearMatMul output publication shares the operation workspace
+
+The full-result publication stage now shares one checked workspace layout with
+its reusable i32 accumulator. A contiguous Host output can be written directly
+only after validating all eight input storage spans and proving each disjoint
+from the output. Any overlap (including broadcast B or quantization parameters),
+negative/offset overlap, or strided output requires a full-result byte stage.
+Every batch consumes its sources before that stage is scattered to the output.
+The complete layout is bound before reading operand or parameter payloads, so
+an insufficient loan cannot partially publish the result. The direct path keeps
+its existing no-copy output behavior.
+
+Nonempty metadata preparation now returns Deferred: metadata lacks the actual
+origins and strides that decide publication capacity. The live execution hook
+returns the exact accumulator-plus-stage requirement. A two-node disjoint graph
+still needs max(16,24) = 24 bytes, rather than their sum or a conservative alias
+allowance. Repeated calls reuse the existing workspace owner; reclamation and
+re-admission continue through the shared governor. Empty results remain a
+metadata-ready zero-workspace case while invalid quantization parameters still
+fail. Complete metadata-plan memo/reclamation/failure guards are tested with an
+independent metadata-ready probe, rather than claiming a live-dependent plan
+is complete.
+
+Coverage includes all eight source aliases with shifted origins and signedness
+combinations, negative strides and byte offsets, exact and short loans,
+unchanged output/scratch canaries on refusal, late parameter failures, and
+actual governed-owner reuse/refund. A separate allocation observer checks that
+the strided result no longer allocates a result-sized heap buffer after warmup;
+this is a result-payload allocation claim, not an all-allocation or latency claim.
+
+This step does not finish quantized scratch migration: scale/zero-point Vecs,
+strided/sign-domain operand copies and native AVX2 packing remain separate
+payloads. Their eventual layout must preserve the selected algorithm and use
+coarse per-operation/per-worker regions rather than one quota request per tile.

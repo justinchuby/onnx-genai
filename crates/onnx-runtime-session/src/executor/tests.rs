@@ -14771,92 +14771,50 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     executor.ep = provider;
     let input = Tensor::from_raw(DataType::Uint8, vec![2, 3], &[1; 6]).unwrap();
     let mut identity = None;
-    for iteration in 0..8 {
-        let before = executor.cache.stats();
-        let requirement = executor
+    for _ in 0..8 {
+        let report = executor
             .prepare_with_device_bindings(&[("a", &input)], &mut [])
-            .unwrap()
-            .require_complete()
             .unwrap();
-        let after = executor.cache.stats();
-        if iteration > 0 {
-            assert_eq!(
-                after, before,
-                "a successful metadata plan must skip the graph walk"
-            );
-        }
-        assert_eq!(
-            requirement.step().capacity.minimum(),
-            24,
-            "the graph uses max(16,24), never their sum or a fixed process reserve"
+        assert_eq!(report.known().step().capacity.minimum(), 0);
+        assert!(
+            matches!(report, WorkspacePreparationReport::Deferred { ref pending, .. } if pending.len() == 2 && pending.iter().all(|node| node.contains("QLinearMatMul") && node.contains("live tensor bindings")))
         );
+        assert!(executor.workspace_preparation_memo.is_none());
         let outputs = executor.run(&[("a", &input)]).unwrap();
         assert_eq!(outputs[0].as_bytes(), &[6; 6]);
         let allocations = manager.snapshot().unwrap().allocations;
         assert_eq!(allocations.len(), 1);
         let expected = identity.get_or_insert(allocations[0].identity);
         assert_eq!(*expected, allocations[0].identity);
+        // Actual disjoint bindings need max(16,24), never the sum (40)
+        // or the conservative aliasing bound (32).
         assert_eq!(books.used(Tier::Host), 24);
         assert_eq!(manager.process_used(Tier::Host), 24);
+        assert!(executor.workspace_preparation_memo.is_none());
     }
-    // A memo is not an allocation or quota proof. Reclaim idle backing and
-    // ensure the same signature re-admits real storage before returning.
     pool.trim_idle(24).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
-    assert_eq!(
+    assert!(
         executor
             .prepare_with_device_bindings(&[("a", &input)], &mut [])
             .unwrap()
             .require_complete()
-            .unwrap()
-            .step()
-            .capacity
-            .minimum(),
-        24
+            .is_err()
     );
-    assert_eq!(books.used(Tier::Host), 24);
+    assert_eq!(books.used(Tier::Host), 0);
     executor.run(&[("a", &input)]).unwrap();
+    assert_eq!(books.used(Tier::Host), 24);
     let small = Tensor::from_raw(DataType::Uint8, vec![1, 3], &[1; 3]).unwrap();
-    assert_eq!(
-        executor
-            .prepare_with_device_bindings(&[("a", &small)], &mut [])
-            .unwrap()
-            .require_complete()
-            .unwrap()
-            .step()
-            .capacity
-            .minimum(),
-        12
-    );
     assert_eq!(
         executor.run(&[("a", &small)]).unwrap()[0].as_bytes(),
         &[6; 3]
     );
     let oversized = Tensor::from_raw(DataType::Uint8, vec![3, 3], &[1; 9]).unwrap();
+    let error = executor.run(&[("a", &oversized)]).unwrap_err().to_string();
+    assert!(!error.is_empty(), "capacity failure must carry a reason");
     assert!(
-        executor
-            .prepare_with_device_bindings(&[("a", &oversized)], &mut [])
-            .is_err()
-    );
-    assert_eq!(
-        executor
-            .workspace_preparation_memo
-            .as_ref()
-            .unwrap()
-            .symbols[&rows],
-        1,
-        "failed reservation must not publish the oversized signature"
-    );
-    assert_eq!(
-        executor
-            .prepare_with_device_bindings(&[("a", &input)], &mut [])
-            .unwrap()
-            .require_complete()
-            .unwrap()
-            .step()
-            .capacity
-            .minimum(),
-        24
+        executor.workspace_preparation_memo.is_none(),
+        "failed live admission must not manufacture a complete metadata signature"
     );
     assert_eq!(
         executor.run(&[("a", &input)]).unwrap()[0].as_bytes(),
@@ -14867,7 +14825,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         executor
             .prepare_with_device_bindings(&[("a", &wrong_dtype)], &mut [])
             .is_err(),
-        "memo hits must still validate input dtype"
+        "deferred preparation must still validate input dtype"
     );
     drop(executor);
     pool.trim_idle(24).unwrap();

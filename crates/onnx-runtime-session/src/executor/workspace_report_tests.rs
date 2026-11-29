@@ -231,3 +231,139 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
         }
     }
 }
+
+// Keep the complete-plan memo guards independent of kernels whose exact
+// publication capacity now requires live alias/stride facts.
+#[test]
+fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signature() {
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        24,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(32))
+            .unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let ep = Arc::new(OutputWorkspaceProbeEp {
+        deferred: false,
+        failure: Default::default(),
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        plans: Default::default(),
+    });
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let rows = graph.create_symbol(None);
+    let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    let output = graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "OutputWorkspaceProbe",
+        vec![Some(input)],
+        vec![output],
+    ));
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let input = completed_workspace_input(3);
+    for iteration in 0..8 {
+        let before = ep.plans.lock().unwrap().len();
+        let cache_before = executor.cache.stats();
+        let requirement = executor
+            .prepare_with_device_bindings(&[("input", &input)], &mut [])
+            .unwrap()
+            .require_complete()
+            .unwrap();
+        assert_eq!(requirement.step().capacity.minimum(), 24);
+        if iteration > 0 {
+            assert_eq!(
+                executor.cache.stats(),
+                cache_before,
+                "a complete memo must skip kernel lookups for the graph"
+            );
+            assert_eq!(
+                ep.plans.lock().unwrap().len(),
+                before,
+                "a successful metadata plan must skip the graph walk"
+            );
+        }
+        assert_eq!(
+            executor.run(&[("input", &input)]).unwrap()[0].as_bytes(),
+            &[0x5a; 12]
+        );
+    }
+    pool.trim_idle(24).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    let before = ep.plans.lock().unwrap().len();
+    let cache_before = executor.cache.stats();
+    executor
+        .prepare_with_device_bindings(&[("input", &input)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(ep.plans.lock().unwrap().len(), before);
+    assert_eq!(
+        executor.cache.stats(),
+        cache_before,
+        "re-admission must preserve the complete memo fast path"
+    );
+    assert_eq!(
+        books.used(Tier::Host),
+        24,
+        "a memo is not an allocation or quota proof: prepare must re-admit reclaimed backing"
+    );
+    executor.run(&[("input", &input)]).unwrap();
+    let small = completed_workspace_input(1);
+    assert_eq!(
+        executor
+            .prepare_with_device_bindings(&[("input", &small)], &mut [])
+            .unwrap()
+            .require_complete()
+            .unwrap()
+            .step()
+            .capacity
+            .minimum(),
+        8
+    );
+    executor.run(&[("input", &small)]).unwrap();
+    let oversized = completed_workspace_input(4);
+    assert!(
+        executor
+            .prepare_with_device_bindings(&[("input", &oversized)], &mut [])
+            .is_err()
+    );
+    assert_eq!(
+        executor
+            .workspace_preparation_memo
+            .as_ref()
+            .unwrap()
+            .symbols[&rows],
+        1,
+        "failed reservation must not publish the oversized signature"
+    );
+    executor
+        .prepare_with_device_bindings(&[("input", &input)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    executor.run(&[("input", &input)]).unwrap();
+    let wrong_dtype = Tensor::from_raw(DataType::Int32, vec![3], &[0; 12]).unwrap();
+    assert!(
+        executor
+            .prepare_with_device_bindings(&[("input", &wrong_dtype)], &mut [])
+            .is_err(),
+        "memo hits must still validate input dtype"
+    );
+    drop(executor);
+    pool.trim_idle(24).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
