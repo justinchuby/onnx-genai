@@ -187,6 +187,7 @@ impl ModelHandle {
 pub(crate) struct ModelStatus {
     pub(crate) id: String,
     pub(crate) loaded: bool,
+    pub(crate) executable: bool,
     pub(crate) cached: bool,
     pub(crate) artifacts: Option<crate::model_hub::GgufArtifacts>,
     pub(crate) transfer: Option<crate::model_management::TransferSnapshot>,
@@ -199,14 +200,91 @@ pub(crate) struct ModelStatus {
 #[derive(Clone)]
 enum Registration {
     Configured(ModelSpec),
+    Preset {
+        spec: ModelSpec,
+        package: Option<Arc<crate::model_cache::PublishedPackage>>,
+        // Preserve a cached source shadowed by an operator's router preset.
+        cached_source: Option<Arc<crate::model_cache::PublishedPackage>>,
+        deduplicate: bool,
+    },
+    RemotePreset {
+        source: Arc<RemotePresetSource>,
+        publication: RemotePublication,
+        cached_source: Option<Arc<crate::model_cache::PublishedPackage>>,
+    },
     Cached(Arc<crate::model_cache::PublishedPackage>),
     Transfer(Arc<crate::model_management::TransferJob>),
 }
+
+/// A router declaration is not an executable package or an admitted transfer.
+/// Only the registry creates this reservation; the manager validates it against
+/// the still-registered declaration before starting a download.
+pub(crate) struct RemotePresetSource {
+    id: String,
+    request: crate::model_hub::HubModel,
+    runtime: crate::ModelPresetRuntime,
+    deduplicate: bool,
+}
+impl RemotePresetSource {
+    pub(crate) fn request(&self) -> &crate::model_hub::HubModel {
+        &self.request
+    }
+}
+#[derive(Clone)]
+enum RemotePublication {
+    Pending,
+    Transfer(Arc<crate::model_management::TransferJob>),
+    Published(Arc<crate::model_cache::PublishedPackage>),
+}
+
 impl Registration {
+    fn pins_managed_files(
+        &self,
+        plan: &crate::model_hub::DownloadPlan,
+        names: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let shares = |package: &Arc<crate::model_cache::PublishedPackage>| {
+            package.plan().same_source(plan)
+                && package.plan().files().any(|(name, _)| names.contains(name))
+        };
+        match self {
+            Self::Preset {
+                package,
+                cached_source,
+                ..
+            } => package.as_ref().is_some_and(shares) || cached_source.as_ref().is_some_and(shares),
+            Self::RemotePreset {
+                publication,
+                cached_source,
+                ..
+            } => {
+                matches!(publication, RemotePublication::Published(package) if shares(package))
+                    || cached_source.as_ref().is_some_and(shares)
+            }
+            _ => false,
+        }
+    }
     fn spec(&self) -> anyhow::Result<ModelSpec> {
         match self {
-            Self::Configured(spec) => Ok(spec.clone()),
+            Self::Configured(spec) | Self::Preset { spec, .. } => Ok(spec.clone()),
             Self::Cached(package) => package.executable_spec(),
+            Self::RemotePreset {
+                source,
+                publication: RemotePublication::Published(package),
+                ..
+            } => {
+                let mut spec = package.executable_spec()?;
+                spec.id = source.id.clone();
+                spec.warmup = source.runtime.warmup;
+                spec.preset = Some(source.runtime.clone());
+                Ok(spec)
+            }
+            Self::RemotePreset { source, .. } => Err(anyhow::Error::new(
+                crate::routes::ApiError::unavailable(format!(
+                    "remote preset '{}' is unresolved or was cancelled while loading; retry /models/load or inference to resolve its managed source",
+                    source.id
+                )),
+            )),
             Self::Transfer(job) => Err(ModelDownloadPending {
                 model: job.id().into(),
             }
@@ -216,7 +294,17 @@ impl Registration {
     fn package(&self) -> Option<Arc<crate::model_cache::PublishedPackage>> {
         match self {
             Self::Configured(_) | Self::Transfer(_) => None,
-            Self::Cached(package) => Some(Arc::clone(package)),
+            Self::Cached(package)
+            | Self::Preset {
+                package: Some(package),
+                ..
+            } => Some(Arc::clone(package)),
+            Self::Preset { package: None, .. } => None,
+            Self::RemotePreset {
+                publication: RemotePublication::Published(package),
+                ..
+            } => Some(Arc::clone(package)),
+            Self::RemotePreset { .. } => None,
         }
     }
 }
@@ -229,6 +317,9 @@ pub(crate) struct ModelDownloadPending {
 }
 /// Mutable interior of the registry, guarded by a single `RwLock`.
 struct RegistryInner {
+    startup_defaults: Option<crate::ModelPresetRuntime>,
+    source_defaults: crate::startup_source::SourceOverrides,
+    cached_defaults: HashMap<String, crate::ModelPresetRuntime>,
     /// Currently loaded models, keyed by id.
     models: HashMap<String, Arc<ModelHandle>>,
     /// Loaded ids in insertion order (first load wins for each id).
@@ -301,9 +392,197 @@ pub(crate) struct ModelRegistry {
     load_locks: Arc<tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     policy_lock: Arc<tokio::sync::RwLock<()>>,
     authority_provider: Arc<ServerMemoryAuthorities>,
+    manager: Arc<std::sync::Mutex<Option<crate::model_management::WeakModelManager>>>,
+}
+
+fn package_satisfies_remote(
+    package: &crate::model_cache::PublishedPackage,
+    request: &crate::model_hub::HubModel,
+) -> bool {
+    package.plan().covers_request(request)
+        || (package.is_executable()
+            && package.request().revision_identity() == request.revision_identity())
+}
+
+fn transfer_for_registration<'a>(
+    registration: &'a Registration,
+    inner: &'a RegistryInner,
+) -> Option<&'a Arc<crate::model_management::TransferJob>> {
+    match registration {
+        Registration::Transfer(job)
+        | Registration::RemotePreset {
+            publication: RemotePublication::Transfer(job),
+            ..
+        } => Some(job),
+        Registration::RemotePreset {
+            source,
+            publication: RemotePublication::Pending,
+            ..
+        } => match inner.available.get(source.request.id()) {
+            Some(
+                Registration::Transfer(job)
+                | Registration::RemotePreset {
+                    publication: RemotePublication::Transfer(job),
+                    ..
+                },
+            ) => Some(job),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn remote_download_authorized(
+    inner: &RegistryInner,
+    request: &crate::model_hub::HubModel,
+    reservation: Option<&Arc<RemotePresetSource>>,
+) -> bool {
+    let Some(reservation) = reservation else {
+        return false;
+    };
+    reservation.request == *request
+        && matches!(inner.available.get(&reservation.id), Some(Registration::RemotePreset { source, .. }) if Arc::ptr_eq(source, reservation))
+        && matches!(inner.available.get(request.id()), Some(Registration::RemotePreset { source, .. }) if source.request == *request)
 }
 
 impl ModelRegistry {
+    pub(crate) fn bind_model_manager(
+        &self,
+        manager: crate::model_management::WeakModelManager,
+    ) -> anyhow::Result<()> {
+        *self.manager.lock().map_err(|_| {
+            anyhow::anyhow!("model manager binding lock is poisoned; restart the server")
+        })? = Some(manager);
+        Ok(())
+    }
+
+    pub(crate) fn is_remote_preset(&self, id: &str) -> Result<bool, RegistryError> {
+        Ok(matches!(
+            self.read()?.available.get(id),
+            Some(Registration::RemotePreset { .. })
+        ))
+    }
+    pub(crate) fn managed_operation_id(&self, id: &str) -> Result<String, RegistryError> {
+        let inner = self.read()?;
+        Ok(inner
+            .available
+            .get(id)
+            .and_then(|registration| transfer_for_registration(registration, &inner))
+            .map_or_else(|| id.to_owned(), |job| job.id().to_owned()))
+    }
+
+    pub(crate) fn authorizes_remote_download(
+        &self,
+        request: &crate::model_hub::HubModel,
+        reservation: Option<&Arc<RemotePresetSource>>,
+    ) -> Result<bool, RegistryError> {
+        let inner = self.read()?;
+        Ok(remote_download_authorized(&inner, request, reservation))
+    }
+
+    pub(crate) fn register_remote_preset(
+        &self,
+        id: String,
+        request: crate::model_hub::HubModel,
+        runtime: crate::ModelPresetRuntime,
+        deduplicate: bool,
+    ) -> anyhow::Result<()> {
+        let source = Arc::new(RemotePresetSource {
+            id: id.clone(),
+            request,
+            runtime,
+            deduplicate,
+        });
+        let mut inner = self.write()?;
+        let (mut publication, cached_source) = match inner.available.get(&id) {
+            Some(Registration::RemotePreset {
+                source: current, ..
+            }) if current.request == source.request
+                && current.runtime == source.runtime
+                && current.deduplicate == source.deduplicate =>
+            {
+                return Ok(());
+            }
+            None => (RemotePublication::Pending, None),
+            Some(Registration::Cached(package)) => {
+                let publication = if package_satisfies_remote(package, &source.request) {
+                    RemotePublication::Published(Arc::clone(package))
+                } else {
+                    RemotePublication::Pending
+                };
+                (publication, Some(Arc::clone(package)))
+            }
+            Some(Registration::Transfer(job)) if job.request() == &source.request => {
+                (RemotePublication::Transfer(Arc::clone(job)), None)
+            }
+            _ => anyhow::bail!(
+                "remote preset id '{id}' conflicts with another configured source or a different incomplete transfer; choose a distinct section name or cancel the conflicting transfer"
+            ),
+        };
+        if matches!(publication, RemotePublication::Pending)
+            && let Some(Registration::Cached(package)) = inner.available.get(source.request.id())
+            && package_satisfies_remote(package, &source.request)
+        {
+            publication = RemotePublication::Published(Arc::clone(package));
+        }
+        if inner.default_id.is_none()
+            || (source.deduplicate && inner.default_id.as_deref() == Some(source.request.id()))
+        {
+            inner.default_id = Some(id.clone());
+        }
+        inner.available.insert(
+            id,
+            Registration::RemotePreset {
+                source,
+                publication,
+                cached_source,
+            },
+        );
+        Ok(())
+    }
+
+    async fn resolve_remote_before_load(&self, id: &str) -> anyhow::Result<()> {
+        let source = match self.registration_for(id)? {
+            Some(Registration::RemotePreset {
+                publication: RemotePublication::Published(_),
+                ..
+            }) => return Ok(()),
+            Some(Registration::RemotePreset { source, .. }) => source,
+            _ => return Ok(()),
+        };
+        let manager = self.manager.lock().map_err(|_| anyhow::anyhow!("model manager binding lock is poisoned; restart the server"))?.as_ref().and_then(|manager| manager.upgrade()).ok_or_else(|| anyhow::anyhow!("remote preset '{id}' needs a live managed downloader; configure --model-cache-dir and restart"))?;
+        // Publication takes the source id's load_guard. Do not hold any load
+        // guard or registry lock while waiting for metadata, quota or HTTP.
+        let package = manager
+            .download_for_preset(Arc::clone(&source))
+            .await
+            .with_context(|| format!("resolve remote preset '{id}' before loading"))?;
+        anyhow::ensure!(
+            package_satisfies_remote(&package, &source.request),
+            "remote preset '{id}' resolved a different immutable source selection; keep its original source or delete the conflicting cache entry"
+        );
+        let mut inner = self.write()?;
+        let Some(Registration::RemotePreset {
+            source: current,
+            publication,
+            cached_source,
+        }) = inner.available.get_mut(id)
+        else {
+            anyhow::bail!(
+                "remote preset '{id}' changed while its download completed; retry against the current catalog"
+            )
+        };
+        anyhow::ensure!(
+            Arc::ptr_eq(current, &source),
+            "remote preset '{id}' changed source while downloading; retry against the current catalog"
+        );
+        if package.id() == id {
+            *cached_source = Some(Arc::clone(&package));
+        }
+        *publication = RemotePublication::Published(package);
+        Ok(())
+    }
+
     pub(crate) fn aggregate_growth_metrics(
         &self,
     ) -> anyhow::Result<Option<onnx_genai_engine::MappedGrowthMetrics>> {
@@ -465,7 +744,7 @@ impl ModelRegistry {
             available
                 .iter()
                 .filter(|(_, source)| match source {
-                    Registration::Cached(package) => package.artifacts().is_none(),
+                    Registration::Cached(package) => package.is_executable(),
                     _ => true,
                 })
                 .map(|(id, _)| id)
@@ -473,6 +752,9 @@ impl ModelRegistry {
                 .cloned()
         });
         let inner = RegistryInner {
+            startup_defaults: None,
+            source_defaults: Default::default(),
+            cached_defaults: HashMap::new(),
             models: HashMap::new(),
             order: Vec::new(),
             default_id,
@@ -487,6 +769,7 @@ impl ModelRegistry {
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             policy_lock: Arc::new(tokio::sync::RwLock::new(())),
             authority_provider,
+            manager: Arc::new(std::sync::Mutex::new(None)),
         };
         for spec in specs.iter().filter(|s| s.eager) {
             tracing::info!(id = %spec.id, path = %spec.path.display(), "loading model");
@@ -563,6 +846,104 @@ impl ModelRegistry {
                 .is_none_or(|id| !inner.models.contains_key(id)))
     }
 
+    pub(crate) fn set_startup_source_defaults(
+        &self,
+        defaults: crate::startup_source::SourceOverrides,
+    ) -> anyhow::Result<()> {
+        self.write()?.source_defaults = defaults;
+        Ok(())
+    }
+    pub(crate) fn select_startup_default(&self, id: &str) -> anyhow::Result<()> {
+        let mut inner = self.write()?;
+        anyhow::ensure!(
+            inner.available.contains_key(id),
+            "startup default model '{id}' is absent; register the selected source before choosing its default"
+        );
+        inner.default_id = Some(id.to_owned());
+        Ok(())
+    }
+    fn materialize_cached_source_policy(&self, id: &str) -> anyhow::Result<()> {
+        let (package, defaults, runtime) = {
+            let inner = self.read()?;
+            if inner.source_defaults.is_empty() {
+                return Ok(());
+            }
+            let Some(Registration::Cached(package)) = inner.available.get(id) else {
+                return Ok(());
+            };
+            if package.plan().is_preset() {
+                return Ok(());
+            }
+            (
+                Arc::clone(package),
+                inner.source_defaults.clone(),
+                inner
+                    .cached_defaults
+                    .get(id)
+                    .cloned()
+                    .or_else(|| inner.startup_defaults.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        let request = defaults.apply(package.request().clone())?;
+        if request == *package.request()
+            || (package.is_executable() && request.file() == package.request().file())
+            || (request.id() == package.id() && package.plan().covers_request(&request))
+        {
+            return Ok(());
+        }
+        self.register_remote_preset(id.to_owned(), request, runtime, false)
+    }
+
+    pub(crate) fn set_startup_defaults(
+        &self,
+        runtime: crate::ModelPresetRuntime,
+    ) -> anyhow::Result<()> {
+        self.write()?.startup_defaults = Some(runtime);
+        Ok(())
+    }
+    pub(crate) fn set_cached_startup_defaults(
+        &self,
+        id: &str,
+        runtime: crate::ModelPresetRuntime,
+    ) -> anyhow::Result<()> {
+        self.write()?.cached_defaults.insert(id.into(), runtime);
+        Ok(())
+    }
+
+    /// Register an operator preset without losing the managed package owner.
+    /// Cached source deletion remains blocked while any preset owns its assets.
+    pub(crate) fn register_startup_preset(
+        &self,
+        spec: ModelSpec,
+        package: Option<Arc<crate::model_cache::PublishedPackage>>,
+        deduplicate: bool,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.write()?;
+        let cached_source = match inner.available.get(&spec.id) {
+            Some(Registration::Cached(current)) => Some(Arc::clone(current)),
+            None => None,
+            _ => anyhow::bail!(
+                "preset id '{}' conflicts with another configured source or transfer; choose a distinct section name",
+                spec.id
+            ),
+        };
+        let source_id = package.as_ref().map(|package| package.id().to_owned());
+        if inner.default_id.is_none() || (deduplicate && inner.default_id == source_id) {
+            inner.default_id = Some(spec.id.clone());
+        }
+        inner.available.insert(
+            spec.id.clone(),
+            Registration::Preset {
+                spec,
+                package,
+                cached_source,
+                deduplicate,
+            },
+        );
+        Ok(())
+    }
+
     /// Returns `true` if `id` is a configured model (loaded or not).
     pub(crate) fn contains_available(&self, id: &str) -> Result<bool, RegistryError> {
         Ok(self.read()?.available.contains_key(id))
@@ -577,6 +958,14 @@ impl ModelRegistry {
             .values()
             .filter_map(|source| match source {
                 Registration::Cached(package) => Some(Arc::clone(package)),
+                Registration::Preset {
+                    cached_source: Some(package),
+                    ..
+                }
+                | Registration::RemotePreset {
+                    cached_source: Some(package),
+                    ..
+                } => Some(Arc::clone(package)),
                 _ => None,
             })
             .collect())
@@ -587,6 +976,16 @@ impl ModelRegistry {
     ) -> Result<Option<crate::model_hub::HubModel>, RegistryError> {
         Ok(match self.read()?.available.get(id) {
             Some(Registration::Cached(package)) => Some(package.request().clone()),
+            Some(
+                Registration::Preset {
+                    cached_source: Some(package),
+                    ..
+                }
+                | Registration::RemotePreset {
+                    cached_source: Some(package),
+                    ..
+                },
+            ) => Some(package.request().clone()),
             _ => None,
         })
     }
@@ -606,24 +1005,66 @@ impl ModelRegistry {
     pub(crate) fn statuses(&self) -> Result<Vec<ModelStatus>, RegistryError> {
         let inner = self.read()?;
         let default = inner.default_id.as_deref();
+        let hidden: std::collections::HashSet<&str> = inner
+            .available
+            .values()
+            .filter_map(|registration| match registration {
+                Registration::Preset {
+                    spec,
+                    package: Some(package),
+                    deduplicate: true,
+                    ..
+                } if spec.id != package.id() => Some(package.id()),
+                Registration::RemotePreset {
+                    source,
+                    publication: RemotePublication::Published(package),
+                    ..
+                } if source.deduplicate && source.id != package.id() => Some(package.id()),
+                _ => None,
+            })
+            .collect();
         let mut statuses: Vec<ModelStatus> = inner
             .available
             .keys()
+            .filter(|id| !hidden.contains(id.as_str()))
             .map(|id| {
                 let loaded = inner.models.get(id);
+                let active_transfer = inner
+                    .available
+                    .get(id)
+                    .and_then(|registration| transfer_for_registration(registration, &inner));
                 ModelStatus {
                     id: id.clone(),
+                    executable: match inner.available.get(id) {
+                        Some(Registration::Configured(_) | Registration::Preset { .. }) => true,
+                        Some(Registration::Cached(package)) => package.is_executable(),
+                        Some(Registration::Transfer(job)) => job.is_executable(),
+                        Some(Registration::RemotePreset {
+                            publication: RemotePublication::Published(package),
+                            ..
+                        }) => package.is_executable(),
+                        Some(Registration::RemotePreset { .. }) | None => false,
+                    },
                     loaded: loaded.is_some(),
                     cached: matches!(inner.available.get(id), Some(Registration::Cached(_))),
                     artifacts: match inner.available.get(id) {
-                        Some(Registration::Cached(package)) => package.artifacts().cloned(),
-                        Some(Registration::Transfer(job)) => job.artifacts().cloned(),
-                        _ => None,
+                        Some(
+                            Registration::Cached(package)
+                            | Registration::RemotePreset {
+                                publication: RemotePublication::Published(package),
+                                ..
+                            },
+                        ) => package.artifacts().cloned(),
+                        Some(
+                            Registration::Transfer(job)
+                            | Registration::RemotePreset {
+                                publication: RemotePublication::Transfer(job),
+                                ..
+                            },
+                        ) => job.artifacts().cloned(),
+                        _ => active_transfer.and_then(|job| job.artifacts().cloned()),
                     },
-                    transfer: match inner.available.get(id) {
-                        Some(Registration::Transfer(job)) => Some(job.snapshot()),
-                        _ => None,
-                    },
+                    transfer: active_transfer.map(|job| job.snapshot()),
                     is_default: default == Some(id.as_str()),
                     last_request_at: loaded.map(|h| h.last_request_at.load(Ordering::Relaxed)),
                 }
@@ -641,6 +1082,7 @@ impl ModelRegistry {
     /// eviction critical section afterwards. A per-id async guard serialises
     /// concurrent loads of the same id so the model is built only once.
     pub(crate) async fn load(&self, id: &str) -> anyhow::Result<Arc<ModelHandle>> {
+        self.materialize_cached_source_policy(id)?;
         // Fast path: already loaded.
         if let Some(handle) = self.get_loaded(id)? {
             return Ok(handle);
@@ -650,7 +1092,9 @@ impl ModelRegistry {
         // registration or open a superseded package path.
         anyhow::ensure!(self.contains_available(id)?, "unknown model id '{id}'");
 
-        // Serialise concurrent loads of the same id.
+        self.resolve_remote_before_load(id).await?;
+
+        // Serialise concurrent Engine loads only after remote publication.
         let guard = self.load_guard(id).await;
         let _held = guard.lock().await;
 
@@ -663,7 +1107,17 @@ impl ModelRegistry {
                 "model '{id}' was removed while waiting to load; install or register the model again before retrying"
             )
         })?;
-        let spec = registration.spec()?;
+        let mut spec = registration
+            .spec()
+            .with_context(|| format!("resolve executable source for model '{id}'"))?;
+        if spec.preset.is_none() {
+            let inner = self.read()?;
+            spec.preset = inner
+                .cached_defaults
+                .get(id)
+                .cloned()
+                .or_else(|| inner.startup_defaults.clone());
+        }
 
         let _policy = self.policy_lock.read().await;
         let config = self.config_for_load()?;
@@ -764,6 +1218,7 @@ impl ModelRegistry {
     pub(crate) fn register_transfer(
         &self,
         job: Arc<crate::model_management::TransferJob>,
+        reservation: Option<&Arc<RemotePresetSource>>,
     ) -> anyhow::Result<()> {
         let mut inner = self.write()?;
         anyhow::ensure!(
@@ -771,14 +1226,29 @@ impl ModelRegistry {
                 None => true,
                 Some(Registration::Cached(package)) =>
                     package.artifacts().is_some() && Arc::strong_count(package) == 1,
+                Some(Registration::RemotePreset {
+                    publication: RemotePublication::Pending,
+                    cached_source,
+                    ..
+                }) =>
+                    remote_download_authorized(&inner, job.request(), reservation)
+                        && cached_source
+                            .as_ref()
+                            .is_none_or(|package| Arc::strong_count(package) == 1),
                 _ => false,
             },
             "model '{}' is already registered or retains active cache owners; release active owners and refresh /models before starting another source",
             job.id()
         );
-        inner
-            .available
-            .insert(job.id().into(), Registration::Transfer(job));
+        if let Some(Registration::RemotePreset { publication, .. }) =
+            inner.available.get_mut(job.id())
+        {
+            *publication = RemotePublication::Transfer(job);
+        } else {
+            inner
+                .available
+                .insert(job.id().into(), Registration::Transfer(job));
+        }
         Ok(())
     }
     pub(crate) fn transfer(
@@ -786,7 +1256,11 @@ impl ModelRegistry {
         id: &str,
     ) -> Result<Option<Arc<crate::model_management::TransferJob>>, RegistryError> {
         Ok(match self.read()?.available.get(id) {
-            Some(Registration::Transfer(job)) => Some(Arc::clone(job)),
+            Some(Registration::Transfer(job))
+            | Some(Registration::RemotePreset {
+                publication: RemotePublication::Transfer(job),
+                ..
+            }) => Some(Arc::clone(job)),
             _ => None,
         })
     }
@@ -798,7 +1272,11 @@ impl ModelRegistry {
             .available
             .values()
             .filter_map(|source| match source {
-                Registration::Transfer(job) => Some(Arc::clone(job)),
+                Registration::Transfer(job)
+                | Registration::RemotePreset {
+                    publication: RemotePublication::Transfer(job),
+                    ..
+                } => Some(Arc::clone(job)),
                 _ => None,
             })
             .collect())
@@ -809,11 +1287,17 @@ impl ModelRegistry {
     ) -> anyhow::Result<()> {
         let mut inner = self.write()?;
         anyhow::ensure!(
-            matches!(inner.available.get(job.id()),Some(Registration::Transfer(current)) if Arc::ptr_eq(current,job)),
+            matches!(inner.available.get(job.id()),Some(Registration::Transfer(current) | Registration::RemotePreset { publication: RemotePublication::Transfer(current), .. }) if Arc::ptr_eq(current,job)),
             "model '{}' changed registration during transfer removal; refresh /models and retry",
             job.id()
         );
-        inner.available.remove(job.id());
+        if let Some(Registration::RemotePreset { publication, .. }) =
+            inner.available.get_mut(job.id())
+        {
+            *publication = RemotePublication::Pending;
+        } else {
+            inner.available.remove(job.id());
+        }
         Ok(())
     }
     pub(crate) async fn register_cached(
@@ -829,18 +1313,47 @@ impl ModelRegistry {
             anyhow::ensure!(
                 match (inner.available.get(&id), transfer.as_ref()) {
                     (None, None) => true,
-                    (Some(Registration::Transfer(current)), Some(expected)) =>
-                        Arc::ptr_eq(current, expected),
+                    (
+                        Some(Registration::RemotePreset {
+                            publication: RemotePublication::Pending,
+                            ..
+                        }),
+                        None,
+                    ) => true,
+                    (
+                        Some(
+                            Registration::Transfer(current)
+                            | Registration::RemotePreset {
+                                publication: RemotePublication::Transfer(current),
+                                ..
+                            },
+                        ),
+                        Some(expected),
+                    ) => Arc::ptr_eq(current, expected),
                     _ => false,
                 },
                 "model '{id}' is already registered; delete its managed cache entry or choose a different model identifier"
             );
-            if inner.default_id.is_none() && package.artifacts().is_none() {
+            if inner.default_id.is_none() && package.is_executable() {
                 inner.default_id = Some(id.clone());
             }
-            inner
-                .available
-                .insert(id, Registration::Cached(Arc::clone(&package)));
+            if let Some(Registration::RemotePreset {
+                source,
+                publication,
+                cached_source,
+            }) = inner.available.get_mut(&id)
+            {
+                *publication = if package_satisfies_remote(&package, &source.request) {
+                    RemotePublication::Published(Arc::clone(&package))
+                } else {
+                    RemotePublication::Pending
+                };
+                *cached_source = Some(Arc::clone(&package));
+            } else {
+                inner
+                    .available
+                    .insert(id, Registration::Cached(Arc::clone(&package)));
+            }
             Ok(())
         })();
         result.map_err(|cause| crate::model_cache::CacheOperationError { package, cause })
@@ -856,14 +1369,15 @@ impl ModelRegistry {
         tokio::task::spawn_blocking(move || {
             let mut inner=registry.write()?;
             let Some(Registration::Cached(target))=inner.available.get(&id) else {anyhow::bail!("model '{id}' is not a managed cached artifact set; download its GGUF artifacts before deleting a sidecar")};
-            let Some(artifacts)=target.artifacts() else {anyhow::bail!("model '{id}' is an executable package; sidecars cannot be removed from its authored runtime assets")};
+            let Some(artifacts)=target.artifacts() else {anyhow::bail!("model '{id}' has no independently removable artifact sidecar roles; preserve authored executable assets, or delete an unused cached preset as a whole")};
             let Some(sidecar)=artifacts.sidecars.iter().find(|s|s.kind==kind) else {return Ok(())};
             let removed=sidecar.files.iter().cloned().collect::<std::collections::BTreeSet<_>>();
             for source in inner.available.values() {
-                if let Registration::Transfer(job)=source && job.conflicts_with_files(target.plan(),&removed) {
+                if let Registration::Transfer(job) | Registration::RemotePreset { publication: RemotePublication::Transfer(job), .. }=source && job.conflicts_with_files(target.plan(),&removed) {
                     anyhow::bail!("sidecar deletion for '{id}' conflicts with incomplete transfer '{}' sharing the same repository/commit/file; finish or cancel that transfer and retry",job.id());
                 }
             }
+            anyhow::ensure!(!inner.available.values().any(|source| source.pins_managed_files(target.plan(), &removed)), "shared sidecar deletion for '{id}' conflicts with a configured preset retaining these repository/commit/file assets; remove that preset and release its owners before deleting the sidecar");
             let mut affected=Vec::new();
             for source in inner.available.values() {
                 if let Registration::Cached(package)=source && package.artifacts().is_some() && package.plan().same_source(target.plan()) && package.plan().files().any(|(name,_)|removed.contains(name)) {
@@ -906,7 +1420,11 @@ impl ModelRegistry {
             let mut inner = self.write()?;
             match inner.available.get(id) {
                 None => return Ok(()),
-                Some(Registration::Configured(_)) => anyhow::bail!(
+                Some(
+                    Registration::Configured(_)
+                    | Registration::Preset { .. }
+                    | Registration::RemotePreset { .. },
+                ) => anyhow::bail!(
                     "model '{id}' is operator-configured and is not owned by the model cache; use /models/unload to release it, and edit the model configuration to remove it"
                 ),
                 Some(Registration::Cached(_)) => {}
@@ -938,8 +1456,10 @@ impl ModelRegistry {
                 .available
                 .iter()
                 .filter(|(_, source)| match source {
-                    Registration::Configured(_) => true,
-                    Registration::Cached(package) => package.artifacts().is_none(),
+                    Registration::Configured(_)
+                    | Registration::Preset { .. }
+                    | Registration::RemotePreset { .. } => true,
+                    Registration::Cached(package) => package.is_executable(),
                     Registration::Transfer(_) => false,
                 })
                 .map(|(id, _)| id)
@@ -1105,6 +1625,9 @@ impl ModelRegistry {
     pub(crate) fn new_for_test() -> Self {
         Self {
             inner: Arc::new(RwLock::new(RegistryInner {
+                startup_defaults: None,
+                source_defaults: Default::default(),
+                cached_defaults: HashMap::new(),
                 models: HashMap::new(),
                 order: Vec::new(),
                 default_id: None,
@@ -1113,6 +1636,7 @@ impl ModelRegistry {
             config: Arc::new(ServerConfig::default()),
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             policy_lock: Arc::new(tokio::sync::RwLock::new(())),
+            manager: Arc::new(std::sync::Mutex::new(None)),
             authority_provider: Arc::new(ServerMemoryAuthorities::new(
                 ServerConfig::default().engine_config.limits.vram_limit,
             )),
@@ -1279,6 +1803,7 @@ mod tests {
         std::fs::write(root.path().join("operator-data"), "keep").unwrap();
         let registry = ModelRegistry::from_sources(
             &[ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "configured".into(),
                 path: root.path().into(),
@@ -1320,9 +1845,10 @@ mod tests {
         registry.write().unwrap().available.insert(
             "removed".into(),
             Registration::Configured(ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "removed".into(),
-                path: PathBuf::from("must-not-be-opened"),
+                path: PathBuf::from("must-not-be-opened").into(),
                 eager: false,
                 warmup: false,
             }),
@@ -1446,16 +1972,18 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "first".to_string(),
-                path: model_dir.clone(),
+                path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
             },
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "second".to_string(),
-                path: model_dir,
+                path: model_dir.into(),
                 eager: true,
                 warmup: false,
             },
@@ -1513,16 +2041,18 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "eager".to_string(),
-                path: model_dir.clone(),
+                path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
             },
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "lazy".to_string(),
-                path: model_dir,
+                path: model_dir.into(),
                 eager: false,
                 warmup: false,
             },
@@ -1550,9 +2080,10 @@ mod tests {
         let model_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![ModelSpec {
+            preset: None,
             package_variant: None,
             id: "model".to_string(),
-            path: model_dir,
+            path: model_dir.into(),
             eager: true,
             warmup: false,
         }];
@@ -1587,16 +2118,18 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "eager".to_string(),
-                path: model_dir.clone(),
+                path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
             },
             ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: "lazy".to_string(),
-                path: model_dir,
+                path: model_dir.into(),
                 eager: false,
                 warmup: false,
             },
@@ -1688,9 +2221,10 @@ mod tests {
         let model_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![ModelSpec {
+            preset: None,
             package_variant: None,
             id: "tiny".to_string(),
-            path: model_dir,
+            path: model_dir.into(),
             eager: true,
             warmup: false,
         }];
@@ -1721,9 +2255,10 @@ mod tests {
         let model_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![ModelSpec {
+            preset: None,
             package_variant: None,
             id: "tiny".to_string(),
-            path: model_dir,
+            path: model_dir.into(),
             eager: true,
             warmup: false,
         }];
@@ -1750,9 +2285,10 @@ mod tests {
         let model_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
         let specs = vec![ModelSpec {
+            preset: None,
             package_variant: None,
             id: "tiny".to_string(),
-            path: model_dir,
+            path: model_dir.into(),
             eager: true,
             warmup: false,
         }];

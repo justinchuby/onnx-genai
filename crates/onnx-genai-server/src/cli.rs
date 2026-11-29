@@ -17,17 +17,78 @@ use crate::{
     serve,
 };
 
+/// A parsed invocation with clap's original value provenance retained.
+pub struct ServeInvocation {
+    args: ServeArgs,
+    pub(crate) options: crate::model_preset::PresetOptions,
+}
+impl ServeInvocation {
+    pub fn from_matches(args: ServeArgs, matches: &clap::ArgMatches) -> anyhow::Result<Self> {
+        use crate::model_preset::{OptionOrigin, PresetValue};
+        let mut options = crate::model_preset::PresetOptions::new();
+        for (id, key) in [
+            ("backend", "backend"),
+            ("device", "device"),
+            ("ctx_size", "ctx-size"),
+            ("temperature", "temperature"),
+            ("top_p", "top-p"),
+            ("top_k", "top-k"),
+            ("chat_template", "chat-template"),
+            ("chat_template_file", "chat-template-file"),
+            ("jinja", "jinja"),
+            ("mmproj_auto", "mmproj-auto"),
+            ("hf_file", "hf-file"),
+        ] {
+            let Some(mut values) = matches.try_get_raw(id).ok().flatten() else {
+                continue;
+            };
+            let origin = match matches.value_source(id) {
+                Some(clap::parser::ValueSource::CommandLine) => OptionOrigin::CommandLine,
+                Some(clap::parser::ValueSource::EnvVariable) => OptionOrigin::Environment,
+                _ => continue,
+            };
+            if let Some(value) = values.next() {
+                options.insert(
+                    key.into(),
+                    PresetValue {
+                        value: value.to_str().ok_or_else(|| anyhow::anyhow!("server option --{key} is not UTF-8; use a UTF-8 value so preset overrides retain its exact spelling"))?.into(),
+                        origin,
+                    },
+                );
+            }
+        }
+        if args.no_mmproj {
+            let origin = match matches.value_source("no_mmproj") {
+                Some(clap::parser::ValueSource::EnvVariable) => OptionOrigin::Environment,
+                _ => OptionOrigin::CommandLine,
+            };
+            options.insert(
+                "mmproj-auto".into(),
+                PresetValue {
+                    value: "false".into(),
+                    origin,
+                },
+            );
+        }
+        Ok(Self { args, options })
+    }
+}
+
+fn parse_cli_bool(value: &str) -> Result<bool, String> {
+    crate::model_preset::parse_bool(value, "boolean flag").map_err(|error| error.to_string())
+}
+
 /// Flags for the OpenAI-compatible HTTP server.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("model_source")
-        .args(["model", "models_dir", "models_config"])
+        .args(["model", "models_dir", "models_config", "hf_repo"])
 ))]
 #[command(group(
     ArgGroup::new("startup_source")
         .required(true)
         .multiple(true)
-        .args(["model", "models_dir", "models_config", "model_cache_dir"])
+        .args(["model", "models_dir", "models_config", "model_cache_dir", "hf_repo", "models_preset"])
 ))]
 pub struct ServeArgs {
     /// API keys as comma-separated CSV; repeat the option to add keys.
@@ -82,6 +143,43 @@ pub struct ServeArgs {
     /// Falls back to ONNX_GENAI_MODELS_CONFIG.
     #[arg(long, env = "ONNX_GENAI_MODELS_CONFIG", group = "model_source")]
     pub models_config: Option<PathBuf>,
+
+    /// Download a pinned Hub source before binding HTTP. Requires --model-cache-dir.
+    #[arg(long, env = "LLAMA_ARG_HF_REPO", group = "model_source")]
+    pub hf_repo: Option<String>,
+    /// Exact repository-relative file; overrides filename quant selection, never graph metadata.
+    #[arg(long, env = "LLAMA_ARG_HF_FILE")]
+    pub hf_file: Option<String>,
+    /// Automatically select an optional projector artifact (no execution is implied).
+    #[arg(long, env = "LLAMA_ARG_MMPROJ_AUTO", action = clap::ArgAction::Set, value_parser = parse_cli_bool, num_args = 0..=1, default_missing_value = "true", overrides_with = "no_mmproj")]
+    pub mmproj_auto: Option<bool>,
+    /// Disable automatic projector downloads.
+    #[arg(long, alias = "no-mmproj-auto", action = clap::ArgAction::SetTrue, overrides_with = "mmproj_auto")]
+    pub no_mmproj: bool,
+    /// Router model presets in llama-server INI syntax (paths use server CWD).
+    #[arg(long, env = "LLAMA_ARG_MODELS_PRESET", conflicts_with = "hf_repo")]
+    pub models_preset: Option<PathBuf>,
+    /// Default model context cap (0 uses the model's declared limit).
+    #[arg(long = "ctx-size", env = "LLAMA_ARG_CTX_SIZE")]
+    pub ctx_size: Option<usize>,
+    /// Default temperature, used only when a request omits sampling policy.
+    #[arg(long, alias = "temp", env = "LLAMA_ARG_TEMP")]
+    pub temperature: Option<f32>,
+    #[arg(long, env = "LLAMA_ARG_TOP_P")]
+    pub top_p: Option<f32>,
+    #[arg(long, env = "LLAMA_ARG_TOP_K", allow_hyphen_values = true)]
+    pub top_k: Option<i64>,
+    #[arg(
+        long,
+        env = "LLAMA_ARG_CHAT_TEMPLATE",
+        conflicts_with = "chat_template_file"
+    )]
+    pub chat_template: Option<String>,
+    #[arg(long, env = "LLAMA_ARG_CHAT_TEMPLATE_FILE")]
+    pub chat_template_file: Option<PathBuf>,
+    /// Execute Jinja templates; false is diagnosed because no alternate interpreter exists.
+    #[arg(long, env = "LLAMA_ARG_JINJA", action = clap::ArgAction::Set, value_parser = parse_cli_bool, num_args = 0..=1, default_missing_value = "true")]
+    pub jinja: Option<bool>,
 
     /// Operator-owned directory enabling background Hub package downloads and deletion.
     /// May be used alone to start an empty model catalog, or alongside configured models.
@@ -390,10 +488,27 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
 }
 
 /// Build the server state from [`ServeArgs`] and serve until shutdown.
-pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
+pub async fn run_serve(invocation: ServeInvocation) -> anyhow::Result<()> {
+    let (addr, state) = prepare_serve(invocation).await?;
+    tracing::info!(addr = %addr, model = state.model_id(), "starting onnx-genai server");
+    serve(addr, state).await
+}
+
+pub(crate) async fn prepare_serve(
+    invocation: ServeInvocation,
+) -> anyhow::Result<(SocketAddr, AppState)> {
+    let ServeInvocation { mut args, options } = invocation;
+    anyhow::ensure!(
+        args.hf_file.is_none()
+            || args.hf_repo.is_some()
+            || args.models_preset.is_some()
+            || args.model_cache_dir.is_some(),
+        "--hf-file requires --hf-repo, --models-preset or a managed --model-cache-dir router source; select a repository-backed source instead of applying it to a local path"
+    );
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     let server_config = server_config_from_args(&args)?;
     let model_path = args.model.take();
+    let alias = args.model_id.clone();
 
     // Build the model spec list from whichever source flag was provided.
     // Exactly one model source is required (ArgGroup).
@@ -406,14 +521,15 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 .to_string()
         });
         vec![ModelSpec {
+            preset: Some(crate::ModelPresetRuntime::resolve(&options)?),
             package_variant: None,
             id: model_id,
-            path: model_path,
+            path: model_path.into(),
             eager: true,
             warmup: false,
         }]
     } else {
-        if args.model_id.is_some() {
+        if args.model_id.is_some() && args.hf_repo.is_none() {
             anyhow::bail!(
                 "What: --model-id was given alongside a multi-model source. \
                  Why: --models-dir and --models-config name every model themselves, \
@@ -430,9 +546,21 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
         }
     };
 
-    let state = AppState::load_from_specs(specs, server_config)?;
-    tracing::info!(addr = %args.addr, model = state.model_id(), "starting onnx-genai server");
-    serve(args.addr, state).await
+    let state = crate::startup_source::prepare_catalog(
+        specs,
+        server_config,
+        crate::startup_source::StartupSources {
+            hf_repo: args.hf_repo,
+            hf_file: args.hf_file,
+            alias,
+            preset_path: args.models_preset,
+            #[cfg(test)]
+            hub: None,
+        },
+        &options,
+    )
+    .await?;
+    Ok((args.addr, state))
 }
 
 #[cfg(test)]
@@ -445,6 +573,201 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[test]
+    fn server_source_flags_and_value_provenance_use_actual_clap_matches() {
+        use clap::{CommandFactory, FromArgMatches};
+        let command = TestCli::command();
+        let argv = crate::normalize_server_args(
+            &command,
+            [
+                "test",
+                "-hf",
+                "owner/repo:Q4_K_M",
+                "-hff",
+                "nested/model-Q8_0.gguf",
+                "--backend",
+                "native",
+                "--jinja=false",
+                "--ctx-size",
+                "0",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        let matches = command.try_get_matches_from(argv).unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        assert_eq!(
+            invocation.args.hf_repo.as_deref(),
+            Some("owner/repo:Q4_K_M")
+        );
+        assert_eq!(
+            invocation.args.hf_file.as_deref(),
+            Some("nested/model-Q8_0.gguf")
+        );
+        for (key, value) in [("backend", "native"), ("jinja", "false"), ("ctx-size", "0")] {
+            assert_eq!(invocation.options[key].value, value);
+            assert_eq!(
+                invocation.options[key].origin,
+                crate::model_preset::OptionOrigin::CommandLine
+            );
+        }
+        assert!(TestCli::try_parse_from(["test", "--hf-file", "model.gguf"]).is_err());
+    }
+
+    #[test]
+    fn server_environment_provenance_child_probe() {
+        use clap::{CommandFactory, FromArgMatches};
+        let Ok(mode) = std::env::var("NXRT_SOURCE_PROVENANCE_CHILD") else {
+            return;
+        };
+        let matches = TestCli::command()
+            .try_get_matches_from(["test", "--model-cache-dir", "unused-parser-only-cache"])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        assert_eq!(
+            invocation.args.hf_repo.as_deref(),
+            Some("owner/environment")
+        );
+        assert_eq!(invocation.args.hf_file.as_deref(), Some("dir/Env.gguf"));
+        if mode == "env" {
+            assert_eq!(invocation.options["backend"].value, "ort");
+            assert_eq!(
+                invocation.options["backend"].origin,
+                crate::model_preset::OptionOrigin::Environment
+            );
+        } else {
+            assert!(
+                !invocation.options.contains_key("backend"),
+                "clap default must not become an explicit override"
+            );
+        }
+        let matches = TestCli::command()
+            .try_get_matches_from(["test", "--backend", "native", "--jinja=false"])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        assert_eq!(
+            invocation.options["backend"].origin,
+            crate::model_preset::OptionOrigin::CommandLine
+        );
+        assert_eq!(invocation.options["jinja"].value, "false");
+        println!("NXRT_SOURCE_PROVENANCE_CHECKED_{mode}");
+    }
+
+    #[test]
+    fn server_environment_and_default_origins_are_checked_in_isolated_processes() {
+        for mode in ["env", "default"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "cli::tests::server_environment_provenance_child_probe",
+                    "--nocapture",
+                ])
+                .env("NXRT_SOURCE_PROVENANCE_CHILD", mode)
+                .env("LLAMA_ARG_HF_REPO", "owner/environment")
+                .env("LLAMA_ARG_HF_FILE", "dir/Env.gguf")
+                .env_remove("ONNX_GENAI_MODEL")
+                .env_remove("ONNX_GENAI_MODELS_DIR")
+                .env_remove("ONNX_GENAI_MODELS_CONFIG")
+                .env_remove("LLAMA_ARG_MODELS_PRESET")
+                .env_remove("ONNX_GENAI_BACKEND");
+            if mode == "env" {
+                command.env("ONNX_GENAI_BACKEND", "ort");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("NXRT_SOURCE_PROVENANCE_CHECKED_{mode}")),
+                "the exact child selector must actually execute its probe"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn local_ini_uses_server_cwd_and_explicit_cli_overrides_before_native_load() {
+        use clap::{CommandFactory, FromArgMatches};
+        let working = std::env::current_dir().unwrap();
+        let model = tempfile::Builder::new()
+            .prefix("preset-model-")
+            .tempdir_in(&working)
+            .unwrap();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        for file in [
+            "inference_metadata.yaml",
+            "model.onnx.textproto",
+            "tokenizer.json",
+        ] {
+            std::fs::copy(source.join(file), model.path().join(file)).unwrap();
+        }
+        let catalog = tempfile::tempdir().unwrap();
+        let ini = catalog.path().join("models.ini");
+        std::fs::write(&ini, format!("[*]\nbackend=native\ndevice=cpu\nctx-size=12\ntemp=0.9\n[local]\nmodel={}\nload-on-startup=true\n", model.path().file_name().unwrap().to_str().unwrap())).unwrap();
+        let command = TestCli::command();
+        let matches = command
+            .try_get_matches_from([
+                std::ffi::OsString::from("test"),
+                "--models-preset".into(),
+                ini.into_os_string(),
+                "--temperature".into(),
+                "0".into(),
+                "--ctx-size".into(),
+                "8".into(),
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let (_, state) = prepare_serve(invocation).await.unwrap();
+        let handle = state.registry.lookup_loaded("local").unwrap().unwrap();
+        assert_eq!(handle.model_max_context, Some(8));
+        assert_eq!(
+            handle.generation_defaults.as_ref().unwrap().temperature,
+            Some(0.)
+        );
+        use tower::ServiceExt;
+        let response = crate::app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/completion")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"model":"local","prompt":[0],"n_predict":2,"return_tokens":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["tokens"], serde_json::json!([1, 1]));
     }
 
     #[test]
@@ -754,11 +1077,18 @@ mod tests {
     /// it to name. Silently ignoring it hid a typo'd invocation.
     #[tokio::test]
     async fn a_model_id_is_refused_alongside_a_multi_model_source() {
-        let args =
-            TestCli::parse_from(["test", "--models-dir", "does-not-exist", "--model-id", "x"])
-                .serve;
-
-        let error = run_serve(args).await.expect_err("no single model to name");
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = TestCli::command().get_matches_from([
+            "test",
+            "--models-dir",
+            "does-not-exist",
+            "--model-id",
+            "x",
+        ]);
+        let args = TestCli::from_arg_matches(&matches).unwrap().serve;
+        let error = run_serve(ServeInvocation::from_matches(args, &matches).unwrap())
+            .await
+            .expect_err("no single model to name");
         assert!(error.to_string().contains("--model-id"), "{error}");
     }
 

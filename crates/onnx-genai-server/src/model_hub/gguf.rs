@@ -171,9 +171,11 @@ fn primary(path: &str) -> bool {
         .any(|k| basename.contains(k.keyword()))
 }
 fn shards(info: &RepositoryInfo, selected: &str) -> anyhow::Result<Vec<String>> {
-    let f = filename(selected).context("selected GGUF filename lost its suffix")?;
+    let Some(f) = filename(selected) else {
+        return Ok(vec![selected.to_owned()]);
+    };
     ensure!(
-        f.index == 1 && f.count > 0 && f.count <= info.siblings.len(),
+        (1..=f.count).contains(&f.index) && f.count <= info.siblings.len(),
         "GGUF shard {selected:?} has invalid shard index/count; publish complete 00001-of-NNNNN shards"
     );
     if f.count == 1 {
@@ -209,6 +211,7 @@ fn shards(info: &RepositoryInfo, selected: &str) -> anyhow::Result<Vec<String>> 
 pub(super) fn select(
     info: &mut RepositoryInfo,
     tag: Option<&str>,
+    explicit_file: Option<&str>,
     requested: &[SidecarKind],
     max_files: usize,
 ) -> anyhow::Result<GgufArtifacts> {
@@ -230,11 +233,15 @@ pub(super) fn select(
             .iter()
             .find(|f| primary(&f.rfilename) && tag_matches(&f.rfilename, tag))
     };
-    let model = match tag {
-        Some(t) => find(t),
-        None => find("Q4_K_M")
-            .or_else(|| find("Q8_0"))
-            .or_else(|| info.siblings.iter().find(|f| primary(&f.rfilename))),
+    let model = if let Some(path) = explicit_file {
+        Some(info.siblings.iter().find(|file| file.rfilename == path).with_context(|| format!("hf-file {path:?} does not exist at commit {}; copy an exact case-sensitive repository path; quant fallback is disabled for explicit files", info.sha))?)
+    } else {
+        match tag {
+            Some(t) => find(t),
+            None => find("Q4_K_M")
+                .or_else(|| find("Q8_0"))
+                .or_else(|| info.siblings.iter().find(|f| primary(&f.rfilename))),
+        }
     };
     let path = model
         .map(|model| model.rfilename.clone())
@@ -555,23 +562,29 @@ mod tests {
             "mmproj-Q4_K_M.gguf",
         ]);
         assert_eq!(
-            select(&mut i, None, &[], 100).unwrap().primary,
+            select(&mut i, None, None, &[], 100).unwrap().primary,
             ["model.q4_k_m.gguf"]
         );
         let mut i = info(&["model.BF16.gguf", "model.Q8_0.gguf"]);
         assert_eq!(
-            select(&mut i, None, &[], 100).unwrap().primary,
+            select(&mut i, None, None, &[], 100).unwrap().primary,
             ["model.Q8_0.gguf"]
         );
-        assert!(select(&mut info(&["model.BF16.gguf"]), Some("F16"), &[], 100).is_err());
+        assert!(select(&mut info(&["model.BF16.gguf"]), Some("F16"), None, &[], 100).is_err());
         assert_eq!(
-            select(&mut info(&["model.BF16.gguf"]), Some("bf16"), &[], 100)
-                .unwrap()
-                .primary,
+            select(
+                &mut info(&["model.BF16.gguf"]),
+                Some("bf16"),
+                None,
+                &[],
+                100
+            )
+            .unwrap()
+            .primary,
             ["model.BF16.gguf"]
         );
         assert_eq!(
-            select(&mut info(&["model.F16.gguf"]), None, &[], 100)
+            select(&mut info(&["model.F16.gguf"]), None, None, &[], 100)
                 .unwrap()
                 .primary,
             ["model.F16.gguf"]
@@ -584,13 +597,22 @@ mod tests {
             "x-Q4_K_M-00001-of-00002.gguf",
         ]);
         assert_eq!(
-            select(&mut i, None, &[], 100).unwrap().primary,
+            select(&mut i, None, None, &[], 100).unwrap().primary,
             [
                 "x-Q4_K_M-00001-of-00002.gguf",
                 "x-Q4_K_M-00002-of-00002.gguf"
             ]
         );
-        assert!(select(&mut info(&["x-Q4_K_M-00001-of-00002.gguf"]), None, &[], 100).is_err());
+        assert!(
+            select(
+                &mut info(&["x-Q4_K_M-00001-of-00002.gguf"]),
+                None,
+                None,
+                &[],
+                100
+            )
+            .is_err()
+        );
     }
     #[test]
     fn sidecar_directory_tag_distance_and_listing_order() {
@@ -607,6 +629,7 @@ mod tests {
         let s = select(
             &mut i,
             Some("Q4_K_M"),
+            None,
             &[SidecarKind::Mmproj, SidecarKind::Mtp],
             100,
         )
@@ -632,13 +655,13 @@ mod tests {
             SidecarKind::Eagle3,
             SidecarKind::Dspark,
         ];
-        let result = select(&mut i, None, &kinds, 100).unwrap();
+        let result = select(&mut i, None, None, &kinds, 100).unwrap();
         assert_eq!(
             result.sidecars.iter().map(|s| s.kind).collect::<Vec<_>>(),
             kinds
         );
         assert!(
-            select(&mut info(&["model-Q4_K_M.gguf"]), None, &kinds, 100)
+            select(&mut info(&["model-Q4_K_M.gguf"]), None, None, &kinds, 100)
                 .unwrap()
                 .sidecars
                 .is_empty()
@@ -652,6 +675,7 @@ mod tests {
             select(
                 &mut info(&["model-Q4_K_M.gguf", "../unselected-F16.gguf"]),
                 None,
+                None,
                 &[],
                 100
             )
@@ -661,6 +685,7 @@ mod tests {
             select(
                 &mut info(&["model-Q4_K_M.gguf", "mmproj-F16-00001-of-00002.gguf"]),
                 None,
+                None,
                 &[SidecarKind::Mmproj],
                 100
             )
@@ -669,6 +694,7 @@ mod tests {
         assert!(
             select(
                 &mut info(&["model-Q4_K_M.gguf", "model-Q4_K_M.gguf"]),
+                None,
                 None,
                 &[],
                 100
@@ -686,8 +712,14 @@ mod tests {
         ] {
             for names in [vec![name], vec!["model-Q4_K_M.gguf", name]] {
                 let mut i = info(&names);
-                let result =
-                    select(&mut i, Some("Q8_0"), &[SidecarKind::Mmproj, kind], 100).unwrap();
+                let result = select(
+                    &mut i,
+                    Some("Q8_0"),
+                    None,
+                    &[SidecarKind::Mmproj, kind],
+                    100,
+                )
+                .unwrap();
                 assert!(result.primary.is_empty());
                 assert_eq!(result.sidecars.len(), 1);
                 assert_eq!(result.sidecars[0].kind, kind);
@@ -701,16 +733,18 @@ mod tests {
             select(
                 &mut info(&["mmproj-Q8_0.gguf"]),
                 Some("Q8_0"),
+                None,
                 &[SidecarKind::Mmproj],
                 100
             )
             .is_err()
         );
-        assert!(select(&mut info(&["mtp-Q8_0.gguf"]), Some("Q8_0"), &[], 100).is_err());
+        assert!(select(&mut info(&["mtp-Q8_0.gguf"]), Some("Q8_0"), None, &[], 100).is_err());
         assert!(
             select(
                 &mut info(&["nested/mtp-Q8_0.gguf"]),
                 Some("Q8_0"),
+                None,
                 &[SidecarKind::Mtp],
                 100
             )

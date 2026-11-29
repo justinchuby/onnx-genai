@@ -185,6 +185,18 @@ impl ChatTemplate {
     ///
     /// Lets a caller render against a template it already holds — one embedded
     /// in a package manifest, say — instead of a model directory on disk.
+    /// Override the rendering program while retaining the package's declared
+    /// special tokens. An explicit program also replaces the alternate tool
+    /// program, so tool messages use the operator-selected source.
+    pub fn with_source_override(&self, template: impl Into<String>) -> Self {
+        Self {
+            template: template.into(),
+            tool_template: None,
+            bos_token: self.bos_token.clone(),
+            eos_token: self.eos_token.clone(),
+        }
+    }
+
     pub fn from_source(template: impl Into<String>) -> Self {
         Self {
             template: template.into(),
@@ -1209,6 +1221,33 @@ mod tests {
             .to_string();
         assert!(error.contains("chat_template_kwargs.messages"));
         assert!(error.contains("reserved"));
+    }
+
+    #[test]
+    fn explicit_template_override_retains_special_tokens_and_replaces_tool_program() {
+        let original = ChatTemplate {
+            template: "old".into(),
+            tool_template: Some("old tool program".into()),
+            bos_token: Some("<declared-bos>".into()),
+            eos_token: Some("<declared-eos>".into()),
+        };
+        let tools = r#"[{"type":"function","function":{"name":"external_lookup","parameters":{"type":"object","properties":{}}}}]"#;
+        assert_eq!(original.render(&[], None, false).unwrap(), "old");
+        assert_eq!(original.render(&[], Some("[]"), false).unwrap(), "old");
+        let selected = original
+            .with_source_override("{{ bos_token }}{{ messages[0].content }}{{ eos_token }}");
+        for tools in [None, Some("[]"), Some(tools)] {
+            assert_eq!(
+                selected
+                    .render(&[ChatMessage::user("hello")], tools, false)
+                    .unwrap(),
+                "<declared-bos>hello<declared-eos>"
+            );
+        }
+        assert_eq!(
+            original.render(&[], Some(tools), false).unwrap(),
+            "old tool program"
+        );
     }
 
     fn test_dir(name: &str) -> PathBuf {

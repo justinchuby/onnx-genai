@@ -630,8 +630,9 @@ async fn unload_reload_preserves_server_lifetime_totals_across_two_real_models()
     let specs = ["a", "b"]
         .into_iter()
         .map(|id| ModelSpec {
+            preset: None,
             id: id.into(),
-            path: root.path().to_path_buf(),
+            path: root.path().to_path_buf().into(),
             package_variant: None,
             eager: true,
             warmup: false,

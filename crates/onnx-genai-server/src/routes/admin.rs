@@ -52,7 +52,7 @@ pub(crate) async fn models(
             status: model_status,
             architecture,
             context_length: handle.as_ref().and_then(|h| h.model_max_context),
-            executable: status.artifacts.is_none(),
+            executable: status.executable,
             sidecars: if let Some(transfer) = &status.transfer {
                 transfer.sidecars.clone()
             } else {

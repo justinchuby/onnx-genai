@@ -423,7 +423,8 @@ struct ErrorBody {
     kind: &'static str,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
 pub(crate) struct ApiError {
     pub(crate) status: StatusCode,
     pub(crate) message: String,
@@ -792,7 +793,11 @@ pub(crate) async fn resolve_model(
         .map_err(|error| map_model_load_error(&id, error))
 }
 fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
-    if error.is::<crate::model_cache::CacheOnlyArtifacts>() {
+    if let Some(admission) = error.downcast_ref::<ApiError>() {
+        let mut response = admission.clone();
+        response.message = format!("{error:#}");
+        response
+    } else if error.is::<crate::model_cache::CacheOnlyArtifacts>() {
         ApiError {
             status: StatusCode::NOT_IMPLEMENTED,
             kind: "not_supported_error",

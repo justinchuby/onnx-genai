@@ -6,13 +6,15 @@ use serde_json::{Value, json};
 pub(crate) struct DownloadRequest {
     #[serde(default)]
     model: String,
-    #[serde(default = "main_revision")]
-    revision: String,
+    #[serde(default, deserialize_with = "optional_revision")]
+    revision: Option<String>,
     #[serde(default)]
     sidecars: Option<Vec<String>>,
 }
-fn main_revision() -> String {
-    "main".into()
+fn optional_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 #[derive(Deserialize)]
 pub(crate) struct DeleteQuery {
@@ -27,9 +29,7 @@ pub(crate) async fn download(
     ApiJson(request): ApiJson<DownloadRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let manager = manager(&state)?;
-    let model = crate::model_hub::HubModel::new(request.model, request.revision)
-        .and_then(|model| model.with_sidecars(request.sidecars))
-        .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
+    let model = manager.request_from_wire(request.model, request.revision, request.sidecars)?;
     manager.start(model).await?;
     Ok(Json(json!({"success":true})))
 }

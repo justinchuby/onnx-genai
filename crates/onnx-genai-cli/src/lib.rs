@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod execution;
 mod generate;
@@ -50,7 +50,7 @@ use model_inspection::{list, show, version};
 use onnx_genai::engine::EngineDecodeBackend;
 use onnx_genai::{GenerateOptions, SamplingOverrides, StopSequence};
 use onnx_genai_server::{
-    ServeArgs, run_serve,
+    ServeArgs, ServeInvocation, normalize_server_args, run_serve,
     runtime_args::{CpuArgs, EngineArgs, decode_backend_name},
 };
 use output::write_merged_trace;
@@ -609,13 +609,22 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
 
 fn run_command(args: Vec<String>) -> anyhow::Result<()> {
     init_tracing();
-    let cli = Cli::parse_from(args);
+    let matches = Cli::command().get_matches_from(normalize_server_args(
+        &Cli::command(),
+        args.into_iter().map(std::ffi::OsString::from),
+    )?);
+    let cli = Cli::from_arg_matches(&matches)?;
     cli.profiling.install();
     let profiling = cli.profiling;
     match cli.command {
         Commands::Serve(serve_args) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(run_serve(*serve_args))
+            runtime.block_on(run_serve(ServeInvocation::from_matches(
+                *serve_args,
+                matches
+                    .subcommand_matches("serve")
+                    .expect("parsed serve command retains its matches"),
+            )?))
         }
         Commands::Generate(mut generate_args) => {
             let prompt = generate_args

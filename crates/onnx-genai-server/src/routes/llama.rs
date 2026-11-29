@@ -5,7 +5,13 @@ use serde_json::{Value, json};
 
 fn managed_model_formats(state: &AppState) -> &'static [&'static str] {
     if state.model_manager.is_some() {
-        &["nxrt_package", "ort_model_package", "gguf_artifact_set"]
+        &[
+            "nxrt_package",
+            "ort_model_package",
+            "gguf_artifact_set",
+            "llama_server_preset",
+            "repository_file_artifact_set",
+        ]
     } else {
         &[]
     }
@@ -332,6 +338,10 @@ pub(crate) async fn load_model(
     }
     if let Some(manager) = &state.model_manager
         && manager.has_transfer(&request.model)?
+        && !state
+            .registry
+            .is_remote_preset(&request.model)
+            .map_err(map_registry_error)?
     {
         return Err(ApiError::unavailable(
             "model has an incomplete download; POST /models with its model id to resume it before loading",

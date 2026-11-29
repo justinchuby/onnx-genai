@@ -109,10 +109,59 @@ impl PublishedPackage {
     pub(crate) fn artifacts(&self) -> Option<&crate::model_hub::GgufArtifacts> {
         self.plan.artifacts()
     }
+    pub(crate) fn preset_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read;
+        ensure!(
+            self.plan.is_preset(),
+            "cached source '{}' is not a preset; select a repository containing root preset.ini",
+            self.id()
+        );
+        let mut bytes = Vec::new();
+        self.root
+            .directory
+            .open_dir(&self.directory)?
+            .open("preset.ini")?
+            .take(crate::model_preset::PRESET_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .context("read owned cached preset.ini")?;
+        ensure!(
+            bytes.len() <= crate::model_preset::PRESET_BYTES,
+            "cached preset '{}' exceeds {} bytes; publish a smaller preset catalog",
+            self.id(),
+            crate::model_preset::PRESET_BYTES
+        );
+        Ok(bytes)
+    }
+    pub(crate) fn is_executable(&self) -> bool {
+        self.plan.is_executable()
+    }
     pub(crate) fn executable_spec(&self) -> anyhow::Result<ModelSpec> {
-        if self.artifacts().is_some() {
+        if !self.plan.is_executable() {
+            let (kind, remedy) = if self.plan.is_preset() {
+                (
+                    "preset configuration",
+                    "interpret this repository through --hf-repo or select its INI using --models-preset; a configuration is not an inference graph",
+                )
+            } else if self.plan.is_file_artifact() {
+                (
+                    "explicit file artifact set",
+                    "a filename is not an executable graph contract; download an authored nxrt ONNX package before loading it",
+                )
+            } else {
+                (
+                    "GGUF artifact set",
+                    "GGUF execution requires an explicitly imported ONNX graph and tensor bindings; publish and download an nxrt executable package before loading it",
+                )
+            };
             return Err(CacheOnlyArtifacts {
                 model: self.id().into(),
+                selection: self
+                    .plan
+                    .model()
+                    .file()
+                    .map_or_else(String::new, |file| format!(" selected by hf-file {file:?}")),
+                kind,
+                remedy,
             }
             .into());
         }
@@ -120,20 +169,22 @@ impl PublishedPackage {
     }
     fn make_spec(&self) -> ModelSpec {
         ModelSpec {
+            preset: None,
             package_variant: self.plan.model().variant().map(str::to_owned),
             id: self.id().into(),
-            path: self.root.path.join(&self.directory),
+            path: self.root.path.join(&self.directory).into(),
             eager: false,
             warmup: false,
         }
     }
 }
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "model '{model}' is a cache-only GGUF artifact set: GGUF execution requires an explicitly imported ONNX graph and tensor bindings; publish and download an nxrt executable package before loading it"
-)]
+#[error("model '{model}' is a cache-only {kind}{selection}: {remedy}")]
 pub(crate) struct CacheOnlyArtifacts {
     model: String,
+    selection: String,
+    kind: &'static str,
+    remedy: &'static str,
 }
 pub(crate) struct CacheOperationError {
     pub(crate) package: Arc<PublishedPackage>,
@@ -872,7 +923,7 @@ impl Stage {
             let _mutation = self.root.mutation.lock().map_err(|_| {
                 anyhow::anyhow!("cache mutation lock poisoned; restart to recover durable records")
             })?;
-            if self.plan.artifacts().is_none() {
+            if self.plan.is_executable() {
                 let selection = self.plan.model().package_selection();
                 if onnx_genai_ort::PipelineModelDirectory::load_if_declared_with_selection(
                     &self.path, &selection,

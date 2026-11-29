@@ -1392,9 +1392,10 @@ mod tests {
         let specs = ["alpha", "beta"]
             .into_iter()
             .map(|id| crate::models_config::ModelSpec {
+                preset: None,
                 package_variant: None,
                 id: id.into(),
-                path: package.path().to_owned(),
+                path: package.path().to_owned().into(),
                 eager: true,
                 warmup: false,
             })

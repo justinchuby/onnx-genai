@@ -687,9 +687,10 @@ impl AppState {
         config: ServerConfig,
     ) -> anyhow::Result<Self> {
         let spec = ModelSpec {
+            preset: None,
             package_variant: None,
             id: model_id.unwrap_or_else(|| infer_model_id(model_dir)),
-            path: model_dir.to_path_buf(),
+            path: model_dir.to_path_buf().into(),
             eager: true,
             warmup: false,
         };
@@ -738,8 +739,10 @@ impl AppState {
                     models: config.model_cache_max_models.get(),
                 },
             )?;
+            let mut paths = crate::models_config::SharedModelPaths::default();
             for spec in &mut specs {
-                spec.path = cache.resolve_configured_path(&spec.path)?;
+                spec.path =
+                    paths.resolve_with(&spec.path, |path| cache.resolve_configured_path(path))?;
             }
             cached = published;
             pending = transfers;
@@ -955,6 +958,63 @@ pub(crate) fn build_handle_with_authorities(
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
     let mut selected_config = config.clone();
+    if let Some(preset) = &spec.preset {
+        tracing::debug!(model = %spec.id, origins = ?preset.origins, "apply startup model policy");
+        let args = crate::runtime_args::EngineArgs {
+            backend: preset
+                .backend
+                .unwrap_or(config.engine_config.decode_backend),
+            device: preset.device,
+            ..Default::default()
+        };
+        let selection = args.to_config().with_context(|| format!("resolve preset backend/device for model '{}'; select a backend and device supported by this build", spec.id))?;
+        selected_config.engine_config.decode_backend = selection.decode_backend;
+        #[cfg(feature = "native-backend")]
+        if preset.device.is_some() {
+            selected_config.engine_config.native_device = selection.native_device;
+        }
+    }
+    let template = spec
+        .preset
+        .as_ref()
+        .and_then(|preset| preset.template.as_ref())
+        .map(|source| source.read())
+        .transpose()?;
+    let mut handle = build_selected_handle(spec, &selected_config, authorities)?;
+    if let Some(preset) = &spec.preset {
+        if let Some(context) = preset.context {
+            handle.model_max_context = Some(context);
+        }
+        if preset.defaults.is_some() {
+            handle.generation_defaults = preset.defaults.clone();
+        }
+        if let Some(template) = template {
+            handle.chat_template = Some(Arc::new(match &handle.chat_template {
+                Some(original) => original.with_source_override(template.as_str()),
+                None => ChatTemplate::from_source(template.as_str()),
+            }));
+        }
+    }
+    Ok(handle)
+}
+
+fn validate_preset_context(spec: &ModelSpec, declared: Option<usize>) -> anyhow::Result<()> {
+    if let Some(context) = spec.preset.as_ref().and_then(|preset| preset.context) {
+        anyhow::ensure!(
+            declared.is_none_or(|limit| context <= limit),
+            "preset ctx-size {context} exceeds model '{}' declared context {declared:?}; use a smaller context",
+            spec.id
+        );
+    }
+    Ok(())
+}
+
+fn build_selected_handle(
+    spec: &ModelSpec,
+    config: &ServerConfig,
+    authorities: Arc<ServerMemoryAuthorities>,
+) -> anyhow::Result<ModelHandle> {
+    let mut selected_config = config.clone();
     if spec.package_variant.is_some() {
         selected_config.engine_config.package_variant = spec.package_variant.clone();
     }
@@ -963,7 +1023,7 @@ pub(crate) fn build_handle_with_authorities(
         variant: config.engine_config.package_variant.clone(),
         ..Default::default()
     };
-    let model_dir = spec.path.as_path();
+    let model_dir = spec.path.as_ref();
     let model_id = spec.id.clone();
     let package = if onnx_genai_ort::is_model_package_directory(model_dir) {
         Some(
@@ -1008,6 +1068,14 @@ pub(crate) fn build_handle_with_authorities(
             .as_ref()
             .and_then(|metadata| metadata.model.as_ref())
             .and_then(|model| model.max_sequence_length);
+        validate_preset_context(spec, model_max_context)?;
+        anyhow::ensure!(
+            spec.preset
+                .as_ref()
+                .is_none_or(|preset| preset.defaults.is_none()),
+            "model '{}' is a composed pipeline; per-decoder preset sampling is unsupported; configure sampling in its authored workflow",
+            spec.id
+        );
         return build_pipeline_handle(
             model_dir,
             model_id,
@@ -1024,6 +1092,7 @@ pub(crate) fn build_handle_with_authorities(
             .map_err(|e| anyhow::anyhow!("Failed to resolve model directory: {e}"))?,
     };
     let model_max_context = load_model_max_context(model_directory.metadata_path.as_deref())?;
+    validate_preset_context(spec, model_max_context)?;
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;
     let tokenizer = Tokenizer::from_file(&model_directory.tokenizer_path)
