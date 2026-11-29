@@ -26,10 +26,37 @@ pub(super) struct PackedByteSource<'a> {
 }
 
 impl<'a> PackedByteSource<'a> {
-    pub(super) fn full(op: &'static str, view: &'a TensorView<'_>) -> Result<Self> {
+    pub(super) fn full(op: &'static str, view: &TensorView<'a>) -> Result<Self> {
         let geometry = validate_host_storage::<u8>(op, "packed bytes", view)?;
+        Ok(Self::from_full_geometry(op, view, geometry))
+    }
+
+    /// Signed and unsigned integer operands share the logical byte walker, but
+    /// do not broaden `full`/`expert`'s Uint8 packed-bank storage contract.
+    pub(super) fn quantized(
+        op: &'static str,
+        name: &'static str,
+        view: &TensorView<'a>,
+    ) -> Result<Self> {
+        let geometry = match view.dtype {
+            onnx_runtime_ir::DataType::Int8 => validate_host_storage::<i8>(op, name, view)?,
+            onnx_runtime_ir::DataType::Uint8 => validate_host_storage::<u8>(op, name, view)?,
+            dtype => {
+                return Err(EpError::KernelFailed(format!(
+                    "{op}: {name} requires Int8 or Uint8 operand storage, got {dtype:?}; bind quantized operand bytes"
+                )));
+            }
+        };
+        Ok(Self::from_full_geometry(op, view, geometry))
+    }
+
+    fn from_full_geometry(
+        #[cfg_attr(not(test), allow(unused_variables))] op: &'static str,
+        view: &TensorView<'a>,
+        geometry: HostStorageGeometry,
+    ) -> Self {
         let len = geometry.elements();
-        Ok(Self {
+        Self {
             #[cfg(test)]
             op,
             // Empty geometry must not perform origin/offset pointer arithmetic.
@@ -43,14 +70,10 @@ impl<'a> PackedByteSource<'a> {
             len,
             geometry,
             linear_stride: Self::linear_stride(view.shape, view.strides),
-        })
+        }
     }
 
-    pub(super) fn expert(
-        op: &'static str,
-        view: &'a TensorView<'_>,
-        expert: usize,
-    ) -> Result<Self> {
+    pub(super) fn expert(op: &'static str, view: &TensorView<'a>, expert: usize) -> Result<Self> {
         let geometry = validate_host_storage::<u8>(op, "packed expert bank", view)?;
         if view.shape.len() != 4 || view.strides.len() != 4 {
             return Err(EpError::KernelFailed(format!(
@@ -203,24 +226,34 @@ impl<'a> PackedByteSource<'a> {
         })
     }
 
+    /// Copy or sign-flip only into the caller's already-admitted byte region.
+    /// Refuse short storage before reading the source or touching any target.
+    pub(super) fn copy_into<'b>(
+        &self,
+        storage: &'b mut [std::mem::MaybeUninit<u8>],
+        flip_sign: bool,
+    ) -> Result<&'b [u8]> {
+        let capacity = storage.len();
+        let target = storage.get_mut(..self.len).ok_or_else(|| EpError::KernelFailed(format!(
+            "quantized/packed byte copy needs {} bytes, admitted region has {capacity}; prepare the complete operand snapshot before reading payloads",
+            self.len
+        )))?;
+        let mask = if flip_sign { 0x80 } else { 0 };
+        self.walk(|index, byte| {
+            target[index].write(byte ^ mask);
+        });
+        // SAFETY: the infallible validated walker initialized the exact prefix.
+        // The returned short immutable borrow prevents mutation of its region.
+        Ok(unsafe { std::slice::from_raw_parts(target.as_ptr().cast::<u8>(), self.len) })
+    }
+
     pub(super) fn read<'b>(&'b self, lane: &'b mut ProjectionScratch<'_>) -> Result<&'b [u8]> {
         if let Some(bytes) = self.borrowed() {
             return Ok(bytes);
         }
         // Capacity rejection and the f32-proof reset precede every source read.
         let target = lane.byte_storage(self.len)?;
-        if let Some(stride) = self.linear_stride {
-            for (index, target) in target.iter_mut().enumerate() {
-                target.write(self.linear_byte(index, stride));
-            }
-        } else {
-            self.walk(|index, byte| {
-                target[index].write(byte);
-            });
-        }
-        // SAFETY: the infallible validated walker wrote every exact-prefix byte.
-        // This short shared borrow prevents lane mutation until consumption ends.
-        Ok(unsafe { std::slice::from_raw_parts(target.as_ptr().cast::<u8>(), self.len) })
+        self.copy_into(target, false)
     }
 
     /// Test-only materialization oracle; execution always uses an admitted lane.
@@ -498,5 +531,105 @@ mod affine_walk_tests {
             assert_eq!(source.read(&mut lane).unwrap(), expected);
             assert_eq!(source.owned().unwrap(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod quantized_copy_tests {
+    use super::*;
+    use onnx_runtime_ep_api::DevicePtr;
+    use onnx_runtime_ir::{DataType, DeviceId};
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn signed_and_unsigned_copies_share_the_walker_without_broadening_packed_banks() {
+        let bytes = [0x80u8, 0xff, 0x13, 0x25, 0x7f, 0x00];
+        for dtype in [DataType::Uint8, DataType::Int8] {
+            let view = TensorView::new(
+                DevicePtr(bytes.as_ptr().cast()),
+                dtype,
+                &[2, 2],
+                &[4, -1],
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(1);
+            let source = PackedByteSource::quantized("quantized copy test", "A", &view).unwrap();
+            if dtype == DataType::Int8 {
+                assert!(PackedByteSource::full("packed bank", &view).is_err());
+            }
+            assert!(source.borrowed().is_none());
+            for flip in [false, true, false] {
+                let mut storage = [MaybeUninit::new(0xa5u8); 7];
+                let copied = source.copy_into(&mut storage, flip).unwrap();
+                let mask = if flip { 0x80 } else { 0 };
+                assert_eq!(copied, [0xff ^ mask, 0x80 ^ mask, mask, 0x7f ^ mask]);
+                // Every byte was initialized before copying; only its prefix may change.
+                assert!(
+                    storage[4..]
+                        .iter()
+                        .all(|byte| unsafe { byte.assume_init() } == 0xa5)
+                );
+                assert_eq!(bytes, [0x80, 0xff, 0x13, 0x25, 0x7f, 0x00]);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_capacity_is_checked_before_any_source_read_or_destination_write() {
+        let source = TensorView::new(
+            DevicePtr(0x1000usize as *const _),
+            DataType::Int8,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let source = PackedByteSource::quantized("quantized copy test", "B", &source).unwrap();
+        for flip in [false, true] {
+            let mut short = [MaybeUninit::new(0xabu8); 3];
+            let error = source.copy_into(&mut short, flip).unwrap_err().to_string();
+            assert!(
+                error.contains("needs 4 bytes") && error.contains("has 3"),
+                "{error}"
+            );
+            assert!(
+                short
+                    .iter()
+                    .all(|byte| unsafe { byte.assume_init() } == 0xab)
+            );
+        }
+    }
+
+    #[test]
+    fn contiguous_quantized_bytes_borrow_the_original_span_and_reject_other_dtypes() {
+        let bytes = [0x81u8, 0x42, 0x73];
+        for dtype in [DataType::Int8, DataType::Uint8] {
+            let view = TensorView::new(
+                DevicePtr(bytes.as_ptr().cast()),
+                dtype,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(1);
+            let source = PackedByteSource::quantized("quantized copy test", "A", &view).unwrap();
+            let borrowed = source.borrowed().unwrap();
+            assert_eq!(borrowed.as_ptr(), bytes[1..].as_ptr());
+            assert_eq!(borrowed, &bytes[1..]);
+            assert_eq!(source.copy_bytes(), 0);
+        }
+        let other = TensorView::new(
+            DevicePtr(0x1000usize as *const _),
+            DataType::Float32,
+            &[1],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let error = PackedByteSource::quantized("quantized copy test", "A", &other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("quantized copy test") && error.contains("A requires Int8 or Uint8"),
+            "{error}"
+        );
     }
 }

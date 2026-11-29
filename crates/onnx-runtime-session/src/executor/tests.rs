@@ -14680,7 +14680,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        24,
+        75,
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
@@ -14771,6 +14771,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     executor.ep = provider;
     let input = Tensor::from_raw(DataType::Uint8, vec![2, 3], &[1; 6]).unwrap();
     let mut identity = None;
+    let mut admitted_peak = None;
     for _ in 0..8 {
         let report = executor
             .prepare_with_device_bindings(&[("a", &input)], &mut [])
@@ -14786,13 +14787,15 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         assert_eq!(allocations.len(), 1);
         let expected = identity.get_or_insert(allocations[0].identity);
         assert_eq!(*expected, allocations[0].identity);
-        // Actual disjoint bindings need max(16,24), never the sum (40)
-        // or the conservative aliasing bound (32).
-        assert_eq!(books.used(Tier::Host), 24);
-        assert_eq!(manager.process_used(Tier::Host), 24);
+        // Portable payload lanes need max(52,72), or max(54,75) with
+        // MLAS byte zero points. Neither route may charge the sum.
+        let peak = books.used(Tier::Host);
+        assert!(matches!(peak, 72 | 75), "unexpected live peak: {peak}");
+        assert_eq!(*admitted_peak.get_or_insert(peak), peak);
+        assert_eq!(manager.process_used(Tier::Host), peak);
         assert!(executor.workspace_preparation_memo.is_none());
     }
-    pool.trim_idle(24).unwrap();
+    pool.trim_idle(75).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert!(
         executor
@@ -14803,7 +14806,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     );
     assert_eq!(books.used(Tier::Host), 0);
     executor.run(&[("a", &input)]).unwrap();
-    assert_eq!(books.used(Tier::Host), 24);
+    assert_eq!(books.used(Tier::Host), admitted_peak.unwrap());
     let small = Tensor::from_raw(DataType::Uint8, vec![1, 3], &[1; 3]).unwrap();
     assert_eq!(
         executor.run(&[("a", &small)]).unwrap()[0].as_bytes(),
@@ -14828,7 +14831,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         "deferred preparation must still validate input dtype"
     );
     drop(executor);
-    pool.trim_idle(24).unwrap();
+    pool.trim_idle(75).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
 }
 

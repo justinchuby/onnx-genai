@@ -3,6 +3,13 @@ use crate::kernels::testutil::Owned;
 use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
 use onnx_runtime_ir::DeviceId;
 
+// Two-by-two scalar-quantized F32 result: accumulator 16, A zeros 8,
+// A scale 4, B zeros/scales 8+8 and epilogue 8. MLAS adds two byte
+// zero points; the final region needs no trailing alignment padding.
+fn unsigned_direct_bytes() -> u64 {
+    if cfg!(feature = "mlas") { 54 } else { 52 }
+}
+
 fn fixture() -> [Owned; 8] {
     [
         Owned::u8(&[2, 2, 3], &[1, 2, 3, 4, 5, 6, 2, 3, 4, 5, 6, 7]),
@@ -53,6 +60,12 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                 };
                 data[7].dtype = output_dtype;
                 let expected = [4, 5, 10, 11, 6, 7, 12, 13];
+                let mut direct = Owned::zeros(output_dtype, &[2, 2, 2]);
+                let direct_req = request(&k, &data.each_ref().map(Owned::view), &direct.view_mut());
+                if !a_signed && !b_signed {
+                    assert_eq!(direct_req.capacity.minimum(), unsigned_direct_bytes());
+                }
+
                 for slot in 0..8 {
                     for shift in [-3isize, 0, 3] {
                         let mut backing = [0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128; 64];
@@ -79,10 +92,10 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                         let req = request(&k, &inputs, &output);
                         assert_eq!(
                             req.capacity.minimum(),
-                            16 + if overlaps { 8 } else { 0 },
+                            direct_req.capacity.minimum() + if overlaps { 8 } else { 0 },
                             "slot={slot}, shift={shift}"
                         );
-                        let mut scratch = [u128::MAX; 3];
+                        let mut scratch = [u128::MAX; 16];
                         let error = k
                             .execute_with_workspace(
                                 &inputs,
@@ -91,6 +104,11 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                             )
                             .unwrap_err();
                         assert!(error.to_string().contains("QLinearMatMul"), "{error}");
+                        assert_eq!(
+                            scratch,
+                            [u128::MAX; 16],
+                            "a short loan must not initialize any region"
+                        );
                         // SAFETY: the refused call retained no fixture references.
                         assert_eq!(
                             unsafe {
@@ -126,7 +144,10 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                         // SAFETY: byte inspection after launch, including the untouched
                         // suffix outside the exact advertised composite layout.
                         let bytes = unsafe {
-                            std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 48)
+                            std::slice::from_raw_parts(
+                                scratch.as_ptr().cast::<u8>(),
+                                std::mem::size_of_val(&scratch),
+                            )
                         };
                         assert!(bytes[used..].iter().all(|&b| b == 255));
                     }
@@ -153,20 +174,24 @@ fn full_strided_stage_is_required_before_any_parameter_payload_read() {
         DeviceId::cpu(),
     );
     let req = request(&k, &inputs, &output);
-    assert_eq!(req.capacity.minimum(), 24);
-    let mut scratch = [u128::MAX; 3];
+    assert_eq!(req.capacity.minimum(), unsigned_direct_bytes() + 8);
+    let minimum = req.capacity.minimum() as usize;
+    let mut scratch = [u128::MAX; 16];
     for bad in [
         None,
-        Some(lane(&mut scratch, 16)),
-        Some(lane(&mut scratch, 23)),
+        Some(lane(&mut scratch, minimum - 8)),
+        Some(lane(&mut scratch, minimum - 1)),
     ] {
         let error = k
             .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), bad)
             .unwrap_err();
-        assert!(error.to_string().contains("24 bytes"), "{error}");
+        assert!(
+            error.to_string().contains(&format!("{minimum} bytes")),
+            "{error}"
+        );
     }
     assert_eq!(bytes, [0x73; 17]);
-    assert_eq!(scratch, [u128::MAX; 3]);
+    assert_eq!(scratch, [u128::MAX; 16]);
 }
 
 #[test]
@@ -186,12 +211,12 @@ fn reversed_sources_offsets_and_strided_output_publish_only_logical_bytes() {
     )
     .with_byte_offset(9);
     let req = request(&k, &inputs, &output);
-    assert_eq!(req.capacity.minimum(), 24);
-    let mut scratch = [u128::MAX; 3];
+    assert_eq!(req.capacity.minimum(), unsigned_direct_bytes() + 12 + 8);
+    let mut scratch = [u128::MAX; 16];
     k.execute_with_workspace(
         &inputs,
         std::slice::from_mut(&mut output),
-        Some(lane(&mut scratch, 24)),
+        Some(lane(&mut scratch, req.capacity.minimum() as usize)),
     )
     .unwrap();
     let mut expected = [0xa7u8; 19];
@@ -215,7 +240,7 @@ fn deferred_metadata_resolves_each_direct_alias_and_strided_binding() {
         cached,
         onnx_runtime_ep_api::WorkspacePreparation::Deferred
     ));
-    let mut scratch = [u128::MAX; 3];
+    let mut scratch = [u128::MAX; 16];
     for mode in [0, 1, 0, 2, 0, 1] {
         let mut backing = [0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128; 64];
         let mut inputs = data.each_ref().map(Owned::view);
@@ -253,7 +278,10 @@ fn deferred_metadata_resolves_each_direct_alias_and_strided_binding() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(req.capacity.minimum(), if mode == 0 { 16 } else { 24 });
+        assert_eq!(
+            req.capacity.minimum(),
+            unsigned_direct_bytes() + if mode == 0 { 0 } else { 8 }
+        );
         k.execute_with_workspace(
             &inputs,
             std::slice::from_mut(&mut out),
@@ -283,7 +311,8 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
     };
     use std::sync::Arc;
 
-    for budget in [16, 24] {
+    let required = unsigned_direct_bytes() + 8;
+    for budget in [required - 8, required] {
         let books = Arc::new(RecordingGovernor::new_host(budget));
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
@@ -307,7 +336,7 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
         let mut backing = [0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5u128; 64];
         let mut identity = None;
         let mut calls = None;
-        for iteration in 0..if budget == 16 { 2 } else { 32 } {
+        for iteration in 0..if budget < required { 2 } else { 32 } {
             // SAFETY: exclusive initialized fixture bytes; no kernel borrow is
             // live while the broadcast weight is restored between calls.
             unsafe {
@@ -341,19 +370,19 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(req.capacity.minimum(), 24);
+            assert_eq!(req.capacity.minimum(), required);
             let allocation = provider.allocate_workspace(req.capacity, req.alignment, req.role());
-            if budget == 16 {
+            if budget < required {
                 assert!(
                     allocation.is_err(),
-                    "the old accumulator-only allowance cannot fund publication"
+                    "the direct-only allowance cannot fund the required full publication stage"
                 );
                 assert_eq!(books.used(Tier::Host), 0);
                 assert_eq!(manager.process_used(Tier::Host), 0);
                 continue;
             }
             let mut allocation = allocation.unwrap();
-            assert_eq!(allocation.len(), 24);
+            assert_eq!(allocation.len() as u64, required);
             let owner = allocation.managed_owner().unwrap().identity();
             if let Some(first) = identity {
                 assert_eq!(owner, first);
@@ -371,8 +400,8 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
             } else {
                 calls = Some(now);
             }
-            assert_eq!(books.used(Tier::Host), 24);
-            assert_eq!(manager.process_used(Tier::Host), 24);
+            assert_eq!(books.used(Tier::Host), required);
+            assert_eq!(manager.process_used(Tier::Host), required);
             // SAFETY: the synchronous kernel call retained no fixture borrows.
             let bytes = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), 1024) };
             let step = if alias { 1 } else { 2 };
@@ -380,7 +409,7 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
                 assert_eq!(bytes[origin + i * step], value);
             }
         }
-        if budget == 24 {
+        if budget == required {
             assert!(identity.is_some());
             assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
         }
@@ -438,12 +467,19 @@ fn empty_and_late_quantization_errors_preserve_unpublished_output() {
                     DeviceId::cpu(),
                 );
                 let req = request(&k, &inputs, &out);
-                assert_eq!(req.capacity.minimum(), if empty { 0 } else { 24 });
-                let mut scratch = [u128::MAX; 3];
+                assert_eq!(
+                    req.capacity.minimum(),
+                    if empty {
+                        0
+                    } else {
+                        unsigned_direct_bytes() + 8
+                    }
+                );
+                let mut scratch = [u128::MAX; 16];
                 let workspace = if empty {
                     None
                 } else {
-                    Some(lane(&mut scratch, 24))
+                    Some(lane(&mut scratch, req.capacity.minimum() as usize))
                 };
                 let error = k
                     .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), workspace)
@@ -455,7 +491,132 @@ fn empty_and_late_quantization_errors_preserve_unpublished_output() {
                     "{error}"
                 );
                 assert_eq!(bytes, [0x73; 17]);
+                assert_eq!(
+                    scratch,
+                    [u128::MAX; 16],
+                    "invalid parameter preflight must not initialize any payload region"
+                );
             }
         }
+    }
+}
+
+#[test]
+fn promoted_vector_and_zero_k_results_use_the_live_parameter_lanes() {
+    for scale in [
+        Owned::f32 as fn(&[usize], &[f32]) -> Owned,
+        Owned::f16,
+        Owned::bf16,
+    ] {
+        for (a_shape, a, b_shape, b, y_shape, expected) in [
+            (
+                vec![3],
+                vec![1, 2, 3],
+                vec![3],
+                vec![4, 5, 6],
+                vec![],
+                vec![39],
+            ),
+            (
+                vec![2, 3],
+                vec![1, 2, 3, 3, 2, 1],
+                vec![3],
+                vec![4, 5, 6],
+                vec![2],
+                vec![39, 35],
+            ),
+            (vec![2, 0], vec![], vec![0], vec![], vec![2], vec![7, 7]),
+            (vec![0], vec![], vec![0], vec![], vec![], vec![7]),
+        ] {
+            let data = [
+                Owned::u8(&a_shape, &a),
+                scale(&[], &[0.5]),
+                Owned::u8(&[], &[0]),
+                Owned::u8(&b_shape, &b),
+                scale(&[], &[0.25]),
+                Owned::u8(&[], &[0]),
+                scale(&[], &[0.125]),
+                Owned::u8(&[], &[7]),
+            ];
+            let k = QLinearMatMulKernel {
+                scale_support: ScaleSupport::FloatAndHalf,
+                ..QLinearMatMulKernel::default()
+            };
+            let mut out = Owned::zeros(DataType::Uint8, &y_shape);
+            k.execute_prepared(&data.each_ref().map(Owned::view), &mut [out.view_mut()])
+                .unwrap();
+            assert_eq!(
+                out.bytes, expected,
+                "A={a_shape:?}, B={b_shape:?}, scale={:?}",
+                data[1].dtype
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mlas")]
+#[test]
+fn warm_immutable_pack_leaves_the_reserved_strided_b_snapshot_untouched() {
+    let mut physical_b = vec![0xa5; 64 * 96 * 2];
+    physical_b.iter_mut().step_by(2).for_each(|x| *x = 1);
+    let data = [
+        Owned::u8(&[3, 64], &[1; 3 * 64]),
+        Owned::f32(&[], &[1.]),
+        Owned::u8(&[], &[0]),
+        Owned::u8(&[64, 192], &physical_b),
+        Owned::f32(&[], &[1.]),
+        Owned::u8(&[], &[0]),
+        Owned::f32(&[], &[1.]),
+        Owned::u8(&[], &[0]),
+    ];
+    let mut inputs = data.each_ref().map(Owned::view);
+    inputs[3].shape = &[64, 96];
+    inputs[3].strides = &[192, 2];
+    let mut k = QLinearMatMulKernel::default();
+    k.set_constant_inputs(&[false, false, false, true, false, false, false, false]);
+    let mut out = Owned::zeros(DataType::Uint8, &[3, 96]);
+    let g = Geometry::new(inputs[0].shape, inputs[3].shape).unwrap();
+    let plan =
+        workspace::Plan::new(&g, &inputs, &out.view_mut(), ScaleSupport::FloatAndHalf).unwrap();
+    let required = plan.requirement().capacity.minimum() as usize;
+    let mut scratch = vec![u128::MAX; required.div_ceil(16)];
+    let workspace = lane(&mut scratch, required);
+    let b_lane = plan.bind(Some(workspace)).unwrap()[3];
+    assert_eq!(b_lane.bytes(), 64 * 96);
+    k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(workspace))
+        .unwrap();
+    assert_eq!(out.bytes, vec![64; 3 * 96]);
+    let packed = k
+        .packed_b
+        .state()
+        .unwrap()
+        .as_ref()
+        .and_then(|slot| slot.packed.clone())
+        .expect("this fixture must exercise a real retained MLAS pack");
+    for _ in 0..8 {
+        // SAFETY: layout binding proved this disjoint byte region belongs to
+        // scratch; no kernel call or other region borrow is active here.
+        unsafe { std::slice::from_raw_parts_mut(b_lane.ptr().0.cast::<u8>(), b_lane.bytes()) }
+            .fill(0x6d);
+        out.bytes.fill(0xa5);
+        k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(workspace))
+            .unwrap();
+        assert_eq!(out.bytes, vec![64; 3 * 96]);
+        assert!(
+            unsafe {
+                std::slice::from_raw_parts(b_lane.ptr().0.cast::<u8>().cast_const(), b_lane.bytes())
+            }
+            .iter()
+            .all(|&x| x == 0x6d)
+        );
+        let current = k
+            .packed_b
+            .state()
+            .unwrap()
+            .as_ref()
+            .and_then(|slot| slot.packed.clone())
+            .unwrap();
+        assert!(Arc::ptr_eq(&packed, &current));
+        assert_eq!(data[3].bytes, physical_b);
     }
 }

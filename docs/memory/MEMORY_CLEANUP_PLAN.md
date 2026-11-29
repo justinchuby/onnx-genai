@@ -4007,9 +4007,10 @@ its existing no-copy output behavior.
 
 Nonempty metadata preparation now returns Deferred: metadata lacks the actual
 origins and strides that decide publication capacity. The live execution hook
-returns the exact accumulator-plus-stage requirement. A two-node disjoint graph
-still needs max(16,24) = 24 bytes, rather than their sum or a conservative alias
-allowance. Repeated calls reuse the existing workspace owner; reclamation and
+returns the exact complete operation requirement. With the portable-payload
+follow-up below, the two-node disjoint graph needs max(52,72) = 72 bytes on
+the native route, or max(54,75) = 75 with the reference route's byte zero points.
+It never reserves the sum or an unconditional alias allowance. Repeated calls reuse the existing workspace owner; reclamation and
 re-admission continue through the shared governor. Empty results remain a
 metadata-ready zero-workspace case while invalid quantization parameters still
 fail. Complete metadata-plan memo/reclamation/failure guards are tested with an
@@ -4023,7 +4024,59 @@ actual governed-owner reuse/refund. A separate allocation observer checks that
 the strided result no longer allocates a result-sized heap buffer after warmup;
 this is a result-payload allocation claim, not an all-allocation or latency claim.
 
-This step does not finish quantized scratch migration: scale/zero-point Vecs,
-strided/sign-domain operand copies and native AVX2 packing remain separate
-payloads. Their eventual layout must preserve the selected algorithm and use
-coarse per-operation/per-worker regions rather than one quota request per tile.
+### QLinearMatMul portable payloads share the same operation loan
+
+Scale/zero-point conversions, strided or sign-domain operand snapshots and the
+typed column epilogue now occupy checked regions of the same operation loan.
+There is one owner and one admission boundary, not one resource request per
+region or batch. No additional pool, quota API or public compatibility surface
+is introduced. Metadata remains Deferred whenever live bindings decide capacity.
+
+Source descriptors prove dtype, residency and complete strided spans without
+reading payloads. The kernel binds the complete layout before validating scale
+values, initializing lanes or reading operands. Current-batch parameter lanes
+are fully written before immutable typed slices are handed to row consumers;
+scalar parameters are read once and splatted. Vector promotion determines the
+admitted row/column width, while per-axis layouts retain their source batch
+extent. Empty output still validates parameter values without requiring backing.
+Unaligned source reads use checked byte geometry and unaligned typed loads.
+
+The scalar F32 M=N=2 direct fixture needs 52 bytes natively or 54 with two
+reference-backend zero-point bytes; a layout does not require padding after its
+last region. Dirty-lane, alias, negative-stride, short-loan, zero-K and promoted
+vector guards cover the contract. On a retained immutable-B pack hit, the cold
+snapshot capacity stays reserved but its region is not filled; source identity
+and the retained pack remain unchanged. This preserves the existing algorithm
+and cache policy independently of temporary memory pressure.
+
+A size-specific Rust allocator witness covers strided operand payloads, widened
+parameter vectors and typed epilogue columns, with positive allocator controls,
+poisoned outputs and updated values at unchanged input addresses. The separate
+per-row ARM64 observer keeps the batch-count comparison and counts remaining
+execute allocations. These witnesses are not process-RSS or latency studies.
+
+This does not finish all quantized scratch migration: native AVX2 A pairs and
+per-task B panels remain separate heap payloads, as do unrelated half-GEMM
+panels. Rank-dependent broadcast metadata also remains allocated. Future packing
+migration must preserve the selected algorithm and use coarse per-operation and
+bounded worker regions rather than one quota request per tile. No whole-kernel
+allocation-free, CUDA or model-throughput claim follows.
+
+Validation on macOS ARM64: native CPU library 2,442 passed (26 existing ignored),
+MLAS-enabled CPU library 2,530 passed (43 feature-dependent ignored), Session
+library 462 passed and control-flow integration 29 passed. Strict CPU all-target
+Clippy passes with and without MLAS; strict Session all-target Clippy, formatting
+and the three dispatch/feature-policy source checks pass. Focused QLinear groups
+pass 38 native and 62 MLAS tests, including promoted-vector/zero-K execution and
+the retained strided-B snapshot canary. Each configuration passes the four
+allocation/publication integration tests; all six ARM64 compensation cells report
+one execute allocation, independent of batch count and zero-point value.
+
+Fresh native CPU plugin and ORT test executable provenance were verified. Actual
+ORT 1.32 passes the ten-case MatMul family suite (including both QLinear dtypes,
+with no node escaping to the ORT CPU EP) and all three ORT-owned empty-tensor
+cases. The RSS example's three live lanes each require 92 bytes, charge 276
+bytes together, produce the checked nondegenerate result and refund after trim.
+At zero budget all three lanes refuse, charge zero and retain the actionable
+failure. These are correctness, allocation and accounting results, not a new
+latency or total-RSS comparison.

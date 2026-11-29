@@ -1,8 +1,9 @@
 //! `QLinearMatMul`: integer matrix multiplication with linear quantization.
 
-mod output_workspace;
+mod quant_sources;
+mod workspace;
 #[cfg(test)]
-mod output_workspace_tests;
+mod workspace_tests;
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView, WorkspaceLayout,
@@ -13,15 +14,14 @@ use rayon::prelude::*;
 
 use onnx_runtime_ir::qlinear_matmul::{ScaleSupport, ScaleType};
 
-use super::{check_arity, qgemm_native, to_dense_bytes, write_dense_bytes};
+use super::{check_arity, qgemm_native, write_dense_bytes};
 use crate::DerivedWeightMemory;
 #[cfg(test)]
 use crate::kernels::testutil::PreparedTestKernel;
 #[cfg(feature = "mlas")]
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
-use crate::strided::numel;
+use quant_sources::BatchQuantization;
 use smallvec::SmallVec;
-use std::borrow::Cow;
 use std::mem::MaybeUninit;
 #[cfg(feature = "mlas")]
 use std::sync::{Arc, Mutex};
@@ -88,38 +88,6 @@ impl IdleWeightCache for QgemmPackCache {
         drop(retired);
         Ok(bytes)
     }
-}
-
-/// Borrow a tensor's bytes when they are already dense, copy them when they are
-/// not.
-///
-/// `to_dense_bytes` always allocates: it builds a zeroed `Vec` and then
-/// overwrites it, so a contiguous host operand costs an allocation, a
-/// `memset`, a copy and a `free` on every single call. For `A` that is `m * k`
-/// bytes per call -- 256 KiB at a 128x2048 prefill -- and on a busy pool that
-/// is far more expensive than it looks: freeing a fresh multi-page mapping
-/// forces a TLB shootdown to every core the process is running on, so the cost
-/// grows with the thread count. Measured on a 32-vCPU EPYC 9V74, the per-call
-/// `A` copy alone was 13 us at one thread and 136 us at sixteen.
-///
-/// The bytes are only borrowed when the view is host-accessible and
-/// contiguous, which is exactly when `to_dense_bytes` would have produced an
-/// identical copy of them.
-fn dense_bytes<'a>(view: &TensorView<'a>) -> Result<Cow<'a, [u8]>> {
-    if view.device.is_host_accessible() && view.is_contiguous() {
-        view.validate()?;
-        let len = numel(view.shape) * super::elem_size(view.dtype)?;
-        // SAFETY: the executor guarantees the view's backing allocation is live
-        // for `'a` and in bounds (ep-api safety invariant #1); `validate`
-        // accepted the shape/stride pair and `is_contiguous` means those `len`
-        // bytes are consecutive from the byte origin. `u8` has no invalid bit
-        // patterns.
-        let bytes = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), len) };
-        #[cfg(test)]
-        BORROWED_INPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
-        return Ok(Cow::Borrowed(bytes));
-    }
-    to_dense_bytes(view).map(Cow::Owned)
 }
 
 /// Heap bytes the constant-`B` pre-packs currently hold across all kernels --
@@ -207,10 +175,11 @@ thread_local! {
     /// Thread-local rather than global: the test harness gives each test its own
     /// thread, so a count read here is this test's own calls and cannot be
     /// perturbed by whatever else is running in parallel.
+    static FLIPPED_A_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PRODUCT_INITIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_OUTPUT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STAGED_OUTPUT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Counts the calls where `dense_bytes` handed back a borrow of the caller's
+    /// Counts the calls where `operand_bytes` handed back a borrow of the caller's
     /// buffer rather than a private copy. A test that checks the caller's input
     /// survived a call is only meaningful if the call actually borrowed it, so
     /// this stops that test passing vacuously.
@@ -310,7 +279,7 @@ impl KernelFactory for QLinearMatMulFactory {
 
 impl QLinearMatMulKernel {
     fn accumulator_layout(geometry: &Geometry) -> Result<WorkspaceLayout<1>> {
-        WorkspaceLayout::new([output_workspace::accumulator_region(geometry)?])
+        WorkspaceLayout::new([workspace::accumulator_region(geometry)?])
     }
 
     fn new(retain_caches: bool, weight_memory: DerivedWeightMemory) -> Self {
@@ -505,8 +474,8 @@ fn validate_claim_shapes(shapes: &[Shape]) -> std::result::Result<(), String> {
         &a[..a.len().saturating_sub(2)],
         &b[..b.len().saturating_sub(2)],
     )?;
-    validate_claim_quant_pair("a", &shapes[1], &shapes[2], a, QuantAxis::Row)?;
-    validate_claim_quant_pair("b", &shapes[4], &shapes[5], b, QuantAxis::Column)?;
+    validate_claim_quant_pair(&shapes[1], &shapes[2], a, QuantAxis::Row)?;
+    validate_claim_quant_pair(&shapes[4], &shapes[5], b, QuantAxis::Column)?;
     if shapes[6] != shapes[7] {
         return Err("QLinearMatMul: y_scale and y_zero_point shapes must match".into());
     }
@@ -535,12 +504,12 @@ fn validate_batch_broadcast(a: &[Dim], b: &[Dim]) -> std::result::Result<(), Str
 }
 
 fn validate_claim_quant_pair(
-    name: &str,
     scale: &Shape,
     zero_point: &Shape,
     operand: &Shape,
     axis: QuantAxis,
 ) -> std::result::Result<(), String> {
+    let name = axis.input_name();
     if scale != zero_point {
         return Err(format!(
             "QLinearMatMul: {name}_scale and {name}_zero_point shapes must match"
@@ -677,7 +646,7 @@ impl Kernel for QLinearMatMulKernel {
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
         check_arity("QLinearMatMul", inputs, outputs, 8, 8, 1)?;
         let geometry = Geometry::new(inputs[0].shape, inputs[3].shape)?;
-        let publication = output_workspace::Plan::new(&geometry, inputs, &outputs[0])?;
+        let publication = workspace::Plan::new(&geometry, inputs, &outputs[0], self.scale_support)?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             publication.requirement(),
         ))
@@ -709,73 +678,71 @@ impl QLinearMatMulKernel {
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
         check_arity("QLinearMatMul", inputs, outputs, 8, 8, 1)?;
-        let a = &inputs[0];
-        let b = &inputs[3];
-        if !is_quantized(a.dtype) || !is_quantized(b.dtype) || !is_quantized(outputs[0].dtype) {
-            return Err(EpError::KernelFailed(
-                "QLinearMatMul: A, B, and output must have Int8 or Uint8 dtype".into(),
-            ));
-        }
-        if inputs[2].dtype != a.dtype || inputs[5].dtype != b.dtype {
-            return Err(EpError::KernelFailed(
-                "QLinearMatMul: each input zero_point must match its quantized input dtype".into(),
-            ));
-        }
-        if inputs[7].dtype != outputs[0].dtype {
-            return Err(EpError::KernelFailed(
-                "QLinearMatMul: output dtype must match y_zero_point dtype".into(),
-            ));
-        }
-        let scale_type = ScaleType::resolve(
-            self.scale_support,
-            inputs[1].dtype,
-            inputs[4].dtype,
-            inputs[6].dtype,
-        )
-        .map_err(|reason| EpError::KernelFailed(format!("QLinearMatMul: {reason}")))?;
-
-        let geometry = Geometry::new(a.shape, b.shape)?;
-        let publication = output_workspace::Plan::new(&geometry, inputs, &outputs[0])?;
-        // Bind the complete accumulator and optional publication stage before
-        // reading any operand or quantization parameter payload.
-        let [region, stage] = publication.bind(workspace)?;
-        let products_storage: &mut [MaybeUninit<i32>] = if region.bytes() == 0 {
-            &mut []
-        } else {
-            // SAFETY: the executor exclusively lends complete, live Host scratch
-            // through this synchronous call. Binding checked capacity/alignment;
-            // fresh bytes are not assumed initialized until the selected route fills them.
-            unsafe {
-                std::slice::from_raw_parts_mut(
-                    region.ptr().as_ptr::<MaybeUninit<i32>>(),
-                    geometry.tile_len,
-                )
+        let geometry = Geometry::new(inputs[0].shape, inputs[3].shape)?;
+        let publication = workspace::Plan::new(&geometry, inputs, &outputs[0], self.scale_support)?;
+        let scale_type = publication.scale_type;
+        // Admit every portable payload region before reading any parameter or
+        // operand. All regions have one operation lifetime and one quota loan.
+        let [
+            region,
+            stage,
+            a_snapshot,
+            b_snapshot,
+            a_zero_lane,
+            a_scale_lane,
+            b_zero_lane,
+            b_scale_lane,
+            epilogue,
+            b_byte_lane,
+        ] = publication.bind(workspace)?;
+        // SAFETY: the executor exclusively lends live Host workspace through
+        // this synchronous call; the complete typed layout proves alignment,
+        // exact region bounds and pairwise disjointness. No initialized values
+        // are assumed until each selected writer fills its prefix.
+        let (
+            products_storage,
+            a_snapshot,
+            b_snapshot,
+            a_zeros,
+            a_scales,
+            b_zeros,
+            b_scales,
+            b_bytes_lane,
+        ) = unsafe {
+            (
+                workspace_region::<i32>(region),
+                workspace_region::<u8>(a_snapshot),
+                workspace_region::<u8>(b_snapshot),
+                workspace_region::<i32>(a_zero_lane),
+                workspace_region::<f32>(a_scale_lane),
+                workspace_region::<i32>(b_zero_lane),
+                workspace_region::<f32>(b_scale_lane),
+                workspace_region::<u8>(b_byte_lane),
+            )
+        };
+        // SAFETY: the plan selected exactly this epilogue scalar layout.
+        let mut epilogue = unsafe {
+            match scale_type {
+                ScaleType::Float32 => EpilogueScratch::F32(workspace_region(epilogue)),
+                ScaleType::Float16 => EpilogueScratch::F16(workspace_region(epilogue)),
+                ScaleType::BFloat16 => EpilogueScratch::BF16(workspace_region(epilogue)),
             }
         };
-        let a_quant = QuantParams::load(
-            "a",
-            &inputs[1],
-            &inputs[2],
-            a.shape,
-            QuantAxis::Row,
-            scale_type,
-        )?;
-        let b_quant = QuantParams::load(
-            "b",
-            &inputs[4],
-            &inputs[5],
-            b.shape,
-            QuantAxis::Column,
-            scale_type,
-        )?;
-        let (y_scale, y_zero_point) = output_quant_params(&inputs[6], &inputs[7], scale_type)?;
+        publication.a_quant.validate_values()?;
+        publication.b_quant.validate_values()?;
+        let (y_scale, y_zero_point) = publication.y_quant.read()?;
         if geometry.result_len == 0 {
             return Ok(());
         }
-
         let a_signed = inputs[0].dtype == DataType::Int8;
         let b_signed = inputs[3].dtype == DataType::Int8;
-        let qgemm = QgemmPlan::select(&a_quant, a_signed, b_signed, &geometry);
+        #[cfg(feature = "mlas")]
+        let qgemm = publication
+            .route
+            .map(|route| route.bind(publication.a_quant.scalar_zero_point()))
+            .transpose()?;
+        #[cfg(not(feature = "mlas"))]
+        let qgemm: Option<QgemmPlan> = None;
         // Both routes read the operands as raw bytes, so neither materializes a
         // widened copy: the native kernel widens `A` to `i16` pairs as it packs
         // and reads `B` straight out of the caller's buffer.
@@ -795,37 +762,26 @@ impl QLinearMatMulKernel {
         let pack_ready = existing_pack.is_some();
         #[cfg(not(feature = "mlas"))]
         let pack_ready = false;
-        #[cfg_attr(not(feature = "mlas"), allow(unused_mut))]
-        // Every route reads `A` exactly as the caller laid it out, so a
-        // contiguous operand is borrowed rather than copied per call. The one
-        // route that rewrites it -- the MLAS sign flip below -- goes through
-        // `Cow::to_mut`, which copies a borrowed operand first, so the caller's
-        // input is never written through.
-        let mut a_bytes = dense_bytes(&inputs[0])?;
-        #[cfg_attr(not(feature = "mlas"), allow(unused_mut))]
-        let mut b_bytes = if pack_ready {
-            Cow::Borrowed(&[][..])
-        } else {
-            dense_bytes(&inputs[3])?
-        };
-
-        // Move any operand MLAS has no kernel for into the sign domain it does,
-        // before it is either packed or handed to the unpacked entry point.
-        #[cfg(feature = "mlas")]
-        if let Some(plan) = &qgemm {
-            if plan.flip_a {
-                flip_sign_domain(a_bytes.to_mut());
-            }
-            if plan.flip_b {
-                flip_sign_domain(b_bytes.to_mut());
-            }
+        let flip_a = publication.route.is_some_and(|route| route.flip_a);
+        let flip_b = publication.route.is_some_and(|route| route.flip_b);
+        let a_bytes = operand_bytes(&publication.a, a_snapshot, flip_a)?;
+        #[cfg(test)]
+        if flip_a {
+            FLIPPED_A_CALLS.with(|calls| calls.set(calls.get() + 1));
         }
+        // The cold-bound B region stays unmodified on a warm pack hit. Cache
+        // identity/provenance continue to refer to the original tensor view.
+        let b_bytes = if pack_ready {
+            &[][..]
+        } else {
+            operand_bytes(&publication.b, b_snapshot, flip_b)?
+        };
         // Loop-invariant: the pack depends only on the weight, not the batch.
         #[cfg(feature = "mlas")]
         let packed_owner = match existing_pack {
             Some(packed) => Some(packed),
             None => pack_key
-                .map(|key| self.pack_build(key, &b_bytes))
+                .map(|key| self.pack_build(key, b_bytes))
                 .transpose()?
                 .flatten(),
         };
@@ -855,14 +811,8 @@ impl QLinearMatMulKernel {
                 std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<u8>(), geometry.result_len)
             }
         };
-        let mut batch_index = vec![0; geometry.batch_shape.len()];
-        // Hoisted out of the batch loop: both are re-filled per batch, so a
-        // many-batch call allocates once rather than once per batch.
-        let mut b_zero_points: Vec<i32> = Vec::new();
-        let mut a_zero_points: Vec<i32> = Vec::new();
-        let mut b_scales: Vec<f32> = Vec::new();
-        #[cfg(feature = "mlas")]
-        let mut combined_scales: Vec<f32> = Vec::new();
+        let mut batch_index = SmallVec::<[usize; 4]>::new();
+        batch_index.resize(geometry.batch_shape.len(), 0);
         for batch in 0..geometry.batch_count {
             let a_batch = geometry.a_batch_offset(&batch_index);
             let b_batch = geometry.b_batch_offset(&batch_index);
@@ -876,12 +826,20 @@ impl QLinearMatMulKernel {
                 }
                 continue;
             }
-            b_zero_points.clear();
-            b_zero_points.extend((0..n).map(|column| b_quant.at(b_batch, column).1));
-            b_scales.clear();
-            b_scales.extend((0..n).map(|column| b_quant.at(b_batch, column).0));
-            a_zero_points.clear();
-            a_zero_points.extend((0..m).map(|row| a_quant.at(a_batch, row).1));
+            let a_quant = publication.a_quant.fill_batch(a_batch, a_scales, a_zeros)?;
+            let b_quant = publication.b_quant.fill_batch(b_batch, b_scales, b_zeros)?;
+            let a_zero_points = a_quant.zero_points;
+            let b_zero_points = b_quant.zero_points;
+            let b_scales = b_quant.scales;
+            #[cfg(feature = "mlas")]
+            let mlas_zero_points = match &qgemm {
+                Some(plan) => plan.b_zero_point_bytes(b_zero_points, b_bytes_lane)?,
+                None => &[],
+            };
+            #[cfg(not(feature = "mlas"))]
+            let mlas_zero_points: &[u8] = &[];
+            #[cfg(not(feature = "mlas"))]
+            let _ = b_bytes_lane;
 
             // Decided before the accumulator is sized because the two paths
             // want different buffers: the scalar gemm below accumulates into
@@ -889,9 +847,9 @@ impl QLinearMatMulKernel {
             // element it is given (the shim leaves `IsAccumulateMode` false, so
             // the first `k` block runs in `ZeroMode`).
             #[cfg(feature = "mlas")]
-            let fused = match (&qgemm, scale_type) {
-                (Some(_), ScaleType::Float32) => {
-                    fused_scale(&a_quant, a_batch, &b_scales, y_scale, &mut combined_scales)
+            let fused = match (&qgemm, &mut epilogue) {
+                (Some(_), EpilogueScratch::F32(storage)) => {
+                    fused_scale(&a_quant, b_scales, y_scale, storage)
                 }
                 _ => None,
             };
@@ -918,7 +876,7 @@ impl QLinearMatMulKernel {
                                 signed: plan.b_signed,
                             },
                         },
-                        &b_zero_points,
+                        mlas_zero_points,
                         scale,
                         region,
                         out_dtype == DataType::Int8,
@@ -938,7 +896,7 @@ impl QLinearMatMulKernel {
                         k,
                         &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
                         packed,
-                        &b_zero_points,
+                        mlas_zero_points,
                         products,
                     )?,
                     None => plan.run(
@@ -947,21 +905,20 @@ impl QLinearMatMulKernel {
                         k,
                         &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
                         &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
-                        &b_zero_points,
+                        mlas_zero_points,
                         products,
                     )?,
                 }
                 requantize_typed_rows(
-                    scale_type,
                     products,
                     &a_quant,
-                    a_batch,
-                    &b_scales,
+                    b_scales,
                     n,
                     y_scale,
                     y_zero_point,
                     out_dtype,
                     &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len],
+                    &mut epilogue,
                 )?;
                 if batch + 1 < geometry.batch_count {
                     next_index(&geometry.batch_shape, &mut batch_index);
@@ -989,8 +946,8 @@ impl QLinearMatMulKernel {
                     bytes: &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
                     signed: b_signed,
                 },
-                &a_zero_points,
-                &b_zero_points,
+                a_zero_points,
+                b_zero_points,
                 m,
                 k,
                 n,
@@ -998,16 +955,15 @@ impl QLinearMatMulKernel {
             );
 
             requantize_typed_rows(
-                scale_type,
                 products,
                 &a_quant,
-                a_batch,
-                &b_scales,
+                b_scales,
                 n,
                 y_scale,
                 y_zero_point,
                 out_dtype,
                 &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len],
+                &mut epilogue,
             )?;
             if batch + 1 < geometry.batch_count {
                 next_index(&geometry.batch_shape, &mut batch_index);
@@ -1019,6 +975,39 @@ impl QLinearMatMulKernel {
         }
         Ok(())
     }
+}
+
+enum EpilogueScratch<'a> {
+    F32(&'a mut [MaybeUninit<f32>]),
+    F16(&'a mut [MaybeUninit<f64>]),
+    BF16(&'a mut [MaybeUninit<f64>]),
+}
+
+// SAFETY: caller owns an exclusive, aligned, exact T region from the complete
+// checked layout for this dispatch. Only MaybeUninit references are exposed.
+unsafe fn workspace_region<'a, T>(region: WorkspaceView) -> &'a mut [MaybeUninit<T>] {
+    if region.bytes() == 0 {
+        return &mut [];
+    }
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            region.ptr().0.cast(),
+            region.bytes() / std::mem::size_of::<T>(),
+        )
+    }
+}
+
+fn operand_bytes<'a, 'b>(
+    source: &'b super::packed_bytes::PackedByteSource<'a>,
+    snapshot: &'b mut [MaybeUninit<u8>],
+    flip: bool,
+) -> Result<&'b [u8]> {
+    if !flip && let Some(bytes) = source.borrowed() {
+        #[cfg(test)]
+        BORROWED_INPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
+        return Ok(bytes);
+    }
+    source.copy_into(snapshot, flip)
 }
 
 fn initialize_products(storage: &mut [MaybeUninit<i32>]) -> &mut [i32] {
@@ -1040,65 +1029,18 @@ enum QuantAxis {
     Row,
     Column,
 }
-
-struct QuantParams {
-    scales: Vec<f32>,
-    zero_points: Vec<i32>,
-    axis_len: usize,
-    per_axis: bool,
-}
-
-impl QuantParams {
-    fn load(
-        name: &str,
-        scale: &TensorView,
-        zero_point: &TensorView,
-        operand_shape: &[usize],
-        axis: QuantAxis,
-        scale_type: ScaleType,
-    ) -> Result<Self> {
-        if scale.shape != zero_point.shape {
-            return Err(EpError::KernelFailed(format!(
-                "QLinearMatMul: {name}_scale and {name}_zero_point shapes must match"
-            )));
+impl QuantAxis {
+    fn input_name(self) -> &'static str {
+        match self {
+            Self::Row => "a",
+            Self::Column => "b",
         }
-        let per_axis = if is_scalar_shape(scale.shape) {
-            false
-        } else if is_axis_shape(scale.shape, operand_shape, axis) {
-            true
-        } else {
-            return Err(EpError::KernelFailed(format!(
-                "QLinearMatMul: invalid {name} scale/zero-point shape {:?} for operand shape {:?}",
-                scale.shape, operand_shape
-            )));
-        };
-        let scales = read_scales(scale, scale_type)?;
-        let zero_points = read_quantized(zero_point)?;
-        let axis_len = match axis {
-            QuantAxis::Row => {
-                if operand_shape.len() == 1 {
-                    1
-                } else {
-                    operand_shape[operand_shape.len() - 2]
-                }
-            }
-            QuantAxis::Column => *operand_shape.last().unwrap_or(&1),
-        };
-        Ok(Self {
-            scales,
-            zero_points,
-            axis_len,
-            per_axis,
-        })
     }
-
-    fn at(&self, source_batch: usize, axis_index: usize) -> (f32, i32) {
-        let index = if self.per_axis {
-            source_batch * self.axis_len + axis_index
-        } else {
-            0
-        };
-        (self.scales[index], self.zero_points[index])
+    fn parameter_names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Row => ("a_scale", "a_zero_point"),
+            Self::Column => ("b_scale", "b_zero_point"),
+        }
     }
 }
 
@@ -1128,72 +1070,6 @@ fn is_axis_shape(shape: &[usize], operand: &[usize], axis: QuantAxis) -> bool {
     }
 }
 
-fn output_quant_params(
-    scale: &TensorView,
-    zero_point: &TensorView,
-    scale_type: ScaleType,
-) -> Result<(f32, i32)> {
-    if scale.shape != zero_point.shape {
-        return Err(EpError::KernelFailed(
-            "QLinearMatMul: y_scale and y_zero_point shapes must match".into(),
-        ));
-    }
-    if !is_scalar_shape(scale.shape) {
-        return Err(EpError::KernelFailed(
-            "QLinearMatMul: output scale and zero point must be scalar".into(),
-        ));
-    }
-    Ok((
-        read_scales(scale, scale_type)?[0],
-        read_quantized(zero_point)?[0],
-    ))
-}
-
-fn read_scales(view: &TensorView, scale_type: ScaleType) -> Result<Vec<f32>> {
-    let bytes = to_dense_bytes(view)?;
-    let scales: Vec<f32> = match scale_type {
-        ScaleType::Float32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect(),
-        ScaleType::Float16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| half::f16::from_bits(u16::from_le_bytes(*bytes)).to_f32())
-            .collect(),
-        ScaleType::BFloat16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| half::bf16::from_bits(u16::from_le_bytes(*bytes)).to_f32())
-            .collect(),
-    };
-    if scales
-        .iter()
-        .any(|value| *value <= 0.0 || !value.is_finite())
-    {
-        return Err(EpError::KernelFailed(
-            "QLinearMatMul: scales must be finite and positive".into(),
-        ));
-    }
-    Ok(scales)
-}
-
-fn read_quantized(view: &TensorView) -> Result<Vec<i32>> {
-    let bytes = to_dense_bytes(view)?;
-    match view.dtype {
-        DataType::Int8 => Ok(bytes.into_iter().map(|value| value as i8 as i32).collect()),
-        DataType::Uint8 => Ok(bytes.into_iter().map(i32::from).collect()),
-        other => Err(EpError::KernelFailed(format!(
-            "QLinearMatMul: expected Int8 or Uint8 tensor, got {other:?}"
-        ))),
-    }
-}
-
 /// Narrow a zero point back to the operand's storage byte, or `None` if it does
 /// not fit.
 ///
@@ -1211,6 +1087,64 @@ fn zero_point_byte(value: i32, signed: bool, flipped: bool) -> Option<u8> {
         i8::try_from(value).ok().map(|value| value as u8)
     } else {
         u8::try_from(value).ok()
+    }
+}
+
+/// Backend and sign-domain choices depend only on validated descriptors and
+/// CPU capabilities. Scalar zero-point values are bound after full admission.
+#[derive(Clone, Copy)]
+struct QgemmRoute {
+    #[cfg(feature = "mlas")]
+    a_signed: bool,
+    #[cfg(feature = "mlas")]
+    b_signed: bool,
+    flip_a: bool,
+    flip_b: bool,
+}
+impl QgemmRoute {
+    fn select(per_axis: bool, a_signed: bool, b_signed: bool, geometry: &Geometry) -> Option<Self> {
+        #[cfg(not(feature = "mlas"))]
+        {
+            let _ = (per_axis, a_signed, b_signed, geometry);
+            None
+        }
+        #[cfg(feature = "mlas")]
+        {
+            if per_axis || geometry.result_len == 0 || geometry.k == 0 {
+                return None;
+            }
+            let native = if a_signed {
+                cfg!(target_arch = "aarch64") && b_signed
+            } else if b_signed {
+                mlas_sys::qgemm_u8s8_is_exact()
+            } else {
+                true
+            };
+            let (flip_a, flip_b) = if native {
+                (false, false)
+            } else {
+                (a_signed, b_signed)
+            };
+            Some(Self {
+                a_signed: a_signed && !flip_a,
+                b_signed: b_signed && !flip_b,
+                flip_a,
+                flip_b,
+            })
+        }
+    }
+
+    #[cfg(feature = "mlas")]
+    fn bind(self, zero: i32) -> Result<QgemmPlan> {
+        let zero_point_a = zero_point_byte(zero, self.a_signed || self.flip_a, self.flip_a).ok_or_else(|| EpError::KernelFailed(format!(
+            "QLinearMatMul: A zero point {zero} is outside the selected signedness domain; bind a zero point matching A storage"
+        )))?;
+        Ok(QgemmPlan {
+            a_signed: self.a_signed,
+            b_signed: self.b_signed,
+            flip_b: self.flip_b,
+            zero_point_a,
+        })
     }
 }
 
@@ -1244,10 +1178,8 @@ struct QgemmPlan {
     a_signed: bool,
     b_signed: bool,
     /// Whether the caller must `XOR 0x80` the operand's bytes first.
-    flip_a: bool,
     flip_b: bool,
     zero_point_a: u8,
-    b_zero_point_bytes: std::cell::RefCell<Vec<u8>>,
 }
 
 /// Reinterpret quantized bytes in the opposite signedness domain.
@@ -1255,8 +1187,8 @@ struct QgemmPlan {
 /// `XOR 0x80` is `+128` modulo 256, i.e. exactly the `i8 <-> u8` bijection that
 /// preserves order. Applied to an operand *and* its zero point it cancels in
 /// `a - za`, which is why it is free of any accuracy cost.
-#[cfg(feature = "mlas")]
-fn flip_sign_domain(bytes: &mut [u8]) {
+#[cfg(all(test, feature = "mlas"))]
+fn flip_test_sign_domain(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         *byte ^= 0x80;
     }
@@ -1264,71 +1196,22 @@ fn flip_sign_domain(bytes: &mut [u8]) {
 
 #[cfg(feature = "mlas")]
 impl QgemmPlan {
-    fn select(
-        a_quant: &QuantParams,
-        a_signed: bool,
-        b_signed: bool,
-        geometry: &Geometry,
-    ) -> Option<Self> {
-        if geometry.m == 0 || geometry.n == 0 || geometry.k == 0 {
-            return None;
+    fn b_zero_point_bytes<'a>(
+        &self,
+        values: &[i32],
+        storage: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a [u8]> {
+        let capacity = storage.len();
+        let target = storage.get_mut(..values.len()).ok_or_else(|| EpError::KernelFailed(format!(
+            "QLinearMatMul: MLAS zero points need {} byte lanes, admitted region has {capacity}; prepare the complete operation layout", values.len()
+        )))?;
+        for (target, &value) in target.iter_mut().zip(values) {
+            target.write(zero_point_byte(value, self.b_signed || self.flip_b, self.flip_b).ok_or_else(|| EpError::KernelFailed(format!(
+                "QLinearMatMul: b_zero_point {value} does not fit the operand dtype; bind matching quantized zero points"
+            )))?);
         }
-        if a_quant.per_axis {
-            return None;
-        }
-        // MLAS documents (mlas.h, `MLAS_GEMM_QUANT_SHAPE_PARAMS`) that signed
-        // activations are unsupported off ARM, and on ARM only alongside signed
-        // weights. The generic kernel happens to answer correctly outside that
-        // envelope today, but relying on it would be relying on an accident.
-        //
-        // The ARM `i8 x i8` kernels accumulate through non-saturating `vmull` /
-        // `vpadalq` / dot-product / SMMLA instructions, so unlike `u8 x i8` on
-        // AVX2 they need no exactness probe. That is asserted unconditionally
-        // by `qgemm_i32_matches_the_integer_oracle_for_every_signedness`, which
-        // runs on every architecture including the aarch64 CI lanes.
-        let native = if a_signed {
-            cfg!(target_arch = "aarch64") && b_signed
-        } else if b_signed {
-            mlas_sys::qgemm_u8s8_is_exact()
-        } else {
-            true
-        };
-        // Anything outside the native envelope is translated into `u8 x u8`
-        // rather than declined. Only the operands actually out of domain move.
-        let (flip_a, flip_b) = if native {
-            (false, false)
-        } else {
-            (a_signed, b_signed)
-        };
-        let zero_point_a = zero_point_byte(a_quant.at(0, 0).1, a_signed, flip_a)?;
-        Some(Self {
-            a_signed: a_signed && !flip_a,
-            b_signed: b_signed && !flip_b,
-            flip_a,
-            flip_b,
-            zero_point_a,
-            b_zero_point_bytes: std::cell::RefCell::new(Vec::new()),
-        })
-    }
-
-    /// The `b_zero_point` column vector as the bytes MLAS expects, in the same
-    /// sign domain the weight bytes were handed over in.
-    fn b_zero_point_bytes(&self, b_zero_points: &[i32], n: usize) -> Result<()> {
-        let mut bytes = self.b_zero_point_bytes.borrow_mut();
-        bytes.clear();
-        bytes.reserve(n);
-        for &value in b_zero_points {
-            bytes.push(
-                zero_point_byte(value, self.b_signed || self.flip_b, self.flip_b).ok_or_else(
-                    || {
-                        EpError::KernelFailed(format!(
-                            "QLinearMatMul: b_zero_point {value} does not fit the operand dtype"
-                        ))
-                    },
-                )?,
-            );
-        }
-        Ok(())
+        // SAFETY: every returned byte was initialized after complete capacity checks.
+        Ok(unsafe { std::slice::from_raw_parts(target.as_ptr().cast(), target.len()) })
     }
 
     fn run(
@@ -1338,11 +1221,9 @@ impl QgemmPlan {
         k: usize,
         a: &[u8],
         b: &[u8],
-        b_zero_points: &[i32],
+        b_zero_points: &[u8],
         products: &mut [i32],
     ) -> Result<()> {
-        self.b_zero_point_bytes(b_zero_points, n)?;
-        let bytes = self.b_zero_point_bytes.borrow();
         mlas_sys::qgemm_i32(
             m,
             n,
@@ -1352,7 +1233,7 @@ impl QgemmPlan {
             self.zero_point_a,
             b,
             self.b_signed,
-            mlas_sys::QgemmZeroPoints::PerColumn(&bytes),
+            mlas_sys::QgemmZeroPoints::PerColumn(b_zero_points),
             products,
         );
         Ok(())
@@ -1372,15 +1253,13 @@ impl QgemmPlan {
         k: usize,
         a: &[u8],
         b: mlas_sys::QgemmWeights<'_>,
-        b_zero_points: &[i32],
+        b_zero_points: &[u8],
         scale: mlas_sys::QgemmScale<'_>,
         output: &mut [u8],
         output_signed: bool,
         output_zero_point: i32,
         products: &mut [MaybeUninit<i32>],
     ) -> Result<()> {
-        self.b_zero_point_bytes(b_zero_points, n)?;
-        let bytes = self.b_zero_point_bytes.borrow();
         mlas_sys::qgemm_requantize(
             m,
             n,
@@ -1389,7 +1268,7 @@ impl QgemmPlan {
             self.a_signed,
             self.zero_point_a,
             b,
-            mlas_sys::QgemmZeroPoints::PerColumn(&bytes),
+            mlas_sys::QgemmZeroPoints::PerColumn(b_zero_points),
             scale,
             output,
             output_signed,
@@ -1407,11 +1286,9 @@ impl QgemmPlan {
         k: usize,
         a: &[u8],
         packed: &mlas_sys::QgemmPackedB,
-        b_zero_points: &[i32],
+        b_zero_points: &[u8],
         products: &mut [i32],
     ) -> Result<()> {
-        self.b_zero_point_bytes(b_zero_points, n)?;
-        let bytes = self.b_zero_point_bytes.borrow();
         mlas_sys::qgemm_i32_packed(
             m,
             n,
@@ -1420,7 +1297,7 @@ impl QgemmPlan {
             self.a_signed,
             self.zero_point_a,
             packed,
-            mlas_sys::QgemmZeroPoints::PerColumn(&bytes),
+            mlas_sys::QgemmZeroPoints::PerColumn(b_zero_points),
             products,
         );
         Ok(())
@@ -1432,10 +1309,6 @@ struct QgemmPlan;
 
 #[cfg(not(feature = "mlas"))]
 impl QgemmPlan {
-    fn select(_: &QuantParams, _: bool, _: bool, _: &Geometry) -> Option<Self> {
-        None
-    }
-
     fn run(
         &self,
         _: usize,
@@ -1443,7 +1316,7 @@ impl QgemmPlan {
         _: usize,
         _: &[u8],
         _: &[u8],
-        _: &[i32],
+        _: &[u8],
         _: &mut [i32],
     ) -> Result<()> {
         unreachable!("QgemmPlan::select never yields a plan without the mlas feature")
@@ -1459,7 +1332,7 @@ impl QgemmPlan {
         _: usize,
         _: &[u8],
         _: &(),
-        _: &[i32],
+        _: &[u8],
         _: &mut [i32],
     ) -> Result<()> {
         unreachable!("no pack exists without the mlas feature")
@@ -1481,18 +1354,15 @@ impl QgemmPlan {
 /// per call.
 #[cfg(feature = "mlas")]
 fn fused_scale<'a>(
-    a_quant: &QuantParams,
-    a_batch: usize,
+    a_quant: &BatchQuantization,
     b_scales: &[f32],
     y_scale: f32,
-    buffer: &'a mut Vec<f32>,
+    buffer: &'a mut [MaybeUninit<f32>],
 ) -> Option<mlas_sys::QgemmScale<'a>> {
     if a_quant.per_axis {
         return None;
     }
-    let a_scale = a_quant.at(a_batch, 0).0;
-    // A per-tensor `b_scale` was splatted into `b_scales`, so every entry is the
-    // same number: fold it once and let MLAS broadcast.
+    let a_scale = a_quant.at(0).0;
     let uniform = b_scales.iter().all(|scale| *scale == b_scales[0]);
     if uniform {
         let scale = a_scale * b_scales[0] / y_scale;
@@ -1500,12 +1370,11 @@ fn fused_scale<'a>(
             .is_finite()
             .then_some(mlas_sys::QgemmScale::PerTensor(scale));
     }
-    buffer.clear();
-    buffer.extend(b_scales.iter().map(|&b_scale| a_scale * b_scale / y_scale));
-    buffer
+    let values = fill_epilogue(buffer, b_scales, |b| a_scale * b / y_scale).ok()?;
+    values
         .iter()
         .all(|scale| scale.is_finite())
-        .then_some(mlas_sys::QgemmScale::PerColumn(buffer))
+        .then_some(mlas_sys::QgemmScale::PerColumn(values))
 }
 
 /// The scalar contract also covers non-finite scales: Rust maps NaN to zero
@@ -1530,53 +1399,56 @@ fn saturate_quantized(rounded: i64, zero: i32, dtype: DataType) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 fn requantize_typed_rows(
-    scale_type: ScaleType,
     products: &[i32],
-    a_quant: &QuantParams,
-    a_batch: usize,
+    a_quant: &BatchQuantization,
     b_scales: &[f32],
     n: usize,
     y_scale: f32,
     y_zero_point: i32,
     dtype: DataType,
     destination: &mut [u8],
+    scratch: &mut EpilogueScratch<'_>,
 ) -> Result<()> {
-    let round_to_scale_type: fn(f64) -> f64 = match scale_type {
-        ScaleType::Float32 => {
+    let (buffer, round_to_scale_type) = match scratch {
+        EpilogueScratch::F32(buffer) => {
             return requantize_rows(
                 products,
                 a_quant,
-                a_batch,
                 b_scales,
                 n,
                 y_scale,
                 y_zero_point,
                 dtype,
                 destination,
+                buffer,
             );
         }
-        ScaleType::Float16 => |value| half::f16::from_f64(value).to_f64(),
-        ScaleType::BFloat16 => |value| half::bf16::from_f64(value).to_f64(),
+        EpilogueScratch::F16(buffer) => (
+            buffer,
+            (|value| half::f16::from_f64(value).to_f64()) as fn(f64) -> f64,
+        ),
+        EpilogueScratch::BF16(buffer) => (
+            buffer,
+            (|value| half::bf16::from_f64(value).to_f64()) as fn(f64) -> f64,
+        ),
     };
-    // The ONNX reference evaluates the multiply and divide in TS, then
-    // multiplies the resulting scale by the i32 accumulator in Float64.
+    // Preserve TS multiply/divide rounding, followed by Float64 accumulator scaling.
     let combine = |a: f32, b: f32| {
         let numerator = round_to_scale_type(f64::from(a) * f64::from(b));
         round_to_scale_type(numerator / f64::from(y_scale))
     };
-    let shared_scales: Option<Vec<_>> = (!a_quant.per_axis).then(|| {
-        let a = a_quant.at(a_batch, 0).0;
-        b_scales.iter().map(|&b| combine(a, b)).collect()
-    });
+    let shared_scales = if a_quant.per_axis {
+        None
+    } else {
+        let a = a_quant.at(0).0;
+        Some(fill_epilogue(buffer, b_scales, |b| combine(a, b))?)
+    };
     apply_requantization_rows(products, destination, n, |row, acc, out| {
-        let a = a_quant.at(a_batch, row).0;
+        let a = a_quant.at(row).0;
         for (col, (&sum, byte)) in acc.iter().zip(out).enumerate() {
-            let scale = shared_scales
-                .as_ref()
-                .map_or_else(|| combine(a, b_scales[col]), |scales| scales[col]);
+            let scale =
+                shared_scales.map_or_else(|| combine(a, b_scales[col]), |scales| scales[col]);
             let rounded = (f64::from(sum) * scale).round_ties_even();
-            // A zero accumulator times an overflowing scale yields NaN. The
-            // ONNX reference casts that final NaN to integer zero.
             *byte = if rounded.is_nan() {
                 0
             } else {
@@ -1585,6 +1457,24 @@ fn requantize_typed_rows(
         }
     });
     Ok(())
+}
+
+/// Initialize an exact column prefix without reading dirty/fresh scratch or
+/// clearing any suffix. Each loan stays immutable through its row consumers.
+fn fill_epilogue<'a, T: Copy>(
+    storage: &'a mut [MaybeUninit<T>],
+    scales: &[f32],
+    mut combine: impl FnMut(f32) -> T,
+) -> Result<&'a [T]> {
+    let capacity = storage.len();
+    let target = storage.get_mut(..scales.len()).ok_or_else(|| EpError::KernelFailed(format!(
+        "QLinearMatMul epilogue needs {} columns of {} bytes, admitted region holds {capacity}; prepare the complete typed operation workspace", scales.len(), std::mem::size_of::<T>()
+    )))?;
+    for (target, &scale) in target.iter_mut().zip(scales) {
+        target.write(combine(scale));
+    }
+    // SAFETY: every exact-prefix value was initialized above, with no padding read.
+    Ok(unsafe { std::slice::from_raw_parts(target.as_ptr().cast(), target.len()) })
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -1817,14 +1707,14 @@ fn requantize_neon_row_impl<const RESCALE: bool>(
 /// loop.
 fn requantize_rows(
     products: &[i32],
-    a_quant: &QuantParams,
-    a_batch: usize,
+    a_quant: &BatchQuantization,
     b_scales: &[f32],
     n: usize,
     y_scale: f32,
     y_zero_point: i32,
     dtype: DataType,
     destination: &mut [u8],
+    buffer: &mut [MaybeUninit<f32>],
 ) -> Result<()> {
     // Both supported dtypes are one byte wide, so the output length is known.
     // Reject anything else once here rather than per element.
@@ -1846,13 +1736,14 @@ fn requantize_rows(
     // per element. The association is untouched, so the products are the same
     // `f32` bits -- this removes a division per output element, not a rounding
     // step. A per-row `a_scale` genuinely varies by row and keeps the divide.
-    let shared_scales: Option<Vec<f32>> = (!a_quant.per_axis).then(|| {
-        let a_scale = a_quant.at(a_batch, 0).0;
-        b_scales
-            .iter()
-            .map(|&b_scale| a_scale * b_scale / y_scale)
-            .collect()
-    });
+    let shared_scales = if a_quant.per_axis {
+        None
+    } else {
+        let a_scale = a_quant.at(0).0;
+        Some(fill_epilogue(buffer, b_scales, |b_scale| {
+            a_scale * b_scale / y_scale
+        })?)
+    };
 
     match shared_scales {
         Some(scales) => {
@@ -1863,7 +1754,7 @@ fn requantize_rows(
                 apply_requantization_rows(products, destination, n, |row, acc, out| {
                     let prefix = requantize_neon_row_impl::<false>(
                         acc,
-                        &scales,
+                        scales,
                         1.0,
                         1.0,
                         y_zero_point,
@@ -1878,7 +1769,7 @@ fn requantize_rows(
                 return Ok(());
             }
             apply_requantization_rows(products, destination, n, |_, acc, out| {
-                requantize_portable_row(acc, &scales, y_zero_point, dtype, out);
+                requantize_portable_row(acc, scales, y_zero_point, dtype, out);
             });
         }
         None => {
@@ -1888,7 +1779,7 @@ fn requantize_rows(
                     let prefix = requantize_neon_row_impl::<true>(
                         acc,
                         b_scales,
-                        a_quant.at(a_batch, row).0,
+                        a_quant.at(row).0,
                         y_scale,
                         y_zero_point,
                         dtype,
@@ -1905,7 +1796,7 @@ fn requantize_rows(
                 requantize_per_row_portable_row(
                     acc,
                     b_scales,
-                    a_quant.at(a_batch, row).0,
+                    a_quant.at(row).0,
                     y_scale,
                     y_zero_point,
                     dtype,
@@ -2190,7 +2081,7 @@ mod tests {
                 .collect();
             let b_scales: Vec<f32> = (0..n).map(|i| (i % 13 + 1) as f32 * 0.003125).collect();
             for per_axis in [false, true] {
-                let a_quant = QuantParams {
+                let a_quant = QuantizationFixture {
                     scales: if per_axis {
                         (0..2 * m).map(|i| (i % 7 + 1) as f32 * 0.125).collect()
                     } else {
@@ -2214,14 +2105,14 @@ mod tests {
                     pool.install(|| {
                         requantize_rows(
                             &products,
-                            &a_quant,
-                            1,
+                            &(a_quant).batch(1),
                             &b_scales,
                             n,
                             0.0625,
                             zero,
                             dtype,
                             &mut actual,
+                            &mut vec![MaybeUninit::uninit(); n],
                         )
                     })
                     .unwrap();
@@ -2243,7 +2134,7 @@ mod tests {
         }
         let before = QLINEAR_REQUANT_NEON_THREAD_HITS.with(|hits| hits.get()[0]);
         let dispatch_before = QLINEAR_REQUANT_NEON_TEST_HITS.load(Ordering::Relaxed);
-        let a_quant = QuantParams {
+        let a_quant = QuantizationFixture {
             scales: vec![0.5],
             zero_points: vec![0],
             axis_len: 1,
@@ -2252,14 +2143,14 @@ mod tests {
         let mut actual = [0; 17];
         requantize_rows(
             &[3; 17],
-            &a_quant,
-            0,
+            &(a_quant).batch(0),
             &[1.0; 17],
             17,
             1.0,
             0,
             DataType::Uint8,
             &mut actual,
+            &mut [MaybeUninit::uninit(); 17],
         )
         .unwrap();
         assert_eq!(actual, [2; 17]);
@@ -2276,7 +2167,7 @@ mod tests {
         }
         let before = QLINEAR_REQUANT_NEON_THREAD_HITS.with(|hits| hits.get()[1]);
         let dispatch_before = QLINEAR_ROW_REQUANT_TEST_HITS.load(Ordering::Relaxed);
-        let a_quant = QuantParams {
+        let a_quant = QuantizationFixture {
             scales: vec![0.5, 2., 0.25],
             zero_points: vec![0; 3],
             axis_len: 3,
@@ -2285,14 +2176,14 @@ mod tests {
         let mut backing = [0xa5; 53];
         requantize_rows(
             &[3; 51],
-            &a_quant,
-            0,
+            &(a_quant).batch(0),
             &[1.; 17],
             17,
             1.,
             127,
             DataType::Uint8,
             &mut backing[1..52],
+            &mut [MaybeUninit::uninit(); 17],
         )
         .unwrap();
         assert_eq!((backing[0], backing[52]), (0xa5, 0xa5));
@@ -2636,6 +2527,79 @@ mod tests {
         }
     }
     use super::*;
+
+    // Exact direct bound for this module's M=N=2, scalar F32 fixture.
+    fn basic_workspace_bytes() -> u64 {
+        if cfg!(feature = "mlas") { 54 } else { 52 }
+    }
+
+    /// Owned test data for arithmetic oracles; production consumes only the
+    /// borrowed current-batch projection below, never this fixture's Vecs.
+    struct QuantizationFixture {
+        scales: Vec<f32>,
+        zero_points: Vec<i32>,
+        axis_len: usize,
+        per_axis: bool,
+    }
+    impl QuantizationFixture {
+        fn at(&self, batch: usize, axis: usize) -> (f32, i32) {
+            let index = if self.per_axis {
+                batch * self.axis_len + axis
+            } else {
+                0
+            };
+            (self.scales[index], self.zero_points[index])
+        }
+        fn batch(&self, batch: usize) -> BatchQuantization<'_> {
+            let (start, count) = if self.per_axis {
+                (batch * self.axis_len, self.axis_len)
+            } else {
+                (0, 1)
+            };
+            BatchQuantization {
+                scales: &self.scales[start..start + count],
+                zero_points: &self.zero_points[start..start + count],
+                per_axis: self.per_axis,
+            }
+        }
+        #[cfg(feature = "mlas")]
+        fn from_views(
+            scale: &TensorView,
+            zero: &TensorView,
+            shape: &[usize],
+            axis: QuantAxis,
+        ) -> Result<Self> {
+            let source = quant_sources::QuantSource::new(scale, zero, shape, axis)?;
+            source.validate_values()?;
+            let axis_len = match axis {
+                QuantAxis::Row if shape.len() > 1 => shape[shape.len() - 2],
+                QuantAxis::Row => 1,
+                QuantAxis::Column => *shape.last().unwrap_or(&1),
+            };
+            let mut scales = vec![MaybeUninit::uninit(); source.scale_lanes()];
+            let mut zeros = vec![MaybeUninit::uninit(); axis_len];
+            let batch = source.fill_batch(0, &mut scales, &mut zeros)?;
+            Ok(Self {
+                scales: batch.scales.to_vec(),
+                zero_points: batch.zero_points.to_vec(),
+                axis_len,
+                per_axis: batch.per_axis,
+            })
+        }
+    }
+
+    #[cfg(feature = "mlas")]
+    fn select_qgemm(
+        quant: &QuantizationFixture,
+        a_signed: bool,
+        b_signed: bool,
+        geometry: &Geometry,
+    ) -> Option<QgemmPlan> {
+        QgemmRoute::select(quant.per_axis, a_signed, b_signed, geometry)?
+            .bind(quant.at(0, 0).1)
+            .ok()
+    }
+
     use crate::kernels::testutil::Owned;
     use onnx_runtime_ep_api::{DeviceId, DevicePtrMut};
     use onnx_runtime_ir::compute_contiguous_strides;
@@ -2679,13 +2643,8 @@ mod tests {
                 .unwrap()
                 .create(&node, &[])
                 .unwrap();
-            let mut scratch = [MaybeUninit::<i32>::uninit(); 4];
-            let workspace = WorkspaceView::new(
-                onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-                std::mem::size_of_val(&scratch),
-            );
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+                .execute_prepared(&inputs, &mut [output.view_mut()])
                 .unwrap();
             assert_eq!(output.bytes, [10, 10, 14, 8], "{:?}", a_scale.dtype);
         }
@@ -2887,7 +2846,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("16 bytes") && error.contains("prepare and pass"),
+            error.contains(&format!("{} bytes", basic_workspace_bytes()))
+                && error.contains("prepare and pass"),
             "{error}"
         );
         assert_eq!(output.bytes, [73; 8]);
@@ -2945,13 +2905,9 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(request.capacity.minimum(), 16);
+        assert_eq!(request.capacity.minimum(), basic_workspace_bytes());
         let mut allocation = provider
-            .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact(16),
-                request.alignment,
-                request.role(),
-            )
+            .allocate_workspace(request.capacity, request.alignment, request.role())
             .unwrap();
         let identity = allocation.managed_owner().unwrap().identity();
         let workspace = WorkspaceView::new(
@@ -2973,11 +2929,7 @@ mod tests {
         let calls = (books.claims(), books.releases());
         for _ in 0..4096 {
             let mut allocation = provider
-                .allocate_workspace(
-                    onnx_runtime_ep_api::CapacityRange::exact(16),
-                    request.alignment,
-                    request.role(),
-                )
+                .allocate_workspace(request.capacity, request.alignment, request.role())
                 .unwrap();
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace = WorkspaceView::new(
@@ -2991,11 +2943,14 @@ mod tests {
         }
         assert_eq!(output.bytes, [4, 5, 10, 11, 6, 7, 12, 13]);
         assert_eq!((books.claims(), books.releases()), calls);
-        assert_eq!(books.used(Tier::Host), 16 + packed_bytes);
-        assert_eq!(manager.process_used(Tier::Host), 16);
+        assert_eq!(
+            books.used(Tier::Host),
+            basic_workspace_bytes() + packed_bytes
+        );
+        assert_eq!(manager.process_used(Tier::Host), basic_workspace_bytes());
         drop(kernel);
-        assert_eq!(books.used(Tier::Host), 16);
-        pool.trim_idle(16).unwrap();
+        assert_eq!(books.used(Tier::Host), basic_workspace_bytes());
+        pool.trim_idle(basic_workspace_bytes()).unwrap();
         assert_eq!(books.used(Tier::Host), 0);
     }
 
@@ -3037,7 +2992,7 @@ mod tests {
             Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
         };
-        let books = Arc::new(RecordingGovernor::new_host(48));
+        let books = Arc::new(RecordingGovernor::new_host(3 * basic_workspace_bytes()));
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
@@ -3058,14 +3013,22 @@ mod tests {
                 let (provider, kernel, data, ready, release, refused) =
                     (&provider, &kernel, &data, &ready, &release, &refused);
                 scope.spawn(move || {
-                    let request = WorkspaceRequirement {
-                        capacity: onnx_runtime_ep_api::CapacityRange::exact(16),
-                        alignment: 4,
-                        ..WorkspaceRequirement::NONE
-                    };
+                    let mut output = Owned::zeros(DataType::Uint8, &[2, 2, 2]);
+                    let inputs = data.each_ref().map(Owned::view);
+                    let request = kernel
+                        .workspace_requirement_for_execution(
+                            &inputs,
+                            &[output.view_mut()],
+                            &[],
+                            &[],
+                            None,
+                        )
+                        .unwrap()
+                        .require_ready()
+                        .unwrap();
                     let allocation = provider.allocate_workspace(
-                        onnx_runtime_ep_api::CapacityRange::exact(16),
-                        4,
+                        request.capacity,
+                        request.alignment,
                         request.role(),
                     );
                     if allocation.is_err() {
@@ -3073,15 +3036,15 @@ mod tests {
                     }
                     ready.wait();
                     release.wait();
+                    assert_eq!(request.capacity.minimum(), basic_workspace_bytes());
                     if let Ok(mut allocation) = allocation {
                         let workspace = WorkspaceView::new(
                             onnx_runtime_ep_api::DevicePtrMut(allocation.as_mut_ptr()),
                             allocation.len(),
                         );
-                        let mut output = Owned::zeros(DataType::Uint8, &[2, 2, 2]);
                         kernel
                             .execute_with_workspace(
-                                &data.each_ref().map(|value| value.view()),
+                                &inputs,
                                 &mut [output.view_mut()],
                                 Some(workspace),
                             )
@@ -3098,9 +3061,12 @@ mod tests {
             release.wait();
             assert_eq!(
                 refused_now, 1,
-                "only three 16-byte active lanes fit real Host quota"
+                "only three complete portable-payload lanes fit real Host quota"
             );
-            assert_eq!(used_now, (48, 48));
+            assert_eq!(
+                used_now,
+                (3 * basic_workspace_bytes(), 3 * basic_workspace_bytes())
+            );
             let allocations = snapshot.unwrap().allocations;
             assert_eq!(allocations.len(), 3);
             let identities = allocations
@@ -3113,7 +3079,7 @@ mod tests {
                 "concurrent calls never alias one mutable lane"
             );
         });
-        pool.trim_idle(48).unwrap();
+        pool.trim_idle(3 * basic_workspace_bytes()).unwrap();
         assert_eq!(books.used(Tier::Host), 0);
     }
 
@@ -3129,10 +3095,10 @@ mod tests {
         data[7] = Owned::u8(&[], &[100]);
         let kernel = QLinearMatMulKernel::default();
         let mut output = Owned::zeros(DataType::Uint8, &[3, 2, 2]);
-        let mut scratch = [MaybeUninit::<i32>::uninit(); 4];
+        let mut scratch = [MaybeUninit::<u128>::uninit(); 4];
         let workspace = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-            16,
+            std::mem::size_of_val(&scratch),
         );
         PRODUCT_INITIALIZATIONS.with(|count| count.set(0));
         kernel
@@ -3235,18 +3201,9 @@ mod tests {
         }
     }
 
-    /// Borrowing `A` must never let the kernel write through to the caller's
-    /// input. The sign-flip route is the one place that rewrites `A`'s bytes,
-    /// and it does so through `Cow::to_mut`, which copies a borrowed operand
-    /// before touching it. Replace that with a write to the borrowed slice and
-    /// this test fails.
-    ///
-    /// Non-vacuity is asserted too, because the property is only under test
-    /// when the call really did borrow `A`: if `dense_bytes` ever stopped
-    /// borrowing, the input would trivially survive and the test would pass
-    /// while proving nothing. That is asserted on `A` itself rather than on a
-    /// count of borrows across all operands, because how many *other* operands
-    /// a route borrows is a routing detail this test does not fix.
+    /// A sign-domain conversion must write its admitted snapshot rather than
+    /// the caller's borrowable A storage. The A-specific writer counter proves
+    /// this call actually exercises that conversion; the input bits stay intact.
     #[cfg(feature = "mlas")]
     #[test]
     fn the_sign_flip_route_never_writes_through_to_the_callers_input() {
@@ -3264,10 +3221,17 @@ mod tests {
         let y_scale = Owned::f32(&[], &[0.125]);
         let y_zero = i8(&[], &[-2]);
         assert!(
-            matches!(dense_bytes(&a.view()).unwrap(), Cow::Borrowed(_)),
+            super::super::packed_bytes::PackedByteSource::quantized(
+                "QLinearMatMul",
+                "A",
+                &a.view()
+            )
+            .unwrap()
+            .borrowed()
+            .is_some(),
             "A is no longer borrowed, so this test proves nothing"
         );
-        let borrows_before = BORROWED_INPUT_CALLS.with(|calls| calls.get());
+        let flips_before = FLIPPED_A_CALLS.with(|calls| calls.get());
         let _ = execute(
             [
                 &a, &a_scale, &a_zero, &b, &b_scale, &b_zero, &y_scale, &y_zero,
@@ -3276,8 +3240,8 @@ mod tests {
             &[8, 8],
         );
         assert!(
-            BORROWED_INPUT_CALLS.with(|calls| calls.get()) > borrows_before,
-            "the flip route borrowed nothing, so this test proves nothing"
+            FLIPPED_A_CALLS.with(|calls| calls.get()) > flips_before,
+            "the call must actually write an A sign-domain snapshot"
         );
         assert_eq!(
             a.bytes, untouched,
@@ -3514,19 +3478,17 @@ mod tests {
 
         // This is what routes the call: without a `Some` here the assertion
         // below would only be re-testing the scalar loop.
-        let quant = QuantParams::load(
-            "a",
+        let quant = QuantizationFixture::from_views(
             &a_scale.view(),
             &a_zero.view(),
             &[m, k],
             QuantAxis::Row,
-            ScaleType::Float32,
         )
         .unwrap();
-        let mut buffer = Vec::new();
+        let mut buffer = vec![MaybeUninit::uninit(); n];
         assert!(
             matches!(
-                fused_scale(&quant, 0, &b_scales, 0.5, &mut buffer),
+                fused_scale(&(quant).batch(0), &b_scales, 0.5, &mut buffer),
                 Some(mlas_sys::QgemmScale::PerColumn(_))
             ),
             "this shape must take the fused path or the test proves nothing"
@@ -3580,19 +3542,17 @@ mod tests {
         let y_scale = Owned::f32(&[], &[0.25]);
         let y_zero = Owned::u8(&[], &[96]);
 
-        let quant = QuantParams::load(
-            "a",
+        let quant = QuantizationFixture::from_views(
             &a_scale.view(),
             &a_zero.view(),
             &[m, k],
             QuantAxis::Row,
-            ScaleType::Float32,
         )
         .unwrap();
-        let mut buffer = Vec::new();
+        let mut buffer = vec![MaybeUninit::uninit(); n];
         assert!(
             matches!(
-                fused_scale(&quant, 0, &vec![0.03; n], 0.25, &mut buffer),
+                fused_scale(&(quant).batch(0), &vec![0.03; n], 0.25, &mut buffer),
                 Some(mlas_sys::QgemmScale::PerTensor(_))
             ),
             "this fixture must take the per-tensor fused path or it proves nothing"
@@ -3646,18 +3606,16 @@ mod tests {
         let y_scale = Owned::f32(&[], &[0.5]);
         let y_zero = i8(&[], &[-11]);
 
-        let quant = QuantParams::load(
-            "a",
+        let quant = QuantizationFixture::from_views(
             &a_scale.view(),
             &a_zero.view(),
             &[m, k],
             QuantAxis::Row,
-            ScaleType::Float32,
         )
         .unwrap();
-        let mut buffer = Vec::new();
+        let mut buffer = vec![MaybeUninit::uninit(); n];
         assert!(
-            fused_scale(&quant, 0, &b_scales, 0.5, &mut buffer).is_some(),
+            fused_scale(&(quant).batch(0), &b_scales, 0.5, &mut buffer).is_some(),
             "signed output must reach the fused path"
         );
 
@@ -3766,18 +3724,16 @@ mod tests {
         let y_scale = Owned::f32(&[], &[1.0e9]);
         let y_zero = Owned::u8(&[], &[100]);
 
-        let quant = QuantParams::load(
-            "a",
+        let quant = QuantizationFixture::from_views(
             &a_scale.view(),
             &a_zero.view(),
             &[2, 2],
             QuantAxis::Row,
-            ScaleType::Float32,
         )
         .unwrap();
-        let mut buffer = Vec::new();
+        let mut buffer = [MaybeUninit::uninit(); 2];
         assert!(
-            fused_scale(&quant, 0, &b_scales, 1.0e9, &mut buffer).is_none(),
+            fused_scale(&(quant).batch(0), &b_scales, 1.0e9, &mut buffer).is_none(),
             "an infinite combined scale must be declined"
         );
 
@@ -3815,14 +3771,14 @@ mod tests {
     #[cfg(feature = "mlas")]
     #[test]
     fn fused_scale_folds_a_splatted_column_scale_and_keeps_a_varying_one() {
-        let quant = QuantParams {
+        let quant = QuantizationFixture {
             scales: vec![0.5],
             zero_points: vec![0],
             axis_len: 1,
             per_axis: false,
         };
-        let mut buffer = Vec::new();
-        match fused_scale(&quant, 0, &[0.25, 0.25, 0.25], 0.5, &mut buffer) {
+        let mut buffer = [MaybeUninit::uninit(); 3];
+        match fused_scale(&(quant).batch(0), &[0.25, 0.25, 0.25], 0.5, &mut buffer) {
             Some(mlas_sys::QgemmScale::PerTensor(scale)) => assert_eq!(scale, 0.25),
             other => panic!(
                 "a splatted column scale must fold to one number, got {other:?}",
@@ -3834,8 +3790,8 @@ mod tests {
                 }
             ),
         }
-        let mut buffer = Vec::new();
-        match fused_scale(&quant, 0, &[0.25, 0.5, 0.25], 0.5, &mut buffer) {
+        let mut buffer = [MaybeUninit::uninit(); 3];
+        match fused_scale(&(quant).batch(0), &[0.25, 0.5, 0.25], 0.5, &mut buffer) {
             Some(mlas_sys::QgemmScale::PerColumn(values)) => {
                 assert_eq!(values, [0.25, 0.5, 0.25]);
             }
@@ -3849,14 +3805,14 @@ mod tests {
     #[cfg(feature = "mlas")]
     #[test]
     fn fused_scale_declines_a_per_row_activation_scale() {
-        let quant = QuantParams {
+        let quant = QuantizationFixture {
             scales: vec![0.5, 0.25],
             zero_points: vec![0, 0],
             axis_len: 2,
             per_axis: true,
         };
-        let mut buffer = Vec::new();
-        assert!(fused_scale(&quant, 0, &[0.25, 0.25], 0.5, &mut buffer).is_none());
+        let mut buffer = [MaybeUninit::uninit(); 2];
+        assert!(fused_scale(&(quant).batch(0), &[0.25, 0.25], 0.5, &mut buffer).is_none());
     }
 
     #[test]
@@ -4049,8 +4005,8 @@ mod tests {
     }
 
     #[cfg(feature = "mlas")]
-    fn quant_params(per_axis: bool, zero_point: i32, axis_len: usize) -> QuantParams {
-        QuantParams {
+    fn quant_params(per_axis: bool, zero_point: i32, axis_len: usize) -> QuantizationFixture {
+        QuantizationFixture {
             scales: vec![0.02; if per_axis { axis_len } else { 1 }],
             zero_points: vec![zero_point; if per_axis { axis_len } else { 1 }],
             axis_len,
@@ -4066,7 +4022,7 @@ mod tests {
     fn qgemm_plan_is_selected_for_the_ordinary_uint8_case() {
         let geometry = Geometry::new(&[4, 32], &[32, 8]).unwrap();
         assert!(
-            QgemmPlan::select(&quant_params(false, 128, 4), false, false, &geometry).is_some(),
+            select_qgemm(&quant_params(false, 128, 4), false, false, &geometry).is_some(),
             "u8 activations against u8 weights with a per-tensor zero point is \
              the case the binding exists for"
         );
@@ -4080,17 +4036,17 @@ mod tests {
     fn qgemm_plan_declines_every_case_it_cannot_reproduce_exactly() {
         let geometry = Geometry::new(&[4, 32], &[32, 8]).unwrap();
         assert!(
-            QgemmPlan::select(&quant_params(true, 128, 4), false, false, &geometry).is_none(),
+            select_qgemm(&quant_params(true, 128, 4), false, false, &geometry).is_none(),
             "per-row activation zero points have no MLAS equivalent"
         );
         assert!(
-            QgemmPlan::select(&quant_params(false, 300, 4), false, false, &geometry).is_none(),
+            select_qgemm(&quant_params(false, 300, 4), false, false, &geometry).is_none(),
             "a zero point that does not fit the operand dtype must fall back \
              rather than be truncated"
         );
         let empty = Geometry::new(&[0, 32], &[32, 8]).unwrap();
         assert!(
-            QgemmPlan::select(&quant_params(false, 128, 4), false, false, &empty).is_none(),
+            select_qgemm(&quant_params(false, 128, 4), false, false, &empty).is_none(),
             "an empty shape has nothing to hand MLAS"
         );
     }
@@ -4124,7 +4080,7 @@ mod tests {
             // The zero point has to be legal in the operand's *own* dtype;
             // that is what the flip then has to carry across.
             let zero_point = if a_signed { -1 } else { 128 };
-            let plan = QgemmPlan::select(
+            let plan = select_qgemm(
                 &quant_params(false, zero_point, 4),
                 a_signed,
                 b_signed,
@@ -4132,7 +4088,12 @@ mod tests {
             )
             .unwrap_or_else(|| panic!("a_signed={a_signed} b_signed={b_signed} must yield a plan"));
             assert_eq!(
-                (plan.flip_a, plan.flip_b),
+                (
+                    QgemmRoute::select(false, a_signed, b_signed, &geometry)
+                        .unwrap()
+                        .flip_a,
+                    plan.flip_b
+                ),
                 (flip_a, flip_b),
                 "a_signed={a_signed} b_signed={b_signed}"
             );
@@ -4183,6 +4144,37 @@ mod tests {
             m,
             n,
         }
+    }
+
+    #[cfg(feature = "mlas")]
+    fn pack_workspace_request(
+        kernel: &QLinearMatMulKernel,
+        fixture: &PackFixture,
+        output: &mut Owned,
+    ) -> WorkspaceRequirement {
+        let data = [
+            Owned::f32(&[], &[0.02]),
+            Owned::u8(&[], &[128]),
+            Owned::f32(&[], &[0.01]),
+            Owned::u8(&[], &[127]),
+            Owned::f32(&[], &[0.05]),
+            Owned::u8(&[], &[120]),
+        ];
+        let inputs = [
+            fixture.a.view(),
+            data[0].view(),
+            data[1].view(),
+            fixture.b.view(),
+            data[2].view(),
+            data[3].view(),
+            data[4].view(),
+            data[5].view(),
+        ];
+        kernel
+            .workspace_requirement_for_execution(&inputs, &[output.view_mut()], &[], &[], None)
+            .unwrap()
+            .require_ready()
+            .unwrap()
     }
 
     /// Run into caller-owned output/workspace to exclude their allocation
@@ -4722,10 +4714,14 @@ mod tests {
                 .unwrap()
                 .output_shape;
             let mut output = Owned::zeros(DataType::Uint8, &output_shape);
-            let mut scratch = vec![MaybeUninit::<i32>::uninit(); output.bytes.len()];
+            let request = pack_workspace_request(&kernel, &fixture, &mut output);
+            let mut scratch = vec![
+                MaybeUninit::<u128>::uninit();
+                (request.capacity.minimum() as usize).div_ceil(16)
+            ];
             let workspace = WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-                scratch.len() * 4,
+                std::mem::size_of_val(scratch.as_slice()),
             );
             run_into(&kernel, &fixture, &mut output, Some(workspace));
             let mut reference = Owned::zeros(DataType::Uint8, &output_shape);
@@ -4843,10 +4839,14 @@ mod tests {
             // allocates both per call; their difference measures that combined
             // lifecycle, not just result allocation.
             let mut reused = Owned::zeros(DataType::Uint8, &[m, n]);
-            let mut scratch = vec![MaybeUninit::<i32>::uninit(); m * n];
+            let request = pack_workspace_request(&kernel, &fixture, &mut reused);
+            let mut scratch = vec![
+                MaybeUninit::<u128>::uninit();
+                (request.capacity.minimum() as usize).div_ceil(16)
+            ];
             let workspace = WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-                scratch.len() * 4,
+                std::mem::size_of_val(scratch.as_slice()),
             );
             let start = std::time::Instant::now();
             for _ in 0..reps {
@@ -4861,7 +4861,7 @@ mod tests {
                         .pack_key(
                             &fixture.b.view(),
                             &Geometry::new(&[m, k], &[k, n]).unwrap(),
-                            &QgemmPlan::select(
+                            &select_qgemm(
                                 &quant_params(false, 128, 1),
                                 false,
                                 false,
@@ -5002,18 +5002,19 @@ mod tests {
             let a_quant = quant_params(false, 128, 1);
             let b_scales = vec![0.01f32; n];
             let mut output = vec![0u8; m * n];
+            let mut epilogue_scratch = vec![MaybeUninit::uninit(); n];
             let start = std::time::Instant::now();
             for _ in 0..reps {
                 requantize_rows(
                     &products,
-                    &a_quant,
-                    0,
+                    &(a_quant).batch(0),
                     &b_scales,
                     n,
                     0.05,
                     120,
                     DataType::Uint8,
                     &mut output,
+                    &mut epilogue_scratch,
                 )
                 .unwrap();
             }
@@ -5136,7 +5137,7 @@ mod tests {
         kernel.set_constant_inputs(&[false, false, false, true, false, false, false, false]);
         let plan_geometry = Geometry::new(&[3, 64], &[64, 96]).unwrap();
         let plan =
-            QgemmPlan::select(&quant_params(false, 128, 4), false, false, &plan_geometry).unwrap();
+            select_qgemm(&quant_params(false, 128, 4), false, false, &plan_geometry).unwrap();
 
         let batched = Owned::u8(&[2, 64, 96], &vec![7u8; 2 * 64 * 96]);
         let batched_geometry = Geometry::new(&[2, 3, 64], &[2, 64, 96]).unwrap();
@@ -5252,7 +5253,7 @@ mod tests {
     fn the_sign_flip_moves_bytes_and_zero_points_together() {
         for value in i8::MIN..=i8::MAX {
             let mut byte = [value as u8];
-            flip_sign_domain(&mut byte);
+            flip_test_sign_domain(&mut byte);
             assert_eq!(
                 i32::from(byte[0]),
                 i32::from(value) + 128,
