@@ -10,6 +10,7 @@ fn root() -> PathBuf {
 }
 fn limit(bytes: usize) -> AudioDecodeLimits {
     AudioDecodeLimits {
+        mp4_packet_staging: onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
         max_decoded_bytes: NonZeroUsize::new(bytes).unwrap(),
     }
 }
@@ -319,17 +320,7 @@ fn ogg_opus_budget_bounds_initial_packet_raw_work_and_host_headroom() {
 }
 
 #[test]
-fn opus_other_containers_chaining_and_truncated_end_fail_explicitly() {
-    {
-        let bytes = std::fs::read(root().join("unsupported-opus.mp4")).unwrap();
-        let error = decode_audio(&bytes, limit(1024 * 1024))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Opus presentation in") && error.contains("unsupported by this build"),
-            "mp4: {error}"
-        );
-    }
+fn opus_other_container_clocks_chaining_and_truncated_end_are_explicit() {
     let quantized = std::fs::read(root().join("unsupported-opus.webm")).unwrap();
     let actual = decode_audio(&quantized, limit(1024 * 1024)).unwrap();
     let reference = decode_audio(

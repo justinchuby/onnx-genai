@@ -998,8 +998,13 @@ snapshot; this is not a PCM memory lease or an atomic concurrent-memory guarante
 Ogg and WebM/Matroska Opus have distinct bounded presentation contracts.
 WebM/Matroska concatenates valid packet intervals using exact priming/discard
 trims; it does not render an A/V timeline or certify browser-produced files.
-MP4 Opus remains unsupported pending identification-header and edit-list
-presentation support. The maintained Ogg reader admits legal code-3 packets
+MP4 Opus admits complete nonfragmented files with one positive sample-exact
+unit-rate edit through the maintained reader. Canonical dOps fields and one
+packet-trim authority prevent duplicate pre-skip/tail padding. Multiple/empty/
+implicit-duration/rate edits, composition offsets, fragmented/live files and
+random-access pre-roll remain unsupported; legacy default audio tracks keep
+their existing behavior. Independent real-container PCM, malformed/budget/retry
+and Native workflow cases are source-linked and need fresh revision-bound runs. The maintained Ogg reader admits legal code-3 packets
 with 32–48 frames and exact positive-origin/cropped presentation, including
 single-EOS origin inference. Independent coded/PCM and timestamp regressions are
 defined; current-revision execution is required before treating them as passing

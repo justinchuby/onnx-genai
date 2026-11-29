@@ -192,6 +192,7 @@ pub(crate) async fn decode_limits(
         .await
         .context("read host headroom before admitting decoded audio")?;
     onnx_genai_preprocess::audio::AudioDecodeLimits {
+        mp4_packet_staging: onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
         max_decoded_bytes: maximum,
     }
     .within_host(snapshot.host_ram.headroom)

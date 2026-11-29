@@ -6,7 +6,7 @@ license does not replace them.
 
 ## Symphonia Opus
 
-The admitted Ogg/WebM Opus decoder uses the unmodified published `symphonia-opus` **0.1.3**
+The admitted Ogg/WebM/MP4 Opus decoder uses the unmodified published `symphonia-opus` **0.1.3**
 package under the **Mozilla Public License 2.0**. It is a pure-Rust dependency
 with no bundled C library or external decoding executable.
 
@@ -66,3 +66,22 @@ archive, license and change notes under
 `<python-package>/_third_party/onnx-genai-symphonia-ogg-<version>/`. Source
 distributions carry the canonical crate. Binary redistributors must preserve
 these notices and make their modified covered files available under MPL-2.0.
+
+## Maintained Symphonia ISO MP4 reader
+
+`onnx-genai-symphonia-isomp4` is a maintained MPL-2.0 derivative of
+`symphonia-format-isomp4` 0.6.1, copyright 2019–2026 The Project Symphonia Developers.
+It canonicalizes dOps identification fields and supplies bounded sample-exact
+single-edit Opus packet presentation. Original headers/license remain intact.
+The exact upstream archive, SHA-256
+`0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3`,
+copied-file provenance and local change notes accompany the maintained source.
+
+- Original archive: <https://crates.io/api/v1/crates/symphonia-format-isomp4/0.6.1/download>
+- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-symphonia-isomp4>
+
+GenAI Python/CLI wheels carry its full corresponding covered source, original
+archive, license and change notes under
+`<python-package>/_third_party/onnx-genai-symphonia-isomp4-<version>/`. Source
+distributions carry the canonical crate. Binary redistributors must retain these
+notices and make their modified covered files available under MPL-2.0.

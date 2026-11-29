@@ -1,0 +1,208 @@
+{
+  "oracle": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers, explicit libopus decoder",
+  "cases": [
+    {
+      "name": "silk-1",
+      "mp4_sha256": "1fbaecd85e8f67c6177f8fe8f263aada9ec046f4c27ce385ec6a064d827c6ce9",
+      "reference_sha256": "8c937208ff7bdae44a1742f42fb34cd889bc3d2ff036357a799ad3cc4045bc60",
+      "full_pcm_samples": 11520,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/silk-1.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/silk-1.mp4"
+      ]
+    },
+    {
+      "name": "silk-2",
+      "mp4_sha256": "63ce32ab4c067fdd1c2fa044b3a73a50f46e99563bdbf97cb4b77c9c112bc7f7",
+      "reference_sha256": "2dd399ef733a4888bbe8eef33cba7d2f33da784e1bf2308a6fe910d5cffa7651",
+      "full_pcm_samples": 23040,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/silk-2.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/silk-2.mp4"
+      ]
+    },
+    {
+      "name": "hybrid-1",
+      "mp4_sha256": "94e73b22f8dee0ded37ca3080b10e9f2309dd72fe693d7c238e50516f77c1af0",
+      "reference_sha256": "650858a9ce91eca4a9dff920a47729496fbfcbc10a40b75494d9a7117719c387",
+      "full_pcm_samples": 11520,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/hybrid-1.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/hybrid-1.mp4"
+      ]
+    },
+    {
+      "name": "hybrid-2",
+      "mp4_sha256": "789ec6a13ef9483f685ceec8c647b5be6df0f020d0c272d159660f79fdfa00ea",
+      "reference_sha256": "1904be5a08e75281f2d2a748c8264a0488f27f617c918a8c86e6abc23905e252",
+      "full_pcm_samples": 23040,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/hybrid-2.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/hybrid-2.mp4"
+      ]
+    },
+    {
+      "name": "celt-1",
+      "mp4_sha256": "b5c834759103cb0e050d27035817ab1214fc51490e7f55e9a4f9c0c89e778f61",
+      "reference_sha256": "2400b107c43cd988cbfc379b27ec93221059350effc7b62a26280bad1571bd25",
+      "full_pcm_samples": 11520,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/celt-1.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/celt-1.mp4"
+      ]
+    },
+    {
+      "name": "celt-2",
+      "mp4_sha256": "190d282629db1f87b22276241e2a89d481bbc6990aa4194247cd6f3c6f927268",
+      "reference_sha256": "0562ce88e6afef75923f546163cea6686320957aa77a5ce3ee59987c4fe36f81",
+      "full_pcm_samples": 23040,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/celt-2.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/celt-2.mp4"
+      ]
+    },
+    {
+      "name": "mapping1-3",
+      "mp4_sha256": "3e4566faebe44008fb0bb534fa8c75509adf4c43615d4d29e0077b77c18dadf4",
+      "reference_sha256": "fc3fd573be2447ef2610f07bd1e9ea1081be1942dd9ee5f7277f359c6ff6bbb9",
+      "full_pcm_samples": 34560,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/mapping1-3.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/mapping1-3.mp4"
+      ]
+    },
+    {
+      "name": "mapping1-6",
+      "mp4_sha256": "bb98112b4e2fc0273b94a66c911472ff7a3d1582937295dab20f7efb309cba1d",
+      "reference_sha256": "97e5b68bee79447ab15287ada1ca3c92c3a3cfbf9715a4f38d77f57ff2b07fa4",
+      "full_pcm_samples": 69120,
+      "explicit_output_duration_seconds": "6/25",
+      "max_error": 0.0,
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/mapping1-6.ogg",
+        "-c:a",
+        "copy",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/mapping1-6.mp4"
+      ]
+    },
+    {
+      "name": "legacy-aac-first",
+      "mp4_sha256": "f176bdf1a83598e0d7b678f782294b1c4d9fe7546dd33ec3113dbe6f334758f2",
+      "aac_only_sha256": "800ebc78b34151a8cda89858ea74a0efebde7b1f2ac2c5ff63424b087b31319a",
+      "command": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/stereo-tone.mp3",
+        "-i",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/celt-2.ogg",
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:a:0",
+        "aac",
+        "-c:a:1",
+        "copy",
+        "-disposition:a:0",
+        "default",
+        "-disposition:a:1",
+        "0",
+        "/private/tmp/nxrt-mp4-opus-presentation/tests/fixtures/audio/opus/legacy-aac-first.mp4"
+      ]
+    },
+    {
+      "name": "opus-first-aac-unused",
+      "mp4_sha256": "e6f8710475d4ce9fbba2e5caf375b94b6bc8d41b131211cc7679183ab120773a",
+      "source_sha256": "f176bdf1a83598e0d7b678f782294b1c4d9fe7546dd33ec3113dbe6f334758f2"
+    }
+  ]
+}

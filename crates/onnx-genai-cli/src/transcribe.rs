@@ -116,6 +116,8 @@ impl Transcriber {
         let max_new_tokens=args.max_new_tokens.map(|value|std::num::NonZeroUsize::new(value).context("--max-new-tokens must be positive for transcription; use at least one committed output token")).transpose()?;
         let mut config = args.engine.to_config();
         config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
+            mp4_packet_staging:
+                onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
             max_decoded_bytes: args.max_decoded_audio_bytes,
         };
         let audio_decode_limits = config.audio_decode_limits;
@@ -442,6 +444,8 @@ fn transcribe_file(
     let audio = decode_audio(
         &bytes,
         onnx_genai::preprocess::audio::AudioDecodeLimits {
+            mp4_packet_staging:
+                onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
             max_decoded_bytes: args.max_decoded_audio_bytes,
         }
         .within_host(transcriber.engine.resource_snapshot().host_ram.headroom)?,

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
+mod audio_format;
 mod opus;
+pub use onnx_genai_symphonia_isomp4::PacketStagingLimit as Mp4PacketStagingLimit;
 
 // One private content probe; maintain Ogg/Matroska clocks, never global codecs.
 fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
@@ -24,6 +26,11 @@ fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
             probe.register_format_at_tier::<onnx_genai_symphonia_mkv::MkvReader<'_>>(
                 symphonia::core::common::Tier::Preferred,
             );
+            // Probe constructs metadata only. Prefer the maintained bounded edit
+            // parser before rebuilding the reader with its packet-copy quota.
+            probe.register_format_at_tier::<onnx_genai_symphonia_isomp4::IsoMp4Reader<'_>>(
+                symphonia::core::common::Tier::Preferred,
+            );
             probe
         });
     &PROBE
@@ -34,12 +41,15 @@ fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
 #[derive(Debug, Clone, Copy)]
 pub struct AudioDecodeLimits {
     pub max_decoded_bytes: std::num::NonZeroUsize,
+    /// Independent live encoded packet-copy quota for MP4, not PCM work/host RSS.
+    pub mp4_packet_staging: Mp4PacketStagingLimit,
 }
 
 impl AudioDecodeLimits {
     /// Finite application policy; the decoding API never selects a limit itself.
     pub const APPLICATION_POLICY: Self = Self {
         max_decoded_bytes: std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        mp4_packet_staging: Mp4PacketStagingLimit::APPLICATION_POLICY,
     };
 
     /// Intersect application policy with actual host headroom. Zero is rejected.
@@ -47,7 +57,17 @@ impl AudioDecodeLimits {
         let headroom = usize::try_from(headroom).unwrap_or(usize::MAX);
         let max_decoded_bytes = std::num::NonZeroUsize::new(headroom.min(self.max_decoded_bytes.get()))
             .ok_or_else(|| AudioPreprocessError::Encoded("audio decoding has zero host-memory headroom; release host allocations or raise the configured host memory limit".into()))?;
-        Ok(Self { max_decoded_bytes })
+        Ok(Self {
+            max_decoded_bytes,
+            mp4_packet_staging: Mp4PacketStagingLimit::new(
+                std::num::NonZeroUsize::new(headroom.min(self.mp4_packet_staging.bytes()))
+                    .ok_or_else(|| {
+                        AudioPreprocessError::Encoded(
+                            "audio packet staging has zero host-memory headroom".into(),
+                        )
+                    })?,
+            ),
+        })
     }
 }
 
@@ -598,7 +618,7 @@ pub fn decode_audio(
     };
     let invalid = AudioPreprocessError::Encoded;
     let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    let mut format = audio_probe()
+    let format = audio_probe()
         .probe(
             &Hint::new(),
             stream,
@@ -608,6 +628,14 @@ pub fn decode_audio(
         .map_err(|e| AudioPreprocessError::Codec {
             context: "cannot identify a supported audio container".into(),
             source: e,
+        })?;
+    let mut format =
+        audio_format::AudioFormat::new(format, limits.mp4_packet_staging).map_err(|source| {
+            AudioPreprocessError::Codec {
+                context: "construct content-identified MP4 reader with explicit packet-copy quota"
+                    .into(),
+                source,
+            }
         })?;
     let track = format
         .default_track(TrackType::Audio)

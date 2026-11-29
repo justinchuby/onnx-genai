@@ -316,11 +316,24 @@
         "model_default_legacy",
         "model_default_unrelated_manifest",
         "model_default_probe_integrity",
-        "model_default_planning_limits"
+        "model_default_planning_limits",
+        "mp4_packet_contract",
+        "mp4_edit_independent",
+        "mp4_packet_cap_skip",
+        "mp4_packet_quota",
+        "mp4_pcm",
+        "mp4_crop_clocks",
+        "mp4_gain",
+        "mp4_rejection",
+        "mp4_pcm_budget",
+        "mp4_legacy_default",
+        "mp4_staging_policy",
+        "native_mp4_workflow"
       ],
       "remaining": [
-        "Bare GGUF import, filename quantization, selective sidecars; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
-        "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test."
+        "Bare GGUF import, filename quantization, selective sidecars; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
+        "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required."
       ]
     },
     {
@@ -2793,6 +2806,138 @@
       "test": "native_legacy_pending_byte_collision_preserves_selected_score_buffered_and_sse",
       "execution_contract": "Real Native CPU two-leading-byte analytical head; Legacy and Chat buffered/SSE HTTP",
       "assertions": "C3 selected and C2 alternative render empty with different finite scores: Legacy selected key equals selected score while Chat preserves both entries.",
+      "source_markers": []
+    },
+    "mp4_packet_contract": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "actual_mp4_dops_and_single_edit_normalize_exact_packet_trims",
+      "execution_contract": "Actual FFmpeg MP4 through the maintained reader; no PCM decoder mock",
+      "assertions": "Canonical dOps bytes, exact single-edit duration, v0/v1 edits and exact media/movie clock conversions normalize 13 packets to 11520 presented frames with one start/end trim authority.",
+      "source_markers": []
+    },
+    "mp4_edit_independent": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "actual_mp4_edit_is_independent_of_header_preskip",
+      "execution_contract": "Actual encoded MP4 with authored edit mutation",
+      "assertions": "An edit start distinct from dOps preSkip yields 9120 valid frames, without a second header skip.",
+      "source_markers": []
+    },
+    "mp4_packet_cap_skip": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "selected_mp4_opus_caps_payload_before_read_and_does_not_read_unused_large_samples",
+      "execution_contract": "Real selected Opus/default-track metadata with malicious stsz declarations",
+      "assertions": "An absolute encoded sample cap rejects before payload allocation for actual fixed-size stsz data. Ordinary unbudgeted delivery returns both real audio tracks in the exact same independently expected ID order before/after media-clock doubling. Budgeted default-Opus delivery skips an unused enormous variable-size AAC sample without reading or allocating it; only returned packet backings consume its quota.",
+      "source_markers": []
+    },
+    "mp4_packet_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "owned_mp4_packet_quota_rejects_before_read_retains_backing_and_releases_on_drop",
+      "execution_contract": "Typed independent per-request packet-copy quota, not host/process/RSS accounting",
+      "assertions": "Quota refusal precedes allocation, preserves the current packet for same-reader retry, and retains exact original backing bytes after reader destruction until the owned packet drops.",
+      "source_markers": []
+    },
+    "mp4_pcm": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_opus_modes_and_surround_have_exact_independent_presented_pcm",
+      "execution_contract": "Actual stream-copy SILK/hybrid/CELT mono/stereo/family-1 MP4 and independent libopus PCM references",
+      "assertions": "Exact 11520-frame waveform and fixed 1/32768 numerical comparisons, including the historical MP4 fixture; full canonical planes additionally use the existing private unit regression.",
+      "source_markers": []
+    },
+    "mp4_crop_clocks": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_edit_not_preskip_owns_crop_and_exact_clock_conversion",
+      "execution_contract": "Real encoded MP4 with independently expected source PCM slices",
+      "assertions": "A media_time != preSkip crop, v1 edit and exact media/movie clock conversions preserve the expected PCM; original recording rate does not replace the 48k decoding clock.",
+      "source_markers": []
+    },
+    "mp4_gain": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_dops_signed_output_gain_uses_correct_endianness_once",
+      "execution_contract": "Real coded MP4 and independent PCM scaled by separate dB math",
+      "assertions": "Positive/negative signed Q8.8 dOps gain is endian-correct and applied once at fixed numerical tolerance.",
+      "source_markers": []
+    },
+    "mp4_rejection": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_invalid_headers_edits_and_packet_clocks_fail_then_valid_retry_works",
+      "execution_contract": "Actual MP4 mutations through the real reader and decoder",
+      "assertions": "Malformed identification, unsupported edit timelines, inexact clocks, contradictory packet duration and truncation reject actionably; corrected source remains usable.",
+      "source_markers": []
+    },
+    "mp4_pcm_budget": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_raw_pcm_budget_counts_discarded_frames_and_program_retries",
+      "execution_contract": "Finite raw-PCM policy through decode_audio and authored AudioProgram",
+      "assertions": "Discarded priming/tail still consume raw work; insufficient policies reject and subsequent sufficient policy returns independently expected cropped PCM and valid-sample count.",
+      "source_markers": []
+    },
+    "mp4_legacy_default": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_selected_legacy_aac_ignores_unused_opus_presentation_restrictions",
+      "execution_contract": "Real AAC-first/Opus-secondary MP4 and an AAC-only packet copy",
+      "assertions": "Unsupported unused Opus edit timelines do not select or poison legacy AAC default waveform decoding.",
+      "source_markers": []
+    },
+    "mp4_staging_policy": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_independent_encoded_quota_rejects_before_read_and_valid_policy_recovers",
+      "execution_contract": "Explicit MP4 encoded packet-copy policy separate from raw PCM policy",
+      "assertions": "A one-byte packet quota rejects a valid larger packet before allocation even with sufficient PCM policy; corrected policy returns the independent expected waveform.",
+      "source_markers": []
+    },
+    "native_mp4_workflow": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_waveform.rs",
+      "target": "test:audio_waveform",
+      "test": "native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head",
+      "execution_contract": "Actual synthetic Native CPU authored waveform workflow, not production model/HTTP/browser proof",
+      "assertions": "Unsupported timeline preserves corrected retry; an exact crop and media-clock conversion produce independent PCM, authored scaling and actual ONNX head values.",
       "source_markers": []
     }
   },

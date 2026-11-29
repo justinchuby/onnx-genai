@@ -180,9 +180,16 @@ pub(super) struct MatroskaOpus {
 }
 /// Codec output is raw in both modes, but each container supplies one distinct
 /// presentation contract; packet trims must never also apply Ogg's header skip.
+pub(super) struct IsoMp4Opus {
+    cursor: u64,
+    valid: u64,
+    expected: u64,
+    canonical: Vec<usize>,
+}
 pub(super) enum Presentation {
     Ogg(OggOpus),
     Matroska(MatroskaOpus),
+    IsoMp4(IsoMp4Opus),
 }
 impl Presentation {
     pub fn new(
@@ -211,8 +218,25 @@ impl Presentation {
                     canonical: info.canonical_order().to_vec(),
                 }))
             }
+            "isomp4" => {
+                let info = header(params, "MP4")?;
+                require_sample_clock(track, "MP4")?;
+                let expected = track.num_frames.filter(|frames| track.duration.is_some_and(|duration| duration.get() == *frames))
+                    .ok_or_else(|| invalid("MP4 Opus requires an exact complete edit duration; use the maintained single-edit reader"))?;
+                if track.start_ts.get() != 0 || track.delay.is_some() || track.padding.is_some() {
+                    return Err(invalid(
+                        "MP4 Opus requires one normalized packet-trim authority without extra decoder delay/padding; use the maintained single-edit reader",
+                    ));
+                }
+                Ok(Self::IsoMp4(IsoMp4Opus {
+                    cursor: 0,
+                    valid: 0,
+                    expected,
+                    canonical: info.canonical_order().to_vec(),
+                }))
+            }
             _ => Err(invalid(format!(
-                "Opus presentation in {container} is unsupported by this build; use admitted Ogg/WebM Opus or WAV/FLAC (MP4 Opus edit lists are not admitted)"
+                "Opus presentation in {container} is unsupported by this build; use admitted Ogg/WebM Opus or WAV/FLAC (this container has no admitted presentation contract)"
             ))),
         }
     }
@@ -227,6 +251,28 @@ impl Presentation {
                 Ok(PacketPlan {
                     raw_frames: raw,
                     range: 0..raw,
+                })
+            }
+            Self::IsoMp4(owner) => {
+                let raw = OggOpus::packet_frames(packet)?;
+                let start = usize::try_from(packet.trim_start.get())
+                    .map_err(|_| invalid("MP4 Opus start trim exceeds host range"))?;
+                let valid = usize::try_from(packet.dur.get())
+                    .map_err(|_| invalid("MP4 Opus valid duration exceeds host range"))?;
+                let end = usize::try_from(packet.trim_end.get())
+                    .map_err(|_| invalid("MP4 Opus end trim exceeds host range"))?;
+                if packet.dts != packet.pts
+                    || packet.pts.get() < 0
+                    || packet.pts.get() as u64 != owner.cursor
+                    || start.checked_add(valid).and_then(|n| n.checked_add(end)) != Some(raw)
+                {
+                    return Err(invalid(
+                        "MP4 Opus normalized packet timing/trims disagree with its raw TOC clock; repair the single-edit container",
+                    ));
+                }
+                Ok(PacketPlan {
+                    raw_frames: raw,
+                    range: start..start + valid,
                 })
             }
             Self::Matroska(owner) => {
@@ -266,6 +312,11 @@ impl Presentation {
     pub fn present(&mut self, raw: usize, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
         match self {
             Self::Ogg(owner) => owner.present(range),
+            Self::IsoMp4(owner) => {
+                owner.cursor += raw as u64;
+                owner.valid += range.len() as u64;
+                range
+            }
             Self::Matroska(owner) => {
                 owner.cursor += raw as u64;
                 range
@@ -276,12 +327,23 @@ impl Presentation {
         let order = match self {
             Self::Ogg(owner) => &owner.canonical,
             Self::Matroska(owner) => &owner.canonical,
+            Self::IsoMp4(owner) => &owner.canonical,
         };
         canonicalize(samples, order);
     }
     pub fn finish(&self) -> Result<(), AudioPreprocessError> {
         match self {
             Self::Ogg(owner) => owner.finish(),
+            Self::IsoMp4(owner) => {
+                if owner.valid == owner.expected {
+                    Ok(())
+                } else {
+                    Err(invalid(format!(
+                        "MP4 Opus presented {} frames, expected {}; supply a complete single-edit recording",
+                        owner.valid, owner.expected
+                    )))
+                }
+            }
             Self::Matroska(owner) => {
                 if owner.cursor >= u64::from(owner.delay) {
                     Ok(())
@@ -318,10 +380,10 @@ mod tests {
     fn surround_canonical_planes_match_independent_libopus_not_only_the_mono_mean() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/audio/opus");
-        for (name, count) in [("mapping1-3", 3), ("mapping1-6", 6)] {
-            for suffix in ["ogg", "webm"] {
+        for (name, count) in [("celt-2", 2), ("mapping1-3", 3), ("mapping1-6", 6)] {
+            for suffix in ["ogg", "webm", "mp4"] {
                 let bytes = std::fs::read(root.join(format!("{name}.{suffix}"))).unwrap();
-                let mut format = super::super::audio_probe()
+                let format = super::super::audio_probe()
                     .probe(
                         &Hint::new(),
                         MediaSourceStream::new(
@@ -332,6 +394,11 @@ mod tests {
                         MetadataOptions::default(),
                     )
                     .unwrap();
+                let mut format = super::super::audio_format::AudioFormat::new(
+                    format,
+                    super::super::Mp4PacketStagingLimit::APPLICATION_POLICY,
+                )
+                .unwrap();
                 let track = format.default_track(TrackType::Audio).unwrap();
                 let id = track.id;
                 let params = track.codec_params.as_ref().unwrap().audio().unwrap();

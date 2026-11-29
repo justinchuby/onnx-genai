@@ -172,7 +172,7 @@ be supported. Chat `input_audio.format` is a nonempty descriptive label; bytes
 determine the actual format. Decoding preserves the source sample rate and uses
 the arithmetic channel mean; internal WAV transport uses float32.
 
-Admitted Ogg and WebM Opus use the published pure-Rust `symphonia-opus` 0.1.3 decoder with the
+Admitted Ogg, WebM and bounded single-edit MP4 Opus use the published pure-Rust `symphonia-opus` 0.1.3 decoder with the
 same Symphonia content probe. This decoder is constructed only after the probe
 identifies an admitted container and Opus; it is never globally registered.
 Ogg retains its own clip-level contract below; WebM uses normalized packet trims.
@@ -227,9 +227,37 @@ The real FFmpeg stream-copy WebM fixtures preserve their original 0,21,41,... ms
 coded timestamps, rounded final BlockDuration, and unchanged Opus packets. Their
 full-channel PCM references use the same fixed independent libopus oracle as Ogg.
 This is a bounded packet-concatenation capability, not full Matroska A/V playback
-or browser-producer certification. MP4 Opus remains unsupported because its
-identification-header and edit-list presentation need their own repair. Existing
-non-Opus codecs in those containers remain available. The maintained package ships
+or browser-producer certification. Existing non-Opus codecs in those containers
+retain their published reader behavior.
+
+MP4 Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-isomp4` reader in the
+same content probe, followed by explicit construction of its typed packet-budget
+reader. It converts bounded big-endian `dOps` fields into
+canonical little-endian `OpusHead`, with canonical channel routing and 48 kHz
+raw decoding. The selected default Opus track requires a complete nonfragmented
+file with exactly one positive-duration, nonempty, unit-rate edit. Movie/media
+clock conversions must be sample-exact at 48 kHz; no timestamp rounding is used.
+The edit determines the presented range. `dOps.PreSkip` is informative for whole
+playback and is not applied again as an Ogg-style skip. One normalized packet
+trim owner clips start and tail, validates raw TOC geometry and checks the
+complete declared frame count at EOF. All raw frames, including discarded
+priming/padding, consume the existing finite PCM budget.
+
+Multiple/empty/implicit-duration/dwell/non-unit-rate edits, composition offsets,
+fragmented/live MP4 and random-access pre-roll remain unsupported and reject
+explicitly. Unselected Opus timeline restrictions do not poison a legacy default
+AAC/ALAC track; their existing packet/seek behavior remains unchanged. Actual
+FFmpeg stream-copy fixtures cover SILK/hybrid/CELT, mono/stereo and family-1
+surround with independent full-channel libopus PCM references at a fixed
+`1/32768` tolerance. Separate source-linked cases cover crop != pre-skip,
+version-1 edits, exact media/movie clock conversion, signed gain, malformed
+metadata/packet clocks, budget refusal, corrected retry and Native waveform
+workflow execution. They require revision-bound Rust execution before being
+reported as passing. The generator explicitly bounds FFmpeg's output by the
+independent MP4 edit duration because raw libopus decoding otherwise retains
+tail padding; it never uses candidate-runtime output as its oracle.
+
+The maintained package ships
 original notices, exact upstream source archive/hash and modified covered source;
 see its README and `verify_upstream.py` for provenance.
 
@@ -238,7 +266,18 @@ an explicit `AudioDecodeLimits`. `max_decoded_bytes` bounds cumulative raw
 multichannel float32 PCM work (including samples later skipped/trimmed) and the
 simultaneously retained mono waveform, interleaved staging and codec PCM packet
 capacity. It also bounds packet progress at one packet per four budget bytes;
-zero-frame packets cannot evade this bound. The maximum 120 ms Opus packet PCM
+zero-frame packets cannot evade this bound.
+`AudioDecodeLimits.mp4_packet_staging` separately bounds live MP4 encoded packet
+copies, with a finite 512 KiB application policy. It is not inferred from the
+PCM ceiling. A typed per-request quota reserves the exact packet backing length
+before reading/allocating it; an owned, non-cloneable delivery wrapper holds the
+permit through decode/error cleanup and frees the packet before the permit.
+The original borrowed encoded input does not fund this additional copy. Explicit
+external copies are a different allocation domain. MP4 budgeted reads skip
+unselected track payloads, including when the default is AAC/ALAC. Opus also has
+an independent absolute 512 KiB sample-profile cap (excessive padding rejects),
+which alone is not quota admission. These limits do not account for MP4 metadata
+or impose a process-wide ledger/aggregate concurrent-memory guarantee. The maximum 120 ms Opus packet PCM
 allocation is checked before decoder construction, and each Opus packet's exact
 TOC duration is checked before decode/growth. Other codecs retain their existing
 decoder path: packet PCM capacity is checked after `decoder.decode`, before our
@@ -248,8 +287,9 @@ not exact heap accounting under this PCM policy.
 
 The CLI `generate --audio`, file/stdin transcription and server expose `--max-decoded-audio-bytes` with a finite
 64 MiB default. Engine-backed admission additionally intersects the policy with
-live host-memory ledger headroom; zero headroom fails. This is an admission
-snapshot, not a PCM memory lease: concurrent requests can observe the same
+live host-memory ledger headroom; zero headroom fails. This intersects PCM and MP4 packet policy ceilings separately; their sum is
+not thereby reserved or bounded by headroom. This is an admission snapshot,
+not a PCM/process-memory lease: concurrent requests can observe the same
 headroom, so it does not guarantee atomic aggregate host occupancy. Workflow audio uses the same
 configured `EngineConfig.audio_decode_limits` and its existing shared host
 authority. A program divides its caller budget across its declared decode
@@ -259,8 +299,8 @@ default or compressed-byte expansion guess. Encoding/generation tools are only u
 fixtures, never during runtime decoding. Dependency license/source information
 is recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
-MP4 edit lists are not applied, so priming
-that depends on an edit list remains audible to preprocessing. Midstream rate or
+Non-Opus MP4 edit lists retain upstream behavior and are not applied, so priming
+that depends on those edits remains audible to preprocessing. Midstream rate or
 channel changes are rejected. Convert such inputs to a supported WAV file first.
 Live stdin framing continues to use its documented WAV/PCM16 protocol.
 

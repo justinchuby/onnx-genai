@@ -68,6 +68,8 @@ fn generate_text(
     let load_started = std::time::Instant::now();
     let mut engine_config = args.engine.to_config();
     engine_config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
+        mp4_packet_staging:
+            onnx_genai::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
         max_decoded_bytes: args.max_decoded_audio_bytes,
     };
     let mut backend = Backend::load(model_dir, engine_config)?;

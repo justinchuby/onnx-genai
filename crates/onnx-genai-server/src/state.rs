@@ -608,6 +608,7 @@ impl Default for ServerConfig {
 impl ServerConfig {
     fn validate(mut self) -> anyhow::Result<Self> {
         self.engine_config.audio_decode_limits = onnx_genai_preprocess::audio::AudioDecodeLimits {
+            mp4_packet_staging: self.engine_config.audio_decode_limits.mp4_packet_staging,
             max_decoded_bytes: self.max_decoded_audio_bytes,
         };
         anyhow::ensure!(

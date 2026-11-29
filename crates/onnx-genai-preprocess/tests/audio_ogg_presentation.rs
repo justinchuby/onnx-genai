@@ -7,6 +7,7 @@ fn fixtures() -> PathBuf {
 }
 fn limit(bytes: usize) -> AudioDecodeLimits {
     AudioDecodeLimits {
+        mp4_packet_staging: onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
         max_decoded_bytes: NonZeroUsize::new(bytes).unwrap(),
     }
 }
