@@ -1,3 +1,5 @@
+WITHDRAWN IMPLEMENTATION COMPARISON: candidate reused baseline benchmark executable; the historical rows below are not candidate measurements.
+
 default dense_cached_preborrow_compute 16 4 baseline 1067.16 candidate 1082.59 paired_delta 13.74 spread 55.27 controls True attributable False
 default dense_cached_loan_compute 16 4 baseline 1100.39 candidate 1123.88 paired_delta 22.69 spread 70.08 controls True attributable False
 default dense_cached_loan_only 16 4 baseline 37.07 candidate 37.26 paired_delta 0.21 spread 1.17 controls True attributable False

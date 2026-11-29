@@ -1,0 +1,17 @@
+{
+  "comparison_valid": false,
+  "reason": "Candidate workspace_loan was fresh=true and reused the baseline executable SHA. Rebuilding API/CPU/Session libraries did not relink the benchmark. These rows do not compare the proposed constructor with the baseline.",
+  "build_identity": {
+    "baseline": {
+      "bench_fresh": false,
+      "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4"
+    },
+    "candidate": {
+      "bench_fresh": true,
+      "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4"
+    }
+  },
+  "raw_formal_samples_preserved": 1560,
+  "production_shortcuts_adopted": false,
+  "required_correction": "Force and assert a fresh benchmark artifact, validate its source path and executable identity, then run a new frozen cohort. Do not interpret old same-binary rows as candidate performance."
+}

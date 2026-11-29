@@ -232,5 +232,23 @@
   "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
   "host": "Darwin JustindeMacBook-Pro.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000 arm64\n",
   "sdk_sha256": "97f264b3b9894f1d2a8d06380b247af3ec4d7d5682e93b9efc64fc68572f3b75",
-  "completed": true
+  "completed": true,
+  "comparison_valid": false,
+  "invalidation": {
+    "comparison_valid": false,
+    "reason": "Candidate workspace_loan was fresh=true and reused the baseline executable SHA. Rebuilding API/CPU/Session libraries did not relink the benchmark. These rows do not compare the proposed constructor with the baseline.",
+    "build_identity": {
+      "baseline": {
+        "bench_fresh": false,
+        "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4"
+      },
+      "candidate": {
+        "bench_fresh": true,
+        "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4"
+      }
+    },
+    "raw_formal_samples_preserved": 1560,
+    "production_shortcuts_adopted": false,
+    "required_correction": "Force and assert a fresh benchmark artifact, validate its source path and executable identity, then run a new frozen cohort. Do not interpret old same-binary rows as candidate performance."
+  }
 }

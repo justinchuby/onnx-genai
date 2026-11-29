@@ -1,6 +1,9 @@
 import json,statistics,collections,math,os,sys
 from pathlib import Path
 root=Path(sys.argv[1]);receipt=json.loads((root/'receipt.json').read_text());assert receipt.get('completed') and len(receipt['runs'])==16
+if receipt.get('comparison_valid') is not True:
+ print('INVALID COMPARISON: '+receipt.get('invalidation', {}).get('reason', 'Benchmark identity and completed-cohort validity were not established.')+' Rebuild both benchmark executables and run a new cohort before reporting implementation effects.', file=sys.stderr)
+ raise SystemExit(2)
 median=statistics.median
 families=collections.defaultdict(dict);activity=[];total_rows=0
 
