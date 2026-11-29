@@ -629,3 +629,136 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
         "last output owner releases its actual allocation"
     );
 }
+
+#[test]
+fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies() {
+    use onnx_runtime_ort_testkit::routed_moe::{fixture, unfused_reference};
+    let fixture = fixture(1);
+    let mut reference =
+        crate::InferenceSession::from_graph(unfused_reference(&fixture.graph, fixture.banks))
+            .unwrap();
+    let mut body = fixture.graph;
+    let mut graph = Graph::new();
+    graph.opset_imports = body.opset_imports.clone();
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let mut inputs = Vec::new();
+    for &id in &body.inputs {
+        let value = body.value(id);
+        let name = value.name.clone().unwrap();
+        let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+        let parent = graph.create_named_value(&name, value.dtype, value.shape.clone());
+        graph.add_input(parent);
+        let elements = shape.iter().product::<usize>();
+        let tensor = if value.dtype == DataType::Float32 {
+            let values = (0..elements)
+                .map(|i| {
+                    if name == "router" {
+                        i as f32 - 1.
+                    } else {
+                        0.125
+                    }
+                })
+                .collect::<Vec<_>>();
+            Tensor::from_f32(&shape, &values).unwrap()
+        } else {
+            Tensor::from_raw(
+                value.dtype,
+                shape,
+                &vec![if name.starts_with('z') { 0x88 } else { 0x99 }; elements],
+            )
+            .unwrap()
+        };
+        inputs.push((name, tensor));
+    }
+    body.set_inputs(Vec::new());
+    let source_output = body.value(body.outputs[0]);
+    let output =
+        graph.create_named_value("result", source_output.dtype, source_output.shape.clone());
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        graph.subgraphs.insert((node, name.into()), body.clone());
+    }
+    let ep = provider(Arc::new(WeightStore::new()));
+    let kernel = compile(&graph, node, &ep);
+    let mut first_output = None;
+    for (iteration, condition) in [true, false, true].into_iter().enumerate() {
+        // Revisit the first compiled branch with fresh, changed dynamic banks.
+        // A cached MoE kernel must not treat a capture as an immutable weight.
+        for (name, tensor) in &mut inputs {
+            if name.starts_with('w') {
+                *tensor = Tensor::from_raw(
+                    tensor.dtype,
+                    tensor.shape.clone(),
+                    &vec![0x99 + iteration as u8; tensor.as_bytes().len()],
+                )
+                .unwrap();
+            }
+        }
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(condition)]).unwrap();
+        let strides: Vec<_> = inputs
+            .iter()
+            .map(|(_, tensor)| compute_contiguous_strides(&tensor.shape).unwrap())
+            .collect();
+        let mut views = vec![view(&condition, &[])];
+        views.extend(
+            inputs
+                .iter()
+                .zip(&strides)
+                .map(|((_, tensor), strides)| view(tensor, strides)),
+        );
+        let got = floats(&kernel.execute_kernel_sized(&views, &[true], None).unwrap());
+        let input_refs: Vec<_> = inputs
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+            .collect();
+        let expected = reference.run(&input_refs).unwrap()[0].to_vec_f32();
+        if iteration == 0 {
+            first_output = Some(got.clone());
+        } else if iteration == 2 {
+            assert_ne!(
+                got,
+                *first_output.as_ref().unwrap(),
+                "changed bank values must change the revisited branch's output"
+            );
+        }
+        assert_eq!(got.len(), expected.len());
+        assert!(expected.iter().any(|value| value.abs() > 0.01));
+        for (got, expected) in got.iter().zip(&expected) {
+            assert!(
+                (got - expected).abs() <= 1e-6 * (1. + expected.abs()),
+                "{got} != {expected}"
+            );
+        }
+    }
+    let native = kernel
+        .as_ref()
+        .as_any()
+        .downcast_ref::<NativeGraphKernel>()
+        .unwrap();
+    let executor = native.executor.lock().unwrap();
+    assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
+    assert_eq!(executor.subgraph_execs.len(), 2);
+    for child in executor.subgraph_execs.values() {
+        assert_eq!(child.compiled.len(), 1);
+        let plan = &child.compiled[0].exec;
+        let target = plan
+            .graph
+            .node(plan.graph.value(plan.graph.outputs[0]).producer.unwrap());
+        assert_eq!(target.op_type, onnx_runtime_ir::routed_moe::OP);
+        assert_eq!(target.domain, onnx_runtime_ir::RUNTIME_DOMAIN);
+        assert!(
+            !plan
+                .graph
+                .nodes
+                .values()
+                .any(|node| node.op_type == "GroupedMatMul")
+        );
+    }
+}
