@@ -3563,3 +3563,9 @@ all tiles, preserving shifted source/output aliases. Borrowed and snapshotted
 rows share the same grouped projection loop and the same operator-independent
 `host_rows::TileRows` representation as fused routed MoE. No dense expert bank,
 per-expert grant or tile-local resource request is introduced.
+
+Fused MoE and packed grouped snapshots share one metadata-only
+`largest_fitting_tile` rule: check the full batch once, then search smaller
+checked layouts only if necessary. The layout constructors remain the byte-size
+authority. This avoids repeated full-fit layout queries on small operations and
+does not change grant, completion or retirement policy.

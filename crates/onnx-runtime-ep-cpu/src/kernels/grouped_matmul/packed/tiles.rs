@@ -36,21 +36,12 @@ impl Plan {
         if available <= minimum {
             return Ok(None);
         }
-        let mut low = 2;
-        let mut high = l.routes / l.selections;
-        let mut chosen = None;
-        while low <= high {
-            let mid = low + (high - low) / 2;
-            if let Ok(plan) = Self::new(l, mid)
-                && plan.workspace.requirement().capacity.minimum() as usize <= available
-            {
-                chosen = Some(plan);
-                low = mid + 1;
-            } else {
-                high = mid - 1;
-            }
-        }
-        Ok(chosen)
+        Ok(crate::kernels::typed_workspace::largest_fitting_tile(
+            l.routes / l.selections,
+            available,
+            |rows| Self::new(l, rows),
+            |plan| plan.workspace.requirement().capacity.minimum() as usize,
+        ))
     }
 }
 
