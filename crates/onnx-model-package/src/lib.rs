@@ -702,11 +702,16 @@ pub fn is_model_package_directory(path: impl AsRef<Path>) -> bool {
     let Ok(bytes) = fs::read(path.join(MANIFEST_FILE)) else {
         return false;
     };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return has_package_suffix(path);
-    };
-    value.get("schema_version").is_some() && value.get("components").is_some()
-        || has_package_suffix(path)
+    is_model_package_manifest(&bytes) || has_package_suffix(path)
+}
+
+/// Recognize the canonical package-manifest shape without mistaking an unrelated
+/// application manifest for a model package. Directory suffix policy is separate.
+#[must_use]
+pub fn is_model_package_manifest(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        value.get("schema_version").is_some() && value.get("components").is_some()
+    })
 }
 
 fn has_package_suffix(path: &Path) -> bool {

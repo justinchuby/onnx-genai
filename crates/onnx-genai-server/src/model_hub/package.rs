@@ -25,6 +25,48 @@ fn index_path(manifest: &Manifest, reference: &str) -> anyhow::Result<String> {
     Ok(value)
 }
 
+fn admit_planning_index(
+    file: &RepositoryFile,
+    count: usize,
+    bytes: &mut u64,
+    limits: HubLimits,
+) -> anyhow::Result<()> {
+    let size = file
+        .size
+        .with_context(|| format!("package index {:?} omits its file size", file.rfilename))?;
+    let total = bytes
+        .checked_add(size)
+        .context("package index planning byte total overflows; reduce the package indexes")?;
+    ensure!(
+        count <= limits.files && total <= limits.bytes,
+        "required package indexes exceed configured transfer limits before fetching {:?}: {count} files/{total} bytes, limits {}/{}; reduce the indexes or raise the model-cache download limits",
+        file.rfilename,
+        limits.files,
+        limits.bytes
+    );
+    *bytes = total;
+    Ok(())
+}
+
+// An unclassified oversized manifest is different from a failed integrity or
+// network operation. Default legacy planning may retain it without pruning.
+enum IndexProbe {
+    Bytes(Vec<u8>),
+    Oversized,
+}
+impl IndexProbe {
+    fn bounded(self, file: &RepositoryFile) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Oversized => anyhow::bail!(
+                "package index {:?} exceeds the {}-byte JSON limit; reduce the index",
+                file.rfilename,
+                onnx_model_package::MAX_JSON_BYTES
+            ),
+        }
+    }
+}
+
 impl HubClient {
     async fn read_package_index<T: DeserializeOwned>(
         &self,
@@ -32,16 +74,32 @@ impl HubClient {
         commit: &str,
         file: &RepositoryFile,
     ) -> anyhow::Result<T> {
+        let bytes = self
+            .read_package_index_bytes(model, commit, file)
+            .await?
+            .bounded(file)?;
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "parse package index {:?} for model {}; repair the JSON document",
+                file.rfilename,
+                model.id()
+            )
+        })
+    }
+
+    async fn read_package_index_bytes(
+        &self,
+        model: &HubModel,
+        commit: &str,
+        file: &RepositoryFile,
+    ) -> anyhow::Result<IndexProbe> {
         let size = file
             .size
             .with_context(|| format!("package index {:?} omits its file size", file.rfilename))?;
-        ensure!(
-            size <= onnx_model_package::MAX_JSON_BYTES,
-            "package index {:?} exceeds the {}-byte JSON limit; reduce the index",
-            file.rfilename,
-            onnx_model_package::MAX_JSON_BYTES
-        );
         let sha256 = admit_lfs(&file.rfilename, size, file.lfs.as_ref())?;
+        if size > onnx_model_package::MAX_JSON_BYTES {
+            return Ok(IndexProbe::Oversized);
+        }
         let mut response = self
             .client
             .get(self.immutable_file_url(model, commit, &file.rfilename))
@@ -67,6 +125,11 @@ impl HubClient {
             .await
             .context("read immutable package index")?
         {
+            if chunk.len() as u64
+                > onnx_model_package::MAX_JSON_BYTES.saturating_sub(bytes.len() as u64)
+            {
+                return Ok(IndexProbe::Oversized);
+            }
             ensure!(
                 chunk.len() as u64 <= size.saturating_sub(bytes.len() as u64),
                 "package index {:?} exceeds its declared {size}-byte size; repair Hub metadata",
@@ -86,23 +149,26 @@ impl HubClient {
                 file.rfilename
             );
         }
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "parse package index {:?} for model {}; repair the JSON document",
-                file.rfilename,
-                model.id()
-            )
-        })
+        Ok(IndexProbe::Bytes(bytes))
     }
 
     pub(super) async fn select_package_files(
         &self,
         model: &HubModel,
         info: &mut RepositoryInfo,
+        limits: HubLimits,
     ) -> anyhow::Result<()> {
-        let Some(_) = model.variant() else {
+        // Default downloads preserve all declared runtime candidates; only an
+        // explicit variant resolves a name. Unindexed repositories retain the
+        // complete legacy plan.
+        if model.variant().is_none()
+            && !info
+                .siblings
+                .iter()
+                .any(|file| file.rfilename == "manifest.json")
+        {
             return Ok(());
-        };
+        }
         validate_commit(&info.sha, model.id())?;
         let mut names = BTreeSet::new();
         for file in &info.siblings {
@@ -114,44 +180,86 @@ impl HubClient {
         }
         let file = info.siblings.iter().find(|file| file.rfilename == "manifest.json")
             .with_context(|| format!("model {} requires a model-package manifest.json for its explicit variant; publish the executable graph and variant index", model.id()))?;
-        let manifest: Manifest = self.read_package_index(model, &info.sha, file).await?;
-        let component_name = manifest.model_component_name()?.to_owned();
+        let mut planning_bytes = 0;
+        admit_planning_index(file, 1, &mut planning_bytes, limits)?;
+        let probe = self
+            .read_package_index_bytes(model, &info.sha, file)
+            .await?;
+        if model.variant().is_none() && matches!(&probe, IndexProbe::Oversized) {
+            // Do not classify/prune an index beyond the bounded probe. Its full
+            // transfer still obeys the ordinary file quota, length and hash checks.
+            return Ok(());
+        }
+        let bytes = probe.bounded(file)?;
+        if model.variant().is_none() && !onnx_model_package::is_model_package_manifest(&bytes) {
+            // Share local loading's canonical content recognition. A flat ONNX
+            // repository may carry an unrelated application manifest.
+            return Ok(());
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "parse package index {:?} for model {}; repair the JSON document",
+                file.rfilename,
+                model.id()
+            )
+        })?;
         let mut indexes = BTreeSet::from([String::from("manifest.json")]);
-        let component = match &manifest.components[&component_name] {
-            ComponentReference::Inline(component) => component.as_ref().clone(),
-            ComponentReference::External(reference) => {
-                let path = index_path(&manifest, reference)?;
-                let path = if names.contains(path.as_str()) {
-                    path
-                } else if path.is_empty() {
-                    "component.json".into()
-                } else {
-                    format!("{path}/component.json")
-                };
-                let file = info.siblings.iter().find(|file| file.rfilename == path)
-                    .with_context(|| format!("component {component_name:?} references missing package index {path:?}; publish its component.json"))?;
-                indexes.insert(path);
-                self.read_package_index::<Component>(model, &info.sha, file)
-                    .await?
-            }
+        let mut roots = BTreeSet::from([String::from("shared_assets")]);
+        // A download has no runtime provider/precision/workflow selection context.
+        // Preserve every declared default candidate instead of resolving a name
+        // that could disagree with the later engine's actual selection.
+        let components = if model.variant().is_some() {
+            vec![manifest.model_component_name()?.to_owned()]
+        } else {
+            manifest.validate_index()?;
+            manifest.components.keys().cloned().collect()
         };
-        component.validate_index(&component_name)?;
-        let (_, selected) = component.select_variant(&model.package_selection())?;
-        let directory = index_path(&manifest, &selected.variant_directory)?;
-        ensure!(
-            directory.is_empty()
-                || info
-                    .siblings
-                    .iter()
-                    .any(|file| file.rfilename.starts_with(&format!("{directory}/"))),
-            "selected variant {:?} directory {:?} contains no repository artifacts; publish its executable package files",
-            model.variant(),
-            selected.variant_directory
-        );
-        // Shared assets are common package payloads. Preserve their authored
-        // roots and the format's standard shared-assets directory; exclude
-        // unrelated variant directories and repository metadata.
-        let mut roots = BTreeSet::from([directory, String::from("shared_assets")]);
+        for component_name in components {
+            let component = match &manifest.components[&component_name] {
+                ComponentReference::Inline(component) => component.as_ref().clone(),
+                ComponentReference::External(reference) => {
+                    let path = index_path(&manifest, reference)?;
+                    let path = if names.contains(path.as_str()) {
+                        path
+                    } else if path.is_empty() {
+                        "component.json".into()
+                    } else {
+                        format!("{path}/component.json")
+                    };
+                    let file = info.siblings.iter().find(|file| file.rfilename == path)
+                        .with_context(|| format!("component {component_name:?} references missing package index {path:?}; publish its component.json"))?;
+                    if !indexes.contains(&path) {
+                        admit_planning_index(file, indexes.len() + 1, &mut planning_bytes, limits)?;
+                    }
+                    indexes.insert(path);
+                    self.read_package_index::<Component>(model, &info.sha, file)
+                        .await?
+                }
+            };
+            component.validate_index(&component_name)?;
+            let variants = if model.variant().is_some() {
+                vec![component.select_variant(&model.package_selection())?.1]
+            } else {
+                component.variants.values().collect()
+            };
+            for variant in variants {
+                let directory = index_path(&manifest, &variant.variant_directory)?;
+                if model.variant().is_some() {
+                    ensure!(
+                        directory.is_empty()
+                            || info
+                                .siblings
+                                .iter()
+                                .any(|file| file.rfilename.starts_with(&format!("{directory}/"))),
+                        "selected variant {:?} directory {:?} contains no repository artifacts; publish its executable package files",
+                        model.variant(),
+                        variant.variant_directory
+                    );
+                }
+                roots.insert(directory);
+            }
+        }
+        // All authored shared roots are retained under either selection policy.
         for key in manifest.shared_assets.keys() {
             let reference = if key.starts_with("sha256:") {
                 key.clone()
@@ -189,6 +297,20 @@ pub(crate) mod tests {
         Arc<Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        package_hub(fixture_name, external, shared, fault, false).await
+    }
+
+    async fn package_hub(
+        fixture_name: &str,
+        external: bool,
+        shared: bool,
+        fault: Option<&str>,
+        default_selection: bool,
+    ) -> (
+        HubClient,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::{Router, extract::Request, response::IntoResponse, routing::get};
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
@@ -205,6 +327,17 @@ pub(crate) mod tests {
                     std::fs::read(fixture.join(name)).unwrap(),
                 );
             }
+        }
+        if default_selection && fixture_name == "tiny-native-engine" {
+            // The declared GPU candidate has a different ONNX result (token 0).
+            // CPU execution must still select the CPU graph producing token 1,
+            // regardless of author order; no GPU execution is claimed here.
+            let path = "large/model.onnx.textproto";
+            let graph = std::str::from_utf8(&files[path]).unwrap();
+            let original = r#"raw_data: "\000\000\000\000\000\000\200?""#;
+            let changed = r#"raw_data: "\000\000\200?\000\000\000\000""#;
+            assert_eq!(graph.matches(original).count(), 1);
+            files.insert(path.into(), graph.replace(original, changed).into_bytes());
         }
         let tokenizer_reference = if shared {
             format!("sha256:{}", "b".repeat(64))
@@ -242,23 +375,76 @@ pub(crate) mod tests {
                 "model_file":"model.onnx.textproto","inference_metadata":"inference_metadata.yaml","tokenizer":tokenizer_reference
             }}})
         };
-        let component = serde_json::json!({"component_name":"model","variants":{"large":entry("large"),"other":entry("small"),"small":entry("small")}});
+        let mut component = serde_json::json!({"component_name":"model","variants":{"large":entry("large"),"other":entry("large"),"small":entry("small")}});
+        if default_selection {
+            let cpu_first = fault == Some("cpu_first");
+            for (key, cpu) in [("large", cpu_first), ("other", !cpu_first)] {
+                component["variants"][key] = entry(if cpu { "small" } else { "large" });
+                component["variants"][key]["ep"] = serde_json::json!(if cpu {
+                    "CPUExecutionProvider"
+                } else {
+                    "CUDAExecutionProvider"
+                });
+                component["variants"][key]["additional_metadata"]["precision"] =
+                    serde_json::json!(if cpu { "fp32" } else { "fp16" });
+            }
+            component["variants"]["small"]["ep"] = serde_json::json!("CPUExecutionProvider");
+        }
+        // Deliberately make the first authored name lexically last. Selection
+        // must follow the serialized index order, never a name/size heuristic.
+        let encode_index = |value: &serde_json::Value| {
+            let text = serde_json::to_string(value).unwrap();
+            if default_selection {
+                text.replace("\"large\":{", "\"z_authored_first\":{")
+                    .replace("\"other\":{", "\"a_authored_second\":{")
+                    .into_bytes()
+            } else {
+                text.into_bytes()
+            }
+        };
         let reference = if external {
-            files.insert(
-                "components/component.json".into(),
-                serde_json::to_vec(&component).unwrap(),
-            );
+            files.insert("components/component.json".into(), encode_index(&component));
             serde_json::json!("components")
         } else {
             component
         };
         let mut manifest =
             serde_json::json!({"schema_version":"1.0","components":{"model":reference}});
+        if default_selection && matches!(fault, None | Some("cpu_first")) {
+            let auxiliary = serde_json::json!({"component_name":"auxiliary","variants":{
+                "gpu":{"variant_directory":"aux/gpu","ep":"CUDAExecutionProvider"},
+                "cpu":{"variant_directory":"aux/cpu","ep":"CPUExecutionProvider"}
+            }});
+            files.insert(
+                "aux/component.json".into(),
+                serde_json::to_vec(&auxiliary).unwrap(),
+            );
+            files.insert(
+                "aux/gpu/declared.bin".into(),
+                b"declared GPU component payload".to_vec(),
+            );
+            files.insert(
+                "aux/cpu/declared.bin".into(),
+                b"declared CPU component payload".to_vec(),
+            );
+            files.insert(
+                "unrelated/provenance.txt".into(),
+                b"not an executable component root".to_vec(),
+            );
+            manifest["components"]["auxiliary"] = serde_json::json!("aux/component.json");
+        }
         match fault {
             Some("version") => manifest["schema_version"] = serde_json::json!("2.0"),
             Some("directory") => {
                 manifest["components"]["model"]["variants"]["small"]["variant_directory"] =
-                    serde_json::json!("../outside")
+                    serde_json::json!("../outside");
+                if default_selection {
+                    manifest["components"]["model"]["variants"]["large"]["variant_directory"] =
+                        serde_json::json!("../outside");
+                }
+            }
+            Some("empty_variants") => {
+                manifest["components"]["model"]["variants"] = serde_json::json!({});
             }
             Some("component") => {
                 manifest["components"]["model"]["component_name"] = serde_json::json!("other")
@@ -271,12 +457,43 @@ pub(crate) mod tests {
             }
             _ => {}
         }
-        files.insert(
-            "manifest.json".into(),
-            serde_json::to_vec(&manifest).unwrap(),
-        );
+        files.insert("manifest.json".into(), encode_index(&manifest));
         if fault == Some("json") {
             files.insert("manifest.json".into(), b"{".to_vec());
+        }
+        let flat = matches!(
+            fault,
+            Some(
+                "unrelated_manifest"
+                    | "unrelated_invalid_json"
+                    | "oversized_manifest"
+                    | "oversized_untrusted"
+            )
+        );
+        if flat {
+            files = files
+                .into_iter()
+                .filter_map(|(name, bytes)| {
+                    name.strip_prefix("small/")
+                        .map(|name| (name.to_owned(), bytes))
+                })
+                .collect();
+            files.insert(
+                "manifest.json".into(),
+                if fault == Some("unrelated_invalid_json") {
+                    b"{".to_vec()
+                } else {
+                    br#"{"application":"unrelated"}"#.to_vec()
+                },
+            );
+            if matches!(fault, Some("oversized_manifest" | "oversized_untrusted")) {
+                let value = serde_json::json!({"application":"x".repeat(onnx_model_package::MAX_JSON_BYTES as usize)});
+                files.insert("manifest.json".into(), serde_json::to_vec(&value).unwrap());
+            }
+            files.insert(
+                "README.md".into(),
+                b"ordinary repository documentation".to_vec(),
+            );
         }
         let mut siblings = files
             .iter()
@@ -288,13 +505,19 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         // Repository size exceeds the selected transfer quota. No body is
         // available for this unselected weight, so any accidental fetch fails.
-        siblings.push(
-            serde_json::json!({"rfilename":"large/unselected.gguf","size":1_000_000_000_u64}),
-        );
+        if !flat {
+            siblings.push(
+                serde_json::json!({"rfilename":if default_selection && fault != Some("declared_huge") { "unrelated/unselected.gguf" } else { "large/unselected.gguf" },"size":1_000_000_000_u64}),
+            );
+        }
         let index = siblings
             .iter_mut()
             .find(|file| file["rfilename"] == "manifest.json")
             .unwrap();
+        if fault == Some("oversized_untrusted") {
+            index["size"] = serde_json::json!(onnx_model_package::MAX_JSON_BYTES);
+            index["lfs"]["size"] = serde_json::json!(onnx_model_package::MAX_JSON_BYTES);
+        }
         match fault {
             Some("short") | Some("long") | Some("oversize") => {
                 let original = index["size"].as_u64().unwrap();
@@ -309,6 +532,13 @@ pub(crate) mod tests {
             Some("hash") => index["lfs"]["sha256"] = serde_json::json!("0".repeat(64)),
             Some("lfs") => index["lfs"]["sha256"] = serde_json::json!("bad"),
             _ => {}
+        }
+        if fault == Some("payload_hash") {
+            let payload = siblings
+                .iter_mut()
+                .find(|file| file["rfilename"] == "small/model.onnx.textproto")
+                .unwrap();
+            payload["lfs"]["sha256"] = serde_json::json!("0".repeat(64));
         }
         if fault == Some("unsafe_sibling") {
             siblings.push(serde_json::json!({"rfilename":"../unsafe","size":1}));
@@ -351,149 +581,371 @@ pub(crate) mod tests {
         )
     }
 
+    async fn unpruned_control(
+        client: &HubClient,
+    ) -> (
+        tempfile::TempDir,
+        crate::model_cache::ModelCache,
+        crate::model_cache::PendingTransfer,
+    ) {
+        let bytes = client
+            .client
+            .get(
+                client
+                    .endpoint
+                    .join("api/models/owner/package/revision/main")
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut info: RepositoryInfo = serde_json::from_slice(&bytes).unwrap();
+        // The unservable sentinel has no payload; retain every actual repository
+        // file, including an unrelated file removed by the candidate's pruning.
+        info.siblings
+            .retain(|file| file.rfilename != "unrelated/unselected.gguf");
+        let plan = DownloadPlan::from_info(
+            HubModel::new("owner/package".into(), "main".into()).unwrap(),
+            info,
+            HubLimits {
+                bytes: 1024 * 1024,
+                files: 32,
+            },
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = crate::model_cache::ModelCache::open(
+            root.path(),
+            crate::model_cache::CacheLimits {
+                bytes: 2 * 1024 * 1024,
+                files: 64,
+                models: 2,
+            },
+        )
+        .unwrap();
+        let mut transfer = cache.begin(plan).unwrap();
+        let (_control, mut pause) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            client
+                .download(&mut transfer, &mut pause, |_| {})
+                .await
+                .unwrap(),
+            DownloadStatus::Complete
+        );
+        assert!(transfer.path().join("unrelated/provenance.txt").is_file());
+        (root, cache, transfer)
+    }
+
     #[tokio::test]
     async fn selected_package_plan_downloads_only_the_authored_variant_and_keeps_its_identity() {
-        for (external, shared) in [(false, false), (true, true)] {
-            let (client, trace, task) =
-                variant_hub("tiny-native-engine", external, shared, None).await;
-            let model = HubModel::new("owner/package:small".into(), "main".into()).unwrap();
-            assert_eq!(model.repository, "owner/package");
-            let limits = HubLimits {
-                bytes: 64 * 1024,
-                files: 16,
-            };
-            let plan = client.plan(model, limits).await.unwrap();
-            assert_eq!(plan.id(), "owner/package:small");
-            assert_eq!(plan.file_count(), if shared { 6 } else { 4 });
-            assert!(plan.files().all(|(name, _)| name == "manifest.json"
-                || name.starts_with("small/")
-                || name.starts_with("components/")
-                || name.starts_with("shared_assets/")));
-            let plan = DownloadPlan::decode(&plan.encode().unwrap(), limits).unwrap();
-            assert_eq!(plan.model().variant(), Some("small"));
-            let root = tempfile::tempdir().unwrap();
-            let (cache, _, _) = crate::model_cache::ModelCache::open(
-                root.path(),
-                crate::model_cache::CacheLimits {
-                    bytes: 1024 * 1024,
-                    files: 32,
-                    models: 2,
-                },
-            )
-            .unwrap();
-            let mut transfer = cache.begin(plan).unwrap();
-            let (_control, mut pause) = tokio::sync::watch::channel(false);
-            assert_eq!(
-                client
-                    .download(&mut transfer, &mut pause, |_| {})
-                    .await
-                    .unwrap(),
-                DownloadStatus::Complete
-            );
-            let selected = onnx_genai_ort::ModelDirectory::load_with_package_selection(
-                transfer.path(),
-                &transfer.plan().model().package_selection(),
-            )
-            .unwrap();
-            assert!(selected.model_path.ends_with("small/model.onnx.textproto"));
-            assert!(!transfer.path().join("large").exists());
-            {
-                let seen = trace.lock().unwrap();
-                assert!(
-                    seen.iter()
-                        .all(|path| !path.contains(":small") && !path.contains("/large/")),
-                    "{seen:?}"
+        package_lifecycle(false).await;
+    }
+    #[tokio::test]
+    async fn default_package_plan_preserves_runtime_candidates_and_resume_identity() {
+        package_lifecycle(true).await;
+    }
+    async fn package_lifecycle(default_selection: bool) {
+        let id = if default_selection {
+            "owner/package"
+        } else {
+            "owner/package:small"
+        };
+        let variant = if default_selection {
+            None
+        } else {
+            Some("small")
+        };
+        for cpu_first in [false, true]
+            .into_iter()
+            .take(usize::from(default_selection) + 1)
+        {
+            for (external, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (client, trace, task) = package_hub(
+                    "tiny-native-engine",
+                    external,
+                    shared,
+                    if cpu_first { Some("cpu_first") } else { None },
+                    default_selection,
+                )
+                .await;
+                let model = HubModel::new(id.into(), "main".into()).unwrap();
+                assert_eq!(model.repository, "owner/package");
+                let limits = HubLimits {
+                    bytes: 64 * 1024,
+                    files: 16,
+                };
+                let plan = client.plan(model, limits).await.unwrap();
+                assert_eq!(plan.id(), id);
+                assert_eq!(plan.commit(), "a".repeat(40));
+                assert_eq!(
+                    plan.file_count(),
+                    if default_selection {
+                        10 + usize::from(external)
+                    } else {
+                        4 + usize::from(external) + usize::from(shared)
+                    }
                 );
-                assert!(
-                    seen.iter()
-                        .filter(|path| path.ends_with("/manifest.json"))
-                        .count()
-                        >= 2
-                );
-            }
-            let outcome = transfer.run(&client, &mut pause, |_| {}).await;
-            let crate::model_cache::TransferOutcome::Complete(completed) = outcome else {
-                panic!("completed selected transfer must resume and publish");
-            };
-            let published = completed.publish().unwrap();
-            let spec = published.spec();
-            assert_eq!(spec.package_variant.as_deref(), Some("small"));
-            assert_eq!(spec.id, "owner/package:small");
-            #[cfg(feature = "native-backend")]
-            {
-                for backend in [
-                    onnx_genai_engine::EngineDecodeBackend::Native,
-                    onnx_genai_engine::EngineDecodeBackend::Ort,
-                ] {
-                    let mut engine = onnx_genai_engine::Engine::from_dir(
-                        &spec.path,
-                        onnx_genai_engine::EngineConfig {
-                            decode_backend: backend,
-                            package_variant: spec.package_variant.clone(),
-                            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
-                            ..Default::default()
+                assert!(plan.files().all(|(name, _)| name == "manifest.json"
+                    || name.starts_with("small/")
+                    || (default_selection
+                        && (name.starts_with("large/") || name.starts_with("aux/")))
+                    || name.starts_with("components/")
+                    || name.starts_with("shared_assets/")));
+                let plan = DownloadPlan::decode(&plan.encode().unwrap(), limits).unwrap();
+                assert_eq!(plan.model().variant(), variant);
+                let root = tempfile::tempdir().unwrap();
+                let (mut cache, _, _) = crate::model_cache::ModelCache::open(
+                    root.path(),
+                    crate::model_cache::CacheLimits {
+                        bytes: 1024 * 1024,
+                        files: 32,
+                        models: 2,
+                    },
+                )
+                .unwrap();
+                let planned_bytes = plan.bytes();
+                assert!(plan.files.iter().all(|file| file.sha256.is_some()));
+                let mut transfer = cache.begin(plan).unwrap();
+                let (control, mut pause) = tokio::sync::watch::channel(false);
+                if default_selection {
+                    let paused = client
+                        .download(&mut transfer, &mut pause, |progress| {
+                            if progress.done == progress.total && progress.done != 0 {
+                                control.send_replace(true);
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(paused, DownloadStatus::Paused);
+                    drop(transfer);
+                    drop(cache);
+                    let (reopened, packages, mut pending) = crate::model_cache::ModelCache::open(
+                        root.path(),
+                        crate::model_cache::CacheLimits {
+                            bytes: 1024 * 1024,
+                            files: 32,
+                            models: 2,
                         },
                     )
                     .unwrap();
-                    let mut request = onnx_genai_engine::GenerateRequest::new(
-                        onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]),
-                    );
-                    request.options.greedy = true;
-                    request.options.max_new_tokens = 2;
-                    request.options.stop_on_eos = false;
-                    assert_eq!(
-                        engine.generate(request).unwrap().token_ids,
-                        vec![1, 1],
-                        "{backend:?}"
-                    );
+                    assert!(packages.is_empty());
+                    assert_eq!(pending.len(), 1);
+                    transfer = pending.pop().unwrap();
+                    assert_eq!(transfer.plan().id(), id);
+                    assert_eq!(transfer.plan().model().variant(), None);
+                    cache = reopened;
+                    control.send_replace(false);
                 }
-                let mut spec = spec;
-                spec.eager = true;
-                let state =
-                    crate::AppState::load_from_specs(vec![spec], crate::ServerConfig::default())
-                        .unwrap();
-                if shared {
+                let observed = Mutex::new(Vec::new());
+                assert_eq!(
+                    client
+                        .download(&mut transfer, &mut pause, |progress| {
+                            observed.lock().unwrap().push((
+                                progress.url.to_owned(),
+                                progress.package_total,
+                                progress.package_bytes,
+                            ));
+                        })
+                        .await
+                        .unwrap(),
+                    DownloadStatus::Complete
+                );
+                {
+                    let observed = observed.lock().unwrap();
+                    assert!(!observed.is_empty());
                     assert!(
-                        state
-                            .registry
-                            .lookup_loaded("owner/package:small")
-                            .unwrap()
-                            .unwrap()
-                            .chat_template
-                            .is_some()
+                        observed
+                            .iter()
+                            .all(|(url, total, done)| *total == planned_bytes
+                                && *done <= *total
+                                && url.contains(&format!("/resolve/{}/", "a".repeat(40)))
+                                && !url.contains("/unrelated/")
+                                && (default_selection || !url.contains("/large/")))
+                    );
+                    assert_eq!(observed.last().unwrap().2, planned_bytes);
+                }
+                let selected = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                    transfer.path(),
+                    &transfer.plan().model().package_selection(),
+                )
+                .unwrap();
+                assert!(
+                    selected
+                        .model_path
+                        .ends_with(if default_selection && !cpu_first {
+                            "large/model.onnx.textproto"
+                        } else {
+                            "small/model.onnx.textproto"
+                        })
+                );
+                assert_eq!(transfer.path().join("large").exists(), default_selection);
+                assert!(!transfer.path().join("unrelated").exists());
+                if default_selection {
+                    for path in [
+                        "aux/component.json",
+                        "aux/gpu/declared.bin",
+                        "aux/cpu/declared.bin",
+                    ] {
+                        assert!(transfer.path().join(path).is_file());
+                    }
+                }
+                {
+                    let seen = trace.lock().unwrap();
+                    assert!(
+                        seen.iter().all(|path| !path.contains(":small")
+                            && !path.contains("/unrelated/")
+                            && (default_selection || !path.contains("/large/"))),
+                        "{seen:?}"
+                    );
+                    assert!(
+                        seen.iter()
+                            .filter(|path| path.ends_with("/manifest.json"))
+                            .count()
+                            >= 2
                     );
                 }
-                drop(state);
+                let outcome = transfer.run(&client, &mut pause, |_| {}).await;
+                let crate::model_cache::TransferOutcome::Complete(completed) = outcome else {
+                    panic!("completed selected transfer must resume and publish");
+                };
+                let published = completed.publish().unwrap();
+                let spec = published.spec();
+                assert_eq!(spec.package_variant.as_deref(), variant);
+                assert_eq!(spec.id, id);
+                let control = if default_selection {
+                    Some(unpruned_control(&client).await)
+                } else {
+                    None
+                };
+                if let Some((_, _, control)) = &control {
+                    for (provider, precision, expected) in [
+                        ("CPUExecutionProvider", "fp32", "small/model.onnx.textproto"),
+                        (
+                            "CUDAExecutionProvider",
+                            "fp16",
+                            "large/model.onnx.textproto",
+                        ),
+                    ] {
+                        let selection = onnx_genai_ort::ModelPackageSelection {
+                            execution_provider: Some(provider.into()),
+                            precision: Some(precision.into()),
+                            ..Default::default()
+                        };
+                        for path in [spec.path.as_path(), control.path()] {
+                            let directory =
+                                onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                                    path, &selection,
+                                )
+                                .unwrap();
+                            assert!(directory.model_path.ends_with(expected));
+                        }
+                    }
+                }
+                #[cfg(feature = "native-backend")]
+                {
+                    for backend in [
+                        onnx_genai_engine::EngineDecodeBackend::Native,
+                        onnx_genai_engine::EngineDecodeBackend::Ort,
+                    ] {
+                        let paths = std::iter::once(spec.path.as_path())
+                            .chain(control.as_ref().map(|(_, _, transfer)| transfer.path()));
+                        for path in paths {
+                            let mut engine = onnx_genai_engine::Engine::from_dir(
+                                path,
+                                onnx_genai_engine::EngineConfig {
+                                    decode_backend: backend,
+                                    package_variant: spec.package_variant.clone(),
+                                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                            let mut request = onnx_genai_engine::GenerateRequest::new(
+                                onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]),
+                            );
+                            request.options.greedy = true;
+                            request.options.max_new_tokens = 2;
+                            request.options.stop_on_eos = false;
+                            assert_eq!(
+                                engine.generate(request).unwrap().token_ids,
+                                vec![1, 1],
+                                "{backend:?}"
+                            );
+                        }
+                    }
+                    let mut spec = spec;
+                    spec.eager = true;
+                    let state = crate::AppState::load_from_specs(
+                        vec![spec],
+                        crate::ServerConfig::default(),
+                    )
+                    .unwrap();
+                    if shared {
+                        assert!(
+                            state
+                                .registry
+                                .lookup_loaded(id)
+                                .unwrap()
+                                .unwrap()
+                                .chat_template
+                                .is_some()
+                        );
+                    }
+                    drop(state);
+                }
+                drop(published);
+                drop(cache);
+                let (_reopened, packages, pending) = crate::model_cache::ModelCache::open(
+                    root.path(),
+                    crate::model_cache::CacheLimits {
+                        bytes: 1024 * 1024,
+                        files: 32,
+                        models: 2,
+                    },
+                )
+                .unwrap();
+                assert!(pending.is_empty());
+                assert_eq!(packages.len(), 1);
+                assert_eq!(packages[0].spec().package_variant.as_deref(), variant);
+                assert_eq!(packages[0].id(), id);
+                task.abort();
             }
-            drop(published);
-            drop(cache);
-            let (_reopened, packages, pending) = crate::model_cache::ModelCache::open(
-                root.path(),
-                crate::model_cache::CacheLimits {
-                    bytes: 1024 * 1024,
-                    files: 32,
-                    models: 2,
-                },
-            )
-            .unwrap();
-            assert!(pending.is_empty());
-            assert_eq!(packages.len(), 1);
-            assert_eq!(packages[0].spec().package_variant.as_deref(), Some("small"));
-            assert_eq!(packages[0].id(), "owner/package:small");
-            task.abort();
         }
     }
 
     #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn selected_package_workflow_runs_through_the_real_systemone_route() {
+        package_workflow(false).await;
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn default_package_shared_workflow_runs_through_the_real_systemone_route() {
+        package_workflow(true).await;
+    }
+    #[cfg(feature = "native-backend")]
+    async fn package_workflow(default_selection: bool) {
+        let id = if default_selection {
+            "owner/package"
+        } else {
+            "owner/package:small"
+        };
         use tower::ServiceExt;
         for shared in [false, true] {
-            let (client, _, task) =
-                variant_hub("onnx_genai_workflows/decision", true, shared, None).await;
+            let (client, _, task) = package_hub(
+                "onnx_genai_workflows/decision",
+                true,
+                shared,
+                None,
+                default_selection,
+            )
+            .await;
             let plan = client
                 .plan(
-                    HubModel::new("owner/package:small".into(), "main".into()).unwrap(),
+                    HubModel::new(id.into(), "main".into()).unwrap(),
                     HubLimits {
                         bytes: 1024 * 1024,
                         files: 16,
@@ -519,45 +971,61 @@ pub(crate) mod tests {
                 panic!("selected composed package transfer must complete");
             };
             let published = completed.publish().unwrap();
-            assert!(!published.spec().path.join("large").exists());
+            assert_eq!(
+                published.spec().path.join("large").exists(),
+                default_selection
+            );
+            let control = if default_selection {
+                Some(unpruned_control(&client).await)
+            } else {
+                None
+            };
             for backend in [
                 onnx_genai_engine::EngineDecodeBackend::Native,
                 onnx_genai_engine::EngineDecodeBackend::Ort,
             ] {
-                let mut spec = published.spec();
-                spec.eager = true;
-                let mut config = crate::ServerConfig::default();
-                config.engine_config.decode_backend = backend;
-                config.engine_config.native_device =
-                    Some(onnx_genai_engine::NativeDecodeDevice::Cpu);
-                let state = crate::AppState::load_from_specs(vec![spec], config).unwrap();
-                let router = crate::app(state);
-                for (text, expected) in [("hello", "a"), ("world", "b")] {
-                    let body = serde_json::json!({"model":"owner/package:small","state":text,"questions":{
-                        "select":{"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}
-                    }});
-                    let response = router
-                        .clone()
-                        .oneshot(
-                            axum::http::Request::post("/v1/systemone")
-                                .header("content-type", "application/json")
-                                .body(axum::body::Body::from(body.to_string()))
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    let status = response.status();
-                    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                        .await
-                        .unwrap();
-                    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(status, axum::http::StatusCode::OK, "{backend:?}: {value}");
-                    assert_eq!(value["model"], "owner/package:small");
-                    assert_eq!(
-                        value["answers"]["select"]["choice"], expected,
-                        "{backend:?}: {value}"
-                    );
-                    assert_eq!(value["usage"]["output_tokens"], 0);
+                let paths = std::iter::once(published.spec().path).chain(
+                    control
+                        .as_ref()
+                        .map(|(_, _, transfer)| transfer.path().to_path_buf()),
+                );
+                for path in paths {
+                    let mut spec = published.spec();
+                    spec.path = path;
+                    spec.eager = true;
+                    let mut config = crate::ServerConfig::default();
+                    config.engine_config.decode_backend = backend;
+                    config.engine_config.native_device =
+                        Some(onnx_genai_engine::NativeDecodeDevice::Cpu);
+                    let state = crate::AppState::load_from_specs(vec![spec], config).unwrap();
+                    let router = crate::app(state);
+                    for (text, expected) in [("hello", "a"), ("world", "b")] {
+                        let body = serde_json::json!({"model":id,"state":text,"questions":{
+                            "select":{"type":"choice","instructions":"the","criteria":{"a":"hello","b":"world"}}
+                        }});
+                        let response = router
+                            .clone()
+                            .oneshot(
+                                axum::http::Request::post("/v1/systemone")
+                                    .header("content-type", "application/json")
+                                    .body(axum::body::Body::from(body.to_string()))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        let status = response.status();
+                        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap();
+                        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(status, axum::http::StatusCode::OK, "{backend:?}: {value}");
+                        assert_eq!(value["model"], id);
+                        assert_eq!(
+                            value["answers"]["select"]["choice"], expected,
+                            "{backend:?}: {value}"
+                        );
+                        assert_eq!(value["usage"]["output_tokens"], 0);
+                    }
                 }
             }
             task.abort();
@@ -566,8 +1034,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn package_indexes_fail_closed_before_downloading_model_payloads() {
+        invalid_indexes(false).await;
+    }
+    #[tokio::test]
+    async fn default_package_invalid_indexes_fail_before_any_payload_request() {
+        invalid_indexes(true).await;
+    }
+    async fn invalid_indexes(default_selection: bool) {
         for (fault, message) in [
             ("version", "unsupported package schema major"),
+            ("empty_variants", "has no variants"),
             ("directory", "escapes"),
             ("component", "does not match"),
             ("component_path", "escapes"),
@@ -580,13 +1056,37 @@ pub(crate) mod tests {
             ("lfs", "inconsistent LFS"),
             ("unsafe_sibling", "unsafe"),
         ] {
-            let (client, trace, task) =
-                variant_hub("tiny-native-engine", false, false, Some(fault)).await;
+            // Canonical local loading treats an unrecognizable JSON document as
+            // a non-package manifest; explicit variant selection still rejects it.
+            if default_selection && matches!(fault, "json" | "oversize") {
+                continue;
+            }
+            let (client, trace, task) = package_hub(
+                "tiny-native-engine",
+                false,
+                false,
+                Some(fault),
+                default_selection,
+            )
+            .await;
             let error = client
                 .plan(
-                    HubModel::new("owner/package:small".into(), "main".into()).unwrap(),
+                    HubModel::new(
+                        if default_selection {
+                            "owner/package"
+                        } else {
+                            "owner/package:small"
+                        }
+                        .into(),
+                        "main".into(),
+                    )
+                    .unwrap(),
                     HubLimits {
-                        bytes: 64 * 1024,
+                        bytes: if fault == "oversize" {
+                            onnx_model_package::MAX_JSON_BYTES + 1
+                        } else {
+                            64 * 1024
+                        },
                         files: 16,
                     },
                 )
@@ -603,6 +1103,411 @@ pub(crate) mod tests {
             );
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn default_package_payload_hash_failure_never_publishes_and_valid_retry_loads() {
+        let (client, _, task) = package_hub(
+            "tiny-native-engine",
+            false,
+            false,
+            Some("payload_hash"),
+            true,
+        )
+        .await;
+        let plan = client
+            .plan(
+                HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: 64 * 1024,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = crate::model_cache::ModelCache::open(
+            root.path(),
+            crate::model_cache::CacheLimits {
+                bytes: 1024 * 1024,
+                files: 32,
+                models: 2,
+            },
+        )
+        .unwrap();
+        let mut transfer = cache.begin(plan).unwrap();
+        let (_control, mut pause) = tokio::sync::watch::channel(false);
+        let error = client
+            .download(&mut transfer, &mut pause, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
+        transfer.cancel().unwrap();
+        task.abort();
+        let (client, _, task) = package_hub("tiny-native-engine", false, false, None, true).await;
+        let plan = client
+            .plan(
+                HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: 64 * 1024,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap();
+        let transfer = cache.begin(plan).unwrap();
+        let crate::model_cache::TransferOutcome::Complete(completed) =
+            transfer.run(&client, &mut pause, |_| {}).await
+        else {
+            panic!("corrected default package must complete")
+        };
+        let published = completed.publish().unwrap();
+        assert_eq!(published.id(), "owner/package");
+        assert!(
+            onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                &published.spec().path,
+                &HubModel::new("owner/package".into(), "main".into())
+                    .unwrap()
+                    .package_selection()
+            )
+            .is_ok()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_package_without_manifest_retains_complete_download_plan() {
+        let (client, task) = super::super::tests::hub(super::super::tests::Transfer::Valid).await;
+        let plan = client
+            .plan(
+                HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: 1024 * 1024,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(plan.model().variant().is_none());
+        assert!(
+            plan.files()
+                .any(|(name, _)| name == "inference_metadata.yaml")
+        );
+        assert!(plan.files().any(|(name, _)| name == "model.onnx.textproto"));
+        assert!(plan.files().all(|(name, _)| name != "manifest.json"));
+        assert_eq!(plan.file_count(), 3);
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = crate::model_cache::ModelCache::open(
+            root.path(),
+            crate::model_cache::CacheLimits {
+                bytes: 2 * 1024 * 1024,
+                files: 32,
+                models: 2,
+            },
+        )
+        .unwrap();
+        let mut transfer = cache.begin(plan).unwrap();
+        let (_control, mut pause) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            client
+                .download(&mut transfer, &mut pause, |_| {})
+                .await
+                .unwrap(),
+            DownloadStatus::Complete
+        );
+        assert!(
+            onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                transfer.path(),
+                &transfer.plan().model().package_selection()
+            )
+            .is_ok()
+        );
+        transfer.cancel().unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn flat_package_with_unrelated_manifest_preserves_full_transfer_and_local_loading() {
+        for fault in [
+            "unrelated_manifest",
+            "unrelated_invalid_json",
+            "oversized_manifest",
+        ] {
+            let oversized = fault == "oversized_manifest";
+            let limit = onnx_model_package::MAX_JSON_BYTES + 1024 * 1024;
+            let (client, trace, task) =
+                package_hub("tiny-native-engine", false, false, Some(fault), true).await;
+            let plan = client
+                .plan(
+                    HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                    HubLimits {
+                        bytes: limit,
+                        files: 16,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(plan.file_count(), 5);
+            assert!(plan.files().any(|(name, _)| name == "README.md"));
+            assert!(plan.model().variant().is_none());
+            if oversized {
+                assert_eq!(
+                    trace.lock().unwrap().len(),
+                    1,
+                    "known oversized manifest must not be fetched for classification"
+                );
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (cache, _, _) = crate::model_cache::ModelCache::open(
+                root.path(),
+                crate::model_cache::CacheLimits {
+                    bytes: limit * 2,
+                    files: 32,
+                    models: 2,
+                },
+            )
+            .unwrap();
+            let mut transfer = cache.begin(plan).unwrap();
+            let (_control, mut pause) = tokio::sync::watch::channel(false);
+            assert_eq!(
+                client
+                    .download(&mut transfer, &mut pause, |_| {})
+                    .await
+                    .unwrap(),
+                DownloadStatus::Complete
+            );
+            assert!(!onnx_model_package::is_model_package_directory(
+                transfer.path()
+            ));
+            let loaded = onnx_genai_ort::ModelDirectory::load_with_package_selection(
+                transfer.path(),
+                &transfer.plan().model().package_selection(),
+            )
+            .unwrap();
+            assert!(loaded.model_path.ends_with("model.onnx.textproto"));
+            assert_eq!(
+                std::fs::read(transfer.path().join("README.md")).unwrap(),
+                b"ordinary repository documentation"
+            );
+            transfer.cancel().unwrap();
+            trace.lock().unwrap().clear();
+            let error = client
+                .plan(
+                    HubModel::new("owner/package:small".into(), "main".into()).unwrap(),
+                    HubLimits {
+                        bytes: limit,
+                        files: 16,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(if oversized {
+                    "JSON limit"
+                } else {
+                    "parse package index"
+                }),
+                "{error:#}"
+            );
+            assert!(
+                trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|path| path.starts_with("/api/") || path.ends_with("/manifest.json"))
+            );
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_stream_probe_falls_back_but_full_transfer_still_rejects_false_length() {
+        let (client, trace, task) = package_hub(
+            "tiny-native-engine",
+            false,
+            false,
+            Some("oversized_untrusted"),
+            true,
+        )
+        .await;
+        let limit = onnx_model_package::MAX_JSON_BYTES + 1024 * 1024;
+        let plan = client
+            .plan(
+                HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: limit,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.file_count(),
+            5,
+            "typed oversized probe must preserve the complete legacy plan"
+        );
+        assert_eq!(
+            trace.lock().unwrap().len(),
+            2,
+            "untrusted size requires a bounded actual stream probe"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = crate::model_cache::ModelCache::open(
+            root.path(),
+            crate::model_cache::CacheLimits {
+                bytes: limit * 2,
+                files: 32,
+                models: 2,
+            },
+        )
+        .unwrap();
+        let mut transfer = cache.begin(plan).unwrap();
+        let (_control, mut pause) = tokio::sync::watch::channel(false);
+        let error = client
+            .download(&mut transfer, &mut pause, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds its declared"),
+            "fallback must not suppress final artifact integrity: {error:#}"
+        );
+        transfer.cancel().unwrap();
+        let error = client
+            .plan(
+                HubModel::new("owner/package:small".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: limit,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("JSON limit"), "{error:#}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn default_package_declared_weight_and_index_work_obey_transfer_limits() {
+        let (client, trace, task) =
+            package_hub("tiny-native-engine", true, false, None, true).await;
+        let bytes = client
+            .client
+            .get(
+                client
+                    .endpoint
+                    .join("api/models/owner/package/revision/main")
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let info: RepositoryInfo = serde_json::from_slice(&bytes).unwrap();
+        let indexes = [
+            "manifest.json",
+            "aux/component.json",
+            "components/component.json",
+        ];
+        let manifest_file = info
+            .siblings
+            .iter()
+            .find(|file| file.rfilename == "manifest.json")
+            .unwrap();
+        let manifest: Manifest = client
+            .read_package_index(
+                &HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                &info.sha,
+                manifest_file,
+            )
+            .await
+            .unwrap();
+        let external_paths = manifest
+            .components
+            .values()
+            .map(|reference| {
+                let ComponentReference::External(reference) = reference else {
+                    panic!("fixture must declare two external indexes")
+                };
+                let path = index_path(&manifest, reference).unwrap();
+                if info.siblings.iter().any(|file| file.rfilename == path) {
+                    path
+                } else {
+                    format!("{path}/component.json")
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(external_paths.len(), 2);
+        let index_bytes: u64 = info
+            .siblings
+            .iter()
+            .filter(|file| indexes.contains(&file.rfilename.as_str()))
+            .map(|file| file.size.unwrap())
+            .sum();
+        for limits in [
+            HubLimits {
+                bytes: 64 * 1024,
+                files: 2,
+            },
+            HubLimits {
+                bytes: index_bytes - 1,
+                files: 16,
+            },
+        ] {
+            trace.lock().unwrap().clear();
+            let error = client
+                .plan(
+                    HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                    limits,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("required package indexes exceed configured transfer limits"),
+                "{error:#}"
+            );
+            let seen = trace.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                3,
+                "stop before reading the next known unaffordable index: {seen:?}"
+            );
+            assert!(
+                seen.iter()
+                    .any(|path| path.ends_with(&format!("/{}", external_paths[0])))
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|path| path.ends_with(&format!("/{}", external_paths[1])))
+            );
+        }
+        task.abort();
+        let (client, _, task) = package_hub(
+            "tiny-native-engine",
+            false,
+            false,
+            Some("declared_huge"),
+            true,
+        )
+        .await;
+        let error = client
+            .plan(
+                HubModel::new("owner/package".into(), "main".into()).unwrap(),
+                HubLimits {
+                    bytes: 64 * 1024,
+                    files: 16,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds configured download limit"),
+            "declared variant payload must remain charged: {error:#}"
+        );
+        task.abort();
     }
 
     #[tokio::test]
