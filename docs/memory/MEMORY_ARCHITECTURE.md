@@ -162,6 +162,30 @@ does not refund those bytes. Idle capacity can be reclaimed under pressure.
 Pending asynchronous work, active readers and capture pins prevent reuse, and
 quarantined backing retains its charge until physical release is settled.
 
+Eager Host workspace admission can express a validated `CapacityRange` with
+required minimum and optional preferred bytes. The pool first selects an
+already funded minimum-fit owner, preferring one that also covers preferred.
+It never replaces a fitting owner merely to chase the preference. Fixed-size
+lanes preserve their original high-water replacement policy; elastic requests
+retain an old peak only as a preference when alignment forces replacement.
+
+Cold elastic admission reserves a range atomically in the process books, then
+makes one non-reclaiming range claim against the authority, capped by that
+process grant. Each gate is released before entering the next authority.
+Authority refusal or unsupported range admission drops the provisional process
+grant before the existing minimum-only pressure path. Successful admission
+immediately refunds process surplus. Preferred bytes never trigger reclaim.
+Authorities without this optional capability use the normal minimum-only path;
+explicitly ungoverned backing remains reported as unattributed.
+
+The actual capacity enters the same allocation/commit/publication transaction
+as exact allocations. One owner retains its real process and authority leases;
+allocation failure refunds them, while incomplete physical release preserves
+charges and quarantine. This eager Host contract deliberately requires equal
+allocation/charge axes and does not reinterpret virtual or shared residency.
+Kernel/provider preferred-demand propagation and synchronous step-scoped plugin
+loans are still pending; current CPU workspace requests remain exact.
+
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the
 CPU pool; the next run checks it out again. CPU does not expose the executor

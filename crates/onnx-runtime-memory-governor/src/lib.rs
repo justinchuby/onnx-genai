@@ -120,6 +120,9 @@ pub use manager::{
     ScopedAllocationContext, ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity,
     WeakProcessMemoryManager,
 };
+mod capacity;
+pub use capacity::{CapacityRange, InvalidCapacityRange};
+
 use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 pub use shareability::{
     KvFragmentation, ModelKvGeometry, PrefixShareability, evaluate_geometry_shareability,
@@ -343,38 +346,55 @@ impl LeaseLedger {
     }
 
     fn try_claim_raw(&self, tier: Tier, bytes: u64, role: MemoryRole) -> Result<(), MemoryError> {
+        self.try_claim_range_raw(tier, CapacityRange::exact(bytes), role)
+            .map(|_| ())
+    }
+
+    /// One atomic admission, without reclaim. Releases may race this claim;
+    /// each CAS retry recomputes the granted size from the observed books.
+    fn try_claim_range_raw(
+        &self,
+        tier: Tier,
+        capacity: CapacityRange,
+        role: MemoryRole,
+    ) -> Result<u64, MemoryError> {
         let _gate = self.claim_gate(tier);
         let index = tier.index();
         let mut used = self.used[index].load(Ordering::Acquire);
         loop {
             let limit = self.limits[index].load(Ordering::Acquire);
-            // Checked, not saturating: a wrapped total would silently under-report
-            // usage and let the tier grant memory it does not have.
-            let Some(next) = used.checked_add(bytes) else {
-                return Err(MemoryError::InvalidRequest {
+            let minimum = capacity.minimum();
+            let next_minimum = used
+                .checked_add(minimum)
+                .ok_or(MemoryError::InvalidRequest {
                     tier: tier.name(),
-                    requested: bytes,
+                    requested: minimum,
                     reason: "the request overflows the tier's byte counter",
-                });
-            };
+                })?;
             let reserved = self.mapped_growth_reserved[index].load(Ordering::Acquire);
-            if next.saturating_add(reserved) > limit {
+            let available = limit.saturating_sub(used.saturating_add(reserved));
+            if next_minimum
+                .checked_add(reserved)
+                .is_none_or(|total| total > limit)
+            {
                 return Err(MemoryError::TierExhausted {
                     tier: tier.name(),
-                    requested: bytes,
+                    requested: minimum,
                     used,
                     limit,
-                    available: limit.saturating_sub(used.saturating_add(reserved)),
+                    available,
                     role,
                 });
             }
+            let granted = capacity.preferred().min(available);
+            let next = used + granted; // granted <= limit - used
             match self.used[index].compare_exchange_weak(
                 used,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(granted),
                 Err(observed) => used = observed,
             }
         }
@@ -1941,6 +1961,24 @@ pub trait MemoryGovernor {
         holder: HolderId,
     ) -> Result<MemoryLease, MemoryError>;
 
+    /// Optional, non-reclaiming atomic admission of a capacity range.
+    ///
+    /// Return None when this authority does not expose range admission. A
+    /// caller then uses ordinary minimum-only admission. Implementations must
+    /// grant within the bounds using the real books, without pressure callbacks,
+    /// waiting, or driving reclaim for either bound. Capacity refusal must leave
+    /// accounting untouched. The caller releases any parent provisional lease
+    /// before attempting its normal minimum-only pressure path.
+    fn try_reserve_range(
+        &self,
+        _tier: Tier,
+        _capacity: CapacityRange,
+        _role: MemoryRole,
+        _holder: HolderId,
+    ) -> Result<Option<MemoryLease>, MemoryError> {
+        Ok(None)
+    }
+
     /// Reserve mapped-byte attribution capacity without charging physical
     /// ownership a second time.
     ///
@@ -2116,6 +2154,23 @@ impl MemoryGovernor for LedgerGovernor {
             holder,
             Arc::clone(&self.ledger) as Arc<dyn LeaseAccounting>,
         ))
+    }
+
+    fn try_reserve_range(
+        &self,
+        tier: Tier,
+        capacity: CapacityRange,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Result<Option<MemoryLease>, MemoryError> {
+        let bytes = self.ledger.try_claim_range_raw(tier, capacity, role)?;
+        Ok(Some(MemoryLease::new(
+            tier,
+            bytes,
+            role,
+            holder,
+            Arc::clone(&self.ledger) as Arc<dyn LeaseAccounting>,
+        )))
     }
 
     fn reserve_mapped_allowance(
