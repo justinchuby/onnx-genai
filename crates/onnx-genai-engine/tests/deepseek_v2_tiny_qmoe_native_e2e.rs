@@ -60,7 +60,7 @@ fn native_engine(dir: &Path, device: NativeDecodeDevice) -> anyhow::Result<Engin
     )
 }
 
-fn generate(engine: &mut Engine) -> anyhow::Result<Vec<u32>> {
+fn generate(engine: &mut Engine) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(PROMPT_IDS.to_vec()));
     request.options.max_new_tokens = ANCHOR_IDS.len();
     request.options.temperature = 0.0;

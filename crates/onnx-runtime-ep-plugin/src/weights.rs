@@ -3,13 +3,16 @@
 use crate::ep::EpHandle;
 use onnx_runtime_ep_api::{DeviceBuffer, TensorView, tensor::DevicePtr};
 use onnx_runtime_ir::{DataType, Graph, TensorData, ValueId, WeightRef};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const ALIGNMENT: usize = 64;
 
 pub(crate) struct WeightPlan {
     pub(crate) slots: HashMap<ValueId, usize>,
-    tensors: Vec<(TensorData, usize, Vec<i64>)>,
+    tensors: Vec<(Arc<TensorData>, usize, Vec<i64>)>,
     bytes: usize,
 }
 
@@ -89,7 +92,7 @@ impl WeightPlan {
             let strides = onnx_runtime_ir::compute_contiguous_strides(&tensor.dims)
                 .map_err(|error| format!("fusion initializer {value:?} strides: {error}"))?;
             plan.slots.insert(value, plan.tensors.len());
-            plan.tensors.push((tensor.clone(), offset, strides));
+            plan.tensors.push((Arc::clone(tensor), offset, strides));
         }
         Ok(plan)
     }
@@ -149,7 +152,7 @@ impl WeightPlan {
             })?;
             descriptors.push(WeightDescriptor {
                 dtype: tensor.dtype,
-                dims: tensor.dims,
+                dims: tensor.dims.clone(),
                 strides,
                 offset,
             });
@@ -256,23 +259,24 @@ mod tests {
         let a = graph.create_value(DataType::Float32, static_shape([2]));
         graph.set_initializer(
             a,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![2],
-                [1.5f32, -2.]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2],
+                    [1.5f32, -2.]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
         );
         let b = graph.create_value(DataType::Uint4, static_shape([3]));
         graph.set_initializer(
             b,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint4,
-                vec![3],
-                vec![0x21, 0x03],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint4, vec![3], vec![0x21, 0x03]).into(),
+            ),
         );
         graph.insert_node(Node::new(NodeId(0), "Test", vec![Some(a), Some(b)], vec![]));
         (original, graph, a, b)
@@ -284,18 +288,34 @@ mod tests {
         let plan = WeightPlan::new(&original, &graph).unwrap();
         let a_slot = plan.slots[&a];
         let b_slot = plan.slots[&b];
+        let WeightRef::Inline(source) = &graph.initializers[&a] else {
+            panic!("inline source")
+        };
+        assert!(
+            Arc::ptr_eq(source, &plan.tensors[a_slot].0),
+            "planning must retain the original descriptor, not clone the tensor"
+        );
+        let source_lifetime = Arc::downgrade(source);
+        drop(graph);
+        assert!(
+            source_lifetime.upgrade().is_some(),
+            "the plan retains source bytes until synchronous upload"
+        );
         let allocator = Arc::new(Allocator::default());
         let provider = EpHandle::Shared(Arc::new(Mutex::new(Box::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin()
                 .with_memory(allocator.clone()),
         ))));
         let weights = plan.bind(&provider).unwrap();
+        assert!(
+            source_lifetime.upgrade().is_none(),
+            "completed upload does not retain an unnecessary source tensor"
+        );
         let node = Node::new(NodeId(0), "Mul", vec![Some(a), Some(a)], vec![a]);
         let mut kernel = provider
             .with(|ep| ep.get_kernel(&node, &[vec![2], vec![2]], 24))
             .unwrap();
         kernel.set_constant_inputs(&[false, true]);
-        drop(graph);
         drop(provider);
         for _ in 0..20 {
             let a = weights.view(a_slot).unwrap();

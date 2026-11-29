@@ -457,7 +457,7 @@ mod tests {
         g.opset_imports.insert(String::new(), 21);
         let w = g.create_named_value("W", DataType::Float32, static_shape([2]));
         let init = TensorData::from_raw(DataType::Float32, vec![2], vec![0u8; 8]);
-        g.set_initializer(w, WeightRef::Inline(init));
+        g.set_initializer(w, WeightRef::Inline(init.into()));
         let text = to_text(&Model::new(g));
         assert!(text.contains("// initializers"), "{text}");
         assert!(

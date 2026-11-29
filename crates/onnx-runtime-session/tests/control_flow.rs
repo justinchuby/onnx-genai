@@ -39,7 +39,7 @@ fn init(g: &mut Graph, name: &str, dtype: DataType, dims: &[usize], bytes: Vec<u
     let vid = g.create_named_value(name, dtype, static_shape(dims.iter().copied()));
     g.set_initializer(
         vid,
-        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes)),
+        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes).into()),
     );
     vid
 }

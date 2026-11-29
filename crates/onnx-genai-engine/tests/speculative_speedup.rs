@@ -27,7 +27,7 @@ fn timed_generate(
     prompt: &str,
     max_new_tokens: usize,
     speculative_k: usize,
-) -> anyhow::Result<(Vec<u32>, FinishReason, Duration)> {
+) -> anyhow::Result<(onnx_genai_engine::TokenIds, FinishReason, Duration)> {
     let started = Instant::now();
     let result = engine.generate(request(prompt, max_new_tokens, speculative_k))?;
     Ok((result.token_ids, result.finish_reason, started.elapsed()))

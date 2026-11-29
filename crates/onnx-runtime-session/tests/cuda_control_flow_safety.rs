@@ -18,7 +18,7 @@ fn init(graph: &mut Graph, name: &str, dtype: DataType, dims: &[usize], bytes: V
     let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes)),
+        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes).into()),
     );
     value
 }

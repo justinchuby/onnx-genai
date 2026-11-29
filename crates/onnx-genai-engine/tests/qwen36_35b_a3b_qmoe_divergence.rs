@@ -189,7 +189,10 @@ fn engine(
 }
 
 /// Autoregressive greedy stream (temperature 0) of `max_new_tokens` tokens.
-fn greedy_stream(engine: &mut Engine, max_new_tokens: usize) -> anyhow::Result<Vec<u32>> {
+fn greedy_stream(
+    engine: &mut Engine,
+    max_new_tokens: usize,
+) -> anyhow::Result<onnx_genai_engine::TokenIds> {
     let mut request = GenerateRequest::new(GeneratePrompt::Text(PROMPT.to_string()));
     request.options = GenerateOptions {
         max_new_tokens,

@@ -66,6 +66,8 @@ pub(crate) use crate::speculative::{
 };
 mod decode_backend;
 mod execution_error;
+#[cfg(feature = "native-backend")]
+pub(crate) mod fixed_weights;
 mod governor;
 mod ids;
 mod load;
@@ -78,7 +80,7 @@ mod native_session_snapshot;
 #[cfg(feature = "native-backend")]
 mod token_history;
 #[cfg(feature = "native-backend")]
-pub(crate) use token_history::NativeTokenHistory;
+pub(crate) use crate::TokenIds;
 #[cfg(feature = "native-backend")]
 mod native_slot;
 #[cfg(feature = "native-backend")]
@@ -1000,11 +1002,9 @@ mod tests {
             let bytes = vec![0u8; weight_floats * std::mem::size_of::<f32>()];
             graph.set_initializer(
                 weight,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![weight_floats],
-                    bytes,
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![weight_floats], bytes).into(),
+                ),
             );
         }
 
@@ -1602,7 +1602,14 @@ mod tests {
             stop_sequences: vec![StopSequence::Tokens(vec![42])],
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(
             chain.names(),
             vec![
@@ -1644,7 +1651,13 @@ mod tests {
             ..Default::default()
         };
 
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None)?;
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
 
         assert_eq!(
             chain.names(),
@@ -1669,7 +1682,14 @@ mod tests {
             top_k: 2,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let context = ProcessorContext::default();
         let mut logits = vec![0.0, 2.0, 4.0, 3.0];
         assert_eq!(
@@ -1684,7 +1704,14 @@ mod tests {
             greedy: false,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let context = ProcessorContext::default();
         let mut logits = vec![0.0, 0.0];
         assert_eq!(
@@ -1696,7 +1723,12 @@ mod tests {
     struct LastTokenSampler;
 
     impl Sampler for LastTokenSampler {
-        fn sample(&mut self, logits: &[f32], _context: &ProcessorContext) -> TokenId {
+        fn sample(
+            &mut self,
+            logits: &[f32],
+            _context: &ProcessorContext,
+            _scope: &crate::ProcessorAllocationScope,
+        ) -> TokenId {
             logits.len().saturating_sub(1) as TokenId
         }
 
@@ -1713,7 +1745,14 @@ mod tests {
         };
         // A custom sampler is not necessarily greedy, so it keeps the warpers
         // even on these (greedy-by-default) options.
-        let chain = build_processor_chain(&options, None, true, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            true,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let context = ProcessorContext::default();
         let mut logits = vec![0.0, 2.0, 4.0, 3.0];
         let mut sampler = LastTokenSampler;
@@ -1729,7 +1768,14 @@ mod tests {
     #[test]
     fn default_processor_chain_is_empty_for_unchanged_defaults() {
         let options = GenerateOptions::default();
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.names().is_empty());
     }
 
@@ -1740,9 +1786,16 @@ mod tests {
             stop_sequences: vec![StopSequence::Tokens(vec![7])],
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let context = ProcessorContext {
-            generated_tokens: vec![7],
+            generated_tokens: &[7],
             ..Default::default()
         };
         assert_eq!(
@@ -1757,9 +1810,16 @@ mod tests {
             stop_sequences: vec![StopSequence::Tokens(vec![2, 3])],
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let context = ProcessorContext {
-            generated_tokens: vec![1, 2, 3],
+            generated_tokens: &[1, 2, 3],
             ..Default::default()
         };
         assert_eq!(
@@ -1785,10 +1845,11 @@ mod tests {
             None,
             false,
             None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap();
         let context = ProcessorContext {
-            generated_text: "{\"value\":".into(),
+            generated_text: "{\"value\":",
             ..Default::default()
         };
         assert_eq!(
@@ -1903,7 +1964,7 @@ mod tests {
         let logprobs = result.logprobs.as_ref().expect("logprobs requested");
 
         assert_eq!(logprobs.len(), result.token_ids.len());
-        for (token_id, token_logprob) in result.token_ids.iter().zip(logprobs) {
+        for (token_id, token_logprob) in result.token_ids.iter().zip(logprobs.iter()) {
             assert_eq!(*token_id, token_logprob.token_id);
             assert!(token_logprob.logprob <= 0.0);
             assert!(
@@ -1969,7 +2030,9 @@ mod tests {
             request
         }
 
-        fn two_turns(engine: &mut Engine) -> anyhow::Result<(Vec<TokenId>, Vec<TokenId>, usize)> {
+        fn two_turns(
+            engine: &mut Engine,
+        ) -> anyhow::Result<(crate::TokenIds, crate::TokenIds, usize)> {
             let session = engine.create_session()?;
             let first = engine.generate_in_session(session, request(vec![2, 4, 3]))?;
             let second = engine.generate_in_session(session, request(vec![5, 7]))?;

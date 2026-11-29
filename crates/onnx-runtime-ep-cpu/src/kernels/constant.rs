@@ -10,7 +10,7 @@ use onnx_runtime_ir::{Attribute, DataType, Node, TensorData};
 use super::{check_arity, write_dense_bytes};
 
 enum ConstantValue {
-    ByteAligned(std::sync::Arc<Vec<u8>>),
+    ByteAligned(onnx_runtime_ir::TensorBytes),
     Packed(TensorData),
 }
 
@@ -155,7 +155,7 @@ mod tests {
                 ConstantValue::ByteAligned(bytes) => bytes,
                 ConstantValue::Packed(tensor) => &tensor.data,
             };
-            assert!(std::sync::Arc::ptr_eq(payload, &tensor.data));
+            assert_eq!(payload.as_ptr(), tensor.data.as_ptr());
             drop(node);
             assert_eq!(payload.as_slice(), tensor.data.as_slice());
         }

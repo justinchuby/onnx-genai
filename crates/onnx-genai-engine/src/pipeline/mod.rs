@@ -1183,6 +1183,9 @@ impl WorkflowRuntime {
                         memory_strategy_plan.f32_weight_cache_admitted,
                     ),
                 ),
+                // Composite pipeline planning ownership is a separate profile;
+                // preserve its existing behavior until pre-admission is wired.
+                None,
             )?))
         } else {
             None
@@ -1290,6 +1293,17 @@ impl WorkflowRuntime {
     /// written under against the id of the pass now running.
     pub(crate) fn begin_pass(&self, max_iterations_only: bool) -> runtime_state::WorkflowPass {
         self.worker.begin_pass(max_iterations_only)
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn processor_host_tensor_allocator(
+        &self,
+        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
+        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        self.backend.native_components.as_ref()
+            .context("Native workflow processor payloads require loaded Native components; reload the package with its declared Native backend")?
+            .borrow().host_tensor_allocator(authority, manager)
     }
 
     /// Number of native component invocations performed by this engine so far,

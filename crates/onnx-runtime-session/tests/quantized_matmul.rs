@@ -20,7 +20,7 @@ fn initializer(
     let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
     graph.set_initializer(
         id,
-        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes)),
+        WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), bytes).into()),
     );
     id
 }

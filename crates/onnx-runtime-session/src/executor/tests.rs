@@ -1909,14 +1909,17 @@ fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
     let k = graph.create_named_value("k", DataType::Float32, static_shape([3]));
     graph.set_initializer(
         k,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![3],
-            [100.0f32, 200.0, 300.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![3],
+                [100.0f32, 200.0, 300.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
 
     // Produced output: Add(a, b). This is the movable, owned, host output.
@@ -2216,11 +2219,14 @@ fn view_shaped_activation_graph() -> Graph {
     let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
     graph.set_initializer(
         shape,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![2],
-            [2i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [2i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
     );
     let view = graph.create_named_value("view", DataType::Float32, static_shape([2, 2]));
     graph.insert_node(Node::new(
@@ -3233,11 +3239,10 @@ fn reshape_derived_growing_symbol_keeps_downstream_consumer_eager() {
         use onnx_runtime_ir::{TensorData, WeightRef};
         graph.set_initializer(
             target,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![1],
-                (-1i64).to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
     }
     let reshaped = graph.create_named_value("reshaped", DataType::Float32, Shape::new());
@@ -3374,11 +3379,10 @@ fn failsafe_pinned_derived_fresh_symbol_stays_capturable() {
         use onnx_runtime_ir::{TensorData, WeightRef};
         graph.set_initializer(
             target,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![1],
-                (-1i64).to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
     }
     let reshaped = graph.create_named_value("reshaped", DataType::Float32, Shape::new());
@@ -6026,14 +6030,17 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
         );
         graph.set_initializer(
             input,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float32,
-                vec![4],
-                [1.0f32, 2.0, 3.0, 4.0]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![4],
+                    [1.0f32, 2.0, 3.0, 4.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
         );
         let output = graph.create_named_value(
             format!("{name}_output"),
@@ -6847,11 +6854,10 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
                 }
                 graph.set_initializer(
                     value,
-                    WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Uint8,
-                        shape,
-                        packed,
-                    )),
+                    WeightRef::Inline(
+                        onnx_runtime_ir::TensorData::from_raw(DataType::Uint8, shape, packed)
+                            .into(),
+                    ),
                 );
                 value
             };
@@ -7060,11 +7066,9 @@ fn sealed_bqmoe_session_graph() -> Graph {
             graph.create_named_value(name, DataType::Uint8, static_shape(shape.iter().copied()));
         graph.set_initializer(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Uint8,
-                shape,
-                bytes,
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(DataType::Uint8, shape, bytes).into(),
+            ),
         );
         value
     };
@@ -9539,11 +9543,14 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 );
                 graph.initializers.insert(
                     b,
-                    WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Float32,
-                        vec![1],
-                        (index as f32 + 2.).to_le_bytes().to_vec(),
-                    )),
+                    WeightRef::Inline(
+                        onnx_runtime_ir::TensorData::from_raw(
+                            DataType::Float32,
+                            vec![1],
+                            (index as f32 + 2.).to_le_bytes().to_vec(),
+                        )
+                        .into(),
+                    ),
                 );
                 let y =
                     graph.create_named_value(format!("y{index}"), DataType::Float32, shape.clone());
@@ -9628,29 +9635,38 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
     let scale = graph.create_named_value("scale", DataType::Float64, static_shape([1]));
     graph.initializers.insert(
         scale,
-        WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Float64,
-            vec![1],
-            2.0f64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![1],
+                2.0f64.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
     );
     let a = graph.create_named_value("a", DataType::Float64, static_shape([1, 5]));
     graph.initializers.insert(
         a,
-        WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Float64,
-            vec![1, 5],
-            [0u8; 8].repeat(5),
-        )),
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![1, 5],
+                [0u8; 8].repeat(5),
+            )
+            .into(),
+        ),
     );
     let b = graph.create_named_value("b", DataType::Float64, static_shape([5, 7]));
     graph.initializers.insert(
         b,
-        WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Float64,
-            vec![5, 7],
-            [1.0f64.to_le_bytes(); 35].concat(),
-        )),
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![5, 7],
+                [1.0f64.to_le_bytes(); 35].concat(),
+            )
+            .into(),
+        ),
     );
     let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 7]));
     graph.add_output(y);
@@ -9705,11 +9721,14 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
         );
         graph.initializers.insert(
             b,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float16,
-                vec![5, 7],
-                [0u8, 0x3c].repeat(35),
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float16,
+                    vec![5, 7],
+                    [0u8, 0x3c].repeat(35),
+                )
+                .into(),
+            ),
         );
         graph.add_input(x);
         graph.add_output(y);
@@ -9761,11 +9780,14 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
     for (value, bits) in [(source, [0u8, 0x3c]), (b, [0u8, 0x34])] {
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float16,
-                vec![5, 7],
-                bits.repeat(35),
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float16,
+                    vec![5, 7],
+                    bits.repeat(35),
+                )
+                .into(),
+            ),
         );
     }
     graph.add_input(x);
@@ -10128,7 +10150,7 @@ fn static_qmoe_with_optional_decline_tail(include_decline_tail: bool) -> Graph {
         let value = graph.create_named_value(name, DataType::Uint8, static_shape([4]));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0; 4])),
+            WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0; 4]).into()),
         );
         value
     }
@@ -10885,32 +10907,31 @@ fn sequence_executor_preserves_element_arc_identity() {
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.set_initializer(
         input,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![2],
-            [7.0f32, 8.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [7.0f32, 8.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let zero = graph.create_named_value("zero", DataType::Int64, static_shape([]));
     graph.set_initializer(
         zero,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            0i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     let one = graph.create_named_value("one", DataType::Int64, static_shape([]));
     graph.set_initializer(
         one,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            1i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 1i64.to_le_bytes().to_vec()).into(),
+        ),
     );
 
     let first_sequence = graph.create_value(DataType::Float32, static_shape([]));
@@ -11203,7 +11224,7 @@ fn compress_runs_with_image_sized_condition_including_empty_and_full() {
         let cond = graph.create_named_value("cond", DataType::Bool, static_shape([n]));
         graph.set_initializer(
             cond,
-            WeightRef::Inline(TensorData::from_raw(DataType::Bool, vec![n], cond_bytes)),
+            WeightRef::Inline(TensorData::from_raw(DataType::Bool, vec![n], cond_bytes).into()),
         );
 
         // A symbolic output extent keeps the shape unresolved after static
@@ -11565,14 +11586,17 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
     let one = body.create_named_value("one", DataType::Float32, static_shape([2]));
     body.set_initializer(
         one,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![2],
-            [1.0f32, 1.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1.0f32, 1.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let sum = body.create_named_value("sum", DataType::Float32, static_shape([2]));
     body.insert_node(Node::new(
@@ -12406,14 +12430,17 @@ fn decode_memo_test_graph() -> (Graph, DecodeMemoIds) {
     let w = graph.create_named_value("w", DataType::Float32, static_shape([4]));
     graph.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![4],
-            [1.0f32, 2.0, 3.0, 4.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![4],
+                [1.0f32, 2.0, 3.0, 4.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let ymul = graph.create_named_value("ymul", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(
@@ -12636,14 +12663,17 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
     let w = graph.create_named_value("w", DataType::Float32, static_shape([4]));
     graph.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![4],
-            [1.0f32, 2.0, 3.0, 4.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![4],
+                [1.0f32, 2.0, 3.0, 4.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let ymul = graph.create_named_value("ymul", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(
@@ -12731,14 +12761,17 @@ fn stage2_view_graph() -> (Graph, ValueId) {
     let w = graph.create_named_value("w", DataType::Float32, static_shape([4]));
     graph.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![4],
-            [1.0f32, 2.0, 3.0, 4.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![4],
+                [1.0f32, 2.0, 3.0, 4.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let ymul = graph.create_named_value("ymul", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(
@@ -12753,11 +12786,14 @@ fn stage2_view_graph() -> (Graph, ValueId) {
     let yshape = graph.create_named_value("yshape", DataType::Int64, static_shape([2]));
     graph.set_initializer(
         yshape,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![2],
-            [2i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [2i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
     );
     let yview = graph.create_named_value("yview", DataType::Float32, static_shape([2, 2]));
     graph.insert_node(Node::new(
@@ -13193,11 +13229,7 @@ fn init_inline(graph: &mut Graph, name: &str, dims: &[usize], data: Vec<f32>) ->
         graph.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            dims.to_vec(),
-            bytes,
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims.to_vec(), bytes).into()),
     );
     value
 }
@@ -13767,14 +13799,17 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
     let k = graph.create_named_value("k", DataType::Float32, static_shape([3]));
     graph.set_initializer(
         k,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![3],
-            [100.0f32, 200.0, 300.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![3],
+                [100.0f32, 200.0, 300.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     graph.add_output(k);
 
@@ -14300,14 +14335,17 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
     let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 3]));
     graph.set_initializer(
         b,
-        WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Float32,
-            vec![2, 3],
-            [1f32, 2., 3., 4., 5., 6.]
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect(),
-        )),
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2, 3],
+                [1f32, 2., 3., 4., 5., 6.]
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            )
+            .into(),
+        ),
     );
     let y = graph.create_named_value(
         "y",
@@ -14520,11 +14558,14 @@ mod einsum_workspace_tests {
         let input = branch.create_named_value("data", DataType::Float32, static_shape([3, 2]));
         branch.set_initializer(
             input,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float32,
-                vec![3, 2],
-                [1f32.to_le_bytes(); 6].concat(),
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![3, 2],
+                    [1f32.to_le_bytes(); 6].concat(),
+                )
+                .into(),
+            ),
         );
         let output = branch.create_named_value("result", DataType::Float32, static_shape([2]));
         branch.add_output(output);
@@ -14659,31 +14700,30 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([]));
     graph.set_initializer(
         scale,
-        onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            1f32.to_le_bytes().to_vec(),
-        )),
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![],
+                1f32.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
     );
     let zero = graph.create_named_value("zero", DataType::Uint8, static_shape([]));
     graph.set_initializer(
         zero,
-        onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Uint8,
-            vec![],
-            vec![0],
-        )),
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Uint8, vec![], vec![0]).into(),
+        ),
     );
     let b = graph.create_named_value("b", DataType::Uint8, static_shape([3, 2]));
     let c = graph.create_named_value("c", DataType::Uint8, row_shape(3));
     for (value, shape) in [(b, vec![3, 2]), (c, vec![2, 3])] {
         graph.set_initializer(
             value,
-            onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Uint8,
-                shape,
-                vec![1; 6],
-            )),
+            onnx_runtime_ir::WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(DataType::Uint8, shape, vec![1; 6]).into(),
+            ),
         );
     }
     let intermediate = graph.create_named_value("intermediate", DataType::Uint8, row_shape(2));
@@ -14819,11 +14859,14 @@ fn nested_gemm_workspace_graph() -> Graph {
     for input in [a, b] {
         branch.set_initializer(
             input,
-            onnx_runtime_ir::WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float32,
-                vec![3, 2],
-                [1f32; 6].into_iter().flat_map(f32::to_le_bytes).collect(),
-            )),
+            onnx_runtime_ir::WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![3, 2],
+                    [1f32; 6].into_iter().flat_map(f32::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
         );
     }
     let output = branch.create_named_value("child_output", DataType::Float32, static_shape([2, 2]));
@@ -15470,11 +15513,9 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
     let zero = graph.create_named_value("zero", DataType::Int64, static_shape([]));
     graph.set_initializer(
         zero,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            0i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     let seq = graph.create_value(DataType::Float32, static_shape([]));
     graph.insert_node(Node::new(
@@ -15634,11 +15675,14 @@ fn int64_initializer(graph: &mut Graph, name: &str, dims: Vec<usize>, values: &[
     let value = graph.create_named_value(name, DataType::Int64, static_shape(dims.clone()));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            dims,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                dims,
+                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            )
+            .into(),
+        ),
     );
     value
 }
@@ -15649,11 +15693,9 @@ fn f32_scalar_initializer(graph: &mut Graph, name: &str, value: f32) -> ValueId 
     let tensor = graph.create_named_value(name, DataType::Float32, static_shape([]));
     graph.set_initializer(
         tensor,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            value.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec()).into(),
+        ),
     );
     tensor
 }
@@ -16121,7 +16163,7 @@ fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes)),
+            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
         value
     };
@@ -16245,7 +16287,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes)),
+            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
         value
     };
@@ -16367,11 +16409,14 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
         let b = graph.create_named_value("b", DataType::Float64, static_shape([3, 2]));
         graph.initializers.insert(
             b,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Float64,
-                vec![3, 2],
-                [0.5f64.to_le_bytes(); 6].concat(),
-            )),
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float64,
+                    vec![3, 2],
+                    [0.5f64.to_le_bytes(); 6].concat(),
+                )
+                .into(),
+            ),
         );
         for index in 0..nodes {
             let y = graph.create_named_value(format!("y{index}"), DataType::Float64, vec![]);
@@ -16483,7 +16528,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes)),
+            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
         value
     };
@@ -16600,7 +16645,7 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes)),
+            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
         value
     };
@@ -16729,7 +16774,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
         graph.initializers.insert(
             value,
-            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes)),
+            WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
         value
     };
@@ -16850,11 +16895,9 @@ fn streamed_workspace_graph() -> Graph {
     }
     graph.set_initializer(
         b,
-        WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Uint8,
-            vec![13, 2, 17],
-            packed,
-        )),
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Uint8, vec![13, 2, 17], packed).into(),
+        ),
     );
     let mut node = Node::new(
         NodeId(0),
@@ -17007,11 +17050,9 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
         }
         graph.set_initializer(
             id,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![4, 32, 1, 17],
-                bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![4, 32, 1, 17], bytes).into(),
+            ),
         );
         id
     };

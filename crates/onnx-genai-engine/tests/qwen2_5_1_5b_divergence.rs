@@ -141,7 +141,9 @@ fn assert_oracle_token(label: &str, result: &onnx_genai_engine::GenerateResult) 
     let top = &result
         .logprobs
         .as_ref()
-        .expect("top_logprobs requested but absent")[0]
+        .expect("top_logprobs requested but absent")
+        .get(0)
+        .expect("scored token must exist")
         .top;
     assert_eq!(
         top.first().map(|(token, _)| *token),
@@ -159,7 +161,9 @@ fn assert_bench_oracle_token(label: &str, result: &onnx_genai_engine::GenerateRe
     let top = &result
         .logprobs
         .as_ref()
-        .expect("top_logprobs requested but absent")[BENCH_DIVERGENCE_INDEX]
+        .expect("top_logprobs requested but absent")
+        .get(BENCH_DIVERGENCE_INDEX)
+        .expect("scored token must exist")
         .top;
     assert_eq!(
         top.first().map(|(token, _)| *token),
@@ -220,7 +224,7 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
     )?;
     assert_oracle_token("native CUDA", &native);
 
-    let oracle_top = &fp32_oracle.logprobs.as_ref().unwrap()[0].top;
+    let oracle_top = &fp32_oracle.logprobs.as_ref().unwrap().get(0).unwrap().top;
     assert!(
         oracle_top.iter().any(|(token, _)| *token == ORT_CUDA_TOKEN),
         "ORT CUDA token {ORT_CUDA_TOKEN} left the oracle top-8: {oracle_top:?}"

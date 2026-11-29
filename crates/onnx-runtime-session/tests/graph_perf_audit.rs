@@ -135,20 +135,16 @@ fn reverse_constant_chain_graph(nodes: usize) -> Graph {
     let zero = graph.create_named_value("zero", DataType::Int64, static_shape([1]));
     graph.set_initializer(
         zero,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            0_i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 0_i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     let one = graph.create_named_value("one", DataType::Int64, static_shape([1]));
     graph.set_initializer(
         one,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![1],
-            1_i64.to_le_bytes().to_vec(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 1_i64.to_le_bytes().to_vec()).into(),
+        ),
     );
     let mut values = Vec::with_capacity(nodes + 1);
     values.push(zero);

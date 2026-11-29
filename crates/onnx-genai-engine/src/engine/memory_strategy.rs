@@ -906,7 +906,7 @@ pub(crate) fn cuda_policy_from_memory_strategy_plan(
     }
 }
 
-fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
+pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
     let order = match graph.topological_order() {
         Ok(order) => order,
         Err(error) => {
@@ -1072,11 +1072,9 @@ mod tests {
             graph.create_named_value("weight", DataType::Float32, vec![4.into(), 4.into()]);
         graph.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![4, 4],
-                vec![0; 64],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![4, 4], vec![0; 64]).into(),
+            ),
         );
         let output =
             graph.create_named_value("output", DataType::Float32, vec![1.into(), 4.into()]);

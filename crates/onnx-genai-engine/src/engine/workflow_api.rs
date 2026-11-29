@@ -356,6 +356,7 @@ impl Engine {
         request: PipelineGenerateRequest,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        let allocation_scope = self.processor_allocation_scope()?;
         let runtime = &*self.workflow;
         let mut request = request;
         if let crate::config::GeneratePrompt::Text(text) = &request.request.prompt {
@@ -385,6 +386,7 @@ impl Engine {
                 tokenizer,
                 observer.as_mut(),
                 callback,
+                allocation_scope,
             );
         }
         if runtime.dflash_diagnostic().is_some() {
@@ -394,6 +396,7 @@ impl Engine {
                 tokenizer,
                 observer.as_mut(),
                 callback,
+                allocation_scope,
             );
         }
         crate::pipeline::generation::run_declared_generation(
@@ -403,6 +406,7 @@ impl Engine {
             None,
             observer.as_mut(),
             callback,
+            allocation_scope,
         )
     }
 

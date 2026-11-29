@@ -71,7 +71,8 @@ pub use keyed_weights::{
 };
 pub use weights::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, ExpertWeightRegion,
-    NonPageableReason, Pageability, WeightRegionCatalog, WeightStore, qmoe_expert_tensor_layout,
+    ExternalMappingAdmission, ExternalMappingLease, NamedInitializer, NonPageableReason,
+    Pageability, WeightRegionCatalog, WeightStore, qmoe_expert_tensor_layout,
 };
 pub use writer::{EpContextDumpConfig, EpContextPartition, dump_ep_context};
 
@@ -149,7 +150,7 @@ pub fn load_model_with_weights(
     let path = path.as_ref();
     let bytes = read_model_binary(path)?;
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    build_from_bytes_with_weights(&bytes, model_dir, FunctionLoading::InlineAll, &[])
+    build_from_bytes_with_weights(&bytes, model_dir, FunctionLoading::InlineAll, &[], None)
 }
 
 /// Load a model and weights into source-preserving IR without lowering
@@ -249,7 +250,13 @@ pub fn load_model_bytes_with_keyed_weights(
     base_dir: impl AsRef<Path>,
     files: &[KeyedWeightFile],
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    build_from_bytes_with_weights(bytes, base_dir.as_ref(), FunctionLoading::InlineAll, files)
+    build_from_bytes_with_weights(
+        bytes,
+        base_dir.as_ref(),
+        FunctionLoading::InlineAll,
+        files,
+        None,
+    )
 }
 
 /// Load in-memory ONNX bytes and weights into source-preserving IR.
@@ -275,7 +282,7 @@ pub fn load_model_bytes_with_weights_filtered(
     base_dir: impl AsRef<Path>,
     keep_as_op: &function_inline::KeepAsOp<'_>,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    load_model_bytes_with_keyed_weights_filtered(bytes, base_dir, &[], keep_as_op)
+    load_model_bytes_with_keyed_weights_filtered(bytes, base_dir, &[], keep_as_op, None)
 }
 
 /// Combine keyed weight resolution with the execution provider's function
@@ -285,12 +292,14 @@ pub fn load_model_bytes_with_keyed_weights_filtered(
     base_dir: impl AsRef<Path>,
     files: &[KeyedWeightFile],
     keep_as_op: &function_inline::KeepAsOp<'_>,
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     build_from_bytes_with_weights(
         bytes,
         base_dir.as_ref(),
         FunctionLoading::InlineFiltered(keep_as_op),
         files,
+        admission,
     )
 }
 
@@ -299,6 +308,7 @@ fn build_from_bytes_with_weights(
     model_dir: &Path,
     function_loading: FunctionLoading<'_>,
     files: &[KeyedWeightFile],
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     let model = parse_model(bytes)?;
     validate_proto(&model)?;
@@ -311,7 +321,8 @@ fn build_from_bytes_with_weights(
     // imports before we touch the (potentially large) weight files.
     validate_opset_imports(&graph)?;
 
-    let mut store = weights::load_weights_with_keyed_files(&model, model_dir, &name_map, files)?;
+    let mut store =
+        weights::load_weights_with_keyed_files(&model, model_dir, &name_map, files, admission)?;
     attach_weights(&mut graph, &store);
     weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
 

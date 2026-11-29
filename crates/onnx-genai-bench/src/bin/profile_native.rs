@@ -387,7 +387,9 @@ fn apply_sampling_options(options: &mut GenerateOptions, args: &Args) {
 /// Build the host-side processor chain from the CLI sampling policy. Empty when
 /// sampling is OFF, so the greedy fast path stays armed.
 fn sampling_chain(args: &Args) -> ProcessorChain {
-    let mut chain = ProcessorChain::new();
+    let mut chain = ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+        1024 * 1024 * 1024,
+    ));
     if args.repetition_penalty != 1.0 {
         chain.add(Box::new(PenaltiesProcessor {
             repetition_penalty: args.repetition_penalty,
@@ -434,10 +436,10 @@ fn tokenizer_file(path: &Path) -> PathBuf {
 fn generate(
     session: &mut NativeDecodeSession,
     prompt_tokens: &[u32],
-    _tokenizer: &Tokenizer,
+    tokenizer: &Tokenizer,
     tokens: usize,
     args: &Args,
-) -> Result<Vec<u32>> {
+) -> Result<onnx_genai_engine::TokenIds> {
     let mut options = GenerateOptions {
         max_new_tokens: tokens,
         stop_on_eos: false,
@@ -448,7 +450,7 @@ fn generate(
     // otherwise the penalty/min-p run host-side on the output logits, outside
     // the captured graph replay.
     let chain = sampling_chain(args);
-    let result = native_session_generate(session, prompt_tokens, &options, &chain)?;
+    let result = native_session_generate(session, prompt_tokens, &options, &chain, tokenizer)?;
     Ok(result.token_ids)
 }
 
@@ -472,6 +474,7 @@ fn native_session_generate(
     prompt_tokens: &[u32],
     options: &GenerateOptions,
     chain: &ProcessorChain,
+    tokenizer: &Tokenizer,
 ) -> Result<GenerateResult> {
     if !options.greedy || !chain.preserves_argmax() {
         // `chain.preserves_argmax()` is the same eligibility test the engine's
@@ -506,7 +509,19 @@ fn native_session_generate(
         .decode(prompt_tokens, 0)?
         .pop()
         .context("prefill produced no logits")?;
-    let mut token_ids = Vec::with_capacity(options.max_new_tokens);
+    // The direct standalone profiler has no Engine authority. Its output scope
+    // is explicitly finite and owns the actual token destination.
+    let output_bytes = u64::try_from(
+        options
+            .max_new_tokens
+            .checked_mul(std::mem::size_of::<u32>())
+            .context("profile output token capacity overflows; lower max_new_tokens")?,
+    )?;
+    let mut token_ids = onnx_genai_engine::TokenIdsBuilder::new(
+        onnx_genai_engine::ProcessorAllocationScope::standalone(output_bytes),
+        options.max_new_tokens,
+        onnx_genai_engine::ProcessorAllocationRole::Output,
+    );
     let mut logprobs = options
         .top_logprobs
         .map(|_| Vec::with_capacity(options.max_new_tokens.max(1)));
@@ -521,7 +536,7 @@ fn native_session_generate(
             let _span = onnx_genai_ort::prof_span!("loop.sampling");
             argmax_lowest_index(&logits)
         };
-        token_ids.push(token);
+        token_ids.push(token)?;
         if token_ids.len() >= options.max_new_tokens {
             break;
         }
@@ -536,11 +551,32 @@ fn native_session_generate(
                 .context("decode produced no logits")?
         };
     }
+    let token_ids = token_ids.freeze();
+    let text_fragments = if logprobs.is_some() {
+        onnx_genai_engine::TokenTextFragments::prepare_owned(
+            Some(tokenizer),
+            token_ids.clone(),
+            &Default::default(),
+            chain.allocation_scope(),
+        )?
+    } else {
+        onnx_genai_engine::TokenTextFragments::empty()
+    };
+    let logprobs = logprobs
+        .map(|entries| {
+            onnx_genai_engine::GenerationLogprobs::prepare(
+                entries,
+                text_fragments.clone(),
+                &token_ids,
+            )
+        })
+        .transpose()?;
     Ok(GenerateResult {
         timings: None,
         retained_cache_tokens: 0,
+        text_fragments,
         preserved_tokens: Default::default(),
-        text: String::new(),
+        text: onnx_genai_engine::Utf8Text::empty(),
         token_ids,
         finish_reason: FinishReason::MaxTokens,
         tool_calls: Vec::new(),
@@ -2897,7 +2933,7 @@ fn run_native_decode_mid_flight_manager_solo_equivalence(
 
     let mut admitted_at: Vec<Option<usize>> = vec![None; requests];
     let mut finished_at: Vec<Option<usize>> = vec![None; requests];
-    let mut completed: Vec<Option<Vec<u32>>> = vec![None; requests];
+    let mut completed: Vec<Option<onnx_genai_engine::TokenIds>> = vec![None; requests];
     let mut mid_flight_admissions = 0usize;
 
     let record_admissions = |admissions: Vec<ContinuousBatchAdmission>,
@@ -3830,11 +3866,15 @@ fn main() -> Result<()> {
             &mut session,
             &dump_prompt_tokens,
             &options,
-            &ProcessorChain::new(),
+            &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+                1024 * 1024 * 1024,
+            )),
+            &tokenizer,
         )?;
         let logprobs = result
             .logprobs
-            .and_then(|entries| entries.into_iter().next())
+            .as_ref()
+            .and_then(|entries| entries.first())
             .context("native generation did not return token-0 logprobs")?;
         let top: Vec<serde_json::Value> = logprobs
             .top

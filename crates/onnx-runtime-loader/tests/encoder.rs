@@ -582,11 +582,9 @@ fn uint8_opaque_initializer_round_trips_byte_exact() {
     let blob = graph.create_named_value("blob", DataType::Uint8, vec![payload.len().into()]);
     graph.set_initializer(
         blob,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            vec![payload.len()],
-            payload.clone(),
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Uint8, vec![payload.len()], payload.clone()).into(),
+        ),
     );
     let out = graph.create_named_value("out", DataType::Uint8, vec![payload.len().into()]);
     graph.insert_node(Node::new(
@@ -648,11 +646,7 @@ fn initializer_only_graph_round_trips() {
     let w = graph.create_named_value("W", DataType::Float32, vec![2usize.into(), 2usize.into()]);
     graph.set_initializer(
         w,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Float32,
-            vec![2, 2],
-            raw.clone(),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2, 2], raw.clone()).into()),
     );
     let out =
         graph.create_named_value("out", DataType::Float32, vec![2usize.into(), 2usize.into()]);

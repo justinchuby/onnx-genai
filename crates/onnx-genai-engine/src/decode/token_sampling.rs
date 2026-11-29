@@ -413,22 +413,25 @@ pub(crate) fn propose_draft_tokens(
         .len()
         .saturating_sub(generated_tokens.len());
     let mut proposed = Vec::with_capacity(width);
-    let mut draft_generated = generated_tokens.to_vec();
-    let mut draft_text = generated_text.to_string();
+    let mut history = crate::processor_history::ProcessorHistory::new(
+        chain.allocation_scope().clone(),
+        options.max_new_tokens,
+        0,
+    );
+    history.append_tokens(generated_tokens)?;
 
     for offset in 0..width {
         let mut logits = next_draft_token_logits(draft_model, draft_state)?;
         let context = ProcessorContext {
-            prompt_tokens: draft_state.tokens[..prompt_len.min(draft_state.tokens.len())].to_vec(),
-            generated_tokens: draft_generated.clone(),
-            generated_text: draft_text.clone(),
+            prompt_tokens: &draft_state.tokens[..prompt_len.min(draft_state.tokens.len())],
+            generated_tokens: history.tokens(),
+            generated_text: if offset == 0 { generated_text } else { "" },
             step: first_step + offset,
         };
         let token = select_next_token_with_rng(logits.try_mut()?, &context, options, chain, rng)?;
         proposed.push(token);
-        draft_generated.push(token);
+        history.append_tokens(&[token])?;
         draft_state.tokens.push(token);
-        draft_text.clear();
     }
 
     Ok(proposed)

@@ -4,6 +4,8 @@ use crate::FimConfig;
 use crate::config::{
     FinishReason, GenerateConstraint, GenerateOptions, SamplerSequence, SamplerStage,
 };
+#[cfg(test)]
+use crate::logits::ProcessorTestApply as _;
 use crate::logits::{
     AdaptivePProcessor, ConstraintProcessor, DryProcessor, GrammarConstraintKind, InfillContract,
     InfillProcessor, LlguidanceConstraint, MinPProcessor, MirostatProcessor, PenaltiesProcessor,
@@ -47,12 +49,13 @@ pub(crate) fn build_processor_chain(
     tokenizer: Option<&Tokenizer>,
     has_custom_sampler: bool,
     decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    scope: crate::ProcessorAllocationScope,
 ) -> anyhow::Result<ProcessorChain> {
     anyhow::ensure!(
         options.minimum_indent == 0 || tokenizer.is_some(),
         "minimum_indent requires the model tokenizer; declare a tokenizer before requesting indentation stopping"
     );
-    let mut chain = ProcessorChain::new();
+    let mut chain = ProcessorChain::new(scope);
     chain.bind_publication_decoder(decoder.clone());
     // A temperature-zero stage still runs at its requested position. Only an
     // explicit greedy policy bypasses stochastic warpers before terminal selection.
@@ -70,253 +73,17 @@ pub(crate) fn build_processor_chain(
     }
     append_output_observers(&mut chain, options);
 
-    if let Some(constraint) = &options.constraint {
+    if options.constraint.is_some() {
         let tokenizer = tokenizer.context("constrained decoding requires a tokenizer")?;
-        let token_texts = match constraint {
-            // Raw constraints resolve their own exact byte vocabulary and consume
-            // candidate IDs. A token decoded in isolation has no stream context
-            // and may even panic in an otherwise valid composed Strip decoder.
-            GenerateConstraint::Gbnf { .. }
-            | GenerateConstraint::RawLark { .. }
-            | GenerateConstraint::LazyJsonSchema { .. } => Vec::new(),
-            _ => tokenizer_token_texts(tokenizer)?,
-        };
-        let projection = &options.response_projection;
-        let plain_prefix = match constraint {
-            GenerateConstraint::Json { prefix }
-            | GenerateConstraint::JsonSchema { prefix, .. }
-            | GenerateConstraint::Regex { prefix, .. }
-            | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::XmlToolCall { prefix, .. } => prefix.as_str(),
-            GenerateConstraint::Gbnf { .. }
-            | GenerateConstraint::RawLark { .. }
-            | GenerateConstraint::LazyJsonSchema { .. } => "",
-        };
-        anyhow::ensure!(
-            projection.is_none() || plain_prefix.is_empty(),
-            "constraint prefix conflicts with response_projection ownership; leave the constraint prefix empty and put the complete assistant prefill in response_projection"
-        );
-        let max_bytes = projection
-            .as_ref()
-            .map_or(options.max_constraint_bytes, |projection| {
-                projection.max_bytes().min(options.max_constraint_bytes)
-            });
-        let prefix = |plain: &str| {
-            projection.as_ref().map_or_else(
-                || plain.to_owned(),
-                |projection| projection.prefix().to_owned(),
-            )
-        };
-        let kind = || {
-            projection.as_ref().map_or(
-                crate::text_projection::ProjectionKind::Plain,
-                |projection| {
-                    crate::text_projection::ProjectionKind::Declared(projection.template().clone())
-                },
-            )
-        };
-        let endings = || {
-            if options.stop_on_eos {
-                terminal_token_ids(options)
-            } else {
-                Vec::new()
-            }
-        };
-        let grammar: Box<dyn crate::logits::Constraint> = match constraint {
-            GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
-                let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
-                // GBNF inspects raw pieces, including declared special tokens.
-                // Only explicitly resolved ending roles receive an EOS frame.
-                // The shared byte contract proves density and exact decoder
-                // transforms without adapter guesses based on token spelling.
-                let endings = terminal_token_ids(options);
-                if let GenerateConstraint::Gbnf {
-                    activation: Some(activation),
-                    ..
-                } = constraint
-                {
-                    Box::new(crate::gbnf::lazy::LazyGrammarConstraint::new(
-                        grammar,
-                        tokenizer,
-                        options,
-                        contract.pieces,
-                        endings,
-                        activation,
-                    )?)
-                } else {
-                    let lark = match constraint {
-                        GenerateConstraint::RawLark { .. } => {
-                            anyhow::ensure!(
-                                options.max_constraint_bytes > 0
-                                    && grammar.len() <= options.max_constraint_bytes,
-                                "raw Lark grammar is {} bytes with max_constraint_bytes={}; shorten grammar or configure a positive sufficient budget",
-                                grammar.len(),
-                                options.max_constraint_bytes
-                            );
-                            grammar.clone()
-                        }
-                        _ => {
-                            crate::gbnf::compile(grammar, options.max_constraint_bytes, tokenizer)?
-                        }
-                    };
-                    let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            LlguidanceConstraint::from_token_bytes(
-                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "",
-                            )
-                        }),
-                    ).context("compile raw grammar against the resolved model byte vocabulary; repair the grammar or tokenizer.decoder")?;
-                    Box::new(constraint.with_completion_only_eos(endings))
-                }
-            }
-
-            GenerateConstraint::LazyJsonSchema { schema, activation } => {
-                let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for lazy JSON")?
-                    .context("lazy JSON requires a resolved lossless tokenizer.decoder byte contract; use a supported raw byte decoder")?;
-                Box::new(crate::gbnf::lazy::LazyGrammarConstraint::json_schema(
-                    schema,
-                    tokenizer,
-                    options,
-                    contract,
-                    terminal_token_ids(options),
-                    activation,
-                )?)
-            }
-
-            GenerateConstraint::Json { prefix: plain } => {
-                Box::new(crate::response_constraint::ContentConstraint::json_schema(
-                    tokenizer,
-                    &serde_json::Value::Bool(true),
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            }
-            GenerateConstraint::JsonSchema {
-                schema,
-                prefix: plain,
-            } => {
-                let schema = serde_json::from_str(schema)
-                    .context("parse JSON Schema constraint; supply a valid JSON schema value")?;
-                Box::new(crate::response_constraint::ContentConstraint::json_schema(
-                    tokenizer,
-                    &schema,
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            }
-            GenerateConstraint::Regex {
-                pattern,
-                prefix: plain,
-            } => {
-                if projection.is_some()
-                    || decoder.is_some()
-                    || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
-                {
-                    Box::new(crate::response_constraint::ContentConstraint::text(
-                        tokenizer,
-                        &crate::config::TextGrammar::Regex(pattern.clone()),
-                        kind(),
-                        &prefix(plain),
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?)
-                } else {
-                    build_llguidance_constraint(
-                        GrammarConstraintKind::Regex,
-                        pattern,
-                        plain,
-                        tokenizer,
-                        &token_texts,
-                        options.eos_token_id,
-                        &terminal_token_ids(options),
-                    )?
-                }
-            }
-            GenerateConstraint::XmlToolCall {
-                grammar,
-                prefix: plain,
-            } => {
-                let (kind, prefix) = if let Some(projection) = projection {
-                    (
-                        crate::text_projection::ProjectionKind::Declared(
-                            projection.template().clone(),
-                        ),
-                        projection.prefix(),
-                    )
-                } else {
-                    (
-                        crate::text_projection::ProjectionKind::Plain,
-                        plain.as_str(),
-                    )
-                };
-                Box::new(
-                    crate::response_constraint::ContentConstraint::xml_tool_call(
-                        tokenizer,
-                        grammar,
-                        kind,
-                        prefix,
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?,
-                )
-            }
-            GenerateConstraint::Lark {
-                grammar,
-                prefix: plain,
-            } => {
-                if projection.is_some()
-                    || decoder.is_some()
-                    || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
-                {
-                    Box::new(crate::response_constraint::ContentConstraint::text(
-                        tokenizer,
-                        &crate::config::TextGrammar::Lark(grammar.clone()),
-                        kind(),
-                        &prefix(plain),
-                        max_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                        ),
-                    )?)
-                } else {
-                    build_llguidance_constraint(
-                        GrammarConstraintKind::Lark,
-                        grammar,
-                        plain,
-                        tokenizer,
-                        &token_texts,
-                        options.eos_token_id,
-                        &terminal_token_ids(options),
-                    )?
-                }
-            }
-        };
+        let CompiledConstraint {
+            constraint: grammar,
+            token_texts,
+        } = build_constraint(
+            options,
+            tokenizer,
+            decoder.clone(),
+            chain.allocation_scope(),
+        )?;
         chain.add(Box::new(ConstraintProcessor::new(
             grammar,
             token_texts,
@@ -377,6 +144,276 @@ pub(crate) fn build_processor_chain(
         chain.add(Box::new(AdaptivePProcessor::new(options.adaptive_p)?));
     }
     Ok(chain)
+}
+
+/// Canonical constraint compiler shared by ordinary sampling and authored
+/// realtime. Realtime supplies its own Native token selection and therefore
+/// consumes this exact constraint without numeric sampler stages.
+pub(crate) struct CompiledConstraint {
+    pub(crate) constraint: Box<dyn crate::logits::Constraint>,
+    pub(crate) token_texts: Vec<Option<String>>,
+}
+
+pub(crate) fn build_constraint(
+    options: &GenerateOptions,
+    tokenizer: &Tokenizer,
+    decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<CompiledConstraint> {
+    let constraint = options.constraint.as_ref().context("constraint compiler requires an explicit request constraint; install one before building its cursor")?;
+    if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some() {
+        options.validate_preserved_tokens(tokenizer)?;
+    }
+    let token_texts = match constraint {
+        // Raw constraints resolve their own exact byte vocabulary and consume
+        // candidate IDs. A token decoded in isolation has no stream context
+        // and may even panic in an otherwise valid composed Strip decoder.
+        GenerateConstraint::Gbnf { .. }
+        | GenerateConstraint::RawLark { .. }
+        | GenerateConstraint::LazyJsonSchema { .. } => Vec::new(),
+        _ => tokenizer_token_texts(tokenizer)?,
+    };
+    let projection = &options.response_projection;
+    let plain_prefix = match constraint {
+        GenerateConstraint::Json { prefix }
+        | GenerateConstraint::JsonSchema { prefix, .. }
+        | GenerateConstraint::Regex { prefix, .. }
+        | GenerateConstraint::Lark { prefix, .. }
+        | GenerateConstraint::XmlToolCall { prefix, .. } => prefix.as_str(),
+        GenerateConstraint::Gbnf { .. }
+        | GenerateConstraint::RawLark { .. }
+        | GenerateConstraint::LazyJsonSchema { .. } => "",
+    };
+    anyhow::ensure!(
+        projection.is_none() || plain_prefix.is_empty(),
+        "constraint prefix conflicts with response_projection ownership; leave the constraint prefix empty and put the complete assistant prefill in response_projection"
+    );
+    let max_bytes = projection
+        .as_ref()
+        .map_or(options.max_constraint_bytes, |projection| {
+            projection.max_bytes().min(options.max_constraint_bytes)
+        });
+    let prefix = |plain: &str| {
+        projection.as_ref().map_or_else(
+            || plain.to_owned(),
+            |projection| projection.prefix().to_owned(),
+        )
+    };
+    let kind = || {
+        projection.as_ref().map_or(
+            crate::text_projection::ProjectionKind::Plain,
+            |projection| {
+                crate::text_projection::ProjectionKind::Declared(projection.template().clone())
+            },
+        )
+    };
+    let endings = || {
+        if options.stop_on_eos {
+            terminal_token_ids(options)
+        } else {
+            Vec::new()
+        }
+    };
+    let grammar: Box<dyn crate::logits::Constraint> = match constraint {
+        GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
+            let contract = crate::byte_stream::ByteStreamContract::resolve(
+                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
+                ).context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
+            // GBNF inspects raw pieces, including declared special tokens.
+            // Only explicitly resolved ending roles receive an EOS frame.
+            // The shared byte contract proves density and exact decoder
+            // transforms without adapter guesses based on token spelling.
+            let endings = terminal_token_ids(options);
+            if let GenerateConstraint::Gbnf {
+                activation: Some(activation),
+                ..
+            } = constraint
+            {
+                Box::new(crate::gbnf::lazy::LazyGrammarConstraint::new(
+                    grammar,
+                    tokenizer,
+                    options,
+                    contract.pieces,
+                    endings,
+                    activation,
+                    scope.clone(),
+                )?)
+            } else {
+                let lark = match constraint {
+                    GenerateConstraint::RawLark { .. } => {
+                        anyhow::ensure!(
+                            options.max_constraint_bytes > 0
+                                && grammar.len() <= options.max_constraint_bytes,
+                            "raw Lark grammar is {} bytes with max_constraint_bytes={}; shorten grammar or configure a positive sufficient budget",
+                            grammar.len(),
+                            options.max_constraint_bytes
+                        );
+                        grammar.clone()
+                    }
+                    _ => crate::gbnf::compile(grammar, options.max_constraint_bytes, tokenizer)?,
+                };
+                let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            LlguidanceConstraint::from_token_bytes(
+                                GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "", scope, options.max_new_tokens)
+                        }),
+                    ).context("compile raw grammar against the resolved model byte vocabulary; repair the grammar or tokenizer.decoder")?;
+                Box::new(constraint.with_completion_only_eos(endings))
+            }
+        }
+
+        GenerateConstraint::LazyJsonSchema { schema, activation } => {
+            let contract = crate::byte_stream::ByteStreamContract::resolve(
+                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
+                ).context("resolve tokenizer.decoder byte contract for lazy JSON")?
+                    .context("lazy JSON requires a resolved lossless tokenizer.decoder byte contract; use a supported raw byte decoder")?;
+            Box::new(crate::gbnf::lazy::LazyGrammarConstraint::json_schema(
+                schema,
+                tokenizer,
+                options,
+                contract,
+                terminal_token_ids(options),
+                activation,
+                scope.clone(),
+            )?)
+        }
+
+        GenerateConstraint::Json { prefix: plain } => {
+            Box::new(crate::response_constraint::ContentConstraint::json_schema(
+                tokenizer,
+                &serde_json::Value::Bool(true),
+                kind(),
+                &prefix(plain),
+                max_bytes,
+                crate::response_constraint::ConstraintTokens::decoded(
+                    endings(),
+                    &options.effective_preserved_tokens(),
+                    decoder.clone(),
+                ),
+            )?)
+        }
+        GenerateConstraint::JsonSchema {
+            schema,
+            prefix: plain,
+        } => {
+            let schema = serde_json::from_str(schema)
+                .context("parse JSON Schema constraint; supply a valid JSON schema value")?;
+            Box::new(crate::response_constraint::ContentConstraint::json_schema(
+                tokenizer,
+                &schema,
+                kind(),
+                &prefix(plain),
+                max_bytes,
+                crate::response_constraint::ConstraintTokens::decoded(
+                    endings(),
+                    &options.effective_preserved_tokens(),
+                    decoder.clone(),
+                ),
+            )?)
+        }
+        GenerateConstraint::Regex {
+            pattern,
+            prefix: plain,
+        } => {
+            if projection.is_some()
+                || decoder.is_some()
+                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+            {
+                Box::new(crate::response_constraint::ContentConstraint::text(
+                    tokenizer,
+                    &crate::config::TextGrammar::Regex(pattern.clone()),
+                    kind(),
+                    &prefix(plain),
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?)
+            } else {
+                build_llguidance_constraint(LlguidanceInputs {
+                    kind: GrammarConstraintKind::Regex,
+                    grammar: pattern,
+                    prefix: plain,
+                    tokenizer,
+                    token_texts: &token_texts,
+                    eos_token_id: options.eos_token_id,
+                    endings: &terminal_token_ids(options),
+                    scope,
+                    max_history_tokens: options.max_new_tokens,
+                })?
+            }
+        }
+        GenerateConstraint::XmlToolCall {
+            grammar,
+            prefix: plain,
+        } => {
+            let (kind, prefix) = if let Some(projection) = projection {
+                (
+                    crate::text_projection::ProjectionKind::Declared(projection.template().clone()),
+                    projection.prefix(),
+                )
+            } else {
+                (
+                    crate::text_projection::ProjectionKind::Plain,
+                    plain.as_str(),
+                )
+            };
+            Box::new(
+                crate::response_constraint::ContentConstraint::xml_tool_call(
+                    tokenizer,
+                    grammar,
+                    kind,
+                    prefix,
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?,
+            )
+        }
+        GenerateConstraint::Lark {
+            grammar,
+            prefix: plain,
+        } => {
+            if projection.is_some()
+                || decoder.is_some()
+                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+            {
+                Box::new(crate::response_constraint::ContentConstraint::text(
+                    tokenizer,
+                    &crate::config::TextGrammar::Lark(grammar.clone()),
+                    kind(),
+                    &prefix(plain),
+                    max_bytes,
+                    crate::response_constraint::ConstraintTokens::decoded(
+                        endings(),
+                        &options.effective_preserved_tokens(),
+                        decoder.clone(),
+                    ),
+                )?)
+            } else {
+                build_llguidance_constraint(LlguidanceInputs {
+                    kind: GrammarConstraintKind::Lark,
+                    grammar,
+                    prefix: plain,
+                    tokenizer,
+                    token_texts: &token_texts,
+                    eos_token_id: options.eos_token_id,
+                    endings: &terminal_token_ids(options),
+                    scope,
+                    max_history_tokens: options.max_new_tokens,
+                })?
+            }
+        }
+    };
+    Ok(CompiledConstraint {
+        constraint: grammar,
+        token_texts,
+    })
 }
 
 fn append_sampler_stage(
@@ -680,15 +717,31 @@ pub(crate) fn push_unique_stop_sequence(
     }
 }
 
-fn build_llguidance_constraint(
+struct LlguidanceInputs<'a> {
     kind: GrammarConstraintKind,
-    grammar: &str,
-    prefix: &str,
-    tokenizer: &Tokenizer,
-    token_texts: &[Option<String>],
+    grammar: &'a str,
+    prefix: &'a str,
+    tokenizer: &'a Tokenizer,
+    token_texts: &'a [Option<String>],
     eos_token_id: Option<TokenId>,
-    endings: &[TokenId],
+    endings: &'a [TokenId],
+    scope: &'a crate::ProcessorAllocationScope,
+    max_history_tokens: usize,
+}
+fn build_llguidance_constraint(
+    inputs: LlguidanceInputs<'_>,
 ) -> anyhow::Result<Box<dyn crate::logits::Constraint>> {
+    let LlguidanceInputs {
+        kind,
+        grammar,
+        prefix,
+        tokenizer,
+        token_texts,
+        eos_token_id,
+        endings,
+        scope,
+        max_history_tokens,
+    } = inputs;
     if !prefix.is_empty() {
         let ids = (0..token_texts.len())
             .map(TokenId::try_from)
@@ -707,7 +760,13 @@ fn build_llguidance_constraint(
             }
         }
         return LlguidanceConstraint::from_token_bytes_with_prefix(
-            kind, grammar, bytes, endings, prefix,
+            kind,
+            grammar,
+            bytes,
+            endings,
+            prefix,
+            scope,
+            max_history_tokens,
         )
         .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>);
     }
@@ -716,15 +775,14 @@ fn build_llguidance_constraint(
         grammar,
         tokenizer.inner(),
         token_texts.len(),
-        eos_token_id,
-    ) {
+        eos_token_id, scope, max_history_tokens) {
         Ok(constraint) => Ok(Box::new(constraint)),
+        Err(hf_error) if hf_error.chain().any(|cause|cause.is::<onnx_runtime_memory_api::MemoryError>() || cause.is::<std::collections::TryReserveError>()) => Err(hf_error.context("admit llguidance request history before tokenizer fallback; release Host headroom or reduce max_new_tokens")),
         Err(hf_error) => LlguidanceConstraint::from_token_texts(
             kind,
             grammar,
             token_texts,
-            eos_token_id,
-        )
+            eos_token_id, scope, max_history_tokens)
         .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>)
         .with_context(|| {
             format!(
@@ -747,6 +805,7 @@ fn tokenizer_token_texts(tokenizer: &Tokenizer) -> anyhow::Result<Vec<Option<Str
     Ok(token_texts)
 }
 
+#[cfg(test)]
 pub(crate) fn select_next_token(
     logits: &mut [f32],
     context: &ProcessorContext,
@@ -754,10 +813,20 @@ pub(crate) fn select_next_token(
     chain: &ProcessorChain,
     rng_value: f32,
 ) -> anyhow::Result<TokenId> {
-    let mut sampler = default_sampler_for_options(options, rng_value);
-    select_next_token_with_sampler(logits, context, chain, &mut sampler)
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared(logits, context, options, chain, rng_value, &mut prepared)
 }
-
+pub(crate) fn select_next_token_prepared(
+    logits: &mut [f32],
+    context: &ProcessorContext,
+    options: &GenerateOptions,
+    chain: &ProcessorChain,
+    rng_value: f32,
+    prepared: &mut crate::PreparedProcessorChain,
+) -> anyhow::Result<TokenId> {
+    let mut sampler = default_sampler_for_options(options, rng_value);
+    select_next_token_prepared_with_sampler(logits, context, chain, &mut sampler, prepared)
+}
 pub(crate) fn select_next_token_with_rng(
     logits: &mut [f32],
     context: &ProcessorContext,
@@ -765,17 +834,37 @@ pub(crate) fn select_next_token_with_rng(
     chain: &ProcessorChain,
     rng: &mut crate::sampling::SamplingRng,
 ) -> anyhow::Result<TokenId> {
-    select_next_token(logits, context, options, chain, rng.value_for(options))
+    // Admission must precede the semantic RNG draw, even when a later stage
+    // will need a persistent probability or selection-history replacement.
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared(
+        logits,
+        context,
+        options,
+        chain,
+        rng.value_for(options),
+        &mut prepared,
+    )
 }
-
+#[cfg(test)]
 pub(crate) fn select_next_token_with_sampler(
     logits: &mut [f32],
     context: &ProcessorContext,
     chain: &ProcessorChain,
     sampler: &mut dyn Sampler,
 ) -> anyhow::Result<TokenId> {
-    chain.process(logits, context)?;
-    let token = sampler.sample(logits, context);
+    let mut prepared = chain.prepare(logits.len(), context)?;
+    select_next_token_prepared_with_sampler(logits, context, chain, sampler, &mut prepared)
+}
+pub(crate) fn select_next_token_prepared_with_sampler(
+    logits: &mut [f32],
+    context: &ProcessorContext,
+    chain: &ProcessorChain,
+    sampler: &mut dyn Sampler,
+    prepared: &mut crate::PreparedProcessorChain,
+) -> anyhow::Result<TokenId> {
+    chain.process_prepared(logits, context, prepared)?;
+    let token = sampler.sample(logits, context, chain.allocation_scope());
     chain.on_selected(token, context)?;
     Ok(token)
 }
@@ -830,7 +919,14 @@ mod device_portability_tests {
             ..Default::default()
         };
         options.validate().unwrap();
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(chain.names(), vec!["dynamic_temperature"]);
         assert!(!is_device_portable_chain(&chain));
         assert_eq!(
@@ -856,8 +952,14 @@ mod device_portability_tests {
     /// stages, preserving the standard device sampling configuration.
     #[test]
     fn a_top_k_top_p_chain_is_device_portable() {
-        let chain = build_processor_chain(&options_with(40, 0.95), None, false, None)
-            .expect("standard sampling options build a chain");
+        let chain = build_processor_chain(
+            &options_with(40, 0.95),
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("standard sampling options build a chain");
         assert!(
             chain.names().contains(&"top_k_top_p"),
             "expected the fused processor, got {:?}",
@@ -925,8 +1027,14 @@ mod device_portability_tests {
     /// calls `_get_logits_warper`.
     #[test]
     fn a_greedy_request_builds_no_sampling_warpers() {
-        let chain = build_processor_chain(&greedy_options(every_warper()), None, false, None)
-            .expect("greedy options build a chain");
+        let chain = build_processor_chain(
+            &greedy_options(every_warper()),
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("greedy options build a chain");
         assert!(
             chain.names().is_empty(),
             "greedy selection must not reshape the distribution, got {:?}",
@@ -945,8 +1053,14 @@ mod device_portability_tests {
                 dynamic_temperature,
                 ..every_warper()
             };
-            let chain = build_processor_chain(&options, None, false, None)
-                .expect("sampling options build a chain");
+            let chain = build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .expect("sampling options build a chain");
             let names = chain.names();
             let temperature_stage = if dynamic_temperature.is_some() {
                 "dynamic_temperature"
@@ -982,8 +1096,14 @@ mod device_portability_tests {
             stop_sequences: vec![crate::logits::StopSequence::Text("<|end|>".into())],
             ..Default::default()
         });
-        let chain =
-            build_processor_chain(&options, None, false, None).expect("options build a chain");
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("options build a chain");
         assert_eq!(
             chain.names(),
             vec!["stop_sequence", "penalties"],
@@ -1000,7 +1120,14 @@ mod device_portability_tests {
             penalty_window: Some(0),
             ..Default::default()
         });
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.is_empty());
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
@@ -1014,8 +1141,14 @@ mod device_portability_tests {
     #[test]
     fn a_custom_sampler_keeps_the_warpers_a_greedy_request_would_drop() {
         let options = greedy_options(every_warper());
-        let chain =
-            build_processor_chain(&options, None, true, None).expect("custom-sampler chain builds");
+        let chain = build_processor_chain(
+            &options,
+            None,
+            true,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("custom-sampler chain builds");
         assert!(
             chain.names().contains(&"top_k") && chain.names().contains(&"top_p"),
             "a custom sampler samples; it needs the distribution, got {:?}",
@@ -1036,7 +1169,14 @@ mod device_portability_tests {
             top_k: 2,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.names().contains(&"temperature"));
         assert!(options.selects_greedily());
         let mut logits = vec![3.0, 1.0, 2.0];
@@ -1044,7 +1184,14 @@ mod device_portability_tests {
             .process(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(logits, vec![3.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
-        let raw = build_processor_chain(&greedy_options(options), None, false, None).unwrap();
+        let raw = build_processor_chain(
+            &greedy_options(options),
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(raw.is_empty());
     }
 
@@ -1062,8 +1209,14 @@ mod device_portability_tests {
             stop_sequences: vec![crate::logits::StopSequence::Text("<|end|>".into())],
             ..Default::default()
         });
-        let chain =
-            build_processor_chain(&options, None, false, None).expect("options build a chain");
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("options build a chain");
         assert_eq!(
             chain.names(),
             vec!["stop_sequence"],
@@ -1090,8 +1243,14 @@ mod device_portability_tests {
                 ..Default::default()
             }),
         ] {
-            let chain =
-                build_processor_chain(&options, None, false, None).expect("options build a chain");
+            let chain = build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .expect("options build a chain");
             assert!(!chain.is_empty(), "the penalty must survive greedy");
             assert_eq!(
                 device_sampling_plan(&chain, &options, false, true, true),
@@ -1106,8 +1265,14 @@ mod device_portability_tests {
     #[test]
     fn dropping_the_truncation_warpers_does_not_move_the_greedy_token() {
         let raw: Vec<f32> = vec![0.5, -3.0, 9.25, 1.0, 8.5, -1.0, 2.0, 0.0];
-        let sampling_chain = build_processor_chain(&options_with(4, 0.5), None, false, None)
-            .expect("sampling options build a chain");
+        let sampling_chain = build_processor_chain(
+            &options_with(4, 0.5),
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("sampling options build a chain");
         let mut processed = raw.clone();
         sampling_chain
             .process(&mut processed, &ProcessorContext::default())
@@ -1127,8 +1292,14 @@ mod device_portability_tests {
     #[test]
     fn top_k_alone_and_top_p_alone_stay_device_portable() {
         for (top_k, top_p, expected) in [(40usize, 1.0f32, "top_k"), (0, 0.95, "top_p")] {
-            let chain = build_processor_chain(&options_with(top_k, top_p), None, false, None)
-                .expect("chain builds");
+            let chain = build_processor_chain(
+                &options_with(top_k, top_p),
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .expect("chain builds");
             assert!(
                 chain.names().contains(&expected),
                 "expected {expected}, got {:?}",
@@ -1149,8 +1320,14 @@ mod device_sampling_plan_tests {
     use crate::config::GenerateOptions;
 
     fn empty_chain() -> ProcessorChain {
-        build_processor_chain(&GenerateOptions::default(), None, false, None)
-            .expect("empty chain builds")
+        build_processor_chain(
+            &GenerateOptions::default(),
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("empty chain builds")
     }
 
     fn history_chain() -> ProcessorChain {
@@ -1158,8 +1335,14 @@ mod device_sampling_plan_tests {
             repetition_penalty: 1.2,
             ..Default::default()
         };
-        let chain =
-            build_processor_chain(&options, None, false, None).expect("penalty chain builds");
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .expect("penalty chain builds");
         assert!(!chain.is_empty(), "repetition penalty must add a processor");
         assert!(
             !is_device_portable_chain(&chain),
@@ -1299,7 +1482,14 @@ mod logit_bias_tests {
             logit_bias: [(0, LogitBias::Ban), (2, LogitBias::Add(10.0))].into(),
             ..GenerateOptions::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(!is_device_portable_chain(&chain));
         let mut logits = vec![9.0, 3.0, 1.0];
         chain
@@ -1343,6 +1533,7 @@ mod ordered_sampler_tests {
             None,
             false,
             None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap()
         .process(&mut before, &ProcessorContext::default())
@@ -1352,6 +1543,7 @@ mod ordered_sampler_tests {
             None,
             false,
             None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
         )
         .unwrap()
         .process(&mut after, &ProcessorContext::default())
@@ -1363,7 +1555,14 @@ mod ordered_sampler_tests {
     fn sampler_order_omissions_and_repetitions_are_load_bearing() {
         let mut options = options(vec![]);
         options.temperature = 0.0;
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(chain.is_empty());
         assert!(
             !options.selects_greedily(),
@@ -1376,7 +1575,14 @@ mod ordered_sampler_tests {
         options.temperature = 2.0;
         options.sampler_order =
             Some(SamplerSequence::new(vec![SamplerStage::Temperature; 2]).unwrap());
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let mut logits = vec![4.0, 0.0];
         chain
             .process(&mut logits, &ProcessorContext::default())
@@ -1390,18 +1596,34 @@ mod ordered_sampler_tests {
     #[test]
     fn sampler_device_capability_checks_order_parameters_and_real_implementation() {
         let ordered = options(vec![SamplerStage::Temperature, SamplerStage::TopP]);
-        let fixed = build_processor_chain(&ordered, None, false, None).unwrap();
+        let fixed = build_processor_chain(
+            &ordered,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(
             device_sampling_plan(&fixed, &ordered, false, true, true),
             DeviceSamplingPlan::Sampled
         );
         let reverse = options(vec![SamplerStage::TopP, SamplerStage::Temperature]);
-        let chain = build_processor_chain(&reverse, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &reverse,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(
             device_sampling_plan(&chain, &reverse, false, true, true),
             DeviceSamplingPlan::Host
         );
-        let mut wrong_params = ProcessorChain::new();
+        let mut wrong_params = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         wrong_params.add(Box::new(TemperatureProcessor {
             temperature: 3.0,
             dynamic: None,
@@ -1412,7 +1634,12 @@ mod ordered_sampler_tests {
         );
         struct Impostor;
         impl LogitProcessor for Impostor {
-            fn process(&self, logits: &mut [f32], _: &ProcessorContext) -> anyhow::Result<()> {
+            fn process(
+                &self,
+                logits: &mut [f32],
+                _: &ProcessorContext,
+                _workspace: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
                 logits.reverse();
                 Ok(())
             }
@@ -1420,7 +1647,9 @@ mod ordered_sampler_tests {
                 "temperature"
             }
         }
-        let mut impostor = ProcessorChain::new();
+        let mut impostor = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         impostor.add(Box::new(Impostor));
         assert!(!is_device_portable_chain(&impostor));
     }
@@ -1435,7 +1664,14 @@ mod ordered_sampler_tests {
             ),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(chain.names(), vec!["top_k", "temperature"]);
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
@@ -1448,16 +1684,29 @@ mod ordered_sampler_tests {
         precision_options.temperature = f32::MAX;
         precision_options.top_k = 1;
         let mut ranked_first = vec![1e-30, 2e-30];
-        build_processor_chain(&precision_options, None, false, None)
-            .unwrap()
-            .process(&mut ranked_first, &ProcessorContext::default())
-            .unwrap();
+        build_processor_chain(
+            &precision_options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap()
+        .process(&mut ranked_first, &ProcessorContext::default())
+        .unwrap();
         assert_eq!(ranked_first, vec![f32::NEG_INFINITY, 0.0]);
         precision_options.sampler_order = Some(
             SamplerSequence::new(vec![SamplerStage::Temperature, SamplerStage::TopK]).unwrap(),
         );
         let mut scaled_first = vec![1e-30, 2e-30];
-        let chain = build_processor_chain(&precision_options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &precision_options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         chain
             .process(&mut scaled_first, &ProcessorContext::default())
             .unwrap();
@@ -1477,7 +1726,14 @@ mod ordered_sampler_tests {
             ])
             .unwrap(),
         );
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(chain.names(), vec!["top_k_top_p", "temperature"]);
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
@@ -1500,20 +1756,32 @@ mod ordered_sampler_tests {
             ..Default::default()
         };
         let mut logits = vec![3.0, 3.0, -100.0, -100.0];
-        build_processor_chain(&options, None, false, None)
-            .unwrap()
-            .process(&mut logits, &ProcessorContext::default())
-            .unwrap();
+        build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap()
+        .process(&mut logits, &ProcessorContext::default())
+        .unwrap();
         assert_eq!(logits, vec![2.0, 2.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
         options.top_n_sigma = 1.0;
         options.sampler_order = Some(
             SamplerSequence::new(vec![SamplerStage::TopNSigma, SamplerStage::Temperature]).unwrap(),
         );
         let mut logits = vec![3.0, 3.0, -100.0, -100.0];
-        build_processor_chain(&options, None, false, None)
-            .unwrap()
-            .process(&mut logits, &ProcessorContext::default())
-            .unwrap();
+        build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap()
+        .process(&mut logits, &ProcessorContext::default())
+        .unwrap();
         assert_eq!(logits, vec![3.0, 3.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
     }
 
@@ -1525,7 +1793,12 @@ mod ordered_sampler_tests {
         };
         struct Feedback(Arc<AtomicUsize>);
         impl crate::logits::LogitProcessor for Feedback {
-            fn process(&self, _: &mut [f32], _: &ProcessorContext) -> anyhow::Result<()> {
+            fn process(
+                &self,
+                _: &mut [f32],
+                _: &ProcessorContext,
+                _workspace: &mut crate::ProcessorWorkspace,
+            ) -> anyhow::Result<()> {
                 Ok(())
             }
             fn name(&self) -> &str {
@@ -1540,13 +1813,20 @@ mod ordered_sampler_tests {
             fn needs_selection_feedback(&self) -> bool {
                 true
             }
-            fn on_selected(&self, _: TokenId, _: &ProcessorContext) -> anyhow::Result<()> {
+            fn on_selected(
+                &self,
+                _: TokenId,
+                _: &ProcessorContext,
+                _scope: &crate::ProcessorAllocationScope,
+            ) -> anyhow::Result<()> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         }
         let accepted = Arc::new(AtomicUsize::new(0));
-        let mut chain = ProcessorChain::new();
+        let mut chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         chain.add(Box::new(Feedback(accepted.clone())));
         let options = GenerateOptions::default();
         assert_eq!(
@@ -1584,7 +1864,14 @@ mod ordered_sampler_tests {
             ),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(chain.names(), ["temperature", "adaptive_p"]);
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
@@ -1592,18 +1879,30 @@ mod ordered_sampler_tests {
         );
         options.adaptive_p.target = -1.0;
         assert_eq!(
-            build_processor_chain(&options, None, false, None,)
-                .unwrap()
-                .names(),
+            build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+            )
+            .unwrap()
+            .names(),
             ["temperature"]
         );
         options.adaptive_p.target = 0.2;
         options.sampler_order = None;
         assert!(
-            !build_processor_chain(&options, None, false, None,)
-                .unwrap()
-                .names()
-                .contains(&"adaptive_p")
+            !build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+            )
+            .unwrap()
+            .names()
+            .contains(&"adaptive_p")
         );
         options.sampler_order = Some(SamplerSequence::new(vec![SamplerStage::AdaptiveP]).unwrap());
         options.mirostat = Some(crate::MirostatConfig {
@@ -1612,9 +1911,15 @@ mod ordered_sampler_tests {
             version: crate::MirostatVersion::V2,
         });
         assert_eq!(
-            build_processor_chain(&options, None, false, None,)
-                .unwrap()
-                .names(),
+            build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+            )
+            .unwrap()
+            .names(),
             ["temperature", "mirostat_v2"]
         );
         assert_eq!(
@@ -1640,9 +1945,15 @@ mod ordered_sampler_tests {
             ..Default::default()
         };
         assert_eq!(
-            build_processor_chain(&options, None, false, None,)
-                .unwrap()
-                .names(),
+            build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+            )
+            .unwrap()
+            .names(),
             vec!["temperature", "mirostat_v2"]
         );
     }
@@ -1658,14 +1969,14 @@ mod ordered_sampler_tests {
                 top_k: 0,
                 top_p: 0.7
             }
-            .process_with_candidate_count(&mut logits, &context, 4)
+            .process_with_candidate_count_for_test(&mut logits, &context, 4)
             .unwrap(),
             2
         );
         let mut logits = initial;
         assert_eq!(
             XtcProcessor::new(1.0, 0.2, Some(17))
-                .process_with_candidate_count(&mut logits, &context, 4)
+                .process_with_candidate_count_for_test(&mut logits, &context, 4)
                 .unwrap(),
             3
         );
@@ -1703,7 +2014,14 @@ mod ordered_sampler_tests {
             ),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, None, false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
             DeviceSamplingPlan::Greedy
@@ -1750,7 +2068,7 @@ mod ordered_sampler_tests {
         assert!(serde_json::from_value::<SamplerSequence>(serde_json::json!(["unknown"])).is_err());
         let mut logits = vec![3.0, 2.0, 1.0, f32::NEG_INFINITY];
         TopNSigmaProcessor { n: 1.0 }
-            .process(&mut logits, &ProcessorContext::default())
+            .process_for_test(&mut logits, &ProcessorContext::default())
             .unwrap();
         assert_eq!(
             logits,
@@ -1768,12 +2086,14 @@ mod json_continuation_tests {
             constraint: Some(GenerateConstraint::Json { prefix: "{".into() }),
             ..Default::default()
         };
-        let mut chain = ProcessorChain::new();
+        let mut chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
+            1024 * 1024 * 1024,
+        ));
         chain.add(Box::new(StopSequenceProcessor::new(vec![
             StopSequence::Text(":".into()),
         ])));
         let context = ProcessorContext {
-            generated_text: "\"key\":".into(),
+            generated_text: "\"key\":",
             ..Default::default()
         };
         assert_eq!(
@@ -1863,13 +2183,20 @@ mod lark_prefill_tests {
                 greedy: true,
                 ..Default::default()
             };
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut logits = vec![0.0; 32];
             chain
                 .process(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: history.clone(),
+                        generated_tokens: &history,
                         ..Default::default()
                     },
                 )
@@ -1888,7 +2215,13 @@ mod lark_prefill_tests {
             max_constraint_bytes: 2,
             ..Default::default()
         };
-        let error = match build_processor_chain(&options, Some(&tokenizer), false, None) {
+        let error = match build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        ) {
             Ok(_) => panic!("oversized raw Lark must be rejected"),
             Err(error) => error,
         };
@@ -1952,7 +2285,14 @@ mod lark_prefill_tests {
                     eos_token_id: Some(3),
                     ..Default::default()
                 };
-                let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+                let chain = build_processor_chain(
+                    &options,
+                    Some(&tokenizer),
+                    false,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                )
+                .unwrap();
                 let mut logits = [0.0; 32];
                 chain
                     .process(&mut logits, &ProcessorContext::default())
@@ -1962,7 +2302,7 @@ mod lark_prefill_tests {
                     "raw piece must retain stripped spaces"
                 );
                 let history = ProcessorContext {
-                    generated_tokens: vec![22],
+                    generated_tokens: &[22],
                     ..Default::default()
                 };
                 let mut completed = [0.0; 32];
@@ -2015,7 +2355,14 @@ mod lark_prefill_tests {
             greedy: true,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for (history, expected) in [
             (vec![], Some(31)),
             (vec![31], None),
@@ -2029,7 +2376,7 @@ mod lark_prefill_tests {
                 .process(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: history,
+                        generated_tokens: &history,
                         ..Default::default()
                     },
                 )
@@ -2061,8 +2408,14 @@ mod lark_prefill_tests {
                 activation: None,
                 grammar: format!("root ::= {literal:?}"),
             });
-            let literal_chain =
-                build_processor_chain(&literal_options, Some(&tokenizer), false, None).unwrap();
+            let literal_chain = build_processor_chain(
+                &literal_options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut logits = [0.0; 32];
             literal_chain
                 .process(&mut logits, &ProcessorContext::default())
@@ -2088,13 +2441,19 @@ mod lark_prefill_tests {
             let invalid_path = scratch.path().join(format!("{case}.json"));
             std::fs::write(&invalid_path, serde_json::to_vec(&invalid_vocab).unwrap()).unwrap();
             let invalid_tokenizer = Tokenizer::from_file(invalid_path).unwrap();
-            let error = build_processor_chain(&options, Some(&invalid_tokenizer), false, None)
-                .err()
-                .expect("unsupported byte contract must be explicit");
+            let error = build_processor_chain(
+                &options,
+                Some(&invalid_tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .err()
+            .expect("unsupported byte contract must be explicit");
             assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
         }
         let invalid_history = ProcessorContext {
-            generated_tokens: vec![31, 3],
+            generated_tokens: &[31, 3],
             ..Default::default()
         };
         assert!(chain.process(&mut [0.0; 32], &invalid_history).is_err());
@@ -2109,9 +2468,15 @@ mod lark_prefill_tests {
                 activation: None,
                 grammar: grammar.into(),
             });
-            let error = build_processor_chain(&invalid, Some(&tokenizer), false, None)
-                .err()
-                .expect("invalid token reference");
+            let error = build_processor_chain(
+                &invalid,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .err()
+            .expect("invalid token reference");
             assert!(format!("{error:#}").contains("grammar token"), "{error:#}");
         }
     }
@@ -2140,7 +2505,14 @@ mod lark_prefill_tests {
             greedy: true,
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let mut logits = vec![0.0; 32];
         chain
             .process(&mut logits, &ProcessorContext::default())
@@ -2159,7 +2531,7 @@ mod lark_prefill_tests {
                 .process(
                     &mut logits,
                     &ProcessorContext {
-                        generated_tokens: vec![token],
+                        generated_tokens: &[token],
                         ..Default::default()
                     },
                 )
@@ -2192,8 +2564,14 @@ mod lark_prefill_tests {
             ..Default::default()
         };
         for (prefix, expected) in [("", 4), ("hello", 5), ("helloworld", 3)] {
-            let chain =
-                build_processor_chain(&options(prefix), Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options(prefix),
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut logits = vec![0.0; 32];
             chain
                 .process(&mut logits, &ProcessorContext::default())
@@ -2210,8 +2588,8 @@ mod lark_prefill_tests {
                     .process(
                         &mut logits,
                         &ProcessorContext {
-                            generated_tokens: vec![5],
-                            generated_text: "world".into(),
+                            generated_tokens: &[5],
+                            generated_text: "world",
                             ..Default::default()
                         },
                     )
@@ -2220,9 +2598,15 @@ mod lark_prefill_tests {
                 assert!(!logits[4].is_finite() && !logits[5].is_finite());
             }
         }
-        let error = build_processor_chain(&options("world"), Some(&tokenizer), false, None)
-            .err()
-            .expect("invalid grammar prefill must be rejected");
+        let error = build_processor_chain(
+            &options("world"),
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .err()
+        .expect("invalid grammar prefill must be rejected");
         assert!(
             error.is::<crate::logits::ConstraintPrefixError>(),
             "{error:#}"

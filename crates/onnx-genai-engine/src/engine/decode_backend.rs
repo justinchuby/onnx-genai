@@ -274,7 +274,13 @@ mod prediction_limit_tests {
             }),
             ..Default::default()
         };
-        let mut chain = crate::processors::build_processor_chain(&options, None, false, None)?;
+        let mut chain = crate::processors::build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
         assert!(native_speculation_plan(&options, &chain).is_some());
         chain.add(Box::new(crate::logits::StopSequenceProcessor::new(vec![
             crate::logits::StopSequence::Text("stop".into()),

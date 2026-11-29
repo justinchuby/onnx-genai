@@ -2181,7 +2181,12 @@ impl NativeDecodeSession {
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
         };
-        let mut state = DecodeLoopState::new(0, options.seed, options.top_logprobs);
+        let mut state = DecodeLoopState::new(
+            0,
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
         crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
             runtime,
             &mut backend,
@@ -2326,8 +2331,12 @@ impl NativeDecodeSession {
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
         };
-        let mut state =
-            DecodeLoopState::new(prefix.cached_tokens(), options.seed, options.top_logprobs);
+        let mut state = DecodeLoopState::new(
+            prefix.cached_tokens(),
+            options.seed,
+            options.top_logprobs,
+            chain.allocation_scope().clone(),
+        );
         state.clock.prepare_prompt(prefix);
         crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
             runtime,

@@ -1,5 +1,6 @@
 //! Token sampling from processed logits.
 
+use crate::ProcessorAllocationScope;
 use crate::config::GenerateOptions;
 use crate::logits::{ProcessorContext, TokenId};
 use rand::rngs::StdRng;
@@ -38,7 +39,12 @@ impl SamplingRng {
 /// [`GenerateOptions`]. New decode paths can provide another implementation
 /// without changing token commit logic.
 pub trait Sampler: Send {
-    fn sample(&mut self, logits: &[f32], context: &ProcessorContext) -> TokenId;
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> TokenId;
     fn name(&self) -> &str;
 }
 
@@ -47,7 +53,12 @@ pub trait Sampler: Send {
 pub struct GreedySampler;
 
 impl Sampler for GreedySampler {
-    fn sample(&mut self, logits: &[f32], _context: &ProcessorContext) -> TokenId {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        _context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> TokenId {
         sample_greedy(logits)
     }
 
@@ -69,7 +80,12 @@ impl CategoricalSampler {
 }
 
 impl Sampler for CategoricalSampler {
-    fn sample(&mut self, logits: &[f32], _context: &ProcessorContext) -> TokenId {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        _context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> TokenId {
         sample_categorical(logits, self.rng_value)
     }
 
@@ -84,10 +100,15 @@ pub(crate) enum DefaultSampler {
 }
 
 impl Sampler for DefaultSampler {
-    fn sample(&mut self, logits: &[f32], context: &ProcessorContext) -> TokenId {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        context: &ProcessorContext,
+        _scope: &ProcessorAllocationScope,
+    ) -> TokenId {
         match self {
-            Self::Greedy(sampler) => sampler.sample(logits, context),
-            Self::Categorical(sampler) => sampler.sample(logits, context),
+            Self::Greedy(sampler) => sampler.sample(logits, context, _scope),
+            Self::Categorical(sampler) => sampler.sample(logits, context, _scope),
         }
     }
 
@@ -193,10 +214,24 @@ mod tests {
     fn sampler_trait_dispatch_matches_free_functions() {
         let context = ProcessorContext::default();
         let mut greedy = GreedySampler;
-        assert_eq!(greedy.sample(&[1.0, 2.0, 2.0], &context), 1);
+        assert_eq!(
+            greedy.sample(
+                &[1.0, 2.0, 2.0],
+                &context,
+                &ProcessorAllocationScope::standalone(1024)
+            ),
+            1
+        );
 
         let mut categorical = CategoricalSampler::new(0.75);
-        assert_eq!(categorical.sample(&[0.0, 0.0], &context), 1);
+        assert_eq!(
+            categorical.sample(
+                &[0.0, 0.0],
+                &context,
+                &ProcessorAllocationScope::standalone(1024)
+            ),
+            1
+        );
     }
 
     #[test]

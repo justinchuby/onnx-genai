@@ -32,17 +32,30 @@ pub fn synthetic_logits() -> Vec<f32> {
         .collect()
 }
 
-pub fn processor_context() -> ProcessorContext {
+const fn fixture_tokens<const N: usize>(modulus: TokenId) -> [TokenId; N] {
+    let mut result = [0; N];
+    let mut i = 0;
+    while i < N {
+        result[i] = i as TokenId % modulus;
+        i += 1;
+    }
+    result
+}
+const PROMPT_CONTEXT: [TokenId; 128] = fixture_tokens(97);
+const GENERATED_CONTEXT: [TokenId; 64] = fixture_tokens(31);
+pub fn processor_context() -> ProcessorContext<'static> {
     ProcessorContext {
-        prompt_tokens: (0..128).map(|token| token as TokenId % 97).collect(),
-        generated_tokens: (0..64).map(|token| token as TokenId % 31).collect(),
-        generated_text: "hello world ".repeat(8),
+        prompt_tokens: &PROMPT_CONTEXT,
+        generated_tokens: &GENERATED_CONTEXT,
+        generated_text: "hello world hello world hello world hello world hello world hello world hello world hello world ",
         step: 64,
     }
 }
 
 pub fn logit_processor_chain() -> ProcessorChain {
-    let mut chain = ProcessorChain::new();
+    let mut chain = ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
+        1024 * 1024 * 1024,
+    ));
     chain.add(Box::new(PenaltiesProcessor {
         repetition_penalty: 1.1,
         frequency_penalty: 0.2,
@@ -59,7 +72,11 @@ pub fn logit_processor_chain() -> ProcessorChain {
     chain
 }
 
-pub fn grammar_constraint(tokenizer: &Tokenizer) -> LlguidanceConstraint {
+pub fn grammar_constraint(
+    tokenizer: &Tokenizer,
+    scope: &onnx_genai_engine::ProcessorAllocationScope,
+    max_history_tokens: usize,
+) -> LlguidanceConstraint {
     let vocab = tokenizer.get_vocab(true);
     let mut token_texts = vec![None; tokenizer.get_vocab_size(false)];
     for (text, id) in vocab {
@@ -72,6 +89,8 @@ pub fn grammar_constraint(tokenizer: &Tokenizer) -> LlguidanceConstraint {
         "hello( world)*",
         &token_texts,
         Some(3),
+        scope,
+        max_history_tokens,
     )
     .expect("tiny tokenizer must support the benchmark grammar")
 }

@@ -199,7 +199,7 @@ fn inline_u8_initializer(graph: &mut Graph, name: &str) -> ValueId {
     let value = graph.create_named_value(name, DataType::Uint8, static_shape([4]));
     graph.set_initializer(
         value,
-        WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4])),
+        WeightRef::Inline(TensorData::from_raw(DataType::Uint8, vec![4], vec![0u8; 4]).into()),
     );
     value
 }
@@ -283,21 +283,27 @@ fn block_quantized_moe_graph() -> (Graph, NodeId) {
         graph.create_named_value("fc1_experts", DataType::Uint8, static_shape(weight_shape));
     graph.set_initializer(
         fc1_weight,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            weight_shape.to_vec(),
-            vec![0u8; weight_shape.iter().product()],
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Uint8,
+                weight_shape.to_vec(),
+                vec![0u8; weight_shape.iter().product()],
+            )
+            .into(),
+        ),
     );
     let fc2_weight =
         graph.create_named_value("fc2_experts", DataType::Uint8, static_shape(weight_shape));
     graph.set_initializer(
         fc2_weight,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Uint8,
-            weight_shape.to_vec(),
-            vec![0u8; weight_shape.iter().product()],
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Uint8,
+                weight_shape.to_vec(),
+                vec![0u8; weight_shape.iter().product()],
+            )
+            .into(),
+        ),
     );
     let output =
         graph.create_named_value("output", DataType::Float32, static_shape([ROWS, HIDDEN]));

@@ -369,11 +369,14 @@ fn model_node_formats(
                 if matches!(index, 2 | 4 | 6) {
                     graph.set_initializer(
                         value,
-                        WeightRef::Inline(TensorData::from_raw(
-                            input.dtype,
-                            input.shape.clone(),
-                            input.bytes.clone(),
-                        )),
+                        WeightRef::Inline(
+                            TensorData::from_raw(
+                                input.dtype,
+                                input.shape.clone(),
+                                input.bytes.clone(),
+                            )
+                            .into(),
+                        ),
                     );
                 } else {
                     graph.add_input(value);

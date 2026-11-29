@@ -1807,11 +1807,9 @@ mod tests {
         graph.add_output(y);
         graph.set_initializer(
             b,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![n, k],
-                vec![0u8; n * k * 4],
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![n, k], vec![0u8; n * k * 4]).into(),
+            ),
         );
         graph
     }

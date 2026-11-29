@@ -110,11 +110,14 @@ pub(super) fn graph(
         let value = graph.create_named_value("meta", DataType::Int64, static_shape([meta.len()]));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![meta.len()],
-                meta.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![meta.len()],
+                    meta.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                )
+                .into(),
+            ),
         );
         inputs.push(Some(value));
     }

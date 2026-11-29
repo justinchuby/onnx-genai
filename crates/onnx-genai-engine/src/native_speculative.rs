@@ -199,7 +199,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             tokenizer,
             prompt_len: prompt_tokens.len(),
             phase_profile,
-            state: DecodeLoopState::new(0, options.seed, options.top_logprobs),
+            state: DecodeLoopState::new(
+                0,
+                options.seed,
+                options.top_logprobs,
+                chain.allocation_scope().clone(),
+            ),
             // Committed tokens not yet folded into the device KV cache. Mirrors
             // `NativeLoopAdapter::pending_tokens`: the plain loop also trails the
             // KV by one committed token.
@@ -252,6 +257,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 block.state.logprobs.as_deref(),
                 options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             ),
         };
         result.map(|mut result| {
@@ -310,6 +316,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             )?));
         }
         let context_len = prompt_len + state.generated_tokens.len();
@@ -321,6 +328,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 0,
                 state.logprobs.as_deref(),
                 options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
             )?));
         }
 
@@ -467,6 +475,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
                 )?));
             }
             pending.push(token);
@@ -655,6 +664,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     0,
                     state.logprobs.as_deref(),
                     options,
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
                 )?));
             }
             if is_bonus {

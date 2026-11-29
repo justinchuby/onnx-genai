@@ -258,15 +258,20 @@ pub(crate) struct EngineMemoryGovernor {
 
 impl EngineMemoryGovernor {
     pub(crate) fn new(device: DeviceMemoryAuthority, host_bytes: u64, disk_bytes: u64) -> Self {
-        Self {
+        Self::with_local(
             device,
-            local: LedgerGovernor::new(LeaseLedger::new_for_device(
+            LedgerGovernor::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 host_bytes,
                 disk_bytes,
             )),
-        }
+        )
+    }
+
+    /// Assemble the device view without replacing pre-admitted Host/Disk books.
+    pub(crate) fn with_local(device: DeviceMemoryAuthority, local: LedgerGovernor) -> Self {
+        Self { device, local }
     }
 
     pub(crate) fn device_authority(&self) -> DeviceMemoryAuthority {

@@ -270,11 +270,7 @@ fn cuda_optional_preserves_sequence_payload_residency() {
         .collect();
     g.set_initializer(
         tensor,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![2],
-            bytes.clone(),
-        )),
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![2], bytes.clone()).into()),
     );
     let seq = op(
         &mut g,

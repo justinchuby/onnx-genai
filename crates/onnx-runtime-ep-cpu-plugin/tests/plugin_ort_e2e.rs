@@ -8016,7 +8016,7 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
             };
             graph.set_initializer(
                 id,
-                WeightRef::Inline(TensorData::from_raw(value.dtype, dims, data)),
+                WeightRef::Inline(TensorData::from_raw(value.dtype, dims, data).into()),
             );
         }
         graph.set_inputs(graph.inputs[..2].to_vec());
@@ -8039,7 +8039,7 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
                 Attribute::Tensor(tensor) => tensor.clone(),
                 other => panic!("unexpected fixture constant: {other:?}"),
             };
-            graph.set_initializer(value, WeightRef::Inline(tensor));
+            graph.set_initializer(value, WeightRef::Inline(tensor.into()));
             graph.remove_node(id);
         }
         for id in graph.values.keys().collect::<Vec<_>>() {

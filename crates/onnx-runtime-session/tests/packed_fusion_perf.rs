@@ -10,7 +10,7 @@ fn constant(g: &mut Graph, dtype: DataType, shape: &[usize], bytes: Vec<u8>) -> 
     let id = g.create_value(dtype, static_shape(shape.iter().copied()));
     g.set_initializer(
         id,
-        WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes)),
+        WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes).into()),
     );
     id
 }

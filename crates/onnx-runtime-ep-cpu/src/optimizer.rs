@@ -570,11 +570,14 @@ impl GateUpCandidate {
         );
         graph.set_initializer(
             fused_weight_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Uint8,
-                vec![total_n, k_blocks, packed_block_bytes],
-                fused_weight,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![total_n, k_blocks, packed_block_bytes],
+                    fused_weight,
+                )
+                .into(),
+            ),
         );
 
         let scales_name = format!("__nxrt_fused_projection_{first_id}_scales");
@@ -585,11 +588,10 @@ impl GateUpCandidate {
         );
         graph.set_initializer(
             fused_scale_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![total_n, k_blocks],
-                fused_scales,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![total_n, k_blocks], fused_scales)
+                    .into(),
+            ),
         );
 
         let split_name = format!("__nxrt_fused_projection_{first_id}_split");
@@ -599,7 +601,7 @@ impl GateUpCandidate {
         split_bytes.extend_from_slice(&(self.up.n as i64).to_le_bytes());
         graph.set_initializer(
             split_value,
-            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![2], split_bytes)),
+            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![2], split_bytes).into()),
         );
 
         let mut fused_shape = graph.value(self.gate.output).shape.clone();
@@ -853,11 +855,14 @@ impl ConvBnFusion {
         );
         graph.set_initializer(
             weight_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                self.weight_dims.clone(),
-                f32_to_bytes(&self.new_weight),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    self.weight_dims.clone(),
+                    f32_to_bytes(&self.new_weight),
+                )
+                .into(),
+            ),
         );
 
         let bias_value = graph.create_named_value(
@@ -867,11 +872,14 @@ impl ConvBnFusion {
         );
         graph.set_initializer(
             bias_value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![out_ch],
-                f32_to_bytes(&self.new_bias),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![out_ch],
+                    f32_to_bytes(&self.new_bias),
+                )
+                .into(),
+            ),
         );
 
         let mut conv = graph.node(self.conv_id).clone();
@@ -1258,11 +1266,9 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     );
     graph.set_initializer(
         merged_weight_vid,
-        WeightRef::Inline(TensorData::from_raw(
-            weight_dtype,
-            vec![k, total_n],
-            merged_weight_bytes,
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(weight_dtype, vec![k, total_n], merged_weight_bytes).into(),
+        ),
     );
 
     // Concatenate biases if present: each bias is [N_i], merged to [total_N].
@@ -1280,11 +1286,9 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
         let vid = graph.create_named_value(&merged_bias_name, bias_dtype, static_shape([total_n]));
         graph.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::from_raw(
-                bias_dtype,
-                vec![total_n],
-                merged_bias_bytes,
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(bias_dtype, vec![total_n], merged_bias_bytes).into(),
+            ),
         );
         Some(vid)
     } else {
@@ -1339,11 +1343,10 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     let split_sizes_bytes: Vec<u8> = split_sizes.iter().flat_map(|v| v.to_le_bytes()).collect();
     graph.set_initializer(
         split_sizes_vid,
-        WeightRef::Inline(TensorData::from_raw(
-            DataType::Int64,
-            vec![split_sizes.len()],
-            split_sizes_bytes,
-        )),
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![split_sizes.len()], split_sizes_bytes)
+                .into(),
+        ),
     );
 
     // The Split outputs reuse the ORIGINAL output ValueIds so downstream wiring
@@ -1690,11 +1693,9 @@ mod tests {
         let value = graph.create_named_value(name, DataType::Float32, static_shape(dims.to_vec()));
         graph.set_initializer(
             value,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                dims.to_vec(),
-                f32_to_bytes(data),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, dims.to_vec(), f32_to_bytes(data)).into(),
+            ),
         );
         value
     }

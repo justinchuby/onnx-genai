@@ -4,7 +4,9 @@ use crate::byte_grammar::{
 };
 use crate::byte_stream::{ByteStreamBufferExceeded, ByteStreamContract, ByteStreamState};
 use crate::json_prefix::{InvalidJsonEscape, JsonPrefix};
-use crate::logits::{Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidate, TokenId};
+use crate::logits::{
+    Constraint, ConstraintPrefixError, ProcessorContext, TokenCandidateSource, TokenId,
+};
 use crate::response_template::{
     IncompleteResponseUtf8, MissingResponseField, NonMonotonicProjection, ResponseBufferExceeded,
     projection_extension,
@@ -33,7 +35,6 @@ enum Codec {
     Canonical(Box<Tokenizer>),
 }
 
-#[derive(Clone)]
 enum DecoderState {
     Bytes(ByteStreamState),
     Canonical(TokenTextDecoder),
@@ -51,6 +52,13 @@ impl Codec {
 }
 
 impl DecoderState {
+    fn try_clone(&self) -> anyhow::Result<Self> {
+        match self {
+            Self::Bytes(state) => Ok(Self::Bytes(state.clone())),
+            Self::Canonical(state) => state.try_clone().map(Self::Canonical),
+        }
+    }
+
     fn is_identity(&self) -> bool {
         matches!(self, Self::Bytes(state) if state.is_identity())
     }
@@ -136,11 +144,79 @@ impl LogicalPrefix {
     }
 }
 
+/// Logical history is independent of retained funded capacity. Empty history
+/// has no allocator until the caller supplies its real request scope.
+#[derive(Default)]
+struct ContentTokenHistory {
+    storage: Option<crate::ProcessorArray<TokenId>>,
+    length: usize,
+}
+impl ContentTokenHistory {
+    fn capacity(&self) -> usize {
+        self.storage.as_ref().map_or(0, |storage| storage.len())
+    }
+    fn clear(&mut self) {
+        self.length = 0;
+    }
+    fn ensure_append(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.length < self.capacity(),
+            "response content history has no admitted capacity for token {}; prepare this context before advancing its decoder",
+            self.length
+        );
+        Ok(())
+    }
+    fn push(&mut self, token: TokenId) -> anyhow::Result<()> {
+        self.ensure_append()?;
+        self.storage
+            .as_mut()
+            .context("response content history owner disappeared; prepare this request again")?
+            .as_mut_slice()[self.length] = token;
+        self.length += 1;
+        Ok(())
+    }
+    fn install(
+        &mut self,
+        replacement: Option<crate::ProcessorArray<TokenId>>,
+    ) -> anyhow::Result<()> {
+        if let Some(mut replacement) = replacement {
+            // An earlier current-mask consumption may already have installed
+            // equal or larger capacity. Keep that live owner rather than
+            // publishing a stale smaller candidate during completion.
+            if replacement.len() <= self.capacity() {
+                return Ok(());
+            }
+            ensure!(
+                self.length <= replacement.len(),
+                "response content history grew beyond its prepared capacity; prepare this exact context again"
+            );
+            replacement.as_mut_slice()[..self.length].copy_from_slice(self);
+            self.storage = Some(replacement);
+        }
+        Ok(())
+    }
+}
+impl std::ops::Deref for ContentTokenHistory {
+    type Target = [TokenId];
+    fn deref(&self) -> &Self::Target {
+        self.storage
+            .as_ref()
+            .map_or(&[], |storage| &storage.as_slice()[..self.length])
+    }
+}
+
+/// Nested lazy recognizers retain this uncommitted capacity in the outer
+/// preparation. It is installed only after that outer proof is consumed.
+pub(crate) struct PreparedContentCapacity {
+    identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
+    replacement: Option<crate::ProcessorArray<TokenId>>,
+}
+
 struct State {
     projection: TextProjection,
     decoder: DecoderState,
     json: GrammarByteCursor,
-    history: Vec<TokenId>,
+    history: ContentTokenHistory,
     raw: String,
     normalized: LogicalPrefix,
     ended: bool,
@@ -171,6 +247,7 @@ impl ConstraintTokens {
 }
 
 pub(crate) struct ContentConstraint {
+    identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
     normalization: Normalization,
     projection_kind: ProjectionKind,
     prefix: String,
@@ -320,6 +397,7 @@ impl ContentConstraint {
         };
         let decoder = codec.new_state(&preserved);
         Ok(Self {
+            identity: Arc::new(crate::constraint_workspace::ConstraintOwnerIdentity),
             normalization,
             projection_kind,
             prefix: prefix.into(),
@@ -333,12 +411,42 @@ impl ContentConstraint {
                 projection,
                 decoder,
                 json,
-                history: Vec::new(),
+                history: ContentTokenHistory::default(),
                 raw,
                 normalized,
                 ended: false,
             }),
         })
+    }
+
+    pub(crate) fn prepare_capacity(
+        &self,
+        required: usize,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<PreparedContentCapacity> {
+        let state = self.state.lock().map_err(|_| {
+            anyhow::anyhow!("response content history state is poisoned; rebuild this constraint")
+        })?;
+        let replacement = if required > state.history.capacity() {
+            let capacity = required.checked_next_power_of_two().unwrap_or(required);
+            Some(scope.allocate(capacity, crate::ProcessorAllocationRole::History).context("admit response content committed token history before decoder/parser mutation; release Host headroom or shorten generation")?)
+        } else {
+            None
+        };
+        Ok(PreparedContentCapacity {
+            identity: self.identity.clone(),
+            replacement,
+        })
+    }
+    pub(crate) fn install_capacity(&self, prepared: PreparedContentCapacity) -> anyhow::Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &prepared.identity),
+            "prepared content capacity belongs to another grammar; prepare the matching lazy recognizer before consuming its history"
+        );
+        let mut state = self.state.lock().map_err(|_| {
+            anyhow::anyhow!("response content history state is poisoned; rebuild this constraint")
+        })?;
+        state.history.install(prepared.replacement)
     }
 
     fn reset(&self, state: &mut State) -> anyhow::Result<()> {
@@ -448,7 +556,7 @@ impl ContentConstraint {
             return Ok(false);
         }
         let terminal = self.endings.contains(&id);
-        let mut fork = state.decoder.clone();
+        let mut fork = state.decoder.try_clone()?;
         let bytes = self.decode(&mut fork, id, terminal, true)?;
         let retained = match &fork {
             DecoderState::Bytes(decoder) => decoder.retained_bytes(),
@@ -806,13 +914,26 @@ impl ContentConstraint {
     /// Test end of the logical decoded text without inventing an EOS token.
     /// Ordinary ending tokens may contain real grammar characters; checking a
     /// candidate ending is therefore different from checking existing output.
-    pub(crate) fn can_finish(&self, context: &ProcessorContext) -> anyhow::Result<bool> {
-        self.allowed_next_tokens(context, &[])?;
+    pub(crate) fn can_finish(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<bool> {
+        let mut prepared = self.prepare(context, scope)?;
+        self.can_finish_prepared(context, &mut prepared)
+    }
+
+    pub(crate) fn can_finish_prepared(
+        &self,
+        context: &ProcessorContext,
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<bool> {
+        self.allowed_next_tokens(context, TokenCandidateSource::empty(), &mut [], prepared)?;
         let mut state = self.state.lock().map_err(|_| anyhow::anyhow!("response content constraint state is poisoned; restart generation with a fresh constraint"))?;
         if state.ended {
             return Ok(true);
         }
-        let mut decoder = state.decoder.clone();
+        let mut decoder = state.decoder.try_clone()?;
         let pending = match (&self.codec, &mut decoder) {
             (Codec::Bytes(_), DecoderState::Bytes(state)) => state.finish(self.max_bytes)?,
             (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => {
@@ -868,7 +989,7 @@ impl ContentConstraint {
                 if terminal {
                     text.push_str(&state.finish(tokenizer)?);
                 } else if preview {
-                    text.push_str(&state.clone().finish(tokenizer)?);
+                    text.push_str(&state.try_clone()?.finish(tokenizer)?);
                 }
                 Ok(text.into_bytes())
             }
@@ -879,9 +1000,10 @@ impl ContentConstraint {
     }
 
     fn advance(&self, state: &mut State, id: TokenId) -> anyhow::Result<()> {
+        state.history.ensure_append()?;
         let bytes = self.decode(&mut state.decoder, id, self.endings.contains(&id), false)?;
         self.advance_bytes(state, &bytes, self.endings.contains(&id))?;
-        state.history.push(id);
+        state.history.push(id)?;
         state.ended = self.endings.contains(&id);
         Ok(())
     }
@@ -929,13 +1051,53 @@ impl ContentConstraint {
 }
 
 impl Constraint for ContentConstraint {
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        // Candidate previews never append committed history. Synchronizing an
+        // ordinary mask needs exactly the supplied token count.
+        let capacity = self.prepare_capacity(context.generated_tokens.len(), scope)?;
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            capacity.replacement,
+        ))
+    }
+    fn prepare_advance(
+        &self,
+        context: &ProcessorContext,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        let required = context
+            .generated_tokens
+            .len()
+            .checked_add(1)
+            .context("response content quantum history length overflows; shorten generation")?;
+        let capacity = self.prepare_capacity(required, scope)?;
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            capacity.replacement,
+        )
+        .for_successor(context))
+    }
+
     fn allowed_next_tokens(
         &self,
         context: &ProcessorContext,
-        candidates: &[TokenCandidate],
-    ) -> anyhow::Result<Vec<bool>> {
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        candidates.validate_mask(allowed)?;
+        let replacement = prepared.take_history(context, &self.identity)?;
         let mut state = self.state.lock().map_err(|_|anyhow::anyhow!(
             "response content constraint state is poisoned; restart this generation with a fresh constraint"))?;
+        state.history.install(replacement)?;
         if !context.generated_tokens.starts_with(&state.history) {
             self.reset(&mut state)?;
         }
@@ -949,10 +1111,11 @@ impl Constraint for ContentConstraint {
                 self.advance(&mut state, id)?;
             }
             if state.ended {
-                return Ok(vec![false; candidates.len()]);
+                allowed.fill(false);
+                return Ok(());
             }
             if candidates.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             if let (Some(vocabulary), Codec::Bytes(contract)) =
                 (&self.plain_vocabulary, &self.codec)
@@ -964,15 +1127,15 @@ impl Constraint for ContentConstraint {
                     && state.raw.ends_with([' ', '\t', '\r', '\n'])
                     && !state.normalized.canonical().ends_with([' ', '\t', '\r', '\n']))
             {
-                let pending = state
-                    .projection
-                    .plain_pending()?
-                    .context("compiled plain JSON vocabulary requires a plain text projection")?
-                    .to_vec();
-                let mask = state.json.vocabulary_mask(vocabulary, &pending)?;
-                return candidates
-                    .iter()
-                    .map(|candidate| {
+                let mask = {
+                    let current = &mut *state;
+                    let pending = current.projection.plain_pending()?.context(
+                        "compiled plain JSON vocabulary requires a plain text projection",
+                    )?;
+                    current.json.vocabulary_mask(vocabulary, pending)?
+                };
+                for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                    *target = {
                         let id = candidate.token_id;
                         let piece = contract.pieces.get(id as usize);
                         // The trie walks literal model bytes. Escapes and DEL
@@ -990,34 +1153,32 @@ impl Constraint for ContentConstraint {
                             && !(state.normalized.canonical().is_empty()
                                 && piece.first().is_some_and(u8::is_ascii_whitespace))
                         {
-                            Ok((id as usize) < mask.len()
+                            (id as usize) < mask.len()
                                 && mask.get(id as usize)
-                                && state.projection.can_append_plain(piece.len()))
+                                && state.projection.can_append_plain(piece.len())
                         } else {
-                            self.token_allowed(&mut state, id)
+                            self.token_allowed(&mut state, id)?
                         }
-                    })
-                    .collect();
+                    };
+                }
+                return Ok(());
             }
-            candidates
-                .iter()
-                .map(|candidate| {
-                    if self.plain_vocabulary.is_some()
-                        && state.normalized.has_pending_escape()
-                        && state.decoder.is_identity()
-                        && let Codec::Bytes(contract) = &self.codec
-                        && !contract
-                            .pieces
-                            .get(candidate.token_id as usize)
-                            .is_some_and(|piece| {
-                                state.normalized.pending_piece_syntax_viable(piece)
-                            })
-                    {
-                        return Ok(false);
-                    }
-                    self.token_allowed(&mut state, candidate.token_id)
-                })
-                .collect()
+            for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+                if self.plain_vocabulary.is_some()
+                    && state.normalized.has_pending_escape()
+                    && state.decoder.is_identity()
+                    && let Codec::Bytes(contract) = &self.codec
+                    && !contract
+                        .pieces
+                        .get(candidate.token_id as usize)
+                        .is_some_and(|piece| state.normalized.pending_piece_syntax_viable(piece))
+                {
+                    *target = false;
+                    continue;
+                }
+                *target = self.token_allowed(&mut state, candidate.token_id)?;
+            }
+            Ok(())
         })();
         match result {
             Err(operation) => {
@@ -1044,10 +1205,14 @@ impl Constraint for ContentConstraint {
 
 #[cfg(test)]
 mod tests {
+    use crate::logits::TokenCandidate;
+    macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
+
     use super::*;
     use crate::config::{GenerateConstraint, GenerateOptions};
     use crate::processors::build_processor_chain;
     use crate::response_template::ResponseTemplate;
+    use crate::token_candidate::ConstraintMaskTestExt as _;
     use serde_json::{Value, json};
 
     fn tokenizer(byte_level: bool) -> Tokenizer {
@@ -1082,6 +1247,130 @@ mod tests {
         Tokenizer::from_file(path).unwrap()
     }
 
+    fn history_constraint() -> ContentConstraint {
+        ContentConstraint::text(
+            &tokenizer(false),
+            &crate::config::TextGrammar::Regex("hello world".into()),
+            ProjectionKind::Plain,
+            "",
+            4096,
+            ConstraintTokens::decoded(vec![3], &Default::default(), None),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn content_history_quota_refusal_precedes_decoder_mutation_and_retry_preserves_truncated_backing()
+     {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(12);
+        let constraint = history_constraint();
+        let source = [TokenCandidate {
+            token_id: 3,
+            text: "",
+            is_eos: true,
+        }];
+        let candidates = TokenCandidateSource::from_slice(&source);
+        let context = ProcessorContext {
+            generated_tokens: &[4, 5],
+            ..Default::default()
+        };
+        let blocker = scope
+            .allocate::<u8>(5, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let failure = constraint
+            .prepare(&context, &scope)
+            .err()
+            .expect("eight-byte history must not fit beside the five-byte blocker");
+        assert!(format!("{failure:#}").contains("response content committed token history"));
+        {
+            let state = constraint.state.lock().unwrap();
+            assert!(state.history.is_empty());
+            assert_eq!(state.history.capacity(), 0);
+            assert!(state.raw.is_empty());
+        }
+        assert_eq!(scope.memory_governor().used(Tier::Host), 5);
+        drop(blocker);
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        assert_eq!(
+            constraint.state.lock().unwrap().history.capacity(),
+            0,
+            "preparation owns but does not publish replacement storage"
+        );
+        let mut allowed = [false];
+        constraint
+            .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
+            .unwrap();
+        assert_eq!(allowed, [true]);
+        let pointer = constraint.state.lock().unwrap().history.as_ptr();
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        for (history, complete) in [(&[4][..], false), (&[4, 5][..], true)] {
+            let context = ProcessorContext {
+                generated_tokens: history,
+                ..Default::default()
+            };
+            let mut prepared = constraint.prepare(&context, &scope).unwrap();
+            constraint
+                .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
+                .unwrap();
+            assert_eq!(allowed, [complete]);
+            assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+            assert_eq!(scope.memory_governor().used(Tier::Host), 8);
+        }
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn content_history_capacity_stages_old_plus_new_peak_and_copies_current_prefix_only_at_commit()
+    {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(24);
+        let constraint = history_constraint();
+        let context = ProcessorContext {
+            generated_tokens: &[4, 5],
+            ..Default::default()
+        };
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::empty(),
+                &mut [],
+                &mut prepared,
+            )
+            .unwrap();
+        let pointer = constraint.state.lock().unwrap().history.as_ptr();
+        let blocker = scope
+            .allocate::<u8>(8, crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        assert!(constraint.prepare_capacity(4, &scope).is_err());
+        assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        drop(blocker);
+        let candidate = constraint.prepare_capacity(4, &scope).unwrap();
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            24,
+            "old and unpublished new capacities remain funded simultaneously"
+        );
+        assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        constraint.install_capacity(candidate).unwrap();
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[4, 5]);
+        assert_ne!(constraint.state.lock().unwrap().history.as_ptr(), pointer);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 16);
+        let wrong = history_constraint();
+        let candidate = constraint
+            .prepare_capacity(8, &crate::ProcessorAllocationScope::standalone(32))
+            .unwrap();
+        assert!(
+            wrong.install_capacity(candidate).is_err(),
+            "capacity proof cannot transfer across recognizer identities"
+        );
+        drop(constraint);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+    }
+
     #[test]
     fn raw_json_seed_handles_partial_utf8_rejection_and_reactivation() {
         let tokenizer = tokenizer(true);
@@ -1101,26 +1390,54 @@ mod tests {
         )
         .unwrap();
         constraint.seed_raw_bytes(b"\"\xc3").unwrap();
-        assert!(!constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            !constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         let candidate = TokenCandidate {
             token_id: 5,
-            text: String::new(),
+            text: "",
             is_eos: false,
         };
-        assert_eq!(
+        assert_mask_eq!(
             constraint
-                .allowed_next_tokens(&ProcessorContext::default(), &[candidate])
+                .mask_owned_for_test(&ProcessorContext::default(), &[candidate])
                 .unwrap(),
             [true]
         );
         assert!(constraint.seed_raw_bytes(b"\"wrong\"").is_err());
         constraint.seed_raw_bytes("\"é\"".as_bytes()).unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         constraint.seed_raw_bytes(b"\"\\u00e9\"").unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
         assert!(constraint.seed_raw_bytes(&[b' '; 129]).is_err());
         constraint.seed_raw_bytes("\"é\"".as_bytes()).unwrap();
-        assert!(constraint.can_finish(&ProcessorContext::default()).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext::default(),
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1145,16 +1462,16 @@ mod tests {
         .unwrap();
         let eos = [TokenCandidate {
             token_id: 3,
-            text: "<eos>".into(),
+            text: "<eos>",
             is_eos: true,
         }];
         for (tokens, expected) in [(vec![], false), (vec![4], false), (vec![4, 5], true)] {
             let context = ProcessorContext {
-                generated_tokens: tokens,
+                generated_tokens: &tokens,
                 ..Default::default()
             };
-            assert_eq!(
-                grammar.allowed_next_tokens(&context, &eos).unwrap(),
+            assert_mask_eq!(
+                grammar.mask_owned_for_test(&context, &eos).unwrap(),
                 [expected]
             );
         }
@@ -1172,12 +1489,19 @@ mod tests {
         )
         .unwrap();
         let context = ProcessorContext {
-            generated_tokens: vec![4, 5],
+            generated_tokens: &[4, 5],
             ..Default::default()
         };
-        assert!(plain.can_finish(&context).unwrap());
-        assert_eq!(
-            plain.allowed_next_tokens(&context, &eos).unwrap(),
+        assert!(
+            plain
+                .can_finish(
+                    &context,
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
+        assert_mask_eq!(
+            plain.mask_owned_for_test(&context, &eos).unwrap(),
             [false],
             "an ordinary ending piece would add unwanted text after the completed root"
         );
@@ -1211,13 +1535,26 @@ mod tests {
                     *prefix = "unowned prefix".to_owned();
                 }
                 assert!(
-                    build_processor_chain(&ambiguous, Some(&tokenizer), false, None,)
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("response_projection")
+                    build_processor_chain(
+                        &ambiguous,
+                        Some(&tokenizer),
+                        false,
+                        None,
+                        crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("response_projection")
                 );
-                let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+                let chain = build_processor_chain(
+                    &options,
+                    Some(&tokenizer),
+                    false,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                )
+                .unwrap();
                 let initial = mask(&chain, &[]);
                 assert!(initial[22].is_finite());
                 assert!(!initial[23].is_finite());
@@ -1305,7 +1642,7 @@ mod tests {
             .process(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: ids.into(),
+                    generated_tokens: ids,
                     ..Default::default()
                 },
             )
@@ -1336,7 +1673,7 @@ mod tests {
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -1382,14 +1719,14 @@ mod tests {
                 reference.plain_vocabulary = None;
                 for end in 0..=sequence.len() {
                     let context = ProcessorContext {
-                        generated_tokens: sequence[..end].to_vec(),
+                        generated_tokens: &sequence[..end],
                         ..Default::default()
                     };
-                    let actual = fast.allowed_next_tokens(&context, &candidates).unwrap();
-                    assert_eq!(
+                    let actual = fast.mask_owned_for_test(&context, &candidates).unwrap();
+                    assert_mask_eq!(
                         actual,
                         reference
-                            .allowed_next_tokens(&context, &candidates)
+                            .mask_owned_for_test(&context, &candidates)
                             .unwrap(),
                         "history={:?}",
                         context.generated_tokens
@@ -1447,15 +1784,15 @@ mod tests {
             let candidates = (0..32)
                 .map(|token_id| TokenCandidate {
                     token_id,
-                    text: String::new(),
+                    text: "",
                     is_eos: token_id == 3,
                 })
                 .collect::<Vec<_>>();
             let allowed = |history: Vec<u32>| {
                 constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
-                            generated_tokens: history,
+                            generated_tokens: &history,
                             ..Default::default()
                         },
                         &candidates,
@@ -1494,9 +1831,9 @@ mod tests {
                 )
                 .unwrap();
                 let mask = bounded
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
-                            generated_tokens: vec![4],
+                            generated_tokens: &[4],
                             ..Default::default()
                         },
                         &candidates,
@@ -1571,14 +1908,14 @@ mod tests {
             let candidates = (0..32)
                 .map(|token_id| TokenCandidate {
                     token_id,
-                    text: String::new(),
+                    text: "",
                     is_eos: token_id == 3,
                 })
                 .collect::<Vec<_>>();
             let actual = constraint
-                .allowed_next_tokens(
+                .mask_owned_for_test(
                     &ProcessorContext {
-                        generated_tokens: history.clone(),
+                        generated_tokens: &history,
                         ..Default::default()
                     },
                     &candidates,
@@ -1587,9 +1924,9 @@ mod tests {
             assert_eq!(actual[allowed_id], expected, "{strips}");
             if strips.as_array().unwrap().len() == 1 && strips[0]["stop"] == 2 {
                 let pending = constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
-                            generated_tokens: vec![10, 9, 9],
+                            generated_tokens: &[10, 9, 9],
                             ..Default::default()
                         },
                         &candidates,
@@ -1598,9 +1935,9 @@ mod tests {
                 assert!(!pending[3]);
                 assert!(pending[9]);
                 let final_mask = constraint
-                    .allowed_next_tokens(
+                    .mask_owned_for_test(
                         &ProcessorContext {
-                            generated_tokens: vec![10, 9, 9, 9],
+                            generated_tokens: &[10, 9, 9, 9],
                             ..Default::default()
                         },
                         &candidates,
@@ -1637,9 +1974,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let error = build_processor_chain(&options, Some(&tokenizer), false, None)
-            .err()
-            .unwrap();
+        let error = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .err()
+        .unwrap();
         let message = format!("{error:#}");
         assert!(
             message.contains("vocabulary token") && message.contains("tokenizer.decoder"),
@@ -1676,20 +2019,22 @@ mod tests {
             tokenizer.inner(),
             32,
             Some(3),
+            &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+            4096,
         )
         .unwrap();
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
         assert!(
             legacy
-                .allowed_next_tokens(
+                .mask_owned_for_test(
                     &ProcessorContext {
-                        generated_tokens: vec![23],
+                        generated_tokens: &[23],
                         ..Default::default()
                     },
                     &candidates
@@ -1704,7 +2049,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for opening in [22u32, 23] {
             assert!(mask(&chain, &[])[opening as usize].is_finite());
             assert!(mask(&chain, &[opening])[4].is_finite());
@@ -1733,8 +2085,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain =
-            build_processor_chain(&declared_options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &declared_options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for opening in [22u32, 23] {
             assert!(mask(&chain, &[])[opening as usize].is_finite());
             assert!(mask(&chain, &[opening])[4].is_finite());
@@ -1803,7 +2161,7 @@ mod tests {
         let candidates = (0..32)
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -1826,13 +2184,13 @@ mod tests {
             vec![],
         ] {
             let context = ProcessorContext {
-                generated_tokens: history.clone(),
+                generated_tokens: &history,
                 ..Default::default()
             };
-            assert_eq!(
-                fast.allowed_next_tokens(&context, &candidates).unwrap(),
+            assert_mask_eq!(
+                fast.mask_owned_for_test(&context, &candidates).unwrap(),
                 reference
-                    .allowed_next_tokens(&context, &candidates)
+                    .mask_owned_for_test(&context, &candidates)
                     .unwrap(),
                 "{history:?}"
             );
@@ -1862,7 +2220,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(mask(&chain, &[])[4].is_finite());
         let pending = mask(&chain, &[4, 5, 6, 6, 7]);
         assert!(pending[8].is_finite() && !pending[9].is_finite() && !pending[3].is_finite());
@@ -1874,7 +2239,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { prefix, .. }) = &mut options.constraint {
             *prefix = "\"A".into();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(
             mask(&chain, &[])[16].is_finite(),
             "ordinary EOS quote finishes the actual JSON text"
@@ -1882,7 +2254,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { prefix, .. }) = &mut options.constraint {
             *prefix = "\"A\"".into();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(
             !mask(&chain, &[])[16].is_finite(),
             "EOS roles do not erase ordinary quote bytes"
@@ -1909,7 +2288,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
             *schema = json!({"const":"A"}).to_string();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for history in [
             vec![22],
             vec![22, 4],
@@ -1946,7 +2332,14 @@ mod tests {
                 &format!("A[r]old[/r]{}", &spelling[..split]),
                 &tokenizer,
             );
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             let mut history = Vec::new();
             for &id in &ids[split..] {
                 assert!(
@@ -1969,7 +2362,14 @@ mod tests {
         if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
             *schema = json!({"const":"é"}).to_string();
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let first = mask(&chain, &[22]);
         assert!(first[4].is_finite());
         assert!(
@@ -2006,7 +2406,14 @@ mod tests {
             let prefix: String = "A[r]old[/r]".into();
             project(&mut options, template, &prefix, &tokenizer);
         }
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         assert!(mask(&chain, &[22])[4].is_finite());
         assert!(!mask(&chain, &[22])[16].is_finite());
         assert!(mask(&chain, &[22, 4])[5].is_finite());
@@ -2021,7 +2428,14 @@ mod tests {
             if let Some(GenerateConstraint::JsonSchema { schema, .. }) = &mut options.constraint {
                 *schema = json!({"const":value}).to_string();
             }
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             assert_eq!(mask(&chain, &[22])[6].is_finite(), space_allowed);
             if space_allowed {
                 assert!(mask(&chain, &[22, 6])[23].is_finite());
@@ -2048,7 +2462,14 @@ mod tests {
                 let prefix: String = "A<c>".into();
                 project(&mut options, template, &prefix, &tokenizer);
             }
-            let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+            let chain = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
             // C3 cannot extend X終, so the complete X closes content before it.
             assert!(mask(&chain, &[22, 23])[4].is_finite());
             assert!(mask(&chain, &[22, 23, 4])[5].is_finite());
@@ -2079,7 +2500,14 @@ mod tests {
             });
         }
         options.max_constraint_bytes = 64;
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         let initial = mask(&chain, &[]);
         assert!(
             !initial[3].is_finite(),
@@ -2109,7 +2537,14 @@ mod tests {
                         .to_owned();
                     project(&mut options, template, &prefix, &tokenizer);
                 }
-                let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+                let chain = build_processor_chain(
+                    &options,
+                    Some(&tokenizer),
+                    false,
+                    None,
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                )
+                .unwrap();
                 let mut logits = vec![0.0; 34];
                 chain
                     .process(&mut logits, &ProcessorContext::default())
@@ -2120,7 +2555,7 @@ mod tests {
                 );
                 assert!(!logits[32].is_finite() && !logits[33].is_finite());
                 let context = ProcessorContext {
-                    generated_tokens: vec![22],
+                    generated_tokens: &[22],
                     ..Default::default()
                 };
                 let mut logits = vec![0.0; 34];
@@ -2137,26 +2572,39 @@ mod tests {
     fn response_json_processor_replays_history_replacements_and_recovers_rejections() {
         let tokenizer = tokenizer(false);
         let options = options(&tokenizer);
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None).unwrap();
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
         for ids in [vec![], vec![25], vec![22], vec![25], vec![], vec![22]] {
             let context = ProcessorContext {
-                generated_tokens: ids,
+                generated_tokens: &ids,
                 ..Default::default()
             };
             let mut actual = vec![0.0; 32];
             let mut expected = actual.clone();
             chain.process(&mut actual, &context).unwrap();
-            build_processor_chain(&options, Some(&tokenizer), false, None)
-                .unwrap()
-                .process(&mut expected, &context)
-                .unwrap();
+            build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap()
+            .process(&mut expected, &context)
+            .unwrap();
             assert_eq!(actual, expected);
         }
         let error = chain
             .process(
                 &mut [0.0; 32],
                 &ProcessorContext {
-                    generated_tokens: vec![23],
+                    generated_tokens: &[23],
                     ..Default::default()
                 },
             )
@@ -2170,7 +2618,7 @@ mod tests {
             .process(
                 &mut logits,
                 &ProcessorContext {
-                    generated_tokens: vec![22],
+                    generated_tokens: &[22],
                     ..Default::default()
                 },
             )
@@ -2209,7 +2657,7 @@ mod tests {
             .into_iter()
             .map(|token_id| TokenCandidate {
                 token_id,
-                text: String::new(),
+                text: "",
                 is_eos: token_id == 3,
             })
             .collect::<Vec<_>>();
@@ -2220,27 +2668,34 @@ mod tests {
                 .unwrap()]
         };
         let mask = constraint
-            .allowed_next_tokens(&ProcessorContext::default(), &candidates)
+            .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(allows(&mask, 4));
         assert!(!allows(&mask, 3));
         assert!(!allows(&mask, 6));
         let context = ProcessorContext {
-            generated_tokens: vec![4],
+            generated_tokens: &[4],
             ..Default::default()
         };
         let mask = constraint
-            .allowed_next_tokens(&context, &candidates)
+            .mask_owned_for_test(&context, &candidates)
             .unwrap();
         assert!(allows(&mask, 5));
         assert!(!allows(&mask, 3));
         assert!(!allows(&mask, 4));
         assert!(!allows(&mask, 6));
         let context = ProcessorContext {
-            generated_tokens: vec![4, 5],
+            generated_tokens: &[4, 5],
             ..Default::default()
         };
-        assert!(constraint.can_finish(&context).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &context,
+                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                )
+                .unwrap()
+        );
     }
 }
 

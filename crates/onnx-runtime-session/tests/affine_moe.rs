@@ -1,6 +1,4 @@
-use onnx_runtime_ir::{
-    Attribute as A, DataType as D, Graph, Node, NodeId, TensorData, ValueId, static_shape,
-};
+use onnx_runtime_ir::{Attribute as A, DataType as D, Graph, Node, NodeId, ValueId, static_shape};
 use onnx_runtime_ir::{dequantize_packed::Format, routed_moe::OP};
 use onnx_runtime_session::{InferenceSession, Tensor};
 

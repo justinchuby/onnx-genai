@@ -30,11 +30,27 @@ pub(crate) mod kv_sizing;
 pub mod logits;
 pub mod logits_batch;
 pub mod processor_memory;
+pub mod processor_workspace;
+pub use logits::PreparedProcessorChain;
+mod canonical_decode_bound;
+pub use canonical_decode_bound::TokenTextFragments;
+mod generation_probabilities;
+pub use generation_probabilities::GenerationLogprobs;
+mod generation_payload;
+mod processor_history;
+mod publication_decoder;
+pub use generation_payload::{
+    OwnedBytes, OwnedBytesBuilder, PreparedBytesAppend, PreparedTextAppend, PreparedTokenAppend,
+    TokenIds, TokenIdsBuilder, TokenIdsIntoIter, Utf8Text, Utf8TextBuilder,
+};
 pub use logits_batch::{LogitsBatch, LogitsRow};
 pub use processor_memory::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,
+    ProcessorExternalAdmission,
 };
+pub use processor_workspace::ProcessorWorkspace;
 mod memory_authority;
+mod model_f32_weights;
 #[cfg(feature = "native-backend")]
 pub mod native_decode;
 pub mod native_decode_device;
@@ -244,3 +260,10 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         ..EngineConfig::default()
     }
 }
+pub mod token_candidate;
+pub use token_candidate::{TokenCandidate, TokenCandidateSource};
+
+mod realtime_mask;
+
+pub mod constraint_workspace;
+pub use constraint_workspace::PreparedConstraint;

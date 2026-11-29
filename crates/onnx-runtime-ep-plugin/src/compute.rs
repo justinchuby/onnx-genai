@@ -343,7 +343,9 @@ impl ShapeInference {
     pub(crate) fn for_graph_node(
         node: &Node,
         graph: &onnx_runtime_ir::Graph,
-        metadata: Option<&std::collections::HashMap<String, onnx_runtime_ir::TensorData>>,
+        metadata: Option<
+            &std::collections::HashMap<String, std::sync::Arc<onnx_runtime_ir::TensorData>>,
+        >,
         shapes: &[Vec<Option<usize>>],
         outputs: usize,
     ) -> Self {
@@ -8630,11 +8632,9 @@ fn after() {}
         ));
         graph.set_initializer(
             axes,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Int64,
-                vec![1],
-                0i64.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 0i64.to_le_bytes().to_vec()).into(),
+            ),
         );
         let planned = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
         assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![0]));

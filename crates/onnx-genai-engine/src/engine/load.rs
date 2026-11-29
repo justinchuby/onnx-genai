@@ -6,6 +6,7 @@ use crate::memory_authority::{
     DeviceCompatibilityDomain, EngineMemoryGovernor, MemoryAuthorityProvider,
     SharedMemoryAuthorityProvider,
 };
+use crate::model_f32_weights::F32WeightAllocator;
 
 /// Typed refusal for an ORT session-worker configuration the loaded engine
 /// cannot execute safely.
@@ -1024,11 +1025,52 @@ impl Engine {
             crate::keyed_weights::GraphWeightFiles::resolve(&model_directory.root, &metadata)?;
         let graph_files = graph_weights.for_graph(&model_directory.model_path)?;
         let keyed_weight_files = graph_files.map_or(&[][..], |files| files.containers.as_slice());
+        // No external decoder payload may be opened by CPU planning before
+        // its final Engine Host authority and process manager exist.
+        let host_planning =
+            if matches!(native_device, crate::native_decode::NativeDecodeDevice::Cpu) {
+                Some(
+                    super::governor::HostPlanningDomain::resolve(
+                        &config.limits,
+                        native_device.cuda_index(),
+                        authority_provider,
+                    )
+                    .context("resolve Native Host domain before decoder weight planning")?,
+                )
+            } else {
+                None
+            };
+        let fixed_mapping_admission = host_planning
+            .as_ref()
+            .map(|planning| planning.mapping_admission())
+            .transpose()
+            .context("register Native fixed Host mappings before decoder planning")?;
         let model_weight_bytes = device_weight_package_bytes(&model_directory.model_path);
-        let graph_memory = analyze_model_memory_with_keyed_weights(
-            &model_directory.model_path,
-            keyed_weight_files,
-        );
+        let cpu_planning = fixed_mapping_admission
+            .as_ref()
+            .map(|admission| {
+                super::fixed_weights::CpuPlanningGraph::load(
+                    &model_directory.model_path,
+                    keyed_weight_files,
+                    Arc::clone(admission),
+                )
+                .context("load Native CPU planning graph with pre-admitted external Host backing")
+            })
+            .transpose()?;
+        let graph_memory = match &cpu_planning {
+            Some(planning) => match planning.graph() {
+                Ok(graph) => analyze_graph_memory(graph),
+                Err(error) => GraphMemoryEvidence {
+                    access_pattern: WeightAccessPattern::Unknown,
+                    per_layer_weight_bytes: Vec::new(),
+                    reason: format!("ONNX graph/keyed-weight analysis was unavailable: {error}"),
+                },
+            },
+            None => analyze_model_memory_with_keyed_weights(
+                &model_directory.model_path,
+                keyed_weight_files,
+            ),
+        };
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
             .iter()
@@ -1102,23 +1144,28 @@ impl Engine {
         // Apple also by `MatMul`). We ask the CPU EP to predict its bytes from
         // the same graph and fold them into the resident total, so the single
         // admission verdict below governs it alongside the other two.
+        let retained_bytes = |graph: &onnx_runtime_ir::Graph| {
+            onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
+                .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
+                    graph,
+                ))
+                .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
+                    graph,
+                ))
+                .saturating_add(onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(graph))
+        };
         let resident_f32_cache_bytes = if native_cuda_load {
             0
+        } else if let Some(planning) = &cpu_planning {
+            planning.graph().map_or(0, retained_bytes)
         } else {
-            match onnx_runtime_loader::load_model(&model_directory.model_path) {
-                Ok(graph) => onnx_runtime_ep_cpu::planned_nbits_retained_bytes(&graph)
-                    .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
-                        &graph,
-                    ))
-                    .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
-                        &graph,
-                    ))
-                    .saturating_add(onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(
-                        &graph,
-                    )),
-                Err(_) => 0,
-            }
+            // Preserve the existing plugin/non-CPU best-effort boundary.
+            onnx_runtime_loader::load_model(&model_directory.model_path)
+                .map_or(0, |graph| retained_bytes(&graph))
         };
+        // These borrowed descriptors are planning-only. Release their actual
+        // backing before final SessionBuilder opens its own admitted store.
+        drop(cpu_planning);
         let explicit_vram_bytes = matches!(config.limits.vram_limit, ResourceLimit::Bytes(_));
         // #755: managed no-spill VMM is the default on the native CUDA path
         // (unless the legacy allocator opt-out is set). On other backends the
@@ -1217,6 +1264,7 @@ impl Engine {
                 native_device.cuda_index(),
                 authority_provider,
                 Some(authority_domain),
+                host_planning,
             )
             .map_err(|error| anyhow::anyhow!("Failed to initialize Resource Governor: {error}"))?
         });
@@ -1242,6 +1290,7 @@ impl Engine {
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
                     keyed_weight_files,
+                    external_mapping_admission: fixed_mapping_admission.clone(),
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
                     #[cfg(feature = "native-cuda")]
                     cuda_offload_policy,
@@ -1541,17 +1590,22 @@ impl Engine {
                 metadata: &metadata,
                 directory: &model_directory,
                 graph_weights: &graph_weights,
+                mapping_admission: fixed_mapping_admission,
+                target_initializers: Arc::clone(
+                    native_session.inference_session().initializer_store(),
+                ),
             },
             &native_device,
             governor.cpu_memory_resources(cache_retention.clone()),
-            match native_device.cuda_index() {
-                Some(index) => crate::speculative::DraftProjectionDevice::Cuda {
-                    index,
-                    retain_caches: cache_retention.is_admitted(),
-                },
-                None => crate::speculative::DraftProjectionDevice::Cpu {
-                    retain_caches: cache_retention.is_admitted(),
-                },
+            || {
+                Ok(crate::speculative::DraftProjection {
+                    device: match native_device.cuda_index() {
+                        Some(index) => crate::speculative::DraftProjectionDevice::Cuda { index },
+                        None => crate::speculative::DraftProjectionDevice::Cpu,
+                    },
+                    cpu_resources: governor
+                        .auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                })
             },
             config.num_speculative_tokens,
             matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
@@ -2822,12 +2876,21 @@ fn load_mtp_model(
         Some(build_mtp_model_from_resolved(
             mtp_config,
             head,
-            model_directory,
             // The ORT target path has no native projection device; a quantised
             // shared LM-head therefore still fails fast in the adapter loader,
             // preserving the existing ORT-backend behaviour exactly.
             None,
-            &[],
+            || {
+                onnx_runtime_loader::load_model_with_weights(&model_directory.model_path)
+                    .map(|(_, store)| store)
+                    .with_context(|| {
+                        format!(
+                            "load original ORT-reference MTP target initializer source '{}'",
+                            model_directory.model_path.display()
+                        )
+                    })
+            },
+            F32WeightAllocator::standalone(),
         )?)
     } else {
         None
@@ -2837,12 +2900,15 @@ fn load_mtp_model(
 
 /// Build shared embedding/projection and validate the resolved head executor.
 /// Target hidden metadata is validated by the caller for its selected backend.
+/// Resolve the original source only if the declared weights need it, after
+/// existing head/configuration validation. Native supplies its already-loaded
+/// canonical store; the reference backend performs one canonical cold load.
 fn build_mtp_model_from_resolved(
     mtp_config: ResolvedMtpConfig,
     head_session: MtpHeadModel,
-    model_directory: &ModelDirectory,
-    draft_projection: Option<crate::speculative::DraftProjectionDevice>,
-    keyed_weight_files: &[onnx_runtime_loader::KeyedWeightFile],
+    draft_projection: Option<crate::speculative::DraftProjection>,
+    target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
+    weight_allocator: F32WeightAllocator,
 ) -> anyhow::Result<MtpModel> {
     if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
         anyhow::bail!(
@@ -2872,16 +2938,24 @@ fn build_mtp_model_from_resolved(
     let (embedder, lm_head) = match (&mtp_config.embedding_weights, &mtp_config.lm_head_weights) {
         (MtpWeightSource::File(embedding), MtpWeightSource::File(lm_head)) => (
             MtpEmbedder::Linear(
-                LinearEmbedder::new(
-                    read_f32_weights(embedding)?,
+                LinearEmbedder::from_weights(
+                    weight_allocator.read_matrix(
+                        embedding,
+                        mtp_config.public_config.vocab_size,
+                        mtp_config.public_config.hidden_size,
+                    )?,
                     mtp_config.public_config.vocab_size,
                     mtp_config.public_config.hidden_size,
                 )
                 .map_err(|error| anyhow::anyhow!("Invalid MTP embedding weights: {error}"))?,
             ),
             MtpLmHead::Linear(
-                LinearLmHead::new(
-                    read_f32_weights(lm_head)?,
+                LinearLmHead::from_weights(
+                    weight_allocator.read_matrix(
+                        lm_head,
+                        mtp_config.public_config.hidden_size,
+                        mtp_config.public_config.vocab_size,
+                    )?,
                     mtp_config.public_config.hidden_size,
                     mtp_config.public_config.vocab_size,
                 )
@@ -2893,12 +2967,11 @@ fn build_mtp_model_from_resolved(
             MtpWeightSource::TargetInitializer(lm_head),
         ) => {
             let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(
-                &model_directory.model_path,
+                target_initializers()?,
                 embedding,
                 lm_head,
                 mtp_config.public_config.hidden_size,
                 draft_projection,
-                keyed_weight_files,
             )?;
             if vocab_size != mtp_config.public_config.vocab_size {
                 anyhow::bail!(
@@ -2928,6 +3001,8 @@ fn build_mtp_model_from_resolved(
 /// creating an ORT environment or reference session.
 #[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
+    target_initializers: Arc<onnx_runtime_loader::WeightStore>,
+    mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     metadata: &'a InferenceMetadata,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
@@ -2938,11 +3013,13 @@ fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
     resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    draft_projection: crate::speculative::DraftProjectionDevice,
+    draft_projection: impl FnOnce() -> anyhow::Result<crate::speculative::DraftProjection>,
     requested_drafts: usize,
     enabled: bool,
 ) -> anyhow::Result<Option<MtpModel>> {
     let NativeMtpPackage {
+        target_initializers,
+        mapping_admission,
         metadata,
         directory: model_directory,
         graph_weights,
@@ -2981,23 +3058,26 @@ fn load_native_mtp_proposer(
     )?;
     validate_resolved_mtp_config(&resolved)?;
     validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
+    // Resolve managed auxiliary resources only after the metadata has enabled
+    // and validated this proposer. Plain Native loads need no auxiliary domain.
+    let draft_projection = draft_projection()?;
+    let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
     let head = MtpHeadModel::Native(
         crate::pipeline::NativeMtpHead::load(
             &resolved.public_config.head_model,
             graph_weights,
             device,
             resources,
+            mapping_admission,
         )
         .context("load the metadata-declared Native MTP head")?,
     );
     Ok(Some(build_mtp_model_from_resolved(
         resolved,
         head,
-        model_directory,
         Some(draft_projection),
-        graph_weights
-            .for_graph(&model_directory.model_path)?
-            .map_or(&[][..], |files| files.containers.as_slice()),
+        || Ok(target_initializers),
+        weight_allocator,
     )?))
 }
 
@@ -3150,7 +3230,11 @@ fn load_eagle3_model(
                 eagle_config.vocab_size
             );
         }
-        let embedding = read_f32_weights(&eagle_config.embedding_weights)?;
+        let embedding = F32WeightAllocator::standalone().read_matrix(
+            &eagle_config.embedding_weights,
+            eagle_config.vocab_size,
+            eagle_config.hidden_size,
+        )?;
         let token_map = eagle_config
             .token_map
             .as_ref()
@@ -3187,7 +3271,7 @@ fn load_eagle3_model(
         Some(Eagle3Model {
             config: eagle_config.clone(),
             session: head_session,
-            embedder: LinearEmbedder::new(
+            embedder: LinearEmbedder::from_weights(
                 embedding,
                 eagle_config.vocab_size,
                 eagle_config.hidden_size,

@@ -1573,10 +1573,12 @@ mod tests {
     /// disagreement.
     #[test]
     fn f16_parity_tolerances_reject_real_disagreement_and_accept_rounding() {
-        assert!(
-            4.0 * F16_EPSILON > F16_EPSILON,
-            "the f16 relative tolerance must exceed one f16 ULP"
-        );
+        const {
+            assert!(
+                4.0 * F16_EPSILON > F16_EPSILON,
+                "the f16 relative tolerance must exceed one f16 ULP"
+            );
+        }
         // One f16 ULP apart near 1.0: rounding noise, must pass.
         let near = half::f16::from_f32(1.0);
         let next = half::f16::from_bits(near.to_bits() + 1);

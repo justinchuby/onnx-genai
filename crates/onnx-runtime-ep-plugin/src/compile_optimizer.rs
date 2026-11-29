@@ -7,6 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
@@ -20,7 +21,7 @@ use crate::initializer_metadata::seed_metadata;
 
 pub(crate) fn optimize<'a>(
     original: &'a Graph,
-    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
@@ -75,7 +76,7 @@ pub(crate) fn optimize<'a>(
 /// per-node claims. Source kernels eliminated by fusion need not execute.
 pub(crate) fn rewritten_whole_graph_claim(
     original: &Graph,
-    metadata: &HashMap<String, onnx_runtime_ir::TensorData>,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
     constants: &HashSet<String>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
@@ -303,7 +304,7 @@ mod tests {
                 .flat_map(f32::to_le_bytes)
                 .collect(),
         );
-        let metadata = HashMap::from([("x".into(), tensor)]);
+        let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
         let seeded = seed_metadata(&graph, &metadata);
         assert_eq!(seeded.inputs, graph.inputs);
         assert_eq!(seeded.outputs, graph.outputs);
@@ -314,7 +315,10 @@ mod tests {
         let WeightRef::Inline(weight) = weight else {
             panic!("owned metadata")
         };
-        assert!(std::sync::Arc::ptr_eq(&weight.data, &metadata["x"].data));
+        assert!(
+            Arc::ptr_eq(weight, &metadata["x"]),
+            "metadata seeding must retain the exact immutable descriptor and physical bytes"
+        );
         assert!(seeded.uses(x).is_empty());
         assert_eq!(
             seeded.captured_inputs_by_node()[&owner],
@@ -332,7 +336,7 @@ mod tests {
             graph.node_mut(id).op_type = "NotRegistered".into();
         }
         let tensor = TensorData::from_raw(DataType::Float32, vec![3], vec![0; 12]);
-        let metadata = HashMap::from([("x".into(), tensor)]);
+        let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
         let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
         assert!(matches!(optimized, Cow::Borrowed(_)));
@@ -374,11 +378,14 @@ mod tests {
             let value = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
             graph.set_initializer(
                 value,
-                WeightRef::Inline(TensorData::from_raw(
-                    DataType::Float32,
-                    dims,
-                    data.into_iter().flat_map(f32::to_le_bytes).collect(),
-                )),
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Float32,
+                        dims,
+                        data.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    )
+                    .into(),
+                ),
             );
             value
         };
@@ -576,11 +583,10 @@ mod tests {
         let weight = candidate.create_value(DataType::Float32, static_shape([1]));
         candidate.set_initializer(
             weight,
-            WeightRef::Inline(TensorData::from_raw(
-                DataType::Float32,
-                vec![1],
-                1f32.to_le_bytes().to_vec(),
-            )),
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![1], 1f32.to_le_bytes().to_vec())
+                    .into(),
+            ),
         );
         assert!(admit(&graph, &candidate, &provider, &[], &[]).is_ok());
         let mut candidate = graph.clone();

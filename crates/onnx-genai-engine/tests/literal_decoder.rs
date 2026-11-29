@@ -242,7 +242,13 @@ fn native_decoded_text_constraint_roundtrip(lark: bool) {
                     result.token_ids,
                     if split { vec![22, 23] } else { vec![22] }
                 );
-                assert_eq!(published.concat(), "7");
+                assert_eq!(
+                    published
+                        .iter()
+                        .map(|text| text.as_str())
+                        .collect::<String>(),
+                    "7"
+                );
             }
         }
     }
