@@ -1,0 +1,10 @@
+{
+  "refs": {
+    "baseline": "f7071d982d7193725066d5002474dd2d790e14e5",
+    "candidate": "a0e9e1835f23a35047aedc72d5a740dbb9bef474"
+  },
+  "roots": {
+    "baseline": "/tmp/nxrt-packed-occurrence-parent",
+    "candidate": "/tmp/nxrt-control-flow-weight-sharing"
+  }
+}

@@ -1,0 +1,241 @@
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs b/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs
+index 558e28bb0..326fa3afc 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed/tests.rs
+@@ -909,3 +909,102 @@ fn preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank
+     assert!(error.contains("group_indices[13] is 3"), "{error}");
+     assert_eq!(output.to_f32(), [123.; 28]);
+ }
++
++#[test]
++fn repeated_occurrence_tiles_and_tails_preserve_scalar_bits_for_every_format() {
++    for &format in Format::ALL {
++        let depth = 2 * format.block().0;
++        let k = kernel(format, [3, 2, depth]);
++        for tokens in 1..=9 {
++            for duplicate in [false, true] {
++                let mut f = fixture(format);
++                f[0] = Owned::f32(
++                    &[tokens, depth],
++                    &(0..tokens * depth)
++                        .map(|i| ((i * 53 % 97) as f32 - 48.) / 71.)
++                        .collect::<Vec<_>>(),
++                );
++                let routes: Vec<i64> = (0..tokens)
++                    .flat_map(|row| {
++                        if duplicate {
++                            [2, 2]
++                        } else {
++                            [(row % 3) as i64, ((row + 1) % 3) as i64]
++                        }
++                    })
++                    .collect();
++                f[2] = Owned::i64(&[tokens, 2], &routes);
++                let expected = reference(&k, &f.iter().map(Owned::view).collect::<Vec<_>>());
++                for mode in [0, 4, 5] {
++                    let x = Repacked::new(&f[0], mode);
++                    let route = Repacked::new(&f[2], mode);
++                    let inputs = [x.view(), f[1].view(), route.view()];
++                    let mut out = Owned::zeros_f32(&[tokens, 2, 2]);
++                    let req = requirement(&k, &inputs, &out.view_mut());
++                    for bytes in [req.capacity.minimum(), req.capacity.preferred()] {
++                        let mut backing = vec![0u128; (bytes as usize).div_ceil(16)];
++                        let lane = WorkspaceView::new(
++                            DevicePtrMut(backing.as_mut_ptr().cast()),
++                            bytes as usize,
++                        );
++                        k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(lane))
++                            .unwrap();
++                        assert_eq!(
++                            bits(out.to_f32()),
++                            bits(expected.clone()),
++                            "format={} tokens={tokens} mode={mode} duplicate={duplicate} bytes={bytes}",
++                            format.name()
++                        );
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[test]
++#[ignore = "fixed-work endpoint diagnostic; parent wait4 runner must hold the shared host lock"]
++fn packed_occurrence_whole_process() {
++    use crate::kernels::packed_occurrence_process as process;
++    crate::task_runtime::set_task_thread_budget(Some(1)).unwrap();
++    assert_eq!(crate::task_runtime::width(), 1);
++    let (tokens, unique) = process::shape();
++    let format = process::format();
++    let depth = if format == Format::Q8_0 { 128 } else { 256 };
++    let columns = 64;
++    let k = kernel(format, [3, columns, depth]);
++    let blocks = 3 * columns * (depth / format.block().0);
++    let f = [
++        Owned::f32(
++            &[tokens, depth],
++            &(0..tokens * depth)
++                .map(|i| ((i * 53 % 97) as f32 - 48.) / 71.)
++                .collect::<Vec<_>>(),
++        ),
++        Owned::u8(
++            &[blocks * format.block().1],
++            &vec![0x11; blocks * format.block().1],
++        ),
++        Owned::i64(
++            &[tokens, 1],
++            &(0..tokens)
++                .map(|i| if unique { i as i64 } else { 0 })
++                .collect::<Vec<_>>(),
++        ),
++    ];
++    let layout = process::argument("NXRT_OCC_LAYOUT");
++    assert!(
++        layout < 2,
++        "NXRT_OCC_LAYOUT={layout} is invalid; use 0=borrowed or 1=unaligned snapshot input"
++    );
++    let x = Repacked::new(&f[0], if layout == 0 { 0 } else { 4 });
++    let inputs = [x.view(), f[1].view(), f[2].view()];
++    assert_eq!(
++        Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len() == 0,
++        layout == 0
++    );
++    let expected = bits(reference(&k, &inputs));
++    let mut out = Owned::zeros_f32(&[tokens, 1, columns]);
++    let request = requirement(&k, &inputs, &out.view_mut());
++    process::run(&k, &inputs, &mut out, request, &expected, "grouped");
++}
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs b/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs
+index e5e34e74e..fb77bf3f9 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs
+@@ -700,6 +700,8 @@ pub mod gemm;
+ pub mod group_query_attention;
+ mod half_gemm;
+ mod packed_bank;
++#[cfg(test)]
++mod packed_occurrence_process;
+ mod random;
+ pub(crate) mod routed_moe;
+ // The GEMV is an F16C/AVX2 kernel with no portable body: off x86 the decode
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs
+index e571872a1..f4e30213e 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs
+@@ -619,3 +619,116 @@ fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
+         }
+     }
+ }
++
++#[test]
++fn repeated_packed_rank_uses_four_chains_and_scalar_tail_for_every_format() {
++    for &format in Format::ALL {
++        let width = 2 * format.block().0;
++        let (mut k, mut f) = fixture_shaped([true, true], [format, format], 7, width);
++        k.k = 1;
++        f[0] = Owned::f32(
++            &[7, width],
++            &(0..7 * width)
++                .map(|i| ((i * 53 % 97) as f32 - 48.) / 71.)
++                .collect::<Vec<_>>(),
++        );
++        f[1] = Owned::f32(
++            &[7, 3],
++            &(0..7).flat_map(|_| [3., 2., 1.]).collect::<Vec<_>>(),
++        );
++        for mode in [0, 4] {
++            let x = Repacked::new(&f[0], mode);
++            let mut inputs = views(&f, [true, true]);
++            inputs[0] = x.view();
++            let mut expected = Owned::zeros_f32(&[7, width]);
++            let req = requirement(&k, &inputs, &expected.view_mut());
++            let min = req.capacity.minimum() as usize;
++            let mut baseline = vec![0u128; min.div_ceil(16)];
++            k.execute_with_workspace(
++                &inputs,
++                &mut [expected.view_mut()],
++                Some(WorkspaceView::new(
++                    DevicePtrMut(baseline.as_mut_ptr().cast()),
++                    min,
++                )),
++            )
++            .unwrap();
++            let bytes = req.capacity.preferred() as usize;
++            assert!(bytes > min);
++            let mut backing = vec![0u128; bytes.div_ceil(16)];
++            let mut actual = Owned::zeros_f32(&[7, width]);
++            k.execute_with_workspace(
++                &inputs,
++                &mut [actual.view_mut()],
++                Some(WorkspaceView::new(
++                    DevicePtrMut(backing.as_mut_ptr().cast()),
++                    bytes,
++                )),
++            )
++            .unwrap();
++            assert_eq!(
++                bits(actual.to_f32()),
++                bits(expected.to_f32()),
++                "{} mode={mode}",
++                format.name()
++            );
++        }
++    }
++}
++
++#[test]
++#[ignore = "fixed-work endpoint diagnostic; parent wait4 runner must hold the shared host lock"]
++fn packed_occurrence_whole_process() {
++    use crate::kernels::packed_occurrence_process as process;
++    crate::task_runtime::set_task_thread_budget(Some(1)).unwrap();
++    assert_eq!(crate::task_runtime::width(), 1);
++    let (tokens, unique) = process::shape();
++    let format = process::format();
++    let width = if format == Format::Q8_0 { 128 } else { 256 };
++    let (mut k, mut f) = fixture_shaped([true, true], [format, format], tokens, width);
++    k.k = 1;
++    f[0] = Owned::f32(
++        &[tokens, width],
++        &(0..tokens * width)
++            .map(|i| ((i * 53 % 97) as f32 - 48.) / 71.)
++            .collect::<Vec<_>>(),
++    );
++    f[1] = Owned::f32(
++        &[tokens, 3],
++        &(0..tokens)
++            .flat_map(|row| {
++                let mut v = [-3.; 3];
++                v[if unique { row } else { 0 }] = 3.;
++                v
++            })
++            .collect::<Vec<_>>(),
++    );
++    let layout = process::argument("NXRT_OCC_LAYOUT");
++    assert!(
++        layout < 2,
++        "NXRT_OCC_LAYOUT={layout} is invalid; use 0=borrowed or 1=unaligned snapshot input"
++    );
++    let x = Repacked::new(&f[0], if layout == 0 { 0 } else { 4 });
++    let mut inputs = views(&f, [true, true]);
++    inputs[0] = x.view();
++    assert_eq!(
++        Rows::new(OP, "X", &inputs[0]).unwrap().scratch_len() == 0,
++        layout == 0
++    );
++    let mut reference = Owned::zeros_f32(&[tokens, width]);
++    let request = requirement(&k, &inputs, &reference.view_mut());
++    let minimum = request.capacity.minimum() as usize;
++    let mut memory = vec![0u128; minimum.div_ceil(16)];
++    k.execute_with_workspace(
++        &inputs,
++        &mut [reference.view_mut()],
++        Some(WorkspaceView::new(
++            DevicePtrMut(memory.as_mut_ptr().cast()),
++            minimum,
++        )),
++    )
++    .unwrap();
++    let expected = bits(reference.to_f32());
++    let mut out = Owned::zeros_f32(&[tokens, width]);
++    process::run(&k, &inputs, &mut out, request, &expected, "routed");
++}

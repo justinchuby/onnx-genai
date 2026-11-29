@@ -1939,3 +1939,28 @@ No cohort was rerun for sign/noise or removed. Keep the current general native
 row path; the candidate exists only in archived source/reconstruction evidence.
 No scratch, quota, public API or production dispatch change is adopted, and no
 MLAS parity, family graduation, full-model or GPU performance conclusion follows.
+
+
+## Packed repeated-occurrence chains need a small-group guard
+
+Sharing one decoded weight block across four independent, increasing-K dot
+chains preserves scalar multiply/add rounding and adds no workspace region,
+quota operation or public EP interface. The first portable candidate nevertheless
+pays a grouping check inside each decoded block, including groups below four.
+
+The [M1 Max screening](../benchmarks/2026-11-29-m1-packed-occurrence-chains/initial/README.md)
+retains all 576 formal processes and 32 smokes. Four/eight-occurrence cells in
+PackedGroupedMatMul and fused routed MoE resolve complete-process CPU reductions,
+but routed two-occurrence execution resolves an increase and blocks adoption.
+Five cells fail repetition controls and remain unqualified; no observations
+were dropped or rerun for sign/noise. Output bits, pooled owner identity and
+refund-on-trim checks pass throughout.
+
+This documentation adopts no production change. A separate, frozen candidate
+selects a scalar or four-chain specialization before the decoded-block loop;
+its benefit and regression mechanism remain unproved here. The screening uses
+small resident Q8_0 fixtures with preferred workspace. It establishes no broader
+format/layout, minimum-workspace, MLAS parity, family graduation or model
+throughput conclusion. The standalone compiler probe has vector multiplies
+and scalar additions; it does not establish complete SIMD accumulation or
+register-only execution in the operator endpoints.

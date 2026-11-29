@@ -1,0 +1,914 @@
+[
+  {
+    "endpoint": "grouped",
+    "case": 0,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": 0.0017850000000000088,
+    "paired_contrasts_seconds": [
+      0.0025030000000000052,
+      0.0017850000000000088,
+      0.0012169999999999959
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.00010200000000000486,
+      0.003603999999999996,
+      -0.0003130000000000077,
+      -0.0003730000000000122,
+      -0.002902000000000002,
+      -0.0026619999999999977
+    ],
+    "same_build_repeat_ratios": [
+      1.0011424731182796,
+      1.0400302114803626,
+      1.0034749977795543,
+      1.004061986126085,
+      1.0324655710561939,
+      1.0293417397821965
+    ],
+    "largest_repeat_difference_seconds": 0.003603999999999996,
+    "setup_fraction": 0.06040028192018973,
+    "dose_scaling": {
+      "baseline": 2.0100179992421374,
+      "candidate": 1.9500434880278323
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.08972949999999999,
+      "range": [
+        0.08927999999999998,
+        0.092289
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10272768,
+      10403840
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0920135,
+      "range": [
+        0.090032,
+        0.093636
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10305536,
+      10403840
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 1,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": 0.0010205000000000075,
+    "paired_contrasts_seconds": [
+      0.0010205000000000075,
+      0.0010495000000000088,
+      0.00023999999999999022
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.00044799999999999007,
+      0.0005750000000000061,
+      -5.400000000001237e-05,
+      -0.00021899999999999697,
+      -0.002133999999999997,
+      0.0017560000000000076
+    ],
+    "same_build_repeat_ratios": [
+      1.0061994907561163,
+      1.0078529383646768,
+      1.000748772844505,
+      1.0029965109119519,
+      1.0291339012669287,
+      1.0238337608751715
+    ],
+    "largest_repeat_difference_seconds": 0.002133999999999997,
+    "setup_fraction": 0.07498892948079265,
+    "dose_scaling": {
+      "baseline": 1.99658792064308,
+      "candidate": 1.9916830319195713
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.072488,
+      "range": [
+        0.07211799999999999,
+        0.075382
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10289152,
+      10387456
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.07349049999999999,
+      "range": [
+        0.073085,
+        0.075433
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10338304,
+      10403840
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 2,
+    "qualified": false,
+    "result": "unqualified",
+    "paired_candidate_minus_parent_seconds": 0.0005785000000000026,
+    "paired_contrasts_seconds": [
+      0.0005785000000000026,
+      -0.007481999999999989,
+      0.0007469999999999977
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0004730000000000012,
+      8.199999999999874e-05,
+      -0.016319999999999987,
+      -0.00037400000000000627,
+      7.700000000000068e-05,
+      0.0003490000000000021
+    ],
+    "same_build_repeat_ratios": [
+      1.007888987107427,
+      1.0013502165286263,
+      1.2710513203786744,
+      1.0061613482479697,
+      1.00128094224115,
+      1.005747410371688
+    ],
+    "largest_repeat_difference_seconds": 0.016319999999999987,
+    "setup_fraction": 0.09251064679265371,
+    "dose_scaling": {
+      "baseline": 2.027200014608937,
+      "candidate": 2.041304092457553
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0601995,
+      "range": [
+        0.059956999999999996,
+        0.07652999999999999
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10305536,
+      10371072
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.060772,
+      "range": [
+        0.06070099999999999,
+        0.061075
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10338304,
+      10420224
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 3,
+    "qualified": true,
+    "result": "reduction",
+    "paired_candidate_minus_parent_seconds": -0.0077484999999999984,
+    "paired_contrasts_seconds": [
+      -0.009988499999999997,
+      -0.007161500000000001,
+      -0.0077484999999999984
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.0024259999999999976,
+      -7.000000000007001e-06,
+      -0.0007610000000000047,
+      -0.0006399999999999947,
+      0.001582,
+      8.100000000000468e-05
+    ],
+    "same_build_repeat_ratios": [
+      1.0421129376638256,
+      1.0001433603670027,
+      1.0131581222443158,
+      1.012614814522805,
+      1.02742813551094,
+      1.0015982636148384
+    ],
+    "largest_repeat_difference_seconds": 0.0024259999999999976,
+    "setup_fraction": 0.10980662983425414,
+    "dose_scaling": {
+      "baseline": 2.0220718069452617,
+      "candidate": 1.9566023779821373
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0582155,
+      "range": [
+        0.057607,
+        0.060032999999999996
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10305536,
+      10403840
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.050707,
+      "range": [
+        0.048827999999999996,
+        0.051373999999999996
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10321920,
+      10403840
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 4,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": -0.0009160000000000001,
+    "paired_contrasts_seconds": [
+      -0.0003835000000000019,
+      -0.0009160000000000001,
+      -0.0011584999999999998
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.0009689999999999976,
+      -0.0021839999999999984,
+      -0.0020939999999999986,
+      -0.001915999999999994,
+      0.00043999999999999595,
+      -1.2999999999992184e-05
+    ],
+    "same_build_repeat_ratios": [
+      1.0177573347504993,
+      1.0407629997386987,
+      1.0384248385202584,
+      1.0357003111665952,
+      1.0078361531611753,
+      1.0002354859161307
+    ],
+    "largest_repeat_difference_seconds": 0.0021839999999999984,
+    "setup_fraction": 0.10408243119864354,
+    "dose_scaling": {
+      "baseline": 1.9703494703494704,
+      "candidate": 1.9375050261359064
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.055844,
+      "range": [
+        0.054495999999999996,
+        0.056589999999999994
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10338304,
+      10420224
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0552115,
+      "range": [
+        0.053578,
+        0.055762
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10354688,
+      10436608
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 5,
+    "qualified": true,
+    "result": "reduction",
+    "paired_candidate_minus_parent_seconds": -0.008122499999999998,
+    "paired_contrasts_seconds": [
+      -0.006829000000000002,
+      -0.010367000000000001,
+      -0.008122499999999998
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.0008879999999999999,
+      3.0000000000002247e-05,
+      -0.0005749999999999991,
+      0.00030100000000000265,
+      0.00033299999999999996,
+      0.0004320000000000018
+    ],
+    "same_build_repeat_ratios": [
+      1.0163520854433294,
+      1.0006262394322096,
+      1.0102176810306531,
+      1.0065370832880878,
+      1.006138588309031,
+      1.009376017362995
+    ],
+    "largest_repeat_difference_seconds": 0.0008879999999999999,
+    "setup_fraction": 0.12657623440043408,
+    "dose_scaling": {
+      "baseline": 1.9876690815137545,
+      "candidate": 2.04161301004452
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0548865,
+      "range": [
+        0.054247,
+        0.05685
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10305536,
+      10387456
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.046426499999999996,
+      "range": [
+        0.046044999999999996,
+        0.047935
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10354688,
+      10452992
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 6,
+    "qualified": false,
+    "result": "unqualified",
+    "paired_candidate_minus_parent_seconds": -0.0043734999999999954,
+    "paired_contrasts_seconds": [
+      -0.008302000000000004,
+      -0.0043734999999999954,
+      -0.002786999999999998
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.008159000000000007,
+      0.0015110000000000054,
+      0.0013849999999999973,
+      -0.00018199999999999467,
+      0.00020699999999999885,
+      -0.001448999999999999
+    ],
+    "same_build_repeat_ratios": [
+      1.1486237863635538,
+      1.0302690358380577,
+      1.0253491223895894,
+      1.0035780988892165,
+      1.0038511627906976,
+      1.0287831234356999
+    ],
+    "largest_repeat_difference_seconds": 0.008159000000000007,
+    "setup_fraction": 0.10938759461319177,
+    "dose_scaling": {
+      "baseline": 1.9675594996344734,
+      "candidate": 1.9578098425412844
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.054766999999999996,
+      "range": [
+        0.05375,
+        0.063056
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10354688,
+      10436608
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.050956,
+      "range": [
+        0.049919,
+        0.051791
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10436608,
+      10502144
+    ]
+  },
+  {
+    "endpoint": "grouped",
+    "case": 7,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": 0.00018599999999999173,
+    "paired_contrasts_seconds": [
+      0.0009029999999999871,
+      -4.650000000000487e-05,
+      0.00018599999999999173
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0016280000000000044,
+      -0.002016000000000004,
+      -0.00016499999999999848,
+      0.0014239999999999947,
+      0.0036569999999999936,
+      0.0029930000000000095
+    ],
+    "same_build_repeat_ratios": [
+      1.018489494605338,
+      1.0227131896483737,
+      1.0018741055405374,
+      1.0162992468465992,
+      1.0421857696566998,
+      1.034321032956448
+    ],
+    "largest_repeat_difference_seconds": 0.0036569999999999936,
+    "setup_fraction": 0.06461323627040266,
+    "dose_scaling": {
+      "baseline": 2.0092867284976283,
+      "candidate": 1.9898951827123268
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0881285,
+      "range": [
+        0.086688,
+        0.090345
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10305536,
+      10387456
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.08877449999999999,
+      "range": [
+        0.08720599999999999,
+        0.090775
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10354688,
+      10403840
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 0,
+    "qualified": false,
+    "result": "unqualified",
+    "paired_candidate_minus_parent_seconds": 0.0011639999999999984,
+    "paired_contrasts_seconds": [
+      0.0011639999999999984,
+      0.009175000000000003,
+      -0.009073999999999999
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0024199999999999916,
+      -0.0005399999999999988,
+      -0.00020099999999999285,
+      0.016881000000000007,
+      -0.014195,
+      -0.0008070000000000022
+    ],
+    "same_build_repeat_ratios": [
+      1.0278004342381877,
+      1.0060570031294516,
+      1.0023325983520945,
+      1.1940233319924143,
+      1.1622434051113244,
+      1.009481624212802
+    ],
+    "largest_repeat_difference_seconds": 0.016881000000000007,
+    "setup_fraction": 0.06776622033216483,
+    "dose_scaling": {
+      "baseline": 1.9587895813612628,
+      "candidate": 1.9413480135080248
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0872705,
+      "range": [
+        0.08617,
+        0.101687
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10108928,
+      10485760
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.08807899999999999,
+      "range": [
+        0.085112,
+        0.103886
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10174464,
+      10207232
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 1,
+    "qualified": true,
+    "result": "increase",
+    "paired_candidate_minus_parent_seconds": 0.005108500000000016,
+    "paired_contrasts_seconds": [
+      0.006538500000000003,
+      0.004128999999999994,
+      0.005108500000000016
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0003170000000000117,
+      0.0005180000000000046,
+      -0.0004090000000000066,
+      0.002159000000000008,
+      0.0013859999999999845,
+      -0.00020699999999999885
+    ],
+    "same_build_repeat_ratios": [
+      1.0046398618287204,
+      1.0069289316336496,
+      1.005747045681285,
+      1.0290106287203882,
+      1.0201321809862733,
+      1.0027769207034867
+    ],
+    "largest_repeat_difference_seconds": 0.002159000000000008,
+    "setup_fraction": 0.08446510276708548,
+    "dose_scaling": {
+      "baseline": 2.020086781171781,
+      "candidate": 2.0193735079215798
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.06953799999999999,
+      "range": [
+        0.06832099999999999,
+        0.071576
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10174464,
+      10518528
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0747545,
+      "range": [
+        0.07442099999999999,
+        0.07658
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10223616,
+      10289152
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 2,
+    "qualified": false,
+    "result": "unqualified",
+    "paired_candidate_minus_parent_seconds": 0.004643999999999995,
+    "paired_contrasts_seconds": [
+      0.004643999999999995,
+      0.005288000000000001,
+      0.0011395000000000016
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0005239999999999967,
+      0.00027800000000000047,
+      -0.0002459999999999962,
+      -0.001333999999999995,
+      -0.006541999999999999,
+      0.00037500000000000033
+    ],
+    "same_build_repeat_ratios": [
+      1.0093965749125795,
+      1.0045926121720743,
+      1.0044173894305877,
+      1.0220740323995168,
+      1.1154586046839978,
+      1.0061592536627029
+    ],
+    "largest_repeat_difference_seconds": 0.006541999999999999,
+    "setup_fraction": 0.10211853043711451,
+    "dose_scaling": {
+      "baseline": 1.997067361517046,
+      "candidate": 2.0364295752300645
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.056111999999999995,
+      "range": [
+        0.055689,
+        0.063203
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10207232,
+      10272768
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.060847,
+      "range": [
+        0.060433,
+        0.061766999999999996
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10240000,
+      10289152
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 3,
+    "qualified": true,
+    "result": "reduction",
+    "paired_candidate_minus_parent_seconds": -0.004116999999999996,
+    "paired_contrasts_seconds": [
+      -0.0044319999999999915,
+      -0.003797999999999996,
+      -0.004116999999999996
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.0005239999999999967,
+      -0.00021999999999999104,
+      -0.00010500000000000093,
+      -4.099999999999937e-05,
+      -0.0015680000000000069,
+      -0.0016780000000000059
+    ],
+    "same_build_repeat_ratios": [
+      1.0103015766916996,
+      1.0047224488043616,
+      1.0020591061518247,
+      1.0008681474580219,
+      1.0297815764482432,
+      1.0346136391765337
+    ],
+    "largest_repeat_difference_seconds": 0.0016780000000000059,
+    "setup_fraction": 0.12571198678721918,
+    "dose_scaling": {
+      "baseline": 2.0294664773415225,
+      "candidate": 1.9986467219255213
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.051244,
+      "range": [
+        0.050865999999999995,
+        0.054218
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10207232,
+      10289152
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0472475,
+      "range": [
+        0.046586,
+        0.050156
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10240000,
+      10600448
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 4,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": 0.0003445000000000045,
+    "paired_contrasts_seconds": [
+      0.0001820000000000016,
+      0.0004109999999999947,
+      0.0003445000000000045
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.000791,
+      0.0003549999999999942,
+      -0.00021899999999999697,
+      -0.0002149999999999999,
+      0.0004859999999999934,
+      0.0006310000000000066
+    ],
+    "same_build_repeat_ratios": [
+      1.0164966944044713,
+      1.0073424476204265,
+      1.0045704983721513,
+      1.004448674708767,
+      1.0101018499272498,
+      1.0130420404282585
+    ],
+    "largest_repeat_difference_seconds": 0.000791,
+    "setup_fraction": 0.13171897734358762,
+    "dose_scaling": {
+      "baseline": 1.997541304890071,
+      "candidate": 2.0035927860637726
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0481225,
+      "range": [
+        0.047916,
+        0.04874
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10207232,
+      10289152
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.04846299999999999,
+      "range": [
+        0.048329,
+        0.049013
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10256384,
+      10649600
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 5,
+    "qualified": true,
+    "result": "reduction",
+    "paired_candidate_minus_parent_seconds": -0.005254999999999996,
+    "paired_contrasts_seconds": [
+      -0.006148000000000001,
+      -0.005254999999999996,
+      -0.004262500000000002
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      -0.002045999999999999,
+      -0.00022199999999999998,
+      0.0004499999999999921,
+      -0.001346000000000007,
+      -0.0006589999999999999,
+      -0.0001480000000000023
+    ],
+    "same_build_repeat_ratios": [
+      1.042363756832864,
+      1.0051555968416164,
+      1.0091853605764323,
+      1.0310940676399927,
+      1.0132024441550636,
+      1.0032238389823125
+    ],
+    "largest_repeat_difference_seconds": 0.002045999999999999,
+    "setup_fraction": 0.14281094067639996,
+    "dose_scaling": {
+      "baseline": 1.9031070855308414,
+      "candidate": 1.974989413508363
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.049678,
+      "range": [
+        0.048296,
+        0.050574
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10174464,
+      10272768
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.043961,
+      "range": [
+        0.04306,
+        0.046056
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10256384,
+      10321920
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 6,
+    "qualified": false,
+    "result": "unqualified",
+    "paired_candidate_minus_parent_seconds": -0.0017174999999999968,
+    "paired_contrasts_seconds": [
+      -0.00028350000000000597,
+      -0.0017174999999999968,
+      -0.002468999999999999
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      7.000000000000062e-06,
+      -0.0022059999999999996,
+      -0.002445999999999997,
+      0.002042999999999996,
+      -0.0019239999999999952,
+      -8.799999999999086e-05
+    ],
+    "same_build_repeat_ratios": [
+      1.0001480197077668,
+      1.0480526269931167,
+      1.051702635862098,
+      1.0446138056034764,
+      1.0406730931845085,
+      1.0019233711450612
+    ],
+    "largest_repeat_difference_seconds": 0.002445999999999997,
+    "setup_fraction": 0.13520647455334747,
+    "dose_scaling": {
+      "baseline": 2.0033934174998174,
+      "candidate": 2.001750695870121
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0473065,
+      "range": [
+        0.047291,
+        0.049754999999999994
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10223616,
+      10305536
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0458745,
+      "range": [
+        0.045753,
+        0.048114
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10272768,
+      10321920
+    ]
+  },
+  {
+    "endpoint": "routed",
+    "case": 7,
+    "qualified": true,
+    "result": "unresolved",
+    "paired_candidate_minus_parent_seconds": 0.00020649999999999835,
+    "paired_contrasts_seconds": [
+      -0.0024239999999999956,
+      0.0022989999999999955,
+      0.00020649999999999835
+    ],
+    "same_build_repeat_contrasts_seconds": [
+      0.004147999999999999,
+      5.6000000000000494e-05,
+      4.700000000000537e-05,
+      0.004282999999999995,
+      -0.0003429999999999961,
+      -9.600000000001274e-05
+    ],
+    "same_build_repeat_ratios": [
+      1.046868467735557,
+      1.0006354609929078,
+      1.0005313195943883,
+      1.0483190433212997,
+      1.0038849686823952,
+      1.0010832891366412
+    ],
+    "largest_repeat_difference_seconds": 0.004282999999999995,
+    "setup_fraction": 0.0682010779295617,
+    "dose_scaling": {
+      "baseline": 1.9981313949831878,
+      "candidate": 1.9943792072931446
+    },
+    "physical_bound": true,
+    "baseline_normal_cpu_seconds": {
+      "median": 0.0885045,
+      "range": [
+        0.08828899999999999,
+        0.092651
+      ]
+    },
+    "baseline_peak_rss_bytes": [
+      10223616,
+      10305536
+    ],
+    "candidate_normal_cpu_seconds": {
+      "median": 0.0886295,
+      "range": [
+        0.088125,
+        0.09292299999999999
+      ]
+    },
+    "candidate_peak_rss_bytes": [
+      10240000,
+      10305536
+    ]
+  }
+]
