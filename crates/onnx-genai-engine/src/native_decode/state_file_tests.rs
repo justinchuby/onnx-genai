@@ -43,6 +43,7 @@ fn assert_state(
     assert_eq!(actual.len, baseline.len);
     assert_eq!(actual.host_contents(), baseline.host_contents());
     assert_eq!(actual.last_hidden, baseline.last_hidden);
+    assert_eq!(actual.conditioning_identity, baseline.conditioning_identity);
     if let (Some(a), Some(b)) = (&actual.cpu_kv, &baseline.cpu_kv) {
         assert_eq!(a.logical_len, b.logical_len);
         assert_eq!(a.entries.len(), b.entries.len());
@@ -62,6 +63,112 @@ fn assert_state(
         assert_eq!(actual.cpu_kv.is_some(), baseline.cpu_kv.is_some());
     }
     assert_eq!(engine.native_sessions[&target].tokens.as_slice(), tokens);
+    Ok(())
+}
+
+fn audio_file_inputs(level: f32) -> anyhow::Result<NativeRequestInputValues> {
+    let root = path("onnx_genai_workflows/audio_reasoning_decoder");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("inference_metadata.yaml"))?)?;
+    let shape =
+        metadata["pipeline"]["workflow"]["inputs"]["request.audio_features"]["contract"]["shape"]
+            .as_array()
+            .context("audio fixture declares concrete feature extents")?
+            .iter()
+            .map(|v| usize::try_from(v.as_u64().context("fixture extent")?).map_err(Into::into))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(NativeRequestInputValues::new(vec![(
+        "audio_features".into(),
+        Tensor::from_f32(&shape, &vec![level; shape.iter().product()])?,
+    )]))
+}
+
+fn audio_file_token(word: &str) -> anyhow::Result<TokenId> {
+    let tokenizer: serde_json::Value = serde_json::from_slice(&std::fs::read(path(
+        "onnx_genai_workflows/audio_reasoning_decoder/tokenizer.json",
+    ))?)?;
+    Ok(u32::try_from(
+        tokenizer["model"]["vocab"][word]
+            .as_u64()
+            .context("audio fixture vocabulary token")?,
+    )?)
+}
+
+#[test]
+fn conditioned_state_file_cross_restart_retains_identity_and_changed_audio_resets_kv()
+-> anyhow::Result<()> {
+    let root = path("onnx_genai_workflows/audio_reasoning_decoder");
+    let mut original = load(&root)?;
+    let source = original.create_session()?;
+    let silence = audio_file_inputs(-20.0)?;
+    let signal = audio_file_inputs(0.0)?;
+    let prompt = vec![audio_file_token("hello")?, audio_file_token("tok22")?];
+    let file = original.with_native_request_inputs(&silence, |engine| {
+        let result = engine.generate_in_session(source, request(&prompt, 1))?;
+        assert_eq!(result.token_ids, [audio_file_token("world")?]);
+        save(engine, source)
+    })?;
+    let tokens = original.native_sessions[&source].tokens.clone();
+    let baseline = original.native_session.as_mut().unwrap().snapshot_past()?;
+    assert!(baseline.conditioning_identity.is_some());
+    drop(original);
+
+    let mut restarted = load(&root)?;
+    let target = restarted.create_session()?;
+    restarted.restore_native_session_state(
+        target,
+        &mut file.as_slice(),
+        NativeStateFileLimits::default(),
+    )?;
+    assert_state(&mut restarted, &baseline, &tokens, target)?;
+    restarted.with_native_request_inputs(&silence, |engine| {
+        let result = engine.generate_in_session(target, request(&tokens, 1))?;
+        assert_eq!(result.token_ids, [audio_file_token("world")?]);
+        Ok(())
+    })?;
+    restarted.with_native_request_inputs(&signal, |engine| {
+        let result = engine.generate_in_session(target, request(&tokens, 1))?;
+        // The real decoder emits tok21 if old silence KV survives this switch.
+        assert_eq!(result.token_ids, [audio_file_token("hello")?]);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn conditioned_state_file_active_mismatch_refuses_before_payload_and_retries() -> anyhow::Result<()>
+{
+    let mut engine = load(&path("onnx_genai_workflows/audio_reasoning_decoder"))?;
+    let source = engine.create_session()?;
+    let prompt = vec![audio_file_token("hello")?, audio_file_token("tok22")?];
+    let silence = audio_file_inputs(-20.0)?;
+    let signal = audio_file_inputs(0.0)?;
+    let file = engine.with_native_request_inputs(&silence, |engine| {
+        engine.generate_in_session(source, request(&prompt, 1))?;
+        save(engine, source)
+    })?;
+    let tokens = engine.native_sessions[&source].tokens.clone();
+    let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    engine.with_native_request_inputs(&signal, |engine| {
+        let mut reader = std::io::Cursor::new(file.as_slice());
+        let error = engine
+            .restore_native_session_state(source, &mut reader, NativeStateFileLimits::default())
+            .expect_err("different active conditioning must refuse");
+        assert!(format!("{error:#}").contains("conditioning"), "{error:#}");
+        let manifest = u64::from_le_bytes(file[40..48].try_into()?);
+        assert_eq!(reader.position(), HEADER + manifest);
+        assert_state(engine, &before, &tokens, source)
+    })?;
+    engine.with_native_request_inputs(&silence, |engine| {
+        engine.restore_native_session_state(
+            source,
+            &mut file.as_slice(),
+            NativeStateFileLimits::default(),
+        )?;
+        let result = engine.generate_in_session(source, request(&tokens, 1))?;
+        assert_eq!(result.token_ids, [audio_file_token("world")?]);
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -223,7 +330,7 @@ fn state_file_rejects_corruption_and_forged_layouts_without_touching_live_state(
     trailing.push(0);
     candidates.push((trailing, "trailing data"));
     let mut magic = file.clone();
-    magic[7] = b'2';
+    magic[7] ^= 1;
     candidates.push((magic, "magic/version"));
     let mut identity = file.clone();
     identity[8] ^= 1;
