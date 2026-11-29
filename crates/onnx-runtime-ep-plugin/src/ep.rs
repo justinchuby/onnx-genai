@@ -76,6 +76,7 @@ impl EpHandle {
 /// observability: confirms our EP actually compiled nodes (not just that
 /// ORT's built-in fallback produced correct output).
 static COMPILED_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static COMPILED_GRAPH_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Global counter of C-ABI `GetCapability` callback invocations.
 ///
@@ -100,9 +101,17 @@ pub fn compiled_node_count() -> usize {
     COMPILED_NODE_COUNT.load(Ordering::Relaxed)
 }
 
-/// Resets the compiled-node counter to zero.
+/// Number of compiled graph kernels, excluding ordinary leaf kernels.
+/// Updated only during compilation; observing control-flow placement adds no
+/// counter or synchronization to inference.
+pub fn compiled_graph_node_count() -> usize {
+    COMPILED_GRAPH_NODE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Resets the compiled-node counters to zero.
 pub fn reset_compiled_node_count() {
     COMPILED_NODE_COUNT.store(0, Ordering::Relaxed);
+    COMPILED_GRAPH_NODE_COUNT.store(0, Ordering::Relaxed);
 }
 
 /// Global counter of node inputs this EP told a kernel to treat as
@@ -485,6 +494,32 @@ fn ep_get_capability_inner(
 
     let exported = unsafe { &*(ep.cast::<ExportedEp>()) };
 
+    // ORT partitions innermost scopes first. Fusing their leaves would erase
+    // source operators before a whole-graph compiler can inspect the owner.
+    if exported.ep.with(|ep| ep.nested_graph_policy())
+        == onnx_runtime_ep_api::NestedGraphPolicy::PreserveForOwner
+    {
+        let api = crate::status::host_api();
+        if api.is_null() {
+            return fail_status(
+                "GetCapability: ORT API is unavailable; initialize the plugin factory before querying nested graph policy",
+            );
+        }
+        let Some(get_parent) = (unsafe { (*api).Graph_GetParentNode }) else {
+            return fail_status(
+                "GetCapability: Graph_GetParentNode is unavailable; use an ORT API supporting explicit nested graph ownership",
+            );
+        };
+        let mut parent = ptr::null();
+        let status = unsafe { get_parent(graph, &mut parent) };
+        if !status.is_null() {
+            return status;
+        }
+        if !parent.is_null() {
+            return ok_status();
+        }
+    }
+
     // Read ORT's graph into our IR-compatible structures.
     let reader = match unsafe { OutboundGraphReader::from_ort_graph(graph) } {
         Ok(reader) => reader,
@@ -718,7 +753,10 @@ fn ep_get_capability_inner(
                         return false;
                     }
                 }
-                node_passes_dtype_filter(node, ir_graph, &exported.registry_entries)
+                // A graph compiler proves the complete boundary/body contract;
+                // it need not advertise a separate leaf factory for its owner.
+                graph_kernel_nodes.contains(&nid)
+                    || node_passes_dtype_filter(node, ir_graph, &exported.registry_entries)
             })
         })
         .collect();
@@ -1370,6 +1408,9 @@ fn ep_compile_inner(
                         input_slots: Vec::new(),
                     });
                     COMPILED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    if graph_kernel {
+                        COMPILED_GRAPH_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => {
                     cleanup_partial_infos(out_infos, i);

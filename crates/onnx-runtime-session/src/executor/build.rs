@@ -1601,7 +1601,10 @@ impl Executor {
             let empty = HashMap::new();
             let resolved = exec.resolve_all(&empty)?;
             exec.ensure_provider_artifacts_ready(&resolved)?;
-            exec.size_buffers(&resolved)?;
+            // Input ownership is resolved at run time: an external binding may
+            // lend this value. Eagerly reserving its owned staging here would
+            // duplicate large foreign banks even on their first scoped call.
+            exec.size_buffers_excluding_slice(&resolved, &exec.graph.inputs.clone())?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -2745,6 +2748,7 @@ impl Executor {
     /// left untouched. Values whose shape is not (yet) in `resolved` — the
     /// data-dependent ones filled in during execution — are skipped here and
     /// sized just-in-time in the run loop.
+    #[cfg(test)]
     pub(super) fn size_buffers(&mut self, resolved: &HashMap<ValueId, Vec<usize>>) -> Result<()> {
         self.size_buffers_excluding(resolved, &HashSet::new())
     }

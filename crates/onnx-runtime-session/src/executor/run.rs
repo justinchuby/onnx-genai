@@ -23,6 +23,7 @@ fn activation_memory_planning_enabled() -> bool {
 struct RunInputScope<'a> {
     executor: &'a mut Executor,
     returned: bool,
+    lifetime: RunBindingLifetime,
 }
 
 impl Drop for RunInputScope<'_> {
@@ -34,6 +35,9 @@ impl Drop for RunInputScope<'_> {
         // During unwind the original panic remains the primary failure.
         let _ = self.executor.unbind_borrowed_inputs();
         self.executor.string_values.clear();
+        if self.lifetime == RunBindingLifetime::Scoped {
+            self.executor.clear_scoped_run_addresses();
+        }
     }
 }
 
@@ -101,6 +105,7 @@ impl Executor {
         let mut scope = RunInputScope {
             executor: self,
             returned: false,
+            lifetime: external.lifetime,
         };
         let result = scope.executor.run_scoped_mode_inner(
             inputs,
@@ -123,6 +128,19 @@ impl Executor {
         validation_submission: Option<DeviceValidationSubmission>,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     ) -> Result<ScopedRunResult> {
+        if external.lifetime == RunBindingLifetime::Scoped {
+            if mode != RunMode::Eager
+                || self.pin_workspace_lane
+                || matches!(
+                    self.workspace_replacement(),
+                    WorkspaceReplacement::CapturePinned
+                )
+            {
+                return Err(SessionError::UnsupportedModel { reason: "run-scoped host input addresses cannot enter capture/replay or a pinned workspace lane; use persistent device bindings for captured execution".into() });
+            }
+            self.decode_view_plan = None;
+            self.cap_mut().capture_warm_signature = None;
+        }
         self.resolve_awaiting_validation()?;
         self.workspace_completion = WorkspaceCompletion::Pending;
         // Distinguish the outermost (top-level graph) run from nested
@@ -165,7 +183,8 @@ impl Executor {
         self.validate_required_inputs(inputs, external)?;
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
-        let decode_memo_eligible = self.decode_memo_eligible(mode, nested);
+        let decode_memo_eligible = self.decode_memo_eligible(mode, nested)
+            && external.lifetime != RunBindingLifetime::Scoped;
         let mut resolved =
             self.prepare_resolved_shapes(&bindings, external, mode, nested, decode_memo_eligible);
         // Unknown rank is runtime metadata, never an empty scalar declaration.
@@ -932,7 +951,7 @@ impl Executor {
                 // path: that path never captures (CPU EP), so cloning the whole
                 // ~600-entry resolved map every token would be pure waste and
                 // would defeat the memo's allocation amortization.
-                if !decode_memo_eligible {
+                if !decode_memo_eligible && external.lifetime != RunBindingLifetime::Scoped {
                     let cap = self.cap_mut();
                     cap.capture_warm_shapes
                         .retain(|vid, _| resolved.contains_key(vid));
@@ -1143,11 +1162,47 @@ impl Executor {
                     .graph
                     .try_value(vid)
                     .is_some_and(|value| value.producer.is_none())
-                    && let Some(src) = self.buffers.get(&vid)
                 {
-                    let mut dst = ext.writable_buffer()?;
-                    let size = src.len().min(dst.len());
-                    self.ep.copy(src, &mut dst, size)?;
+                    let external_input = external
+                        .inputs
+                        .get(&vid)
+                        .map(ExternalValue::readable_buffer)
+                        .transpose()?;
+                    if let Some(src) = external_input.as_ref().or_else(|| self.buffers.get(&vid)) {
+                        let shape =
+                            resolved
+                                .get(&vid)
+                                .ok_or_else(|| SessionError::UnresolvedShape {
+                                    value: format!("output value#{}", vid.0),
+                                    op: "<bound output seed>".into(),
+                                })?;
+                        let size =
+                            onnx_runtime_ir::checked_expected_bytes(self.value_dtypes[&vid], shape)
+                                .ok_or_else(|| SessionError::ShapeOverflow {
+                                    value: format!("output value#{}", vid.0),
+                                    dims: shape.clone(),
+                                })?;
+                        let mut dst = ext.writable_buffer()?;
+                        if size > src.len() || size > dst.len() {
+                            return Err(SessionError::Internal(format!(
+                                "output value#{} needs {size} bytes, source has {} and destination {}; provide complete input and output backing",
+                                vid.0,
+                                src.len(),
+                                dst.len()
+                            )));
+                        }
+                        if external
+                            .inputs
+                            .get(&vid)
+                            .and_then(|value| value.strides.as_deref())
+                            .is_some_and(|strides| !onnx_runtime_ir::is_contiguous(shape, strides))
+                        {
+                            let tensor = self.value_tensor(vid, resolved, external)?;
+                            self.ep.copy_from_host(tensor.as_bytes(), &mut dst)?;
+                        } else {
+                            self.ep.copy(src, &mut dst, size)?;
+                        }
+                    }
                 }
                 results.push(None);
                 continue;
@@ -1173,7 +1228,15 @@ impl Executor {
                 results.push(Some(SessionOutput::Tensor(tensor)));
                 continue;
             }
-            let (tensor, bytes) = self.contiguous_output_tensor(vid, &shape, dtype)?;
+            let root = self.root_of(vid);
+            let (tensor, bytes) =
+                if external.inputs.contains_key(&root) || external.outputs.contains_key(&root) {
+                    let tensor = self.value_tensor(vid, resolved, external)?;
+                    let bytes = tensor.as_bytes().len();
+                    (tensor, bytes)
+                } else {
+                    self.contiguous_output_tensor(vid, &shape, dtype)?
+                };
             host_output_bytes += bytes;
             results.push(Some(SessionOutput::Tensor(tensor)));
         }

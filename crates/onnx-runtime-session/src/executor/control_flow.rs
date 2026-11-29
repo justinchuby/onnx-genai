@@ -51,10 +51,9 @@ impl<'a> ChildWorkspaceLoan<'a> {
     pub(super) fn run(
         &mut self,
         inputs: &[(&str, &Tensor)],
-        scope: &HashMap<String, Tensor>,
+        scope: &ChildCaptureScope<'_>,
     ) -> Result<ScopedOutputs> {
-        self.executor
-            .run_scoped(inputs, scope, &ExternalBindings::default())
+        self.executor.run_with_capture_scope(inputs, scope)
     }
 }
 
@@ -217,7 +216,7 @@ impl ChildExecutor {
         self.release_dead_values = enabled;
     }
 
-    pub(super) fn compile(&self, externals: &[&Tensor]) -> Result<CompiledChildPlan> {
+    pub(super) fn compile(&self, externals: Vec<ChildInputSignature>) -> Result<CompiledChildPlan> {
         let mut graph = self.template.clone();
         // GraphProto has no opset table: nested graphs inherit the model-level
         // imports from their enclosing graph.
@@ -238,7 +237,7 @@ impl ChildExecutor {
                 // A descendant may capture an ancestor name without any direct
                 // read in this scope. Materialize its lexical binding here so
                 // the whole graph offered to the provider is closed over it.
-                let tensor = externals[self.formal_names.len() + index];
+                let tensor = &externals[self.formal_names.len() + index];
                 let vid = graph.create_named_value(
                     name,
                     tensor.dtype,
@@ -252,7 +251,7 @@ impl ChildExecutor {
             }
         }
 
-        for (name, tensor) in self.input_names.iter().zip(externals) {
+        for (name, tensor) in self.input_names.iter().zip(&externals) {
             let vid = *body_names.get(name).ok_or_else(|| {
                 SessionError::Internal(format!(
                     "subgraph '{}' is missing bound input '{name}'",
@@ -283,13 +282,7 @@ impl ChildExecutor {
                 exec.set_release_dead_values(self.release_dead_values);
                 exec
             },
-            signature: externals
-                .iter()
-                .map(|tensor| ChildInputSignature {
-                    dtype: tensor.dtype,
-                    shape: tensor.shape.clone(),
-                })
-                .collect(),
+            signature: externals,
         })
     }
 
@@ -301,13 +294,21 @@ impl ChildExecutor {
         formal_inputs: &[&Tensor],
         outer_scope: &HashMap<String, Tensor>,
     ) -> Result<Vec<Tensor>> {
-        self.run_with_workspace(formal_inputs, outer_scope, None)
+        self.run_with_workspace(
+            formal_inputs,
+            ChildCaptureScope {
+                owned: outer_scope,
+                scoped: &HashMap::new(),
+                source: &ExternalBindings::default(),
+            },
+            None,
+        )
     }
 
-    pub(crate) fn run_with_workspace(
+    pub(super) fn run_with_workspace(
         &mut self,
         formal_inputs: &[&Tensor],
-        outer_scope: &HashMap<String, Tensor>,
+        scope: ChildCaptureScope<'_>,
         workspace: Option<ParentWorkspaces<'_>>,
     ) -> Result<Vec<Tensor>> {
         if self.formal_names.len() != formal_inputs.len() {
@@ -319,23 +320,30 @@ impl ChildExecutor {
             )));
         }
 
-        let mut externals = Vec::with_capacity(formal_inputs.len() + self.capture_names.len());
-        externals.extend_from_slice(formal_inputs);
-        for name in &self.capture_names {
-            externals.push(
-                outer_scope
-                    .get(name)
-                    .ok_or_else(|| missing_capture_error(&self.name, name))?,
-            );
-        }
-
-        let signature = externals
+        let mut signature: Vec<_> = formal_inputs
             .iter()
             .map(|tensor| ChildInputSignature {
                 dtype: tensor.dtype,
                 shape: tensor.shape.clone(),
             })
-            .collect::<Vec<_>>();
+            .collect();
+        for name in &self.capture_names {
+            if let Some(value) = scope.scoped.get(name) {
+                signature.push(ChildInputSignature {
+                    dtype: value.dtype,
+                    shape: value.shape.clone(),
+                });
+            } else {
+                let tensor = scope
+                    .owned
+                    .get(name)
+                    .ok_or_else(|| missing_capture_error(&self.name, name))?;
+                signature.push(ChildInputSignature {
+                    dtype: tensor.dtype,
+                    shape: tensor.shape.clone(),
+                });
+            }
+        }
         let cache_index = if let Some(index) = self
             .compiled
             .iter()
@@ -345,7 +353,7 @@ impl ChildExecutor {
             self.compiled.push(compiled);
             self.compiled.len() - 1
         } else {
-            let compiled = self.compile(&externals)?;
+            let compiled = self.compile(signature)?;
             if self.compiled.len() == CHILD_EXECUTOR_CACHE_CAPACITY {
                 self.compiled.remove(0);
             }
@@ -355,20 +363,23 @@ impl ChildExecutor {
         };
 
         self.runs += 1;
-        let inputs = self
-            .input_names
+        let mut inputs: Vec<_> = self
+            .formal_names
             .iter()
             .map(String::as_str)
-            .zip(externals)
-            .collect::<Vec<_>>();
+            .zip(formal_inputs.iter().copied())
+            .collect();
+        for name in &self.capture_names {
+            if let Some(tensor) = scope.owned.get(name) {
+                inputs.push((name.as_str(), tensor));
+            }
+        }
         let outputs = match workspace {
             Some(parent) => ChildWorkspaceLoan::new(&mut self.compiled[cache_index].exec, parent)?
-                .run(&inputs, outer_scope),
-            None => self.compiled[cache_index].exec.run_scoped(
-                &inputs,
-                outer_scope,
-                &ExternalBindings::default(),
-            ),
+                .run(&inputs, &scope),
+            None => self.compiled[cache_index]
+                .exec
+                .run_with_capture_scope(&inputs, &scope),
         }?;
         outputs.into_iter()
             .map(|output| {
@@ -449,20 +460,99 @@ impl Executor {
                     vid.0, dtype, shape, value.dtype, value.len
                 )));
             }
-            let buffer = value.readable_buffer()?;
-            return crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?.fill(
+            return self.materialize_external_tensor(
+                value,
                 dtype,
                 shape,
-                |bytes| {
-                    self.ep
-                        .copy_to_host(&buffer, bytes)
-                        .map_err(SessionError::from)?;
-                    Ok(())
-                },
+                value.strides.as_deref(),
+                0,
+            );
+        }
+        if let Some(view) = self.views.get(&vid)
+            && let Some(value) = external
+                .inputs
+                .get(&view.source)
+                .or_else(|| external.outputs.get(&view.source))
+        {
+            return self.materialize_external_tensor(
+                value,
+                dtype,
+                shape,
+                Some(&view.strides),
+                view.byte_offset,
             );
         }
         self.contiguous_output_tensor(vid, &shape, dtype)
             .map(|(tensor, _)| tensor)
+    }
+
+    fn materialize_external_tensor(
+        &self,
+        source: &ExternalValue,
+        dtype: DataType,
+        shape: Vec<usize>,
+        strides: Option<&[i64]>,
+        byte_offset: usize,
+    ) -> Result<Tensor> {
+        let allocator = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?;
+        let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &shape).ok_or_else(|| {
+            SessionError::ShapeOverflow {
+                value: "<external tensor materialization>".into(),
+                dims: shape.clone(),
+            }
+        })?;
+        if bytes == 0 {
+            return allocator.zeros(dtype, shape);
+        }
+        if let Some(strides) =
+            strides.filter(|strides| !onnx_runtime_ir::is_contiguous(&shape, strides))
+        {
+            let element_bytes = dtype.byte_size();
+            if !source.device.is_host_accessible() || element_bytes == 0 {
+                return Err(SessionError::UnsupportedModel {
+                    reason: format!(
+                        "materializing external {dtype:?} shape {shape:?} with strides {strides:?} requires a fixed-width host view; materialize packed or device strides explicitly before this boundary"
+                    ),
+                });
+            }
+            view_in_bounds(&shape, strides, byte_offset, element_bytes, source.len)?;
+            let buffer = source.readable_buffer()?;
+            return allocator.fill(dtype, shape.clone(), |destination| {
+                gather_view_into(
+                    destination,
+                    crate::tensor::host_bytes(&buffer),
+                    &shape,
+                    strides,
+                    byte_offset,
+                    element_bytes,
+                );
+                Ok(())
+            });
+        }
+        if byte_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > source.len)
+        {
+            return Err(SessionError::Internal(format!(
+                "external tensor {dtype:?} shape {shape:?} offset {byte_offset} needs {bytes} bytes but backing has {}; supply the complete source extent",
+                source.len
+            )));
+        }
+        let pointer = source.ptr.checked_add(byte_offset).filter(|&pointer| pointer != 0).ok_or_else(|| SessionError::Internal("external tensor materialization has a null or overflowing address; supply live source backing".into()))?;
+        // SAFETY: the current run owns the source binding's lifetime, the range
+        // was checked above, and byte copying needs only byte alignment.
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                pointer as *mut std::ffi::c_void,
+                source.device,
+                bytes,
+                1,
+            )
+        };
+        allocator.fill(dtype, shape, |destination| {
+            self.ep.copy_to_host(&buffer, destination)?;
+            Ok(())
+        })
     }
 
     /// The buffer-owning (root) value backing `vid`: `vid` itself if it owns a
@@ -769,19 +859,26 @@ impl Executor {
     /// ancestor initializers share their existing owners even on the first run.
     /// Only dynamic free variables are copied; for Loop/Scan those captures stay
     /// stable across all iterations.
-    pub(super) fn prepare_subgraph(
+    pub(super) fn prepare_subgraph<'scope>(
         &mut self,
         node_id: NodeId,
         attr_key: &str,
         resolved: &HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
-    ) -> Result<PreparedSubgraph> {
+        external: &'scope ExternalBindings,
+    ) -> Result<PreparedSubgraph<'scope>> {
         let key = (node_id, attr_key.into());
         self.ensure_subgraph_executor(&key)?;
         let scope_names = self.subgraph_execs[&key].capture_names.clone();
         let mut captures = HashMap::with_capacity(scope_names.len());
+        let mut scoped_captures = HashMap::new();
         for name in scope_names {
+            if let Some(&value) = self.name_index.get(&name)
+                && let Some(binding) = self.scoped_capture_binding(value, resolved, external)?
+            {
+                scoped_captures.insert(name, binding);
+                continue;
+            }
             let tensor = if let Some(&vid) = self.name_index.get(&name) {
                 let materialized = self.buffers.contains_key(&vid)
                     || self.views.contains_key(&vid)
@@ -805,7 +902,12 @@ impl Executor {
             captures.insert(name, tensor);
         }
 
-        Ok(PreparedSubgraph { key, captures })
+        Ok(PreparedSubgraph {
+            key,
+            captures,
+            scoped_captures,
+            source_scope: external,
+        })
     }
 
     fn ensure_subgraph_executor(
@@ -841,7 +943,7 @@ impl Executor {
     /// child executor.
     pub(super) fn run_subgraph(
         &mut self,
-        prepared: &PreparedSubgraph,
+        prepared: &PreparedSubgraph<'_>,
         formal_inputs: &[&Tensor],
     ) -> Result<Vec<Tensor>> {
         self.restore_completed_workspaces();
@@ -859,7 +961,15 @@ impl Executor {
             .get_mut(&prepared.key)
             .expect("child present");
         let before = child.stats();
-        let result = child.run_with_workspace(formal_inputs, &prepared.captures, Some(workspace));
+        let result = child.run_with_workspace(
+            formal_inputs,
+            ChildCaptureScope {
+                owned: &prepared.captures,
+                scoped: &prepared.scoped_captures,
+                source: prepared.source_scope,
+            },
+            Some(workspace),
+        );
         let after = child.stats();
         self.control_flow_stats.subgraph_builds += after.builds - before.builds;
         self.control_flow_stats.subgraph_runs += after.runs - before.runs;
@@ -1737,7 +1847,7 @@ impl Executor {
     /// slice 1a's byte-exactness.
     fn run_scan_body_step(
         &mut self,
-        prepared: &PreparedSubgraph,
+        prepared: &PreparedSubgraph<'_>,
         state: &[Tensor],
         scan_slices: &[Tensor],
         num_state: usize,

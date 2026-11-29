@@ -11661,3 +11661,223 @@ graph {
         }
     }
 }
+
+#[test]
+fn native_control_flow_if_runs_in_real_cpu_plugin() {
+    let _lock = lock_ort_ep();
+    let path = write_generated_model(
+        "native_control_flow_if",
+        r#"
+ir_version:10
+opset_import:[{version:24}]
+graph {
+ name:"native_control_flow_if"
+ input:[
+  {name:"condition" type{tensor_type{elem_type:9 shape{}}}},
+  {name:"bank" type{tensor_type{elem_type:1 shape{dim:[{dim_value:4}]}}}}
+ ]
+ output:[{name:"result" type{tensor_type{elem_type:1 shape{dim:[{dim_value:4}]}}}}]
+ node:[{op_type:"If" input:["condition"] output:["result"] attribute:[
+  {name:"then_branch" type:GRAPH g{
+   name:"then_body"
+   node:[{op_type:"Relu" input:["bank"] output:["then_result"]}]
+   output:[{name:"then_result" type{tensor_type{elem_type:1 shape{dim:[{dim_value:4}]}}}}]
+  }},
+  {name:"else_branch" type:GRAPH g{
+   name:"else_body"
+   node:[{op_type:"Neg" input:["bank"] output:["else_result"]}]
+   output:[{name:"else_result" type{tensor_type{elem_type:1 shape{dim:[{dim_value:4}]}}}}]
+  }}
+ ]}]
+}
+"#,
+    );
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
+    unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+    let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+        unsafe {
+            conformance_setup_with_session_status(
+                "native_control_flow_if",
+                &path,
+                true,
+                None,
+                &[],
+                Some(ort::ORT_DISABLE_ALL),
+            )
+        },
+        "ORT unavailable"
+    );
+    assert!(domain.is_null() && custom_op.is_none());
+    unsafe {
+        check_status(api, status, "CreateSession(native If)");
+        let graph_count: libloading::Symbol<unsafe extern "C" fn() -> usize> =
+            ep_lib.get(b"nxrt_ep_compiled_graph_node_count").unwrap();
+        assert_eq!(
+            graph_count(),
+            1,
+            "If itself must compile, not just its body leaves"
+        );
+        for (condition, bank, expected) in [
+            (1, [-1., 2., -3., 4.], [0., 2., 0., 4.]),
+            (0, [-1., 2., -3., 4.], [1., -2., 3., -4.]),
+            (1, [5.; 4], [5.; 4]),
+        ] {
+            let mut condition_bytes = [condition];
+            let mut bank_bytes = f32_slice_to_bytes(&bank);
+            let values = [
+                make_raw_tensor(
+                    api,
+                    &mut condition_bytes,
+                    &[],
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                ),
+                make_raw_tensor(api, &mut bank_bytes, &[4], ELEM_F32),
+            ];
+            assert_eq!(
+                run_and_collect_f32(api, session, &["condition", "bank"], &values, &["result"]),
+                [expected.to_vec()]
+            );
+            for value in values {
+                ((*api).ReleaseValue.unwrap())(value);
+            }
+        }
+        conformance_teardown(api, env, options, session, "native_control_flow_if");
+    }
+}
+
+#[test]
+fn native_control_flow_loop_and_scan_run_in_real_cpu_plugin() {
+    let _lock = lock_ort_ep();
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "CPU plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen CPU plugin");
+    for op in ["Loop", "Scan"] {
+        let vector = |name| textproto_value_info(name, ELEM_F32, &[2]);
+        let scalar = |name, elem| textproto_value_info(name, elem, &[]);
+        let bank = vector("bank");
+        let (root_input, body_input, body_output, attribute, actual_inputs, output) =
+            if op == "Loop" {
+                (
+                    format!(
+                        "{}, {}, {}, {bank}",
+                        scalar("count", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+                        scalar("condition", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL),
+                        vector("input")
+                    ),
+                    format!(
+                        "{}, {}, {}",
+                        scalar("iteration", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64),
+                        scalar("condition", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL),
+                        vector("value")
+                    ),
+                    format!(
+                        "{}, {}",
+                        scalar("condition", ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL),
+                        vector("sum")
+                    ),
+                    String::new(),
+                    "\"count\", \"condition\", \"input\"",
+                    vector("result"),
+                )
+            } else {
+                (
+                    format!(
+                        "{}, {bank}",
+                        textproto_value_info("input", ELEM_F32, &[3, 2])
+                    ),
+                    vector("value"),
+                    vector("sum"),
+                    "{name:\"num_scan_inputs\" type:INT i:1},".into(),
+                    "\"input\"",
+                    textproto_value_info("result", ELEM_F32, &[3, 2]),
+                )
+            };
+        let name = format!("native_control_flow_{op}");
+        let model = format!(
+            r#"
+ir_version:10
+opset_import:[{{version:24}}]
+graph {{
+ name:"{name}"
+ input:[{root_input}]
+ output:[{output}]
+ node:[{{op_type:"{op}" input:[{actual_inputs}] output:["result"] attribute:[
+  {attribute}
+  {{name:"body" type:GRAPH g{{
+   name:"body"
+   input:[{body_input}]
+   node:[{{op_type:"Add" input:["value", "bank"] output:["sum"]}}]
+   output:[{body_output}]
+  }}}}
+ ]}}]
+}}
+"#
+        );
+        let path = write_generated_model(&name, &model);
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        let (_, api, env, options, session, domain, custom_op, status) = skip_if_missing!(
+            unsafe {
+                conformance_setup_with_session_status(
+                    &name,
+                    &path,
+                    true,
+                    None,
+                    &[],
+                    Some(ort::ORT_DISABLE_ALL),
+                )
+            },
+            "ORT unavailable"
+        );
+        assert!(domain.is_null() && custom_op.is_none());
+        unsafe {
+            check_status(api, status, &format!("CreateSession(native {op})"));
+            let graph_count: libloading::Symbol<unsafe extern "C" fn() -> usize> =
+                ep_lib.get(b"nxrt_ep_compiled_graph_node_count").unwrap();
+            assert_eq!(graph_count(), 1, "{op} itself must compile");
+            for scale in [1., 2., 1.] {
+                let mut bank = f32_slice_to_bytes(&[scale, 2. * scale]);
+                let mut input = f32_slice_to_bytes(&vec![0.; if op == "Loop" { 2 } else { 6 }]);
+                let mut count = 3i64.to_le_bytes();
+                let mut condition = [1];
+                let mut values = Vec::new();
+                let mut names = Vec::new();
+                if op == "Loop" {
+                    values.push(make_raw_tensor(
+                        api,
+                        &mut count,
+                        &[],
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    ));
+                    values.push(make_raw_tensor(
+                        api,
+                        &mut condition,
+                        &[],
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                    ));
+                    names.extend(["count", "condition"]);
+                }
+                values.push(make_raw_tensor(
+                    api,
+                    &mut input,
+                    if op == "Loop" { &[2] } else { &[3, 2] },
+                    ELEM_F32,
+                ));
+                values.push(make_raw_tensor(api, &mut bank, &[2], ELEM_F32));
+                names.extend(["input", "bank"]);
+                let expected = if op == "Loop" {
+                    vec![3. * scale, 6. * scale]
+                } else {
+                    vec![scale, 2. * scale, scale, 2. * scale, scale, 2. * scale]
+                };
+                assert_eq!(
+                    run_and_collect_f32(api, session, &names, &values, &["result"]),
+                    [expected]
+                );
+                for value in values {
+                    ((*api).ReleaseValue.unwrap())(value);
+                }
+            }
+            conformance_teardown(api, env, options, session, &name);
+        }
+    }
+}

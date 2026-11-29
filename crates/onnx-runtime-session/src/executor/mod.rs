@@ -1128,3 +1128,11 @@ mod graph_kernel_tests;
 
 #[cfg(test)]
 mod host_input_tests;
+
+mod native_graph;
+pub use native_graph::NativeGraphCompiler;
+
+#[cfg(test)]
+mod native_graph_tests;
+
+mod scoped_bindings;

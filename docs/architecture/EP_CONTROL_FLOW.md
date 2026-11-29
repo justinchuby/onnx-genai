@@ -35,6 +35,33 @@ outputs pack elements contiguously, without padding between rows or iterations.
 This transport is host-orchestrated; it does not imply packed arithmetic or
 whole-graph CUDA placement.
 
+## Native CPU graph compiler
+
+The shipped CPU plugin injects `NativeGraphCompiler` through the EP API's
+`GraphKernelCompiler` hook. It isolates each claimed If/Loop/Scan and recursively
+retains its bodies, then uses the existing native executor. There is no second
+control-flow interpreter. The CPU facade and hook-free execution leaf share one
+immutable registry, allocator, memory-resource family and lazy workspace pool.
+Root and child executors retain the same leaf and canonical `WeightStore`.
+Configure the allocator before sharing the execution context; `with_memory`
+returns an error rather than splitting an already-shared resource family.
+
+`NestedGraphPolicy::PreserveForOwner` prevents ORT's innermost-first partitioning
+from replacing body operators before the owner can match them. The plugin
+leaves nested callbacks intact and queries the complete outer graph. An
+unsupported owner remains unclaimed; this policy does not promise independent
+leaf partitions inside it. Providers using ordinary leaf compilation retain
+`PartitionIndependently`. Graph claims validate their own boundary contract;
+they do not require a duplicate leaf-registry entry for the control-flow owner.
+
+This compiler accepts fixed-width host tensor boundaries, including empty
+required tensors, and Scan-9 or newer. Sparse or unavailable immutable storage,
+unsupported body operators and string/container boundaries are declined.
+A configured compiler retains its supplied source store; the default plugin
+compiler can use owned imported inline metadata, but does not acquire ownership
+of foreign Compute pointers or open a new mapping for unresolved weights.
+Outputs currently use the existing owned kernel-sized-output ABI.
+
 ## Lexical dependencies
 
 The IR owns capture analysis through `Graph::required_outer_names` and
@@ -95,6 +122,21 @@ buffer reserved before binding. Immutable ancestor banks should still use their
 canonical initializer owner and the child-template sharing path above. A
 run-scoped host view never authorizes retaining foreign Compute pointers as
 session-lifetime initializer storage.
+
+The native graph bridge uses a private synchronous external-input scope.
+Aligned host inputs and their contiguous lexical capture views are lent through
+every child using the current backing address. Static construction defers input
+buffer sizing until run-time ownership is known, so even a cold child does not
+reserve an unused bank-sized staging allocation. Unaligned or noncontiguous
+captures retain the checked materialization path. Loop-carried values, scan
+slices and published outputs retain their existing transport semantics.
+
+Scoped bindings cannot use capture/replay or a pinned workspace lane. They
+explicitly disable decode pointer memoization; success, errors and unwinding
+clear scratch pointers and signatures while preserving reusable geometry and
+child-plan caches. Workspace ownership is coarse: children loan the root lane;
+a separately entered native host graph completes its own lane once per call.
+No quota request or new allocator is introduced per captured bank or iteration.
 
 ## Runtime output shapes
 

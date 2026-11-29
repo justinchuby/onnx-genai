@@ -55,8 +55,9 @@ impl DeviceAllocator for CountingAllocator {
 #[test]
 fn the_execution_provider_allocates_through_a_caller_supplied_allocator() {
     let counters = Arc::new(CountingAllocator::default());
-    let ep =
-        CpuExecutionProvider::new().with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>);
+    let ep = CpuExecutionProvider::new()
+        .with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>)
+        .unwrap();
 
     let mut buffer = ep.allocate(4096, 64).expect("granted");
     assert_eq!(
@@ -96,7 +97,7 @@ fn the_execution_provider_allocates_through_a_caller_supplied_allocator() {
 fn erased_arc_device_allocator_remains_a_working_with_memory_input() {
     let counters = Arc::new(CountingAllocator::default());
     let erased: Arc<dyn DeviceAllocator> = counters.clone();
-    let ep = CpuExecutionProvider::new().with_memory(erased);
+    let ep = CpuExecutionProvider::new().with_memory(erased).unwrap();
 
     let buffer = ep.allocate(256, 64).expect("erased allocator serves EP");
     assert_eq!(counters.allocations.load(Ordering::Relaxed), 1);
@@ -129,8 +130,9 @@ fn a_borrowed_buffer_is_not_returned_to_the_allocator() {
     use onnx_runtime_ir::DeviceId;
 
     let counters = Arc::new(CountingAllocator::default());
-    let ep =
-        CpuExecutionProvider::new().with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>);
+    let ep = CpuExecutionProvider::new()
+        .with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>)
+        .unwrap();
 
     let mut backing = vec![0u8; 256];
     // SAFETY: `backing` outlives the buffer and nothing else writes it.
@@ -192,7 +194,9 @@ fn a_refusal_from_the_supplied_allocator_keeps_its_reason() {
         }
     }
 
-    let ep = CpuExecutionProvider::new().with_memory(Arc::new(AlwaysRefuses));
+    let ep = CpuExecutionProvider::new()
+        .with_memory(Arc::new(AlwaysRefuses))
+        .unwrap();
     let error = ep
         .allocate(4096, 64)
         .expect_err("the allocator refused, so the EP must not hand back a buffer");

@@ -1,0 +1,554 @@
+use super::native_graph::{NativeGraphCompiler, NativeGraphKernel};
+use super::*;
+use onnx_runtime_ep_api::{EpConfig, GraphKernelRequest, GraphKernelScope, KernelSizedOutput};
+use onnx_runtime_ir::{TensorData, static_shape};
+
+fn provider(weights: Arc<WeightStore>) -> Arc<CpuExecutionProvider> {
+    let mut provider = CpuExecutionProvider::new()
+        .with_graph_compiler(Arc::new(NativeGraphCompiler::new(weights)));
+    provider.initialize(&EpConfig::default()).unwrap();
+    Arc::new(provider)
+}
+fn compile(graph: &Graph, node: NodeId, ep: &CpuExecutionProvider) -> Box<dyn Kernel> {
+    assert!(
+        ep.claim_graph(graph).unwrap().contains(&node),
+        "whole graph must be claimed"
+    );
+    let mut inputs = graph.node(node).inputs.clone();
+    for capture in graph
+        .captured_inputs_by_node()
+        .get(&node)
+        .into_iter()
+        .flatten()
+    {
+        if !inputs.contains(&Some(*capture)) {
+            inputs.push(Some(*capture));
+        }
+    }
+    let shapes: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            input
+                .map(|id| {
+                    graph
+                        .value(id)
+                        .shape
+                        .iter()
+                        .map(|dim| dim.as_static().unwrap_or(0))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    ep.get_graph_kernel(
+        GraphKernelRequest {
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            node: graph.node(node),
+            inputs: &inputs,
+        },
+        &shapes,
+        24,
+    )
+    .unwrap()
+}
+fn view<'a>(tensor: &'a Tensor, strides: &'a [i64]) -> TensorView<'a> {
+    TensorView::new(
+        DevicePtr(tensor.as_bytes().as_ptr() as *const std::ffi::c_void),
+        tensor.dtype,
+        &tensor.shape,
+        strides,
+        onnx_runtime_ir::DeviceId::cpu(),
+    )
+}
+fn floats(output: &[Option<KernelSizedOutput>]) -> Vec<f32> {
+    onnx_runtime_ir::read_vec_le(&output[0].as_ref().unwrap().bytes).unwrap()
+}
+fn if_graph() -> (Graph, NodeId) {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let noise = graph.create_named_value("noise", DataType::Float32, static_shape([2]));
+    graph.add_input(noise);
+    let unused = graph.create_named_value("unused", DataType::Float32, static_shape([2]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(noise)],
+        vec![unused],
+    ));
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let bank = graph.create_named_value("bank", DataType::Float32, static_shape([4]));
+    graph.add_input(bank);
+    let extent = graph.intern_symbol("output_extent");
+    let output = graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(extent)]);
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for (name, then) in [("then_branch", true), ("else_branch", false)] {
+        let mut body = Graph::new();
+        let x = body.create_named_value("bank", DataType::Float32, static_shape([4]));
+        let y = if then {
+            let one = body.create_named_value("offset", DataType::Float32, static_shape([4]));
+            body.set_initializer(
+                one,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Float32,
+                        vec![4],
+                        [1f32; 4].into_iter().flat_map(f32::to_le_bytes).collect(),
+                    )
+                    .into(),
+                ),
+            );
+            let sum = body.create_named_value("sum", DataType::Float32, static_shape([4]));
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(x), Some(one)],
+                vec![sum],
+            ));
+            let y = body.create_named_value("result", DataType::Float32, static_shape([4]));
+            body.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+            y
+        } else {
+            let y = body.create_named_value("result", DataType::Float32, static_shape([8]));
+            let mut concat = Node::new(NodeId(0), "Concat", vec![Some(x), Some(x)], vec![y]);
+            concat.attributes.insert("axis".into(), Attribute::Int(0));
+            body.insert_node(concat);
+            y
+        };
+        body.add_output(y);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    (graph, node)
+}
+
+#[test]
+fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
+    let weights = Arc::new(WeightStore::new());
+    let ep = provider(weights.clone());
+    let (graph, node) = if_graph();
+    let kernel = compile(&graph, node, &ep);
+    drop(graph);
+    let yes = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let no = Tensor::from_raw(DataType::Bool, vec![], &[0]).unwrap();
+    let first = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        floats(
+            &kernel
+                .execute_kernel_sized(&[view(&yes, &[]), view(&first, &[1])], &[true], None)
+                .unwrap()
+        ),
+        [0., 3., 0., 5.]
+    );
+    assert_eq!(
+        floats(
+            &kernel
+                .execute_kernel_sized(&[view(&no, &[]), view(&first, &[1])], &[true], None)
+                .unwrap()
+        ),
+        [-1., 2., -3., 4., -1., 2., -3., 4.]
+    );
+    drop(first);
+    let second = Tensor::from_f32(&[4], &[5.; 4]).unwrap();
+    assert_eq!(
+        floats(
+            &kernel
+                .execute_kernel_sized(&[view(&yes, &[]), view(&second, &[1])], &[true], None)
+                .unwrap()
+        ),
+        [6.; 4]
+    );
+    let native = kernel
+        .as_ref()
+        .as_any()
+        .downcast_ref::<NativeGraphKernel>()
+        .unwrap();
+    let executor = native.executor.lock().unwrap();
+    assert_eq!(
+        executor.graph.nodes.len(),
+        1,
+        "unrelated owning-graph siblings are not executed"
+    );
+    assert_eq!(executor.graph.inputs.len(), 2);
+    assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
+    for child in executor.subgraph_execs.values() {
+        assert!(Arc::ptr_eq(&executor.ep, &child.ep));
+        assert!(Arc::ptr_eq(&executor.weights, &child.weights));
+    }
+}
+
+fn loop_scan_graph(op: &str) -> (Graph, NodeId) {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let bank = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
+    graph.set_initializer(
+        bank,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut body = Graph::new();
+    let mut arguments = Vec::new();
+    if op == "Loop" {
+        for (name, dtype) in [
+            ("trip_count", DataType::Int64),
+            ("condition", DataType::Bool),
+        ] {
+            let id = graph.create_named_value(name, dtype, static_shape([]));
+            graph.add_input(id);
+            arguments.push(Some(id));
+        }
+        for (name, dtype) in [
+            ("iteration", DataType::Int64),
+            ("condition", DataType::Bool),
+        ] {
+            let id = body.create_named_value(name, dtype, static_shape([]));
+            body.add_input(id);
+        }
+        body.add_output(body.inputs[1]);
+    }
+    let shape = if op == "Loop" { vec![2] } else { vec![3, 2] };
+    let input = graph.create_named_value("input", DataType::Float32, static_shape(shape.clone()));
+    graph.add_input(input);
+    arguments.push(Some(input));
+    let carried = body.create_named_value("value", DataType::Float32, static_shape([2]));
+    body.add_input(carried);
+    let capture = body.create_named_value("bank", DataType::Float32, static_shape([2]));
+    let sum = body.create_named_value("sum", DataType::Float32, static_shape([2]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(carried), Some(capture)],
+        vec![sum],
+    ));
+    body.add_output(sum);
+    let output = graph.create_named_value("output", DataType::Float32, static_shape(shape));
+    graph.add_output(output);
+    let mut node = Node::new(NodeId(0), op, arguments, vec![output]);
+    if op == "Scan" {
+        node.attributes
+            .insert("num_scan_inputs".into(), Attribute::Int(1));
+    }
+    let node = graph.insert_node(node);
+    graph.subgraphs.insert((node, "body".into()), body);
+    (graph, node)
+}
+
+#[test]
+fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() {
+    for op in ["Loop", "Scan"] {
+        let weights = Arc::new(WeightStore::new());
+        let ep = provider(weights.clone());
+        let (graph, node) = loop_scan_graph(op);
+        let kernel = compile(&graph, node, &ep);
+        let bank = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+        let count = Tensor::from_raw(DataType::Int64, vec![], &3i64.to_le_bytes()).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+        let input = if op == "Loop" {
+            Tensor::from_f32(&[2], &[0.; 2]).unwrap()
+        } else {
+            Tensor::from_f32(&[3, 2], &[0.; 6]).unwrap()
+        };
+        let views = if op == "Loop" {
+            vec![
+                view(&count, &[]),
+                view(&condition, &[]),
+                view(&input, &[1]),
+                view(&bank, &[1]),
+            ]
+        } else {
+            vec![view(&input, &[2, 1]), view(&bank, &[1])]
+        };
+        let expected = if op == "Loop" {
+            vec![3., 6.]
+        } else {
+            vec![1., 2., 1., 2., 1., 2.]
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                floats(&kernel.execute_kernel_sized(&views, &[true], None).unwrap()),
+                expected,
+                "{op}"
+            );
+        }
+        let native = kernel
+            .as_ref()
+            .as_any()
+            .downcast_ref::<NativeGraphKernel>()
+            .unwrap();
+        let executor = native.executor.lock().unwrap();
+        assert_eq!(executor.control_flow_stats().subgraph_runs, 6);
+        for child in executor.subgraph_execs.values() {
+            assert!(Arc::ptr_eq(&executor.ep, &child.ep));
+            assert!(Arc::ptr_eq(&weights, &child.weights));
+        }
+    }
+}
+
+#[test]
+fn compile_errors_name_the_missing_capture_or_unsupported_body() {
+    let ep = provider(Arc::new(WeightStore::new()));
+    let (mut graph, node) = if_graph();
+    let request = GraphKernelRequest {
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        node: graph.node(node),
+        inputs: &graph.node(node).inputs,
+    };
+    let error = match ep.get_graph_kernel(request, &[vec![]], 24) {
+        Ok(_) => panic!("missing capture"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("bank") && error.contains("complete graph"),
+        "{error}"
+    );
+    graph
+        .subgraphs
+        .get_mut(&(node, "then_branch".into()))
+        .unwrap()
+        .node_mut(NodeId(0))
+        .op_type = "UnsupportedBodyOperation".into();
+    assert!(!ep.claim_graph(&graph).unwrap().contains(&node));
+    let inputs = [graph.node(node).inputs[0], Some(graph.inputs[2])];
+    let request = GraphKernelRequest {
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        node: graph.node(node),
+        inputs: &inputs,
+    };
+    let error = match ep.get_graph_kernel(request, &[vec![], vec![4]], 24) {
+        Ok(_) => panic!("unsupported body"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("UnsupportedBodyOperation") && error.contains("then_branch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
+    use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryError};
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const ELEMENTS: usize = 4096;
+    #[derive(Debug, Default)]
+    struct Allocations {
+        inner: HostAllocator,
+        bank_allocations: AtomicUsize,
+    }
+    impl DeviceAllocator for Allocations {
+        fn device(&self) -> DeviceKey {
+            self.inner.device()
+        }
+        fn allocate(
+            &self,
+            bytes: usize,
+            align: usize,
+        ) -> std::result::Result<NonNull<u8>, MemoryError> {
+            if bytes >= ELEMENTS * 4 {
+                self.bank_allocations.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.allocate(bytes, align)
+        }
+        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, align: usize) {
+            unsafe { self.inner.deallocate(pointer, bytes, align) };
+        }
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let cond = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let bank = graph.create_named_value("bank", DataType::Float32, static_shape([ELEMENTS]));
+    graph.add_input(cond);
+    graph.add_input(bank);
+    let output = graph.create_named_value("result", DataType::Float32, static_shape([]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("bank", DataType::Float32, static_shape([ELEMENTS]));
+        let sum = body.create_named_value("sum", DataType::Float32, static_shape([]));
+        let mut reduce = Node::new(NodeId(0), "ReduceSum", vec![Some(capture)], vec![sum]);
+        reduce
+            .attributes
+            .insert("keepdims".into(), Attribute::Int(0));
+        body.insert_node(reduce);
+        body.add_output(sum);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let allocations = Arc::new(Allocations::default());
+    let mut ep = CpuExecutionProvider::new()
+        .with_memory(allocations.clone())
+        .unwrap()
+        .with_graph_compiler(Arc::new(NativeGraphCompiler::default()));
+    ep.initialize(&EpConfig::default()).unwrap();
+    let kernel = compile(&graph, node, &ep);
+    for (condition, number) in [(true, 1.), (false, 2.), (true, 3.)] {
+        // Distinct backing per call; no warmed input staging may mask a copy.
+        let bank = Tensor::from_f32(&[ELEMENTS], &vec![number; ELEMENTS]).unwrap();
+        let cond = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(condition)]).unwrap();
+        let result = kernel
+            .execute_kernel_sized(&[view(&cond, &[]), view(&bank, &[1])], &[true], None)
+            .unwrap();
+        assert_eq!(floats(&result), [number * ELEMENTS as f32]);
+        let native = kernel
+            .as_ref()
+            .as_any()
+            .downcast_ref::<NativeGraphKernel>()
+            .unwrap();
+        let executor = native.executor.lock().unwrap();
+        fn cleared(executor: &Executor) {
+            assert!(executor.decode_view_plan.is_none());
+            assert!(executor.cap().capture_warm_signature.is_none());
+            assert!(
+                executor
+                    .scratch_external_bindings
+                    .inputs
+                    .values()
+                    .all(|input| input.ptr == 0)
+            );
+            assert!(
+                executor
+                    .scratch_input_infos
+                    .iter()
+                    .all(|input| input.base_ptr == 0)
+            );
+            for child in executor.subgraph_execs.values() {
+                for plan in &child.compiled {
+                    cleared(&plan.exec);
+                }
+            }
+        }
+        cleared(&executor);
+        assert_eq!(
+            allocations.bank_allocations.load(Ordering::SeqCst),
+            0,
+            "compilation, cold branch compilation and warm dispatch must not allocate bank-sized input or capture staging"
+        );
+    }
+    // Positive control: the public host-input API intentionally reserves owned
+    // staging. The allocator must observe that allocation on a fresh executor.
+    let mut owned =
+        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(ep), None).unwrap();
+    let bank = Tensor::from_f32(&[ELEMENTS], &vec![1.; ELEMENTS]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    owned
+        .run_host_inputs(&[
+            (
+                "condition",
+                crate::HostTensorRef::new(DataType::Bool, &[], condition.as_bytes()).unwrap(),
+            ),
+            (
+                "bank",
+                crate::HostTensorRef::new(DataType::Float32, &[ELEMENTS], bank.as_bytes()).unwrap(),
+            ),
+        ])
+        .unwrap();
+    assert!(
+        allocations.bank_allocations.load(Ordering::SeqCst) > 0,
+        "the allocation detector must observe the ordinary owned-staging path"
+    );
+}
+
+#[test]
+fn native_required_empty_tensor_may_have_a_null_address() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let input = graph.create_named_value("empty", DataType::Float32, static_shape([0]));
+    let output = graph.create_named_value("result", DataType::Float32, static_shape([0]));
+    graph.add_input(condition);
+    graph.add_input(input);
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let input = body.create_named_value("empty", DataType::Float32, static_shape([0]));
+        let output = body.create_named_value("out", DataType::Float32, static_shape([0]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+        body.add_output(output);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let ep = provider(Arc::new(WeightStore::new()));
+    let kernel = compile(&graph, node, &ep);
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let empty = TensorView::new(
+        DevicePtr(std::ptr::null()),
+        DataType::Float32,
+        &[0],
+        &[1],
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let result = kernel
+        .execute_kernel_sized(&[view(&condition, &[]), empty], &[true], None)
+        .unwrap();
+    let output = result[0].as_ref().unwrap();
+    assert_eq!(output.shape, [0]);
+    assert!(output.bytes.is_empty());
+}
+
+#[test]
+fn native_branch_materializes_a_strided_view_of_scoped_capture() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let input = graph.create_named_value("bank", DataType::Float32, static_shape([2, 3]));
+    let output = graph.create_named_value("result", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(condition);
+    graph.add_input(input);
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let input = body.create_named_value("bank", DataType::Float32, static_shape([2, 3]));
+        let output = body.create_named_value("out", DataType::Float32, static_shape([3, 2]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(input)],
+            vec![output],
+        ));
+        body.add_output(output);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let ep = provider(Arc::new(WeightStore::new()));
+    let kernel = compile(&graph, node, &ep);
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let bank = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]).unwrap();
+    let result = kernel
+        .execute_kernel_sized(
+            &[view(&condition, &[]), view(&bank, &[3, 1])],
+            &[true],
+            None,
+        )
+        .unwrap();
+    assert_eq!(result[0].as_ref().unwrap().shape, [3, 2]);
+    assert_eq!(floats(&result), [1., 4., 2., 5., 3., 6.]);
+}

@@ -1263,8 +1263,16 @@ impl ExternalValue {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RunBindingLifetime {
+    #[default]
+    Persistent,
+    Scoped,
+}
+
 #[derive(Default)]
 pub(super) struct ExternalBindings {
+    pub(super) lifetime: RunBindingLifetime,
     pub(super) inputs: HashMap<ValueId, ExternalValue>,
     pub(super) outputs: HashMap<ValueId, ExternalValue>,
 }
@@ -1413,8 +1421,16 @@ pub(crate) struct ChildExecutorStats {
 /// Invocation-invariant binding metadata for one selected subgraph. Loop/Scan
 /// prepare this once outside the iteration loop, including one-time capture
 /// materialization, then only rebind the changing formal tensors each step.
-pub(super) struct PreparedSubgraph {
+pub(super) struct PreparedSubgraph<'scope> {
     pub(super) key: (NodeId, onnx_runtime_ir::GraphAttribute),
     /// Direct captures plus transitive captures needed only by nested bodies.
     pub(super) captures: HashMap<String, Tensor>,
+    pub(super) scoped_captures: HashMap<String, ExternalValue>,
+    pub(super) source_scope: &'scope ExternalBindings,
+}
+
+pub(super) struct ChildCaptureScope<'scope> {
+    pub(super) owned: &'scope HashMap<String, Tensor>,
+    pub(super) scoped: &'scope HashMap<String, ExternalValue>,
+    pub(super) source: &'scope ExternalBindings,
 }

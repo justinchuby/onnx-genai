@@ -34,11 +34,11 @@ dispatch_probe = ["onnx-runtime-ep-plugin/dispatch_probe"]
 einsum_concurrency_probe = ["onnx-runtime-ep-cpu/einsum_concurrency_probe"]
 
 [dependencies]
+onnx-runtime-session = { workspace = true }
 onnx-runtime-ep-cpu = { workspace = true }
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin", version = "=0.1.0-dev.6" }
 
 [dev-dependencies]
-onnx-runtime-session = { workspace = true }
 onnx-runtime-loader = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
 onnx-runtime-ort-testkit = { workspace = true }

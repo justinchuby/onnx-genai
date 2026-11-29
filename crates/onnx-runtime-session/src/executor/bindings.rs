@@ -1805,6 +1805,7 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         plan_capacity: bool,
     ) -> Result<ExternalBindings> {
+        external.lifetime = RunBindingLifetime::Persistent;
         external.inputs.retain(|vid, _| {
             self.graph.value(*vid).name.as_deref().is_some_and(|name| {
                 bindings

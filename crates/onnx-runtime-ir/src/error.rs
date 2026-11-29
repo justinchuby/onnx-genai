@@ -63,6 +63,11 @@ impl std::error::Error for GraphError {}
 /// Crate-level error for fallible IR operations.
 #[derive(Debug, thiserror::Error)]
 pub enum IrError {
+    #[error(
+        "cannot isolate graph node {node:?}: {reason}; supply its complete positional and lexical input boundary"
+    )]
+    GraphExtraction { node: NodeId, reason: String },
+
     /// One or more structural defects were found by
     /// [`Graph::validate`](crate::Graph::validate).
     #[error("graph validation failed: {0:?}")]

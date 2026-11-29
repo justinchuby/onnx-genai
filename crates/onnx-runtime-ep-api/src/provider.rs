@@ -1186,6 +1186,43 @@ pub struct GraphKernelRequest<'a> {
     pub inputs: &'a [Option<ValueId>],
 }
 
+/// Whether the host may partition nested bodies before querying their owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NestedGraphPolicy {
+    /// Each scope may independently claim and fuse its nodes.
+    #[default]
+    PartitionIndependently,
+    /// Keep nested source operators intact for their owning graph compiler.
+    /// Unsupported owning graphs remain unclaimed; this does not promise a
+    /// separate leaf partition inside an otherwise unsupported owner.
+    PreserveForOwner,
+}
+
+/// Optional whole-graph compiler injected by the host runtime. The provider
+/// supplies an owned leaf execution context; a compiler must never reconstruct
+/// allocators, workspace domains or memory authorities from configuration.
+pub trait GraphKernelCompiler: Send + Sync {
+    fn nested_graph_policy(&self) -> NestedGraphPolicy {
+        NestedGraphPolicy::PreserveForOwner
+    }
+
+    /// Read-only capability query over the complete graph. Do not construct an
+    /// executor or allocate provider artifacts during discovery.
+    fn claim_graph(
+        &self,
+        graph: &Graph,
+        leaf_provider: &dyn ExecutionProvider,
+    ) -> Result<Vec<NodeId>>;
+
+    fn compile(
+        &self,
+        request: GraphKernelRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>>;
+}
+
 /// Source-attributed device allocations made outside an EP's allocator seam.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RawDeviceAllocationSiteStats {
@@ -2494,6 +2531,11 @@ pub trait ExecutionProvider: Send + Sync {
     /// EP-specific optimization passes, run after the generic optimizer.
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
         Vec::new()
+    }
+
+    /// Declare nested partitioning before the host rewrites child scopes.
+    fn nested_graph_policy(&self) -> NestedGraphPolicy {
+        NestedGraphPolicy::PartitionIndependently
     }
 
     /// Claim graph-backed kernels using the complete owning graph, including
