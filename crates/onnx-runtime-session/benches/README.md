@@ -112,3 +112,23 @@ implementation. Each case uses five samples and two run repetitions. Apply the
 same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
 rules. Preserve every observation, source identity and before/after host snapshot.
 No allocator/retention/worker/cache policy changes belong in this cohort.
+
+`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE
+Session from the checked-in four-token/four-expert fixture. They require
+`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the
+process environment. The first case selects one expert (unchanged-path control);
+the second selects four. TSV k/n mean selected experts/tokens in this protocol.
+Each invocation includes Session run, decoding, computation and output drop.
+Mapping, immutable inputs, authority creation and warmup are outside timing.
+A separate inline-weight resident run verifies the arithmetic; the emitted
+output bits must also agree across implementation builds.
+
+The timed governor is the production LedgerGovernor, without observer atomics.
+The pool's discovered retained physical workspace is funded alongside exactly
+one complete 2,048-byte expert payload. Constant source/shape and stable pool
+owners/charges are checked outside timing, as are route counts, source traffic,
+zero retained cache and the single-payload residency bound. Teardown must return
+all observed charges. These fixture measurements do not establish model
+throughput or removal of decoded Vec allocation. Use distinct verified parent
+and candidate executables, two repetitions per sample, scalar brackets and the
+same eight-position paired protocol; retain all samples and unresolved results.

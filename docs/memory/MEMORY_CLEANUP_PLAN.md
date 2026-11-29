@@ -3920,3 +3920,10 @@ payload grant. Memory-source construction separately issues a zero-byte
 authority anchor; the counter does not establish a globally request-free run.
 After an explicit cache-lifetime annotation cleanup, all 74 selected QMoE tests
 pass (one existing ignored), along with strict all-target CPU clippy and formatting.
+
+The [M1 Max serial-window comparison](../benchmarks/2026-11-29-m1-qmoe-serial-window/README.md)
+uses the production governor in real mmap Session timing, separate from request
+count observation. All 320 formal rows and rebuilt-executable provenance are
+retained. Single-expert and four-expert CPU/wall differences remain unresolved;
+the four-expert CPU paired contrast is about -86 ns versus about 267 ns of its
+own repeat spread. This establishes no model speedup or zero-overhead guarantee.

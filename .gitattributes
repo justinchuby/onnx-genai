@@ -67,3 +67,9 @@ crates/onnx-genai-server/vendor/llama-chat/assets/** whitespace=-blank-at-eol,-s
 crates/onnx-genai-symphonia-mkv/** -text
 crates/onnx-genai-symphonia-ogg/** -text
 crates/onnx-genai-symphonia-ogg/LICENSE whitespace=-blank-at-eol
+
+# Frozen measurement inputs, raw records and reproducible patches are hashed as
+# archive bytes. Preserve them across Windows checkouts; unified-diff context
+# prefixes on blank/tabbed lines are intentional data, not source whitespace.
+docs/benchmarks/2026-11-29-m1-qmoe-serial-window/** -text
+docs/benchmarks/2026-11-29-m1-qmoe-serial-window/**/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab

@@ -2,6 +2,8 @@
 //! Build AND execute through the shared host-lock wrapper. No product API changes.
 #[path = "../../onnx-runtime-ep-cpu/benches/common/mod.rs"]
 mod common;
+#[path = "workspace_loan/qmoe_transient.rs"]
+mod qmoe_transient;
 
 use common::{FloatDType, Tensor};
 use onnx_runtime_ep_api::{
@@ -849,6 +851,16 @@ fn main() {
         .unwrap_or(0);
     onnx_runtime_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();
     println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
+    if let Some(selected) =
+        std::env::args().find_map(|arg| arg.strip_prefix("--qmoe-transient=").map(str::to_owned))
+    {
+        qmoe_transient::run(
+            selected.parse().expect("--qmoe-transient must be 1 or 4"),
+            samples,
+            smoke,
+        );
+        return;
+    }
     if std::env::args().any(|arg| arg == "--input-presence") {
         for (required, defaults, overrides, permuted) in [
             (1, 0, 0, false),
