@@ -1373,6 +1373,36 @@ fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
     }
 }
 
+/// Preserve the declared intermediate dtype of a homogeneous ONNX operator
+/// chain in an existing projection buffer. Standalone mixed-floating fused
+/// extensions have a wider expression contract and retain that arithmetic;
+/// the optimizer must not use those to erase a typed source-op boundary.
+pub(crate) fn round_projection_boundary(
+    data: &mut [f32],
+    inputs: &[TensorView<'_>],
+    dtype: DataType,
+) {
+    if inputs.iter().any(|input| input.dtype != dtype) {
+        return;
+    }
+    match dtype {
+        DataType::Float16 => {
+            for value in data {
+                *value = half::f16::from_f32(*value).to_f32();
+            }
+        }
+        DataType::BFloat16 => {
+            for value in data {
+                *value = half::bf16::from_f32(*value).to_f32();
+            }
+        }
+        // F32 already has this precision; homogeneous F64 takes the original
+        // wide path before this helper. Other dtype admission remains with
+        // the existing projection validators, not a conversion fallback.
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
