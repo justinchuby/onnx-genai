@@ -169,3 +169,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "nbits_input_workspace_ab"
+harness = false

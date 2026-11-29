@@ -1,6 +1,6 @@
 //! Validated logical packed bytes. No backing owner, cache or admission policy.
 use super::decoded_projection::ProjectionScratch;
-use crate::strided::{elem_offset, next_index, validate_host_storage};
+use crate::strided::{HostStorageGeometry, elem_offset, next_index, validate_host_storage};
 use onnx_runtime_ep_api::{EpError, Result, TensorView};
 use smallvec::SmallVec;
 
@@ -21,12 +21,14 @@ pub(super) struct PackedByteSource<'a> {
     shape: &'a [usize],
     strides: &'a [i64],
     len: usize,
-    dense: bool,
+    geometry: HostStorageGeometry,
+    linear_stride: Option<isize>,
 }
 
 impl<'a> PackedByteSource<'a> {
     pub(super) fn full(op: &'static str, view: &'a TensorView<'_>) -> Result<Self> {
-        let len = validate_host_storage::<u8>(op, "packed bytes", view)?;
+        let geometry = validate_host_storage::<u8>(op, "packed bytes", view)?;
+        let len = geometry.elements();
         Ok(Self {
             #[cfg(test)]
             op,
@@ -39,7 +41,8 @@ impl<'a> PackedByteSource<'a> {
             shape: view.shape,
             strides: view.strides,
             len,
-            dense: onnx_runtime_ir::is_contiguous(view.shape, view.strides),
+            geometry,
+            linear_stride: Self::linear_stride(view.shape, view.strides),
         })
     }
 
@@ -48,7 +51,7 @@ impl<'a> PackedByteSource<'a> {
         view: &'a TensorView<'_>,
         expert: usize,
     ) -> Result<Self> {
-        validate_host_storage::<u8>(op, "packed expert bank", view)?;
+        let geometry = validate_host_storage::<u8>(op, "packed expert bank", view)?;
         if view.shape.len() != 4 || view.strides.len() != 4 {
             return Err(EpError::KernelFailed(format!(
                 "{op}: packed expert bank must have rank four, got shape {:?} and strides {:?}; bind [experts, outputs, blocks, block_bytes]",
@@ -88,8 +91,40 @@ impl<'a> PackedByteSource<'a> {
             shape,
             strides: &view.strides[1..],
             len,
-            dense: Self::expert_layout_is_dense(view),
+            geometry,
+            linear_stride: Self::linear_stride(shape, &view.strides[1..]),
         })
+    }
+
+    /// Row-major logical bytes form a single affine walk exactly when each
+    /// non-unit axis continues the inner axis's signed stride. This includes
+    /// reversed and broadcast walks; other layouts retain coordinate iteration.
+    fn linear_stride(shape: &[usize], strides: &[i64]) -> Option<isize> {
+        if shape.contains(&0) {
+            return Some(1);
+        }
+        let mut stride = None;
+        let mut expected = 0i128;
+        for (&dim, &step) in shape.iter().zip(strides).rev() {
+            if dim <= 1 {
+                continue;
+            }
+            let step = i128::from(step);
+            if stride.is_some() && step != expected {
+                return None;
+            }
+            if stride.is_none() {
+                stride = Some(step);
+            }
+            expected = step.checked_mul(dim as i128)?;
+        }
+        isize::try_from(stride.unwrap_or(1)).ok()
+    }
+
+    fn linear_byte(&self, index: usize, stride: isize) -> u8 {
+        // SAFETY: typed Host validation bounds every logical byte. The affine
+        // stride classification proves this offset is that logical coordinate.
+        unsafe { self.origin.offset(index as isize * stride).read() }
     }
 
     /// Pure descriptor classification: outer expert padding/reversal does not
@@ -100,6 +135,11 @@ impl<'a> PackedByteSource<'a> {
             && onnx_runtime_ir::is_contiguous(&view.shape[1..], &view.strides[1..])
     }
 
+    /// The selected expert conservatively retains the complete bank span.
+    pub(super) fn geometry(&self) -> HostStorageGeometry {
+        self.geometry
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.len
@@ -107,14 +147,18 @@ impl<'a> PackedByteSource<'a> {
 
     /// Descriptor-only sizing: no payload slice or read before admission.
     pub(super) fn copy_bytes(&self) -> usize {
-        if self.dense { 0 } else { self.len }
+        if self.linear_stride == Some(1) {
+            0
+        } else {
+            self.len
+        }
     }
 
     pub(super) fn borrowed(&self) -> Option<&'a [u8]> {
         if self.len == 0 {
             return Some(&[]);
         }
-        if !self.dense {
+        if self.linear_stride != Some(1) {
             return None;
         }
         // SAFETY: construction proves this exact source span; no whole-bank
@@ -129,6 +173,10 @@ impl<'a> PackedByteSource<'a> {
         if let Some(bytes) = self.borrowed() {
             for (index, &byte) in bytes.iter().enumerate() {
                 consume(index, byte);
+            }
+        } else if let Some(stride) = self.linear_stride {
+            for index in 0..self.len {
+                consume(index, self.linear_byte(index, stride));
             }
         } else {
             let mut coordinates = SmallVec::<[usize; 4]>::new();
@@ -161,9 +209,15 @@ impl<'a> PackedByteSource<'a> {
         }
         // Capacity rejection and the f32-proof reset precede every source read.
         let target = lane.byte_storage(self.len)?;
-        self.walk(|index, byte| {
-            target[index].write(byte);
-        });
+        if let Some(stride) = self.linear_stride {
+            for (index, target) in target.iter_mut().enumerate() {
+                target.write(self.linear_byte(index, stride));
+            }
+        } else {
+            self.walk(|index, byte| {
+                target[index].write(byte);
+            });
+        }
         // SAFETY: the infallible validated walker wrote every exact-prefix byte.
         // This short shared borrow prevents lane mutation until consumption ends.
         Ok(unsafe { std::slice::from_raw_parts(target.as_ptr().cast::<u8>(), self.len) })
@@ -384,5 +438,65 @@ mod tests {
         let mut storage = [];
         let mut lane = ProjectionScratch::test_binding(&mut storage);
         assert!(source.read(&mut lane).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod affine_walk_tests {
+    use super::*;
+    use onnx_runtime_ep_api::DevicePtr;
+    use onnx_runtime_ir::{DataType, DeviceId};
+
+    #[test]
+    fn signed_broadcast_and_non_affine_walks_match_logical_bytes_and_keep_guards() {
+        let data: [u8; 256] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        for stride in [-7i64, -2, -1, 0, 1, 2, 7] {
+            let strides = [12 * stride, 4 * stride, stride];
+            let offset = if stride < 0 { 192 } else { 16 };
+            let view = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Uint8,
+                &[2, 3, 4],
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(offset);
+            let source = PackedByteSource::full("affine byte walk", &view).unwrap();
+            let expected: Vec<u8> = (0..24)
+                .map(|i| data[(offset as i64 + i * stride) as usize])
+                .collect();
+            assert_eq!(source.owned().unwrap(), expected);
+            assert_eq!(source.copy_bytes(), if stride == 1 { 0 } else { 24 });
+            let mut backing = [f32::from_bits(0xabababab); 8];
+            {
+                let mut lane = ProjectionScratch::test_binding(&mut backing);
+                assert_eq!(source.read(&mut lane).unwrap(), expected);
+            }
+            let tail =
+                unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u8>().add(24), 8) };
+            assert_eq!(tail, [0xab; 8]);
+        }
+        for strides in [[7i64, 2], [-7, 2], [1, 2]] {
+            let view = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Uint8,
+                &[2, 3],
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(32);
+            let source = PackedByteSource::full("non-affine byte walk", &view).unwrap();
+            let expected: Vec<u8> = (0..2)
+                .flat_map(|row| {
+                    (0..3).map(move |column| {
+                        data[(32 + row * strides[0] + column * strides[1]) as usize]
+                    })
+                })
+                .collect();
+            let mut backing = [0f32; 2];
+            let mut lane = ProjectionScratch::test_binding(&mut backing);
+            assert_eq!(source.read(&mut lane).unwrap(), expected);
+            assert_eq!(source.owned().unwrap(), expected);
+        }
     }
 }

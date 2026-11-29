@@ -135,15 +135,34 @@ pub fn view_in_bounds(
     Ok(())
 }
 
+/// Descriptor geometry only: not allocation bounds, initialization, alignment,
+/// contiguity, ownership or lifetime permission. Constructed by typed validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostStorageGeometry {
+    elements: usize,
+    byte_span: Option<(usize, usize)>,
+}
+impl HostStorageGeometry {
+    pub(crate) fn elements(self) -> usize {
+        self.elements
+    }
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        match (self.byte_span, other.byte_span) {
+            (Some((a, b)), Some((c, d))) => a < d && c < b,
+            _ => false,
+        }
+    }
+}
+
 /// Validate fixed-width numeric Host storage before raw scalar/row reads.
-/// Returns the checked logical count; allocation bounds and lifetime remain the
-/// owning EP's contract. No tensor data is read and no payload is allocated.
+/// Returns checked logical count and byte-span geometry. Allocation bounds and
+/// lifetime remain the owning EP's contract. No payload is read or allocated.
 pub(crate) fn validate_host_storage<T: crate::dtype::NumericElem>(
     op: &str,
     name: &str,
     view: &onnx_runtime_ep_api::TensorView,
-) -> Result<usize> {
-    view.validate().map_err(|e| {
+) -> Result<HostStorageGeometry> {
+    let count = view.validate().map_err(|e| {
         EpError::KernelFailed(format!(
             "{op}: invalid {name}: {e}; bind valid Host storage"
         ))
@@ -165,20 +184,15 @@ pub(crate) fn validate_host_storage<T: crate::dtype::NumericElem>(
     if size_of::<T>() == 0 {
         return Err(invalid());
     }
-    let count = if view.shape.contains(&0) {
-        0
-    } else {
-        view.shape
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .ok_or_else(invalid)?
-    };
     std::alloc::Layout::array::<T>(count).map_err(|_| invalid())?;
     let origin = (view.data.0 as usize)
         .checked_add(view.byte_offset)
         .ok_or_else(invalid)?;
     if count == 0 {
-        return Ok(0);
+        return Ok(HostStorageGeometry {
+            elements: 0,
+            byte_span: None,
+        });
     }
     let (mut low, mut high) = (0i128, 0i128);
     for (&dim, &stride) in view.shape.iter().zip(view.strides) {
@@ -204,13 +218,16 @@ pub(crate) fn validate_host_storage<T: crate::dtype::NumericElem>(
             .and_then(|n| isize::try_from(n).ok())
             .ok_or_else(invalid)
     };
-    origin
+    let start = origin
         .checked_add_signed(offset(low)?)
         .ok_or_else(invalid)?;
-    origin
+    let end = origin
         .checked_add_signed(offset(high.checked_add(1).ok_or_else(invalid)?)?)
         .ok_or_else(invalid)?;
-    Ok(count)
+    Ok(HostStorageGeometry {
+        elements: count,
+        byte_span: Some((start, end)),
+    })
 }
 
 #[cfg(test)]
@@ -293,5 +310,94 @@ mod tests {
             err.is_err(),
             "an address computation that overflows must be rejected, never wrap-passed"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_geometry_tests {
+    use super::*;
+    use onnx_runtime_ep_api::{DevicePtr, TensorView};
+    use onnx_runtime_ir::{DataType, DeviceId};
+
+    #[test]
+    fn geometry_keeps_actual_storage_width_negative_strides_and_offsets() {
+        let f32_data = [0f32; 32];
+        let f32_view = TensorView::new(
+            DevicePtr(f32_data.as_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[4, -1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(16);
+        let f32_geometry =
+            validate_host_storage::<f32>("geometry test", "f32 weights", &f32_view).unwrap();
+        let base = f32_data.as_ptr() as usize;
+        assert_eq!(f32_geometry.elements(), 6);
+        assert_eq!(f32_geometry.byte_span, Some((base + 8, base + 36)));
+        let half_data = [half::f16::ZERO; 32];
+        let half_view = TensorView::new(
+            DevicePtr(half_data.as_ptr().cast()),
+            DataType::Float16,
+            &[2, 3],
+            &[4, -1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(8);
+        let half_geometry =
+            validate_host_storage::<half::f16>("geometry test", "half weights", &half_view)
+                .unwrap();
+        let base = half_data.as_ptr() as usize;
+        assert_eq!(half_geometry.elements(), 6);
+        assert_eq!(half_geometry.byte_span, Some((base + 4, base + 18)));
+    }
+
+    #[test]
+    fn mixed_width_overlap_distinguishes_adjacent_empty_and_reversed_views() {
+        let storage = [0u32; 32];
+        let base = DevicePtr(storage.as_ptr().cast());
+        let float = TensorView::new(base, DataType::Float32, &[4], &[1], DeviceId::cpu())
+            .with_byte_offset(8);
+        let reverse = TensorView::new(base, DataType::Float32, &[4], &[-1], DeviceId::cpu())
+            .with_byte_offset(20);
+        let a = validate_host_storage::<f32>("geometry test", "float", &float).unwrap();
+        let b = validate_host_storage::<f32>("geometry test", "reverse", &reverse).unwrap();
+        assert_eq!(a, b);
+        assert!(a.overlaps(b));
+        for (offset, overlap) in [(7, false), (8, true), (23, true), (24, false)] {
+            let byte = TensorView::new(base, DataType::Uint8, &[1], &[1], DeviceId::cpu())
+                .with_byte_offset(offset);
+            let byte = validate_host_storage::<u8>("geometry test", "byte", &byte).unwrap();
+            assert_eq!(a.overlaps(byte), overlap);
+            assert_eq!(byte.overlaps(a), overlap);
+        }
+        let empty = TensorView::new(
+            base,
+            DataType::Float32,
+            &[0, usize::MAX],
+            &[i64::MAX, i64::MAX],
+            DeviceId::cpu(),
+        );
+        let empty = validate_host_storage::<f32>("geometry test", "empty", &empty).unwrap();
+        assert_eq!(empty.elements(), 0);
+        assert_eq!(empty.byte_span, None);
+        assert!(!empty.overlaps(a));
+    }
+
+    #[test]
+    fn geometry_rejects_address_overflow_even_for_empty_origins_without_reads() {
+        let base = DevicePtr((usize::MAX - 3) as *const _);
+        let nonempty = TensorView::new(base, DataType::Float32, &[2], &[1], DeviceId::cpu());
+        let empty = TensorView::new(base, DataType::Float32, &[0], &[1], DeviceId::cpu())
+            .with_byte_offset(8);
+        for view in [nonempty, empty] {
+            let error =
+                validate_host_storage::<f32>("geometry test", "weights", &view).unwrap_err();
+            assert!(
+                error.to_string().contains("weights")
+                    && error.to_string().contains("unaddressable"),
+                "{error}"
+            );
+        }
     }
 }

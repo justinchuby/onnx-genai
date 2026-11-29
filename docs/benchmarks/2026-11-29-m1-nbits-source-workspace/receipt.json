@@ -1,0 +1,75 @@
+{
+  "parent": "19fb20456e07a89eee5dbb727ce2354c5793bf47",
+  "harness_sha256": "41f720fc20bc7c56a928ef2bd1eafe545bfcb5011d74a029a9d19072bac3bdd1",
+  "scope": "one thread, preallocated benchmark owner, live workspace refinement + compute; excludes executor governor loan; includes derived-weight admission/cache behavior",
+  "builds": [
+    {
+      "arm": "parent",
+      "exit_code": 0,
+      "binary_sha256": "6ec4b3a331c5fb83ad765ef9568607d0234dbb5011fccd4f9be175aee07aab53"
+    },
+    {
+      "arm": "head",
+      "exit_code": 0,
+      "binary_sha256": "e3c8d11faba764a50f277adc8668c6d2863241b06af59adb651b0cbe079dc938"
+    }
+  ],
+  "runs": [
+    {
+      "index": 0,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "head",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "parent",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "head",
+      "exit_code": 0
+    }
+  ],
+  "candidate_source_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs": "4931ea5908ea7c97b32ead6d476f551a22e7f97d5b2384b807c34d8d63c07231",
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/dense_inputs.rs": "faf2cac781357f6fd9856304e50f55a4f84e77e256b0f8977dd142cecee4e67b",
+    "crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits/floating_workspace.rs": "0627dcd161f0582e0f5d9807b32f9ac3c0719aa05390463d03cee273648cae9e",
+    "crates/onnx-runtime-ep-cpu/src/kernels/mod.rs": "c28e4031eac701a8cef1dade674aae493fb152a6c26111c73511d3e2b72ccf50",
+    "crates/onnx-runtime-ep-cpu/src/strided.rs": "1791ff46ab6568d51f042bf1ae1264c4505276be4edd8b331e47fd0899f2cf22",
+    "crates/onnx-runtime-ep-cpu/src/kernels/packed_bytes.rs": "e51a6deaefe0c886b4f5424e2382a1cad9bb641246c2a0e75b72cfbec9d8706d",
+    "crates/onnx-runtime-ep-cpu/src/kernels/projection_input.rs": "292c90342efcf04c9fc760071f60cf4245b064d46af3e291c46f824ebd81abe0",
+    "crates/onnx-runtime-ep-cpu/src/kernels/affine_bank.rs": "94eab0c9149978890209ca11b656d48411571ddd3ff54d8be6f385287c9d9ceb",
+    "crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul.rs": "a2eb543a9b7c91a596c371433fd04dbb5d89a3a9dcc518ec2b36a3ec276d8e1d",
+    "crates/onnx-runtime-ep-cpu/src/kernels/decoded_projection.rs": "c785a66f967d662cca9ffa344661d6a1171a20420a500fc3911ee64b1ff97f17",
+    "crates/onnx-runtime-ep-api/src/workspace.rs": "e774d45f2e3a8b764579b16a74db9c4d25aa968d371052a30024c84547eea3d6",
+    "crates/onnx-runtime-ep-api/src/tensor.rs": "c349ed1ac14f826007d50b028ceae8007ed434286971d806bc6270b1b3f6b782"
+  },
+  "valid_comparison": true,
+  "completed": true
+}

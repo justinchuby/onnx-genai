@@ -16,6 +16,7 @@
 //! uses the same affine dequantization with one uint8 weight and optional uint8
 //! zero point per block.
 
+#[cfg(feature = "mlas")]
 use std::borrow::Cow;
 use std::cell::Cell;
 #[cfg(feature = "mlas")]
@@ -36,9 +37,11 @@ use rayon::prelude::*;
 use super::int4_nibble;
 use super::matmul::gemm;
 use super::weight_cache::{GrantedWeight, WeightCache, WeightCacheKey, WeightLoad, WeightSpec};
-use super::{check_arity, to_dense_bytes, to_dense_f32, to_dense_i64, write_dense_f32};
+use super::{check_arity, to_dense_bytes, to_dense_f32, write_dense_f32};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
+mod dense_inputs;
+use dense_inputs::DenseInputWorkspace;
 mod floating_workspace;
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
@@ -1907,7 +1910,7 @@ impl Kernel for MatMulNBitsKernel {
         let [output] = outputs else {
             return Err(error("float workspace needs one output; bind Y"));
         };
-        let prepared = FloatingWorkspace::new(self.k, self.n, inputs, output)?;
+        let prepared = FloatingWorkspace::new(self, inputs, output)?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             prepared.requirement(),
         ))
@@ -1967,10 +1970,18 @@ impl MatMulNBitsKernel {
         require_float_compute_dtype("Y", outputs[0].dtype)?;
 
         let a_shape = inputs[0].shape;
-        let prepared = FloatingWorkspace::new(self.k, self.n, inputs, &outputs[0])?;
+        let prepared = FloatingWorkspace::new(self, inputs, &outputs[0])?;
         // SAFETY: executor lends live exclusive Host backing for this dispatch.
         // Full composite binding precedes conversions and every cache read/build.
-        let [mut activation_lane, mut bias_lane, mut output_lane] = unsafe {
+        let [
+            mut activation_lane,
+            mut bias_lane,
+            mut output_lane,
+            packed_lane,
+            scales_lane,
+            points_lane,
+            groups_lane,
+        ] = unsafe {
             super::decoded_projection::ProjectionScratch::bind_layout(
                 "MatMulNBits float workspace binding",
                 prepared.layout,
@@ -1978,6 +1989,10 @@ impl MatMulNBitsKernel {
             )?
         };
 
+        let mut dense_inputs = DenseInputWorkspace::new(
+            &prepared.weights,
+            [packed_lane, scales_lane, points_lane, groups_lane],
+        );
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
         require_flat_or_matrix_shape("scales", inputs[2].shape, self.n, k_blocks)?;
@@ -2093,15 +2108,7 @@ impl MatMulNBitsKernel {
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
             // the factored block dot cannot replace that rounding boundary.
-            self.project_dense_rows(
-                &inputs[1],
-                &inputs[2],
-                zero_points,
-                group_indices,
-                activations,
-                m,
-                result,
-            )?;
+            self.project_dense_rows(&mut dense_inputs, activations, m, result)?;
             if let Some(bias) = bias {
                 for row in result.chunks_exact_mut(self.n) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -2586,26 +2593,11 @@ impl MatMulNBitsKernel {
                 })?;
             }
         } else if m == 1 {
-            match self.load_dense_weight(
-                &inputs[1],
-                &inputs[2],
-                zero_points,
-                group_indices,
-                can_prepack,
-                WeightLayout::Nk,
-            )? {
+            match self.load_dense_weight(&mut dense_inputs, can_prepack, WeightLayout::Nk)? {
                 Some(weight) => with_decode_pool_lazy(|| {
                     gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
                 })?,
-                None => self.project_dense_rows(
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                    group_indices,
-                    activations,
-                    m,
-                    result,
-                )?,
+                None => self.project_dense_rows(&mut dense_inputs, activations, m, result)?,
             }
         } else {
             // Prefill / batched (m > 1) fallback for cases not owned by the
@@ -2655,10 +2647,7 @@ impl MatMulNBitsKernel {
             let used_gebp_first = false;
             let used_fast_nt = !used_gebp_first
                 && self.try_prefill_nk_nt(
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                    group_indices,
+                    &mut dense_inputs,
                     can_prepack,
                     activations,
                     m,
@@ -2697,26 +2686,13 @@ impl MatMulNBitsKernel {
                 #[cfg(not(target_arch = "x86_64"))]
                 let used_gebp = false;
                 if !used_gebp {
-                    match self.load_dense_weight(
-                        &inputs[1],
-                        &inputs[2],
-                        zero_points,
-                        group_indices,
-                        false,
-                        WeightLayout::Kn,
-                    )? {
+                    match self.load_dense_weight(&mut dense_inputs, false, WeightLayout::Kn)? {
                         Some(weight) => {
                             gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
                         }
-                        None => self.project_dense_rows(
-                            &inputs[1],
-                            &inputs[2],
-                            zero_points,
-                            group_indices,
-                            activations,
-                            m,
-                            result,
-                        )?,
+                        None => {
+                            self.project_dense_rows(&mut dense_inputs, activations, m, result)?
+                        }
                     }
                 }
             }
@@ -3343,13 +3319,9 @@ impl MatMulNBitsKernel {
     /// policy. Apple prefill uses NT only with admitted NK retention. Both layouts represent
     /// the same matrix, but f32 reduction order can differ; f64-oracle tests
     /// validate numerical error rather than inferring bit identity from layout.
-    #[allow(clippy::too_many_arguments)]
     fn try_prefill_nk_nt(
         &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
+        sources: &mut DenseInputWorkspace<'_, '_>,
         can_prepack: bool,
         activations: &[f32],
         m: usize,
@@ -3371,15 +3343,7 @@ impl MatMulNBitsKernel {
             return Ok(false);
         }
 
-        let Some(weight) = self.load_dense_weight(
-            packed,
-            scales,
-            zero_points,
-            group_indices,
-            can_prepack,
-            WeightLayout::Nk,
-        )?
-        else {
+        let Some(weight) = self.load_dense_weight(sources, can_prepack, WeightLayout::Nk)? else {
             // Let the caller try its fused dequant-GEBP before row decoding;
             // a refused complete buffer must not hide a bounded fast path.
             return Ok(false);
@@ -4237,13 +4201,9 @@ impl MatMulNBitsKernel {
         Ok(NBitsDenseKey { bytes })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn load_dense_weight(
         &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
+        sources: &mut DenseInputWorkspace<'_, '_>,
         can_prepack: bool,
         layout: WeightLayout,
     ) -> Result<Option<Arc<GrantedWeight>>> {
@@ -4270,7 +4230,7 @@ impl MatMulNBitsKernel {
                     "dequant-kn"
                 },
                 self.nbits_weight_bytes(),
-                || self.dequantize_weight(packed, scales, zero_points, group_indices, layout),
+                || self.dequantize_weight(sources, layout),
             )?;
             Ok(placement.place(built, self.n))
         })? {
@@ -4279,18 +4239,14 @@ impl MatMulNBitsKernel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn project_dense_rows(
         &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
+        sources: &mut DenseInputWorkspace<'_, '_>,
         activations: &[f32],
         m: usize,
         result: &mut [f32],
     ) -> Result<()> {
-        let rows = NBitsDenseRows::new(self, packed, scales, zero_points, group_indices)?;
+        let rows = sources.rows()?;
         // Keep independent staging: allocation/decoder/dispatch failures must
         // not partially publish into a direct Float32 tensor output.
         let mut output = super::decoded_projection::zeroed_f32(
@@ -4351,13 +4307,10 @@ impl MatMulNBitsKernel {
 
     fn dequantize_weight(
         &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
+        sources: &mut DenseInputWorkspace<'_, '_>,
         layout: WeightLayout,
     ) -> Result<Vec<f32>> {
-        let rows = NBitsDenseRows::new(self, packed, scales, zero_points, group_indices)?;
+        let rows = sources.rows()?;
         let elements = self.dense_key()?.bytes / 4;
         let mut output =
             super::decoded_projection::zeroed_f32("MatMulNBits", "dense weight", elements)?;
@@ -4384,53 +4337,15 @@ impl MatMulNBitsKernel {
 /// The same affine decoder serves complete dense weights and refused-grant
 /// row projections; group indices select scales/zero points, not packed bytes.
 struct NBitsDenseRows<'a> {
-    packed: Cow<'a, [u8]>,
-    scales: Cow<'a, [f32]>,
-    zero_points: Option<Cow<'a, [u8]>>,
-    group_indices: Option<Vec<i64>>,
+    packed: &'a [u8],
+    scales: &'a [f32],
+    zero_points: Option<&'a [u8]>,
+    group_indices: Option<&'a [i32]>,
     k_blocks: usize,
     zp_row_bytes: usize,
     layout: NBitsLayout,
 }
-impl<'a> NBitsDenseRows<'a> {
-    fn new(
-        kernel: &MatMulNBitsKernel,
-        packed: &'a TensorView,
-        scales: &'a TensorView,
-        zero_points: Option<&'a TensorView>,
-        group_indices: Option<&'a TensorView>,
-    ) -> Result<Self> {
-        let group_indices = group_indices.map(to_dense_i64).transpose()?;
-        let k_blocks = kernel.k.div_ceil(kernel.block_size);
-        if let Some(indices) = &group_indices {
-            if indices.len() != kernel.k {
-                return Err(error(format!(
-                    "g_idx has {} entries for K={}; supply one group index per K element",
-                    indices.len(),
-                    kernel.k
-                )));
-            }
-            for (index, &group) in indices.iter().enumerate() {
-                if group < 0 || group as usize >= k_blocks {
-                    return Err(error(format!(
-                        "g_idx[{index}]={group} is outside 0..{k_blocks}; supply valid scale/zero-point group indices"
-                    )));
-                }
-            }
-        }
-        Ok(Self {
-            packed: super::quantized_input_bytes(packed)?,
-            scales: to_dense_f32_widen("MatMulNBits scales", scales)?,
-            zero_points: zero_points.map(super::quantized_input_bytes).transpose()?,
-            group_indices,
-            k_blocks,
-            zp_row_bytes: (k_blocks * kernel.bits).div_ceil(8),
-            layout: NBitsLayout {
-                bits: kernel.bits,
-                block_size: kernel.block_size,
-            },
-        })
-    }
+impl NBitsDenseRows<'_> {
     fn packed_row(&self, feature: usize) -> PackedNBitsRow<'_> {
         let row_bytes = self.k_blocks * self.layout.packed_block_size();
         let start = feature * row_bytes;
@@ -11314,6 +11229,7 @@ fn error(message: impl Into<String>) -> EpError {
 
 #[cfg(test)]
 mod tests {
+    mod dense_inputs_tests;
     mod floating_workspace_tests;
     use super::*;
     use crate::kernels::testutil::PreparedTestKernel;
@@ -11321,6 +11237,53 @@ mod tests {
         STATUS_ACCESS_VIOLATION, child_status_detail, is_environmental_access_violation_crash,
     };
 
+    fn with_dense_inputs<R>(
+        kernel: &MatMulNBitsKernel,
+        packed: &TensorView,
+        scales: &TensorView,
+        zero_points: Option<&TensorView>,
+        groups: Option<&TensorView>,
+        consume: impl FnOnce(&mut DenseInputWorkspace<'_, '_>) -> Result<R>,
+    ) -> Result<R> {
+        let sources = super::dense_inputs::DenseInputSources::new(
+            kernel,
+            packed,
+            scales,
+            zero_points,
+            groups,
+        )?;
+        let layout = onnx_runtime_ep_api::WorkspaceLayout::new(sources.regions()?)?;
+        let mut backing = vec![0u128; layout.bytes().div_ceil(16)];
+        let view = (layout.bytes() != 0).then(|| {
+            WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                layout.bytes(),
+            )
+        });
+        // SAFETY: test fixture lends live aligned exclusive Host backing.
+        let lanes = unsafe {
+            super::super::decoded_projection::ProjectionScratch::bind_layout(
+                "test dense input workspace",
+                layout,
+                view,
+            )?
+        };
+        consume(&mut DenseInputWorkspace::new(&sources, lanes))
+    }
+
+    fn test_dense_weight(
+        kernel: &MatMulNBitsKernel,
+        packed: &TensorView,
+        scales: &TensorView,
+        zero_points: Option<&TensorView>,
+        groups: Option<&TensorView>,
+        can_prepack: bool,
+        layout: WeightLayout,
+    ) -> Result<Option<Arc<GrantedWeight>>> {
+        with_dense_inputs(kernel, packed, scales, zero_points, groups, |sources| {
+            kernel.load_dense_weight(sources, can_prepack, layout)
+        })
+    }
     /// The reassociated `dot_f32` must be at least as accurate as the serial
     /// chain it replaced, judged against an `f64` reference.
     ///
@@ -12556,24 +12519,25 @@ mod tests {
             zv.strides = &strides[2];
             zv.byte_offset = 1;
             let kernel = test_kernel(k, n, block);
-            let source = NBitsDenseRows::new(&kernel, &bv, &sv, Some(&zv), None).unwrap();
-            assert_eq!(matches!(source.packed, Cow::Borrowed(_)), steps[0] == 1);
-            assert_eq!(matches!(source.scales, Cow::Borrowed(_)), steps[1] == 1);
-            assert_eq!(
-                matches!(source.zero_points.as_ref().unwrap(), Cow::Borrowed(_)),
-                steps[2] == 1
-            );
-            let mut row = vec![0.0; k];
-            for col in 0..n {
-                source.decode_row(col, &mut row);
-                assert_eq!(&row, &expected[col * k..(col + 1) * k]);
-            }
-            if steps[0] == 1 {
-                assert_eq!(source.packed.as_ptr(), bv.data_ptr::<u8>());
-            }
-            if steps[1] == 1 {
-                assert_eq!(source.scales.as_ptr(), sv.data_ptr::<f32>());
-            }
+            with_dense_inputs(&kernel, &bv, &sv, Some(&zv), None, |workspace| {
+                let source = workspace.rows()?;
+                assert_eq!(source.packed.as_ptr() == bv.data_ptr::<u8>(), steps[0] == 1);
+                assert_eq!(
+                    source.scales.as_ptr() == sv.data_ptr::<f32>(),
+                    steps[1] == 1
+                );
+                assert_eq!(
+                    source.zero_points.unwrap().as_ptr() == zv.data_ptr::<u8>(),
+                    steps[2] == 1
+                );
+                let mut row = vec![0.0; k];
+                for col in 0..n {
+                    source.decode_row(col, &mut row);
+                    assert_eq!(&row, &expected[col * k..(col + 1) * k]);
+                }
+                Ok(())
+            })
+            .unwrap();
         }
     }
 
@@ -13956,17 +13920,17 @@ mod tests {
             .as_any()
             .downcast_ref::<MatMulNBitsKernel>()
             .unwrap();
-        let active = first
-            .load_dense_weight(
-                &b.view(),
-                &scales.view(),
-                None,
-                None,
-                true,
-                WeightLayout::Nk,
-            )
-            .unwrap()
-            .unwrap();
+        let active = test_dense_weight(
+            first,
+            &b.view(),
+            &scales.view(),
+            None,
+            None,
+            true,
+            WeightLayout::Nk,
+        )
+        .unwrap()
+        .unwrap();
         for feature in 0..3 {
             for depth in 0..33 {
                 assert_eq!(
@@ -13987,17 +13951,17 @@ mod tests {
             .downcast_ref::<MatMulNBitsKernel>()
             .unwrap();
         assert!(Arc::ptr_eq(&first.dense_weights, &second.dense_weights));
-        let warm = second
-            .load_dense_weight(
-                &b.view(),
-                &scales.view(),
-                None,
-                None,
-                true,
-                WeightLayout::Nk,
-            )
-            .unwrap()
-            .unwrap();
+        let warm = test_dense_weight(
+            second,
+            &b.view(),
+            &scales.view(),
+            None,
+            None,
+            true,
+            WeightLayout::Nk,
+        )
+        .unwrap()
+        .unwrap();
         assert!(Arc::ptr_eq(&active, &warm));
         drop(warm);
         drop(producer);
@@ -14017,17 +13981,17 @@ mod tests {
             "pressure enrollment must survive producer teardown"
         );
         drop(kv);
-        let rebuilt = second
-            .load_dense_weight(
-                &b.view(),
-                &scales.view(),
-                None,
-                None,
-                true,
-                WeightLayout::Nk,
-            )
-            .unwrap()
-            .unwrap();
+        let rebuilt = test_dense_weight(
+            second,
+            &b.view(),
+            &scales.view(),
+            None,
+            None,
+            true,
+            WeightLayout::Nk,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(books.used(Tier::Host), 396);
         drop(receiver);
         assert_eq!(books.used(Tier::Host), 396);
@@ -14066,17 +14030,17 @@ mod tests {
                     let (barrier, b, scales) = (&barrier, &b, &scales);
                     scope.spawn(move || {
                         barrier.wait();
-                        kernel
-                            .load_dense_weight(
-                                &b.view(),
-                                &scales.view(),
-                                None,
-                                None,
-                                true,
-                                WeightLayout::Nk,
-                            )
-                            .unwrap()
-                            .unwrap()
+                        test_dense_weight(
+                            kernel,
+                            &b.view(),
+                            &scales.view(),
+                            None,
+                            None,
+                            true,
+                            WeightLayout::Nk,
+                        )
+                        .unwrap()
+                        .unwrap()
                     })
                 })
                 .collect();

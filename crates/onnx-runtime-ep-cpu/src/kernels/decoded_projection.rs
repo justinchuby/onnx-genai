@@ -85,6 +85,14 @@ impl<'a> ProjectionScratch<'a> {
         layout: WorkspaceLayout<N>,
         workspace: Option<WorkspaceView>,
     ) -> Result<[Self; N]> {
+        if layout.bytes() == 0 {
+            // A zero-byte complete layout contains only empty regions. No
+            // caller pointer or typed backing is referenced by these owners.
+            return Ok(std::array::from_fn(|_| Self {
+                storage: &mut [],
+                initialized_prefix: 0,
+            }));
+        }
         let regions = layout.bind(workspace).map_err(|source| EpError::Backend {
             operation,
             source: Box::new(source),

@@ -3664,9 +3664,67 @@ the original views/backing; no snapshot address becomes initializer identity.
 The shared ProjectionInput/ProjectionScratch contracts replace the private
 activation Cow and the separately owned bias/non-direct-output vectors.
 
-This governs the external float boundary, not all MatMulNBits scratch. The
-NBitsDenseRows source snapshots and project_dense_rows decoder/column staging
-remain the next migration. Their layout must cover cache-admission decline
-without changing the existing deferred/NUMA/SPMD scheduler's concurrency
-budget. Retained derived-weight grants and optional MLAS prepared buffers keep
-their existing admission contracts.
+This establishes the external float boundary, not all MatMulNBits scratch.
+The dense-source section below extends the same operation layout to weight
+snapshots. The remaining project_dense_rows output/decoder/column staging must
+cover cache-admission decline without changing the existing deferred/NUMA/SPMD
+scheduler's concurrency budget. Retained derived-weight grants and optional
+MLAS prepared buffers keep their existing admission contracts.
+
+
+### Dense NBits readers snapshot only inside the complete operation loan
+
+Dense cache builders and row-decoded fallback now read packed bytes, scales,
+packed zero points and group indices through one lazy DenseInputWorkspace.
+Those four regions extend the external float layout; there is still one
+operation loan. Contiguous byte inputs and aligned contiguous f32/i32 inputs
+borrow original storage. Other sources use only their own rounded byte/f32/i32
+regions, with no payload Cow/Vec fallback. Group indices retain their native
+Int32 representation and every group is validated before packed/scales/zero
+point payload reads. Independently live snapshots cannot overwrite each other.
+
+Both metadata refinement and binding validate the whole layout before any
+source conversion or dense-cache builder. Cold and warm execution use the
+same conservative capacity bound, including the snapshot space needed if a
+cache grant is declined. Cache hits do not call the readers, initialize those
+regions, or clear their previous bytes. This avoids warm snapshot memory
+traffic, but does not mean warm execution reserves no snapshot capacity.
+Original views/backing, constant proofs, dense-cache keys, placement peak rules
+and executor selection are preserved; no snapshot address becomes a cache key.
+
+The previous generic allocating packed-Cow helper and its unused direct-byte
+reader are removed. Host regressions cover all four independent snapshot
+budgets, exact/shifted output aliases, negative and unaligned group storage,
+last-invalid-group rejection before unreadable weights, short whole-loan
+refusal, and governed cache hits reusing one owner without snapshot writes or
+warm issuer callbacks. The inner fallback output/decoder/column allocations
+remain separate work: work-stealing decoder scratch must be per execution
+worker, not per configurable logical tile.
+
+Typed Host validation now returns `HostStorageGeometry` (logical count and
+conservative storage-width byte span). Projection and packed-byte descriptors
+reuse that geometry for overlap decisions, removing the duplicate MatMulNBits
+span traversal. Geometry does not grant allocation bounds, initialization,
+alignment, contiguity, ownership or lifetime; existing borrow checks remain.
+Selected expert descriptors retain the full-bank span conservatively.
+
+Packed snapshots classify the row-major mapping once. A uniform signed stride
+uses a linear byte walk, including reverse and broadcast storage; other layouts
+keep coordinate iteration. Group snapshots write complete aligned Int32 words.
+Independent logical-coordinate, mixed-width/negative-stride, empty/overflow and
+byte-guard regressions cover these shared helpers. The benchmark harness keeps
+live preparation in the timed loop and reports CPU time alongside wall time;
+its preallocated benchmark storage excludes executor governor loan timing.
+
+Known-zero operation layouts use `WorkspaceLayout::EMPTY`; zero-byte scratch
+binding never references the caller pointer. Nonempty binding retains all
+capacity/alignment checks. `TensorView::validate` and `TensorMut::validate` return
+the already checked logical element count, including scalar, empty and packed
+sub-byte tensors. Typed Host validation reuses that count without dropping any
+dtype, device, address-span or allocation-layout checks.
+
+The [M1 Max source-workspace probe](../benchmarks/2026-11-29-m1-nbits-source-workspace/README.md)
+records both improvements and residual costs. It includes live refinement and
+compute, excludes executor loan timing, and does not establish model latency.
+Small cached matrices retain ~74–120 ns descriptor overhead; larger strided
+cache-declined cases improve ~22–23%. No per-source loan or metadata cache is added.

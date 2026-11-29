@@ -104,7 +104,7 @@ fn validate_view(
     shape: &[usize],
     strides: &[i64],
     byte_offset: usize,
-) -> Result<()> {
+) -> Result<usize> {
     if data_is_null {
         return Err(EpError::InvalidTensorView {
             reason: "data pointer is null".into(),
@@ -144,7 +144,7 @@ fn validate_view(
             reason: format!("byte_offset {byte_offset} is not a multiple of element size {esize}"),
         });
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Immutable, non-owning view of a tensor on any device.
@@ -222,9 +222,9 @@ impl<'a> TensorView<'a> {
         self
     }
 
-    /// Check the view's invariants (rank, dtype, offset alignment). See
+    /// Check invariants and return the logical element count. See
     /// [`validate_view`]; call this on any view imported from DLPack before use.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<usize> {
         validate_view(
             self.data.is_null(),
             self.dtype,
@@ -380,8 +380,8 @@ impl<'a> TensorMut<'a> {
         }
     }
 
-    /// Check the view's invariants (rank, dtype, offset alignment).
-    pub fn validate(&self) -> Result<()> {
+    /// Check invariants and return the logical element count.
+    pub fn validate(&self) -> Result<usize> {
         validate_view(
             self.data.is_null(),
             self.dtype,
@@ -496,6 +496,29 @@ mod tests {
         );
         v.validate().unwrap();
         assert!(!v.is_contiguous());
+    }
+
+    #[test]
+    fn validation_returns_logical_count_for_input_and_output() {
+        let mut buf = [0u8; 32];
+        for (dtype, shape, strides, count) in [
+            (DataType::Float32, &[][..], &[][..], 1),
+            (DataType::Float32, &[2, 3][..], &[1, -2][..], 6),
+            (DataType::Float32, &[usize::MAX, 0][..], &[0, 1][..], 0),
+            (DataType::Uint4, &[7][..], &[1][..], 7),
+        ] {
+            let data = DevicePtr(buf.as_ptr().cast());
+            let input = TensorView::new(data, dtype, shape, strides, DeviceId::cpu());
+            assert_eq!(input.validate().unwrap(), count);
+            let output = TensorMut::new(
+                DevicePtrMut(buf.as_mut_ptr().cast()),
+                dtype,
+                shape,
+                strides,
+                DeviceId::cpu(),
+            );
+            assert_eq!(output.validate().unwrap(), count);
+        }
     }
 
     #[test]

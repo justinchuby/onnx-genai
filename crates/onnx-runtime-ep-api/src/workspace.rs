@@ -54,6 +54,13 @@ pub struct WorkspaceLayout<const N: usize> {
 }
 
 impl<const N: usize> WorkspaceLayout<N> {
+    /// Known-zero regions: no backing, payload type or alignment is required.
+    pub const EMPTY: Self = Self {
+        offsets: [0; N],
+        regions: [Layout::new::<()>(); N],
+        layout: Layout::new::<()>(),
+    };
+
     pub fn new(regions: [Layout; N]) -> Result<Self> {
         let mut layout = Layout::new::<()>();
         let mut offsets = [0; N];
@@ -162,6 +169,16 @@ mod tests {
                     .contains("prepare and pass")
             );
         }
+    }
+
+    #[test]
+    fn constant_empty_regions_bind_without_backing_or_alignment() {
+        let empty = WorkspaceLayout::<7>::EMPTY;
+        assert_eq!((empty.bytes(), empty.alignment()), (0, 1));
+        for view in empty.bind(None).unwrap() {
+            assert_eq!(view.bytes(), 0);
+        }
+        assert_eq!(WorkspaceLayout::<0>::EMPTY.bytes(), 0);
     }
 
     #[test]
