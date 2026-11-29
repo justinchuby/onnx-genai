@@ -169,19 +169,19 @@ impl PreparedAlternativeText {
         position: usize,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.selected == record.token_id
+            self.selected == record.token_id()
                 && self.position == position
-                && self.text.len() == record.top.len()
+                && self.text.len() == record.top().len()
                 && self
                     .text
                     .token_ids()
                     .iter()
-                    .zip(&record.top)
-                    .all(|(id, (scored, _))| id == scored),
+                    .zip(record.top().iter())
+                    .all(|(id, (scored, _))| *id == scored),
             "probability alternative proof belongs to selected token {} at position {}, not token {} at position {position}, or has different top IDs; retain its original decoder-bound record",
             self.selected,
             self.position,
-            record.token_id
+            record.token_id()
         );
         Ok(())
     }
@@ -427,19 +427,19 @@ impl TokenTextFragments {
                 && std::sync::Arc::ptr_eq(&budget.origin, &actual.origin),
             "probability fork budget belongs to another decoder prefix; fork state and its exact cumulative proof together"
         );
-        if record.top.is_empty() {
+        if record.top().is_empty() {
             return Ok(PreparedAlternativeText {
-                selected: record.token_id,
+                selected: record.token_id(),
                 position: budget.tokens,
                 origin: budget.origin.clone(),
                 text: Self::empty(),
             });
         }
-        let bytes = mul(record.top.len(), std::mem::size_of::<crate::Utf8Text>())?;
+        let bytes = mul(record.top().len(), std::mem::size_of::<crate::Utf8Text>())?;
         let admission = std::sync::Arc::new(grant(scope, bytes, ProcessorAllocationRole::Output)?);
         let mut values = Vec::new();
         values
-            .try_reserve_exact(record.top.len())
+            .try_reserve_exact(record.top().len())
             .context("allocate admitted contextual probability text descriptors")?;
         anyhow::ensure!(
             mul(values.capacity(), std::mem::size_of::<crate::Utf8Text>())? <= bytes,
@@ -447,12 +447,12 @@ impl TokenTextFragments {
         );
         let mut ids = crate::TokenIdsBuilder::new(
             scope.clone(),
-            record.top.len(),
+            record.top().len(),
             ProcessorAllocationRole::Output,
         );
-        for &(id, _) in &record.top {
+        for (id, _) in record.top().iter() {
             ids.append(&[id])?;
-            if id == record.token_id {
+            if id == record.token_id() {
                 // The immutable selected result/event fragment is the only
                 // selected-text authority; do not manufacture a second EOF.
                 values.push(crate::Utf8Text::empty());
@@ -471,7 +471,7 @@ impl TokenTextFragments {
             values.push(crate::Utf8Text::from_admitted_string(text, fork_admission)?);
         }
         Ok(PreparedAlternativeText {
-            selected: record.token_id,
+            selected: record.token_id(),
             position: budget.tokens,
             origin: budget.origin.clone(),
             text: Self(Some(std::sync::Arc::new(FragmentBatch {
@@ -1095,7 +1095,8 @@ mod tests {
                 .probability_budget()
                 .extended(&tokenizer, 0, &scope)?;
             decoder.commit_probability_budget(prefix.clone());
-            let record = crate::TokenLogprob::new(1, 0.0, vec![(1, 0.0), (2, -1.0), (0, -2.0)]);
+            let record =
+                crate::TokenLogprob::new(&scope, 1, 0.0, &[(1, 0.0), (2, -1.0), (0, -2.0)])?;
             // The full mutable workspace for a fork is real admission, not
             // permission to alias the live pending-UTF8 decoder under pressure.
             let available = scope
@@ -1176,7 +1177,7 @@ mod tests {
             .probability_budget()
             .extended(&tokenizer, 0, &scope)?;
         decoder.commit_probability_budget(prefix.clone());
-        let record = crate::TokenLogprob::new(0, 0.0, vec![(0, 0.0), (1, -1.0)]);
+        let record = crate::TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0), (1, -1.0)])?;
         let used = scope
             .memory_governor()
             .used(onnx_runtime_memory_api::Tier::Host);

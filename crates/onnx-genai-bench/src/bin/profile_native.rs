@@ -12,7 +12,7 @@ use onnx_genai_engine::logits::{
 use onnx_genai_engine::{
     DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt,
     GenerateRequest, NativeDecodeDevice, NativeDecodeSession, PipelineGenerateRequest,
-    ProcessorChain, SpeculativeMode, SpeculativeStats, TokenLogprob, parse_resource_limit,
+    ProcessorChain, SpeculativeMode, SpeculativeStats, parse_resource_limit,
 };
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use onnx_genai_ort::{DataType, Tokenizer, Value, available_execution_providers, profile};
@@ -471,7 +471,7 @@ fn generate(
 /// contextual publication proof. Dumping these numbers needs no detokenizer.
 struct RawProfileGeneration {
     token_ids: onnx_genai_engine::TokenIds,
-    logprobs: Option<Vec<TokenLogprob>>,
+    logprobs: Option<Vec<RawProfileLogprob>>,
 }
 fn native_session_generate(
     session: &mut NativeDecodeSession,
@@ -605,7 +605,15 @@ fn synthetic_decoder_io() -> DecoderAbi {
 /// slipped through. A native decode kernel producing garbage logits is
 /// exactly the failure mode this `--dump-logprobs` bisection tool exists to
 /// surface, so it must not itself panic on that input.
-fn token_logprob(logits: &[f32], k: usize) -> TokenLogprob {
+/// Private numeric-only kernel oracle. This is not an Engine publication or
+/// an assertion that raw profiler allocations belong to an Engine Host domain.
+#[derive(Debug)]
+struct RawProfileLogprob {
+    token_id: u32,
+    logprob: f32,
+    top: Vec<(u32, f32)>,
+}
+fn token_logprob(logits: &[f32], k: usize) -> RawProfileLogprob {
     let max = logits
         .iter()
         .copied()
@@ -638,7 +646,11 @@ fn token_logprob(logits: &[f32], k: usize) -> TokenLogprob {
         ranked.push((selected, selected_logprob));
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     }
-    TokenLogprob::new(selected, selected_logprob, ranked)
+    RawProfileLogprob {
+        token_id: selected,
+        logprob: selected_logprob,
+        top: ranked,
+    }
 }
 
 /// Prompt ids parsed from `--prompt-ids`, published once by [`init_prompt_ids`]

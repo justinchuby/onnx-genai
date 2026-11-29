@@ -250,13 +250,20 @@
         "metrics_spec_chunks",
         "metrics_mtp_seed",
         "metrics_proposal_provenance",
-        "metrics_mtp_real_head"
+        "metrics_mtp_real_head",
+        "numeric_probability_admission",
+        "numeric_probability_values",
+        "numeric_probability_rng",
+        "numeric_probability_native_retry",
+        "numeric_probability_native_sampler",
+        "numeric_probability_native_owner",
+        "numeric_probability_identity"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
-        "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
+        "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Primitive probability/top-K numeric payloads have bounded source-linked owners and pre-sampler admission. Decoder/projection metadata, record-handle vectors, transport JSON and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
         "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
         "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending."
       ]
@@ -4211,6 +4218,97 @@
       "assertions": "Guaranteed13 precedes head-generated[27,11,2,27]; proposal provenance excludes exactly one seed from draft/acceptance counts without changing physical payload.",
       "source_markers": [
         "mtp_proposer_uses_real_head_and_returns_guaranteed_plus_k_drafts"
+      ]
+    },
+    "numeric_probability_admission": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/decode_loop.rs",
+      "target": "lib",
+      "test": "decode_loop::tests::numeric_probability_workspace_refunds_failed_admission_and_retains_cloned_payload",
+      "execution_contract": "Standalone real governed primitive allocations; no inference or RSS claim; source definition only, fresh final-revision execution required",
+      "assertions": "Partial output admission is refunded if ranking refuses; scratch retires after scoring, clones share the charged payload and the final clone refunds capacity.",
+      "source_markers": [
+        "numeric_probability_workspace_refunds_failed_admission_and_retains_cloned_payload"
+      ]
+    },
+    "numeric_probability_values": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/decode_loop.rs",
+      "target": "lib",
+      "test": "decode_loop::tests::numeric_probability_values_ignore_unused_capacity_and_preserve_point_mass",
+      "execution_contract": "Primitive probability output and independent analytical softmax control; source definition only, fresh final-revision execution required",
+      "assertions": "Selected score and alternative values remain correct, equality ignores spare capacity, and greedy Sampling preserves a selected-token point mass at requested top zero.",
+      "source_markers": [
+        "numeric_probability_values_ignore_unused_capacity_and_preserve_point_mass"
+      ]
+    },
+    "numeric_probability_rng": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/decode_loop.rs",
+      "target": "lib",
+      "test": "decode_loop::tests::model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation",
+      "execution_contract": "Actual Native CPU Host allocator and canonical selection step with scripted logits; no decoder inference claim; source definition only, fresh final-revision execution required",
+      "assertions": "Numeric and separately funded model-row COW refusal preserve sixteen seeded RNG draws, zero processor/foreign-sampler/callback effects, no commit and exact native/process refunds.",
+      "source_markers": [
+        "model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation"
+      ]
+    },
+    "numeric_probability_native_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_preserves_model_probabilities",
+      "execution_contract": "Actual synthetic Native CPU forward, governed pressure, named turn rollback and seeded retry; source definition only, fresh final-revision execution required",
+      "assertions": "Both numeric-preflight refusal and the original independently reachable COW refusal restore logical/physical baselines; a funded same-Engine retry matches a cold request and independent model/processed score expectations.",
+      "source_markers": [
+        "actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_preserves_model_probabilities"
+      ]
+    },
+    "numeric_probability_native_sampler": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_keeps_seed_and_probability_sources",
+      "execution_contract": "Actual Native CPU forward and independently reachable Mirostat workspace refusal; source definition only, fresh final-revision execution required",
+      "assertions": "The real numeric workspace is admitted before existing sampler refusal; no callback escapes, state rolls back, and the identical seeded request retries with preserved probability-source semantics.",
+      "source_markers": [
+        "actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_keeps_seed_and_probability_sources"
+      ]
+    },
+    "numeric_probability_native_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/owned_logits_tests.rs",
+      "target": "lib",
+      "test": "engine::owned_logits_tests::actual_native_numeric_probability_owner_survives_without_text_and_refunds_last_clone",
+      "execution_contract": "Actual synthetic Native CPU generation and isolated retained numeric owner; no HTTP or whole-memory claim; source definition only, fresh final-revision execution required",
+      "assertions": "After text and Engine destruction, numeric IDs/scores alone retain real canonical Host funding; cloning does not duplicate allocation, quota remains full until the final numeric owner drops, and capacity is then reusable.",
+      "source_markers": [
+        "actual_native_numeric_probability_owner_survives_without_text_and_refunds_last_clone"
+      ]
+    },
+    "numeric_probability_identity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/generation_probabilities.rs",
+      "target": "lib",
+      "test": "generation_probabilities::tests::probability_text_capability_checks_identity_before_publication_and_clones_without_redecoding",
+      "execution_contract": "Managed numeric records and independently prepared canonical decoder text; source definition only, fresh final-revision execution required",
+      "assertions": "A foreign immutable top-ID record cannot reuse another record's prepared text proof; aligned records retain exact shared text/identity and release their final owners.",
+      "source_markers": [
+        "probability_text_capability_checks_identity_before_publication_and_clones_without_redecoding"
       ]
     }
   },

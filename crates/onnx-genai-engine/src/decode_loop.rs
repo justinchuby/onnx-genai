@@ -415,7 +415,8 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
             let mut logits = forward
                 .logits
                 .context("a forward pass produced neither a device token nor host logits")?;
-            let probabilities = ProbabilitySnapshot::capture(options, &logits)?;
+            let probabilities =
+                ProbabilitySnapshot::capture(options, &logits, &state.allocation_scope)?;
             let token_id = {
                 let _span = onnx_genai_ort::prof_span!("loop.sampling");
                 // Prepare every Host processor before committing the preview
@@ -449,10 +450,9 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                     )?
                 }
             };
-            if let (Some(top_logprobs), Some(logprobs)) =
-                (options.top_logprobs, state.logprobs.as_mut())
+            if let (Some(probabilities), Some(logprobs)) = (probabilities, state.logprobs.as_mut())
             {
-                logprobs.push(probabilities.for_token(&logits, token_id, top_logprobs));
+                logprobs.push(probabilities.for_token(&logits, token_id)?);
             }
             token_id
         }
@@ -512,7 +512,7 @@ pub(crate) fn commit_selected_token(
     {
         probability_budget.require_tokens(state.generated_tokens.len())?;
         let accepted = probability_budget.extended(tokenizer, token_id, &state.allocation_scope)?;
-        let snapshot = if record.top.iter().any(|(id, _)| *id != token_id) {
+        let snapshot = if record.top().iter().any(|(id, _)| id != token_id) {
             // Own the candidate boundary before advancing the actual decoder.
             let admission = accepted.admit_fork(
                 tokenizer,
@@ -600,7 +600,7 @@ pub(crate) fn commit_selected_token(
             .map_or(&state.text_decoder, |(decoder, _admission)| decoder);
         let record = state.logprobs.as_mut().and_then(|records| records.last_mut()).context("selected token has no scored probability record; prepare scores before publication")?;
         anyhow::ensure!(
-            record.token_id == token_id,
+            record.token_id() == token_id,
             "probability record belongs to another selected token; retain the score at its decoder boundary"
         );
         record.prepared_top = Some(crate::TokenTextFragments::prepare_alternatives(
@@ -696,77 +696,148 @@ pub(crate) fn finish_result(
 /// mutates its own logits; the selected token is scored against this snapshot.
 pub(crate) struct ProbabilitySnapshot {
     model: Option<LogitsRow>,
-    greedy: bool,
+    workspace: ProbabilityWorkspace,
 }
 
-impl ProbabilitySnapshot {
-    pub(crate) fn capture(options: &GenerateOptions, logits: &LogitsRow) -> anyhow::Result<Self> {
+/// Admit every numeric output and ranking byte before processors/samplers can
+/// mutate state or consume RNG. Scoring after selection performs no allocation.
+struct ProbabilityWorkspace {
+    ranked: Option<crate::ProcessorArray<TokenId>>,
+    ids: crate::ProcessorArray<TokenId>,
+    scores: crate::ProcessorArray<f32>,
+    top: usize,
+}
+impl ProbabilityWorkspace {
+    fn prepare(
+        scope: &crate::ProcessorAllocationScope,
+        vocab: usize,
+        top: usize,
+        greedy: bool,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            vocab
+                .checked_sub(1)
+                .is_none_or(|last| u32::try_from(last).is_ok()),
+            "probability vocabulary has {vocab} entries and exceeds TokenId range; export a vocabulary addressable by u32 token IDs"
+        );
+        let top = top.min(vocab);
+        let capacity = if greedy {
+            2
+        } else {
+            top.checked_add(2)
+                .context("probability output size overflows; reduce top_logprobs")?
+        };
+        let ids = scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?;
+        let scores = scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?;
+        let ranked = if greedy {
+            None
+        } else {
+            Some(
+                scope.allocate(
+                    vocab
+                        .checked_add(1)
+                        .context("probability ranking size overflows; reduce the vocabulary")?,
+                    crate::ProcessorAllocationRole::Scratch,
+                )?,
+            )
+        };
         Ok(Self {
-            model: (options.top_logprobs.is_some()
-                && options.logprob_source == crate::config::LogprobSource::Model)
-                .then(|| logits.try_clone())
-                .transpose()?,
-            greedy: options.logprob_source == crate::config::LogprobSource::Sampling
-                && options.selects_greedily(),
+            ranked,
+            ids,
+            scores,
+            top,
         })
     }
-
-    pub(crate) fn for_token(&self, processed: &[f32], token: TokenId, top: usize) -> TokenLogprob {
-        if self.greedy {
-            return TokenLogprob::new(token, 0.0, vec![(token, 0.0)]);
-        }
-        logprob_for_token(self.model.as_deref().unwrap_or(processed), token, top)
-    }
-}
-
-pub(crate) fn logprob_for_token(
-    logits: &[f32],
-    token_id: TokenId,
-    top_logprobs: usize,
-) -> TokenLogprob {
-    let max_logit = logits
-        .iter()
-        .copied()
-        .filter(|logit| logit.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    let logsumexp = max_logit
-        + logits
+    fn score(mut self, logits: &[f32], token: TokenId) -> anyhow::Result<TokenLogprob> {
+        self.ids.as_mut_slice()[0] = token;
+        let Some(mut ranked) = self.ranked.take() else {
+            self.ids.as_mut_slice()[1] = token;
+            self.scores.as_mut_slice()[0] = 0.;
+            self.scores.as_mut_slice()[1] = 0.;
+            return TokenLogprob::from_arrays(self.ids, self.scores, 1);
+        };
+        anyhow::ensure!(
+            ranked.len().checked_sub(1) == Some(logits.len()),
+            "probability vocabulary changed after workspace admission; retain the same logits row through processor selection"
+        );
+        let max_logit = logits
             .iter()
             .copied()
-            .filter(|logit| logit.is_finite())
-            .map(|logit| (logit - max_logit).exp())
-            .sum::<f32>()
-            .ln();
-    let logprob = logits
-        .get(token_id as usize)
-        .copied()
-        .filter(|logit| logit.is_finite())
-        .map_or(f32::NEG_INFINITY, |logit| logit - logsumexp);
-
-    let mut top = logits
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, logit)| logit.is_finite() || *logit == f32::NEG_INFINITY)
-        .map(|(id, logit)| {
-            (
-                id as TokenId,
-                if logit.is_finite() {
-                    logit - logsumexp
-                } else {
-                    f32::NEG_INFINITY
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    top.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
-    top.truncate(top_logprobs);
-    if !top.iter().any(|(id, _)| *id == token_id) {
-        top.push((token_id, logprob));
-        top.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let logsumexp = max_logit
+            + logits
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(|v| (v - max_logit).exp())
+                .sum::<f32>()
+                .ln();
+        let score = |id: TokenId| {
+            logits
+                .get(id as usize)
+                .copied()
+                .filter(|v| v.is_finite())
+                .map_or(f32::NEG_INFINITY, |v| v - logsumexp)
+        };
+        let selected = score(token);
+        self.scores.as_mut_slice()[0] = selected;
+        let mut count = 0;
+        for (index, value) in logits.iter().enumerate() {
+            if value.is_finite() || *value == f32::NEG_INFINITY {
+                ranked.as_mut_slice()[count] = index as TokenId;
+                count += 1;
+            }
+        }
+        ranked.as_mut_slice()[..count].sort_unstable_by(|a, b| score(*b).total_cmp(&score(*a)));
+        count = count.min(self.top);
+        if !ranked.as_slice()[..count].contains(&token) {
+            ranked.as_mut_slice()[count] = token;
+            count += 1;
+            ranked.as_mut_slice()[..count].sort_unstable_by(|a, b| score(*b).total_cmp(&score(*a)));
+        }
+        for (index, &id) in ranked.as_slice()[..count].iter().enumerate() {
+            self.ids.as_mut_slice()[index + 1] = id;
+            self.scores.as_mut_slice()[index + 1] = score(id);
+        }
+        TokenLogprob::from_arrays(self.ids, self.scores, count)
     }
+}
+impl ProbabilitySnapshot {
+    pub(crate) fn capture(
+        options: &GenerateOptions,
+        logits: &LogitsRow,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(top) = options.top_logprobs else {
+            return Ok(None);
+        };
+        let greedy = options.logprob_source == crate::config::LogprobSource::Sampling
+            && options.selects_greedily();
+        let workspace = ProbabilityWorkspace::prepare(scope, logits.len(), top, greedy).context("admit probability ranking and output before sampling; reduce top_logprobs or release Host headroom")?;
+        let model = (options.logprob_source == crate::config::LogprobSource::Model)
+            .then(|| logits.try_clone())
+            .transpose()?;
+        Ok(Some(Self { model, workspace }))
+    }
+    pub(crate) fn for_token(
+        self,
+        processed: &[f32],
+        token: TokenId,
+    ) -> anyhow::Result<TokenLogprob> {
+        self.workspace
+            .score(self.model.as_deref().unwrap_or(processed), token)
+    }
+}
 
-    TokenLogprob::new(token_id, logprob, top)
+#[cfg(test)]
+pub(crate) fn logprob_for_token(
+    scope: &crate::ProcessorAllocationScope,
+    logits: &[f32],
+    token: TokenId,
+    top: usize,
+) -> anyhow::Result<TokenLogprob> {
+    ProbabilityWorkspace::prepare(scope, logits.len(), top, false)?.score(logits, token)
 }
 
 pub(crate) fn reached_context_limit(
@@ -786,35 +857,141 @@ pub(crate) fn exceeded_context_limit(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn numeric_probability_workspace_refunds_failed_admission_and_retains_cloned_payload()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        let scope = crate::ProcessorAllocationScope::standalone(64);
+        let logits = LogitsRow::from_host_row(vec![1., 2., 3.]);
+        let options = crate::GenerateOptions {
+            top_logprobs: Some(1),
+            ..Default::default()
+        };
+        let pressure = scope.reserve_external(32, crate::ProcessorAllocationRole::Scratch)?;
+        let failure = super::ProbabilitySnapshot::capture(&options, &logits, &scope)
+            .err()
+            .expect("output arrays fit, but the real ranking allocation must refuse");
+        assert!(
+            format!("{failure:#}").contains("before sampling"),
+            "{failure:#}"
+        );
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            32,
+            "partial output admission must refund on failure"
+        );
+        drop(pressure);
+        let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?.unwrap();
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            40,
+            "two real three-element output arrays and a four-ID ranking allocation"
+        );
+        let record = prepared.for_token(&logits, 0)?;
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            24,
+            "ranking is released; actual numeric output remains owned"
+        );
+        assert_eq!(record.token_id(), 0);
+        assert_eq!(
+            record.top().iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            [2, 0]
+        );
+        let retained = record.clone();
+        drop(record);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            24,
+            "a result clone must retain the same payload, not duplicate numeric allocation or refund it"
+        );
+        assert!(
+            scope
+                .allocate::<u8>(64, crate::ProcessorAllocationRole::Scratch)
+                .is_err()
+        );
+        drop(retained);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        assert_eq!(
+            scope
+                .allocate::<u8>(64, crate::ProcessorAllocationRole::Scratch)?
+                .len(),
+            64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_probability_values_ignore_unused_capacity_and_preserve_point_mass()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let logits = LogitsRow::from_host_row(vec![1., 2., 3.]);
+        let options = crate::GenerateOptions {
+            top_logprobs: Some(1),
+            ..Default::default()
+        };
+        let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?.unwrap();
+        let actual = prepared.for_token(&logits, 2)?;
+        let expected_score = -(1.0_f32 + (-1.0_f32).exp() + (-2.0_f32).exp()).ln();
+        assert!((actual.logprob() - expected_score).abs() < 1e-6);
+        let copy = crate::TokenLogprob::new(&scope, 2, actual.logprob(), &[(2, actual.logprob())])?;
+        assert_eq!(
+            actual, copy,
+            "immutable record equality describes values, not allocation capacity"
+        );
+        let options = crate::GenerateOptions {
+            top_logprobs: Some(0),
+            logprob_source: crate::LogprobSource::Sampling,
+            greedy: true,
+            ..Default::default()
+        };
+        let point = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?
+            .unwrap()
+            .for_token(&logits, 2)?;
+        assert_eq!(point.logprob(), 0.);
+        assert_eq!(point.top().iter().collect::<Vec<_>>(), [(2, 0.)]);
+        Ok(())
+    }
+
+    #[test]
     fn model_probability_snapshot_precedes_bias_and_preserves_selected_metadata() {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
         let model = LogitsRow::from_host_row(vec![1.0, 2.0, 3.0]);
         let options = crate::GenerateOptions {
             top_logprobs: Some(1),
             logprob_source: crate::LogprobSource::Model,
             ..Default::default()
         };
-        let snapshot = super::ProbabilitySnapshot::capture(&options, &model).unwrap();
+        let snapshot = super::ProbabilitySnapshot::capture(&options, &model, &scope)
+            .unwrap()
+            .unwrap();
         let processed = vec![1000.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        let actual = snapshot.for_token(&processed, 0, 1);
-        assert_eq!(actual, super::logprob_for_token(&model, 0, 1));
-        assert_eq!(actual.top.len(), 2); // selected token remains distinct from top-1
-        let zero = super::logprob_for_token(&[0.0, f32::NEG_INFINITY], 0, 2);
-        assert_eq!(zero.top, vec![(0, 0.0), (1, f32::NEG_INFINITY)]);
+        let actual = snapshot.for_token(&processed, 0).unwrap();
+        assert_eq!(
+            actual,
+            super::logprob_for_token(&scope, &model, 0, 1).unwrap()
+        );
+        assert_eq!(actual.top().len(), 2); // selected token remains distinct from top-1
+        let zero = super::logprob_for_token(&scope, &[0.0, f32::NEG_INFINITY], 0, 2).unwrap();
+        assert_eq!(
+            zero.top().iter().collect::<Vec<_>>(),
+            vec![(0, 0.0), (1, f32::NEG_INFINITY)]
+        );
         let processed_options = crate::GenerateOptions {
             logprob_source: crate::LogprobSource::Processed,
             ..options.clone()
         };
-        let snapshot = super::ProbabilitySnapshot::capture(&processed_options, &model).unwrap();
+        let snapshot = super::ProbabilitySnapshot::capture(&processed_options, &model, &scope)
+            .unwrap()
+            .unwrap();
         assert!(snapshot.model.is_none());
-        assert_eq!(snapshot.for_token(&processed, 0, 1).logprob, 0.0);
+        assert_eq!(snapshot.for_token(&processed, 0).unwrap().logprob(), 0.0);
         let disabled = crate::GenerateOptions {
             top_logprobs: None,
             ..options
         };
         assert!(
-            super::ProbabilitySnapshot::capture(&disabled, &model)
+            super::ProbabilitySnapshot::capture(&disabled, &model, &scope)
                 .unwrap()
-                .model
                 .is_none()
         );
     }
@@ -881,128 +1058,142 @@ mod tests {
         let tokenizer = tokenizer()?;
         for preview in [false, true] {
             for custom_sampler in [false, true] {
-                let manager = ProcessMemoryManager::new()?;
-                let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-                    DeviceKey::HOST,
-                    0,
-                    65536,
-                    0,
-                )));
-                let domain = CpuBufferMemory::governed(&manager, books.clone())?;
-                let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
-                    CpuMemoryResources::default().with_buffer_memory(domain)?,
-                )?);
-                let mut graph = Graph::new();
-                graph.opset_imports.insert(String::new(), 17);
-                let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
-                graph.add_input(input);
-                graph.add_output(input);
-                let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
-                    graph,
-                    Arc::new(onnx_runtime_loader::WeightStore::new()),
-                    Path::new("."),
-                    cpu,
-                    None,
-                )?;
-                let allocator = session.host_tensor_allocator()?;
-                let scope = crate::ProcessorAllocationScope::host(
-                    books.clone(),
-                    &manager,
-                    allocator.clone(),
-                )?;
-                let host_baseline = manager.process_used(Tier::Host);
-                let ledger_baseline = books.used(Tier::Host);
-                let mut backing = allocator.array::<f32>(3)?;
-                backing.as_mut_slice().copy_from_slice(&[0.0, 0.4, 1.0]);
-                let mut logits = crate::LogitsBatch::from_array(backing, 1, 3)?
-                    .into_iter()
-                    .next()
-                    .unwrap();
-                let full_quota = host_baseline + 12;
-                assert_eq!(manager.process_used(Tier::Host), full_quota);
-                manager.set_process_limit(Tier::Host, full_quota)?;
-                // This row has no external aliases: unique mutation succeeds
-                // at full quota. Only Model capture inside the working step
-                // introduces the alias that requires a new 12-byte COW owner.
-                assert_eq!(logits.try_mut()?, [0.0, 0.4, 1.0]);
-                assert_eq!(manager.process_used(Tier::Host), full_quota);
-                let writes = Arc::new(AtomicUsize::new(0));
-                let samples = Arc::new(AtomicUsize::new(0));
-                let mut chain = ProcessorChain::new(scope.clone());
-                chain.add(Box::new(Probe(writes.clone())));
-                let options = GenerateOptions {
-                    seed: Some(41),
-                    greedy: false,
-                    temperature: 1.0,
-                    top_logprobs: Some(1),
-                    logprob_source: crate::LogprobSource::Model,
-                    stop_on_eos: false,
-                    ..Default::default()
-                };
-                let mut state = DecodeLoopState::new(0, options.seed, options.top_logprobs, scope);
-                if custom_sampler {
-                    state.custom_sampler = Some(Box::new(SamplerProbe(samples.clone())));
-                }
-                let mut expected_rng = state.rng.clone();
-                let mut preview_rng = state.rng.clone();
-                let preview_value = preview_rng.value_for(&options);
-                let forward = ForwardOutcome {
-                    rate: None,
-                    device_token: None,
-                    logits: Some(logits),
-                    rng_value: preview.then_some(preview_value),
-                    rng_after: preview.then_some(preview_rng),
-                };
-                let mut backend = MockBackend::new(false);
-                let mut publications = 0;
-                let error = select_and_commit_step(
-                    &mut backend,
-                    &mut state,
-                    &options,
-                    &chain,
-                    &tokenizer,
-                    forward,
-                    Some(&mut |_| {
-                        publications += 1;
-                        Ok(())
-                    }),
-                )
-                .unwrap_err();
-                let message = format!("{error:#}");
-                assert!(
-                    message.contains("mutable Native logits row"),
-                    "preview={preview}, custom={custom_sampler}: {message}"
-                );
-                assert!(
-                    error
-                        .chain()
-                        .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
-                    "{message}"
-                );
-                let mut actual_rng = state.rng.clone();
-                for draw in 0..16 {
-                    assert_eq!(
-                        actual_rng.value_for(&options).to_bits(),
-                        expected_rng.value_for(&options).to_bits(),
-                        "working RNG changed at draw {draw}, preview={preview}, custom={custom_sampler}"
+                for admit_numeric in [false, true] {
+                    let manager = ProcessMemoryManager::new()?;
+                    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                        DeviceKey::HOST,
+                        0,
+                        65536,
+                        0,
+                    )));
+                    let domain = CpuBufferMemory::governed(&manager, books.clone())?;
+                    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+                        CpuMemoryResources::default().with_buffer_memory(domain)?,
+                    )?);
+                    let mut graph = Graph::new();
+                    graph.opset_imports.insert(String::new(), 17);
+                    let input =
+                        graph.create_named_value("input", DataType::Uint8, static_shape([0]));
+                    graph.add_input(input);
+                    graph.add_output(input);
+                    let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+                        graph,
+                        Arc::new(onnx_runtime_loader::WeightStore::new()),
+                        Path::new("."),
+                        cpu,
+                        None,
+                    )?;
+                    let allocator = session.host_tensor_allocator()?;
+                    let scope = crate::ProcessorAllocationScope::host(
+                        books.clone(),
+                        &manager,
+                        allocator.clone(),
+                    )?;
+                    let host_baseline = manager.process_used(Tier::Host);
+                    let ledger_baseline = books.used(Tier::Host);
+                    let mut backing = allocator.array::<f32>(3)?;
+                    backing.as_mut_slice().copy_from_slice(&[0.0, 0.4, 1.0]);
+                    let mut logits = crate::LogitsBatch::from_array(backing, 1, 3)?
+                        .into_iter()
+                        .next()
+                        .unwrap();
+                    let full_quota = host_baseline + 12;
+                    assert_eq!(manager.process_used(Tier::Host), full_quota);
+                    manager.set_process_limit(Tier::Host, full_quota)?;
+                    // This row has no external aliases: unique mutation succeeds
+                    // at full quota. Only Model capture inside the working step
+                    // introduces the alias that requires a new 12-byte COW owner.
+                    assert_eq!(logits.try_mut()?, [0.0, 0.4, 1.0]);
+                    assert_eq!(manager.process_used(Tier::Host), full_quota);
+                    if admit_numeric {
+                        // Three primitive IDs and scores (24 bytes), plus four
+                        // ranking IDs (16 bytes). Admit the real new workspace
+                        // while leaving no headroom for the original 12-byte COW.
+                        manager.set_process_limit(Tier::Host, full_quota + 40)?;
+                    }
+                    let writes = Arc::new(AtomicUsize::new(0));
+                    let samples = Arc::new(AtomicUsize::new(0));
+                    let mut chain = ProcessorChain::new(scope.clone());
+                    chain.add(Box::new(Probe(writes.clone())));
+                    let options = GenerateOptions {
+                        seed: Some(41),
+                        greedy: false,
+                        temperature: 1.0,
+                        top_logprobs: Some(1),
+                        logprob_source: crate::LogprobSource::Model,
+                        stop_on_eos: false,
+                        ..Default::default()
+                    };
+                    let mut state =
+                        DecodeLoopState::new(0, options.seed, options.top_logprobs, scope);
+                    if custom_sampler {
+                        state.custom_sampler = Some(Box::new(SamplerProbe(samples.clone())));
+                    }
+                    let mut expected_rng = state.rng.clone();
+                    let mut preview_rng = state.rng.clone();
+                    let preview_value = preview_rng.value_for(&options);
+                    let forward = ForwardOutcome {
+                        rate: None,
+                        device_token: None,
+                        logits: Some(logits),
+                        rng_value: preview.then_some(preview_value),
+                        rng_after: preview.then_some(preview_rng),
+                    };
+                    let mut backend = MockBackend::new(false);
+                    let mut publications = 0;
+                    let error = select_and_commit_step(
+                        &mut backend,
+                        &mut state,
+                        &options,
+                        &chain,
+                        &tokenizer,
+                        forward,
+                        Some(&mut |_| {
+                            publications += 1;
+                            Ok(())
+                        }),
+                    )
+                    .unwrap_err();
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains(if admit_numeric {
+                            "mutable Native logits row"
+                        } else {
+                            "admit probability ranking and output before sampling"
+                        }),
+                        "numeric_admitted={admit_numeric}, preview={preview}, custom={custom_sampler}: {message}"
                     );
+                    assert!(
+                        error
+                            .chain()
+                            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                        "{message}"
+                    );
+                    let mut actual_rng = state.rng.clone();
+                    for draw in 0..16 {
+                        assert_eq!(
+                            actual_rng.value_for(&options).to_bits(),
+                            expected_rng.value_for(&options).to_bits(),
+                            "working RNG changed at draw {draw}, preview={preview}, custom={custom_sampler}"
+                        );
+                    }
+                    assert_eq!(writes.load(Ordering::SeqCst), 0);
+                    assert_eq!(samples.load(Ordering::SeqCst), 0);
+                    assert_eq!(publications, 0);
+                    assert!(backend.committed.is_empty());
+                    assert!(state.generated_tokens.is_empty());
+                    assert!(state.generated_text.is_empty());
+                    assert_eq!(state.step, 0);
+                    assert!(state.logprobs.as_ref().unwrap().is_empty());
+                    assert_eq!(manager.process_used(Tier::Host), host_baseline);
+                    assert_eq!(books.used(Tier::Host), ledger_baseline);
+                    drop(state);
+                    drop(chain);
+                    drop(allocator);
+                    drop(session);
+                    assert_eq!(manager.process_used(Tier::Host), 0);
+                    assert_eq!(books.used(Tier::Host), 0);
                 }
-                assert_eq!(writes.load(Ordering::SeqCst), 0);
-                assert_eq!(samples.load(Ordering::SeqCst), 0);
-                assert_eq!(publications, 0);
-                assert!(backend.committed.is_empty());
-                assert!(state.generated_tokens.is_empty());
-                assert!(state.generated_text.is_empty());
-                assert_eq!(state.step, 0);
-                assert!(state.logprobs.as_ref().unwrap().is_empty());
-                assert_eq!(manager.process_used(Tier::Host), host_baseline);
-                assert_eq!(books.used(Tier::Host), ledger_baseline);
-                drop(state);
-                drop(chain);
-                drop(allocator);
-                drop(session);
-                assert_eq!(manager.process_used(Tier::Host), 0);
-                assert_eq!(books.used(Tier::Host), 0);
             }
         }
         Ok(())
@@ -1222,11 +1413,12 @@ mod tests {
         let mut state = DecodeLoopState::new(0, None, Some(1), scope);
         let before = crate::canonical_decode_bound::bound_lookup_count();
         for _ in 0..128 {
-            state
-                .logprobs
-                .as_mut()
-                .unwrap()
-                .push(TokenLogprob::new(22, 0.0, vec![(22, 0.0)]));
+            state.logprobs.as_mut().unwrap().push(TokenLogprob::new(
+                &state.allocation_scope,
+                22,
+                0.0,
+                &[(22, 0.0)],
+            )?);
             commit_selected_token(
                 &mut state,
                 &[],

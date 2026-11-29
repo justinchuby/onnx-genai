@@ -148,22 +148,22 @@ fn qwen3_0_6b_int4_native_decode_keeps_high_precision_argmax() -> anyhow::Result
         .and_then(|entries| entries.first())
         .expect("top_logprobs requested but none returned");
     assert_eq!(
-        logprobs.top.first().map(|(id, _)| *id),
+        logprobs.top().first().map(|(id, _)| id),
         Some(NATIVE_DIVERGENCE_TOKEN),
         "top-ranked logprob token is not {NATIVE_DIVERGENCE_TOKEN}: {:?}",
-        logprobs.top,
+        logprobs.top(),
     );
     let lp_native = logprobs
-        .top
+        .top()
         .iter()
         .find(|(id, _)| *id == NATIVE_DIVERGENCE_TOKEN)
-        .map(|(_, lp)| *lp)
+        .map(|(_, lp)| lp)
         .expect("winner logprob missing");
     let lp_ort = logprobs
-        .top
+        .top()
         .iter()
         .find(|(id, _)| *id == ORT_DIVERGENCE_TOKEN)
-        .map(|(_, lp)| *lp)
+        .map(|(_, lp)| lp)
         .expect("ORT alternative token 264 must be in the native top-8 (it is the runner-up)");
     let gap = lp_native - lp_ort;
     assert!(
@@ -283,10 +283,10 @@ fn qwen3_0_6b_int4_native_token0_keeps_high_precision_argmax() -> anyhow::Result
         .and_then(|entries| entries.first())
         .expect("top_logprobs requested but none returned");
     assert_eq!(
-        logprobs.top.first().map(|(id, _)| *id),
+        logprobs.top().first().map(|(id, _)| id),
         Some(HELLO_NATIVE_TOKEN),
         "top-ranked logprob token is not {HELLO_NATIVE_TOKEN}: {:?}",
-        logprobs.top,
+        logprobs.top(),
     );
     eprintln!(
         "qwen3-0.6b token-0 lock OK: native token = {HELLO_NATIVE_TOKEN} (fp32-oracle-correct; \

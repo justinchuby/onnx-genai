@@ -230,12 +230,14 @@ fn argmax(result: &GenerateResult) -> u32 {
         .as_ref()
         .and_then(|v| v.first())
         .expect("logprobs present")
-        .top[0]
+        .top()
+        .get(0)
+        .expect("scored alternatives contain the selected token")
         .0
 }
 
 fn logprob_of(result: &GenerateResult, token: u32) -> f32 {
-    let top = &result.logprobs.as_ref().unwrap().first().unwrap().top;
+    let top = &result.logprobs.as_ref().unwrap().first().unwrap().top();
     top.iter()
         .find(|(id, _)| *id == token)
         .unwrap_or_else(|| panic!("{token} absent from top: {top:?}"))
@@ -502,8 +504,26 @@ fn qwen36_35b_a3b_hybrid_continuation_matches_fresh_engine() -> anyhow::Result<(
     // Stronger than argmax alone: the reused and fresh top-1 log-probabilities must
     // agree to within fp16 noise, proving the recompute reproduces the whole
     // distribution rather than merely tying at the winner.
-    let reused_lp = reused_step.logprobs.as_ref().unwrap().first().unwrap().top[0].1;
-    let fresh_lp = fresh_step.logprobs.as_ref().unwrap().first().unwrap().top[0].1;
+    let reused_lp = reused_step
+        .logprobs
+        .as_ref()
+        .unwrap()
+        .first()
+        .unwrap()
+        .top()
+        .get(0)
+        .expect("scored alternatives contain the selected token")
+        .1;
+    let fresh_lp = fresh_step
+        .logprobs
+        .as_ref()
+        .unwrap()
+        .first()
+        .unwrap()
+        .top()
+        .get(0)
+        .expect("scored alternatives contain the selected token")
+        .1;
     assert!(
         (reused_lp - fresh_lp).abs() <= 1e-3,
         "#695: reused-engine top-1 logprob {reused_lp} must match the fresh-engine oracle \

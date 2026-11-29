@@ -51,6 +51,53 @@ fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
     );
     Ok((engine, context))
 }
+/// Measure the actual admitted numeric workspace in this fixture's real Host
+/// domain. This only sizes pressure so older COW/sampler failure sites remain
+/// reachable; it is not a substitute for their independent failure assertions.
+fn numeric_admission_bytes(engine: &Engine, options: &GenerateOptions) -> anyhow::Result<u64> {
+    let native = engine
+        .native_session
+        .as_ref()
+        .context("Native quota fixture decoder")?;
+    let session = native.inference_session();
+    let graph = session.graph();
+    let name = super::tests::tiny_dense_decoder_io()
+        .logits_output
+        .context("fixture logits role")?;
+    let output = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|id| graph.value(*id).name.as_deref() == Some(name.as_str()))
+        .context("fixture declared logits output")?;
+    let vocab = graph
+        .value(output)
+        .shape
+        .last()
+        .and_then(|dim| dim.as_static())
+        .context("fixture declared logits width")?;
+    let allocator = session.host_tensor_allocator()?;
+    let mut backing = allocator.array::<f32>(vocab)?;
+    backing.as_mut_slice().fill(0.);
+    let row = crate::LogitsBatch::from_array(backing, 1, vocab)?
+        .into_iter()
+        .next()
+        .context("fixture scoring row")?;
+    let scope = engine.processor_allocation_scope()?;
+    let before = scope.memory_governor().used(Tier::Host);
+    let probe = crate::decode_loop::ProbabilitySnapshot::capture(options, &row, &scope)?
+        .context("fixture must request numeric probabilities")?;
+    let bytes = scope
+        .memory_governor()
+        .used(Tier::Host)
+        .checked_sub(before)
+        .context("numeric workspace must retain its actual Host allocation")?;
+    assert!(bytes > 0);
+    drop(probe);
+    assert_eq!(scope.memory_governor().used(Tier::Host), before);
+    Ok(bytes)
+}
+
 fn request(source: crate::LogprobSource) -> GenerateRequest {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
     request.options.max_new_tokens = 1;
@@ -73,106 +120,118 @@ fn request(source: crate::LogprobSource) -> GenerateRequest {
 #[test]
 fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_preserves_model_probabilities()
 -> anyhow::Result<()> {
-    let (mut engine, context) = managed_engine()?;
-    let session = engine.create_session()?;
-    let memory = engine.governor.memory().clone();
-    let initial_used = memory.used(Tier::Host);
-    let fired = Arc::new(AtomicBool::new(false));
-    let forwarded_used = Arc::new(AtomicU64::new(0));
-    let processed = Arc::new(AtomicUsize::new(0));
-    let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
-    let control = crate::GenerationControl::new()
-        .with_checkpoint({
-            let fired = Arc::clone(&fired);
-            let blocker = Arc::clone(&blocker);
-            let context = context.clone();
-            let forwarded_used = Arc::clone(&forwarded_used);
-            move |boundary| {
-                if boundary == crate::GenerationBoundary::AfterDecoderForward
-                    && !fired.swap(true, Ordering::Relaxed)
-                {
-                    // This is the production checkpoint after the real decoder
-                    // advanced KV. Do not fail the checkpoint: fill remaining
-                    // actual headroom so the following COW row request is denied.
-                    forwarded_used.store(memory.used(Tier::Host), Ordering::Relaxed);
-                    let available = memory.available(Tier::Host);
-                    anyhow::ensure!(
-                        available > 8,
-                        "fixture must reach sampling with meaningful Host headroom"
-                    );
-                    *blocker.lock().unwrap() =
-                        Some(context.array::<u8>(usize::try_from(available)?)?);
+    for reserve_numeric in [false, true] {
+        let (mut engine, context) = managed_engine()?;
+        let session = engine.create_session()?;
+        let numeric_bytes = if reserve_numeric {
+            numeric_admission_bytes(&engine, &request(crate::LogprobSource::Model).options)?
+        } else {
+            0
+        };
+        let memory = engine.governor.memory().clone();
+        let initial_used = memory.used(Tier::Host);
+        let fired = Arc::new(AtomicBool::new(false));
+        let forwarded_used = Arc::new(AtomicU64::new(0));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
+        let control = crate::GenerationControl::new()
+            .with_checkpoint({
+                let fired = Arc::clone(&fired);
+                let blocker = Arc::clone(&blocker);
+                let context = context.clone();
+                let forwarded_used = Arc::clone(&forwarded_used);
+                move |boundary| {
+                    if boundary == crate::GenerationBoundary::AfterDecoderForward
+                        && !fired.swap(true, Ordering::Relaxed)
+                    {
+                        // This is the production checkpoint after the real decoder
+                        // advanced KV. Leave the measured numeric workspace in the
+                        // COW branch, or no headroom in the numeric-denial branch.
+                        forwarded_used.store(memory.used(Tier::Host), Ordering::Relaxed);
+                        let available = memory.available(Tier::Host);
+                        anyhow::ensure!(
+                            available > numeric_bytes + 8,
+                            "fixture must reach sampling with meaningful Host headroom"
+                        );
+                        *blocker.lock().unwrap() =
+                            Some(context.array::<u8>(usize::try_from(available - numeric_bytes)?)?);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })
-        .with_prompt_progress({
-            let processed = Arc::clone(&processed);
-            move |progress| {
-                processed.fetch_max(progress.processed, Ordering::Relaxed);
-                Ok(())
-            }
-        });
-    let failed = engine
-        .generate_in_session_with_control_callbacks(
-            session,
-            request(crate::LogprobSource::Model),
-            control,
-            None,
-            None,
-        )
-        .unwrap_err();
-    assert!(
-        format!("{failed:#}").contains("admit mutable Native logits row"),
-        "{failed:#}"
-    );
-    assert!(fired.load(Ordering::Relaxed));
-    assert_eq!(
-        processed.load(Ordering::Relaxed),
-        2,
-        "actual prompt forward must finish before row-copy denial"
-    );
-    assert!(forwarded_used.load(Ordering::Relaxed) > initial_used);
-    assert_eq!(engine.session_token_count(session)?, 0);
-    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
-    drop(blocker.lock().unwrap().take());
-    let retried = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;
-    let (mut cold, _) = managed_engine()?;
-    let cold_session = cold.create_session()?;
-    let reference = cold.generate_in_session(cold_session, request(crate::LogprobSource::Model))?;
-    assert_eq!(
-        retried.token_ids, reference.token_ids,
-        "denial/retry must preserve the seeded request stream"
-    );
-    assert_eq!(retried.token_ids.len(), 1);
-    let model = retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob;
-    assert!(
-        (model + std::f32::consts::LN_2).abs() < 1e-6,
-        "raw duplicate logits must have model probability 1/2"
-    );
-    let (mut processed_engine, _) = managed_engine()?;
-    let processed_session = processed_engine.create_session()?;
-    let processed_result = processed_engine
-        .generate_in_session(processed_session, request(crate::LogprobSource::Processed))?;
-    assert_eq!(processed_result.token_ids, retried.token_ids);
-    let token = processed_result.token_ids[0];
-    let normalizer = (1.0_f64 + 1.0_f64.exp()).ln();
-    let expected = if token == 1 {
-        (1.0 - normalizer) as f32
-    } else {
-        -normalizer as f32
-    };
-    let actual = processed_result
-        .logprobs
-        .as_ref()
-        .unwrap()
-        .get(0)
-        .unwrap()
-        .logprob;
-    assert!(
-        (actual - expected).abs() < 1e-6,
-        "processed probabilities must include the +1 bias while Model preserves the original row"
-    );
+            })
+            .with_prompt_progress({
+                let processed = Arc::clone(&processed);
+                move |progress| {
+                    processed.fetch_max(progress.processed, Ordering::Relaxed);
+                    Ok(())
+                }
+            });
+        let failed = engine
+            .generate_in_session_with_control_callbacks(
+                session,
+                request(crate::LogprobSource::Model),
+                control,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{failed:#}").contains(if reserve_numeric {
+                "admit mutable Native logits row"
+            } else {
+                "admit probability ranking and output before sampling"
+            }),
+            "{failed:#}"
+        );
+        assert!(fired.load(Ordering::Relaxed));
+        assert_eq!(
+            processed.load(Ordering::Relaxed),
+            2,
+            "actual prompt forward must finish before numeric/COW admission denial"
+        );
+        assert!(forwarded_used.load(Ordering::Relaxed) > initial_used);
+        assert_eq!(engine.session_token_count(session)?, 0);
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+        drop(blocker.lock().unwrap().take());
+        let retried = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;
+        let (mut cold, _) = managed_engine()?;
+        let cold_session = cold.create_session()?;
+        let reference =
+            cold.generate_in_session(cold_session, request(crate::LogprobSource::Model))?;
+        assert_eq!(
+            retried.token_ids, reference.token_ids,
+            "denial/retry must preserve the seeded request stream"
+        );
+        assert_eq!(retried.token_ids.len(), 1);
+        let model = retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob();
+        assert!(
+            (model + std::f32::consts::LN_2).abs() < 1e-6,
+            "raw duplicate logits must have model probability 1/2"
+        );
+        let (mut processed_engine, _) = managed_engine()?;
+        let processed_session = processed_engine.create_session()?;
+        let processed_result = processed_engine
+            .generate_in_session(processed_session, request(crate::LogprobSource::Processed))?;
+        assert_eq!(processed_result.token_ids, retried.token_ids);
+        let token = processed_result.token_ids[0];
+        let normalizer = (1.0_f64 + 1.0_f64.exp()).ln();
+        let expected = if token == 1 {
+            (1.0 - normalizer) as f32
+        } else {
+            -normalizer as f32
+        };
+        let actual = processed_result
+            .logprobs
+            .as_ref()
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .logprob();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "processed probabilities must include the +1 bias while Model preserves the original row"
+        );
+    }
     Ok(())
 }
 
@@ -298,6 +357,7 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
         eta: 0.1,
         version: crate::MirostatVersion::V2,
     });
+    let numeric_bytes = numeric_admission_bytes(&engine, &configured.options)?;
     let control = crate::GenerationControl::new().with_checkpoint({
         let blocker = blocker.clone();
         let context = context.clone();
@@ -308,11 +368,11 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
             {
                 let available = memory.available(Tier::Host);
                 anyhow::ensure!(
-                    available > 4,
+                    available > numeric_bytes + 4,
                     "fixture must reach sampler admission with useful Host headroom"
                 );
                 *blocker.lock().unwrap() =
-                    Some(context.array::<u8>(usize::try_from(available - 4)?)?);
+                    Some(context.array::<u8>(usize::try_from(available - numeric_bytes - 4)?)?);
             }
             Ok(())
         }
@@ -358,7 +418,7 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
         -normalizer as f32
     };
     assert!(
-        (retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob - expected_probability).abs()
+        (retried.logprobs.as_ref().unwrap().get(0).unwrap().logprob() - expected_probability).abs()
             < 1e-6
     );
     configured.options.logprob_source = crate::LogprobSource::Model;
@@ -367,7 +427,7 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
     let raw = model.generate_in_session(model_session, configured)?;
     assert_eq!(raw.token_ids, retried.token_ids);
     assert!(
-        (raw.logprobs.as_ref().unwrap().get(0).unwrap().logprob + std::f32::consts::LN_2).abs()
+        (raw.logprobs.as_ref().unwrap().get(0).unwrap().logprob() + std::f32::consts::LN_2).abs()
             < 1e-6
     );
     Ok(())
@@ -504,7 +564,7 @@ fn actual_native_probability_result_without_callback_retains_prepared_text_capab
     assert_eq!(reporting.len(), result.token_ids.len());
     assert_eq!(reporting.text_fragments().len(), result.token_ids.len());
     for (entry, id) in reporting.iter().zip(result.token_ids.iter()) {
-        assert_eq!(entry.token_id, *id);
+        assert_eq!(entry.token_id(), *id);
     }
     let text = reporting
         .text_fragments()
@@ -513,11 +573,11 @@ fn actual_native_probability_result_without_callback_retains_prepared_text_capab
         .collect::<String>();
     assert_eq!(text, result.text);
     let retained = reporting.clone();
-    let selected = retained.first().unwrap().token_id;
+    let selected = retained.first().unwrap().token_id();
     drop(result);
     drop(engine);
     drop(context);
-    assert_eq!(retained.first().unwrap().token_id, selected);
+    assert_eq!(retained.first().unwrap().token_id(), selected);
     assert_eq!(
         retained
             .text_fragments()
@@ -531,6 +591,68 @@ fn actual_native_probability_result_without_callback_retains_prepared_text_capab
         "without any external callback, the actual prepared result batch must still retain process capacity"
     );
     drop(retained);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn actual_native_numeric_probability_owner_survives_without_text_and_refunds_last_clone()
+-> anyhow::Result<()> {
+    let (mut engine, context) = managed_engine()?;
+    let manager = engine.governor.process_memory_manager();
+    let scope = engine.processor_allocation_scope()?;
+    let session = engine.create_session()?;
+    let result = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;
+    let mut retained = result
+        .logprobs
+        .as_ref()
+        .context("actual Native probability result")?
+        .first()
+        .context("actual selected score")?
+        .clone();
+    // Isolate the numeric owner. Retaining text alone was already covered and
+    // cannot prove that the former numeric Vec belonged to this authority.
+    retained.prepared_top = None;
+    let selected = retained.token_id();
+    let score = retained.logprob();
+    let alternatives = retained.top().iter().collect::<Vec<_>>();
+    let minimum_numeric_bytes = u64::try_from(
+        (alternatives.len() + 1) * (std::mem::size_of::<TokenId>() + std::mem::size_of::<f32>()),
+    )?;
+    drop(result);
+    drop(engine);
+    drop(context);
+    let held = manager.process_used(Tier::Host);
+    assert!(
+        held >= minimum_numeric_bytes && minimum_numeric_bytes > 0,
+        "numeric values must retain real canonical Host capacity without any text capability"
+    );
+    let last = retained.clone();
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        held,
+        "cloning a score shares numeric storage"
+    );
+    manager.set_process_limit(Tier::Host, held)?;
+    assert!(
+        scope
+            .reserve_external(1, crate::ProcessorAllocationRole::Scratch)
+            .is_err(),
+        "a full canonical quota must still observe the retained numeric allocation"
+    );
+    drop(retained);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        held,
+        "an earlier clone cannot refund the final owner's bytes"
+    );
+    assert_eq!(last.token_id(), selected);
+    assert_eq!(last.logprob(), score);
+    assert_eq!(last.top().iter().collect::<Vec<_>>(), alternatives);
+    drop(last);
+    let retry = scope.reserve_external(1, crate::ProcessorAllocationRole::Scratch)?;
+    drop(retry);
+    drop(scope);
     assert_eq!(manager.process_used(Tier::Host), 0);
     Ok(())
 }

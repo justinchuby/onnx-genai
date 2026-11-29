@@ -1123,7 +1123,11 @@ impl<'a> ContinuousBatchManager<'a> {
                     generated_text: &row.state.generated_text,
                     step: row.state.step,
                 };
-                let probabilities = ProbabilitySnapshot::capture(&row.options, &logits)?;
+                let probabilities = ProbabilitySnapshot::capture(
+                    &row.options,
+                    &logits,
+                    row.chain.allocation_scope(),
+                )?;
                 let token_id = select_next_token_with_rng(
                     logits.try_mut()?,
                     &context,
@@ -1131,10 +1135,10 @@ impl<'a> ContinuousBatchManager<'a> {
                     &row.chain,
                     &mut row.state.rng,
                 )?;
-                if let (Some(top_logprobs), Some(logprobs)) =
-                    (row.options.top_logprobs, row.state.logprobs.as_mut())
+                if let (Some(probabilities), Some(logprobs)) =
+                    (probabilities, row.state.logprobs.as_mut())
                 {
-                    logprobs.push(probabilities.for_token(&logits, token_id, top_logprobs));
+                    logprobs.push(probabilities.for_token(&logits, token_id)?);
                 }
                 token_id
             }
@@ -2976,7 +2980,7 @@ mod tests {
                 .logprob
                 .as_ref()
                 .expect("stream carries requested distribution");
-            assert_eq!(probability.token_id, 4);
+            assert_eq!(probability.token_id(), 4);
             let reporting = result.logprobs.as_ref().unwrap();
             assert_eq!(reporting.len(), 1);
             assert_eq!(reporting.first(), Some(probability));
@@ -2986,7 +2990,7 @@ mod tests {
                 0.0
             };
             assert!(
-                (probability.logprob - expected).abs() < 1e-5,
+                (probability.logprob() - expected).abs() < 1e-5,
                 "{source:?}: {probability:?}"
             );
         }

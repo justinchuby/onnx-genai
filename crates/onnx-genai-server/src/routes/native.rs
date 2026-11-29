@@ -1066,7 +1066,7 @@ impl ProbabilityOutput {
             }
         };
         let mut top = Vec::new();
-        for &(id, logprob) in probability.top.iter().take(self.config.top) {
+        for (id, logprob) in probability.top().iter().take(self.config.top) {
             if self.config.post && logprob.exp() == 0.0 {
                 continue;
             }
@@ -1074,8 +1074,8 @@ impl ProbabilityOutput {
             top.push(json!({"id":id,"token":utf8_prefix(bytes),"bytes":bytes,(score_key):score(logprob)}));
         }
         Ok(
-            json!({"id":probability.token_id,"token":utf8_prefix(text),"bytes":text,
-            (score_key):score(probability.logprob),
+            json!({"id":probability.token_id(),"token":utf8_prefix(text),"bytes":text,
+            (score_key):score(probability.logprob()),
             (if self.config.post {"top_probs"} else {"top_logprobs"}):top}),
         )
     }
@@ -1251,6 +1251,7 @@ mod probability_tests {
     use super::*;
     #[test]
     fn native_probability_bytes_preserve_partial_utf8_and_finite_zero_scores() {
+        let scope = onnx_genai_engine::ProcessorAllocationScope::standalone(4096);
         let output = ProbabilityOutput {
             config: NativeProbabilities {
                 top: 1,
@@ -1259,17 +1260,20 @@ mod probability_tests {
             pieces: vec![vec![0xc3]],
         };
         let probability = onnx_genai_engine::TokenLogprob::new(
+            &scope,
             0,
             f32::NEG_INFINITY,
-            vec![(0, f32::NEG_INFINITY)],
-        );
+            &[(0, f32::NEG_INFINITY)],
+        )
+        .unwrap();
         let value = output.render(&probability, &[0xc3]).unwrap();
         assert_eq!(value["token"], "");
         assert_eq!(value["bytes"], json!([195]));
         assert_eq!(value["logprob"], json!(f32::MIN));
         assert_eq!(value["top_logprobs"][0]["token"], "");
         assert_eq!(value["top_logprobs"][0]["bytes"], json!([195]));
-        let underflow = onnx_genai_engine::TokenLogprob::new(0, -1000.0, vec![(0, -1000.0)]);
+        let underflow =
+            onnx_genai_engine::TokenLogprob::new(&scope, 0, -1000.0, &[(0, -1000.0)]).unwrap();
         assert_eq!(
             output.render(&underflow, b"x").unwrap()["logprob"],
             json!(f32::MIN)

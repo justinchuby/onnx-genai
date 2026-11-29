@@ -2507,26 +2507,121 @@ pub enum LogprobSource {
     Sampling,
 }
 
-/// Log-probability metadata for one generated token.
+/// Immutable numeric probability payload, allocated in its request Host domain.
+/// Selected ID/score occupy slot zero; sorted alternatives occupy the remainder.
+#[derive(Debug)]
+struct TokenProbabilityValues {
+    ids: crate::ProcessorArray<TokenId>,
+    scores: crate::ProcessorArray<f32>,
+    top_len: usize,
+}
+impl PartialEq for TokenProbabilityValues {
+    fn eq(&self, other: &Self) -> bool {
+        self.top_len == other.top_len
+            && self.ids.as_slice()[..=self.top_len] == other.ids.as_slice()[..=other.top_len]
+            && self.scores.as_slice()[..=self.top_len] == other.scores.as_slice()[..=other.top_len]
+    }
+}
+
+/// Log probabilities for one generated token. Cloning shares the already-funded
+/// primitive numeric payload; no mutable Vec or unaccounted deep copy escapes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenLogprob {
-    /// The selected token id.
-    pub token_id: TokenId,
-    /// Natural-log probability of the selected token.
-    pub logprob: f32,
-    /// Highest-probability tokens and their natural-log probabilities, sorted descending.
-    pub top: Vec<(TokenId, f32)>,
+    numeric: std::sync::Arc<TokenProbabilityValues>,
     pub(crate) prepared_top: Option<crate::canonical_decode_bound::PreparedAlternativeText>,
 }
+
+/// Borrowed view over the separately owned primitive ID and score arrays.
+#[derive(Debug, Clone, Copy)]
+pub struct TopLogprobs<'a> {
+    ids: &'a [TokenId],
+    scores: &'a [f32],
+}
+impl<'a> TopLogprobs<'a> {
+    pub fn len(self) -> usize {
+        self.ids.len()
+    }
+    pub fn is_empty(self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn first(self) -> Option<(TokenId, f32)> {
+        self.get(0)
+    }
+    pub fn get(self, index: usize) -> Option<(TokenId, f32)> {
+        self.ids
+            .get(index)
+            .zip(self.scores.get(index))
+            .map(|(&id, &score)| (id, score))
+    }
+    pub fn iter(
+        self,
+    ) -> impl ExactSizeIterator<Item = (TokenId, f32)> + DoubleEndedIterator + Clone + 'a {
+        self.ids.iter().copied().zip(self.scores.iter().copied())
+    }
+}
 impl TokenLogprob {
-    /// Numeric scoring precedes decoder/physical commit. Only the shared
-    /// token publication boundary may attach its contextual alternative proof.
-    pub fn new(token_id: TokenId, logprob: f32, top: Vec<(TokenId, f32)>) -> Self {
-        Self {
-            token_id,
-            logprob,
-            top,
+    /// Copy caller-provided scores directly into primitive managed arrays.
+    /// Admission covers both arrays before a scored result can be published.
+    pub fn new(
+        scope: &crate::ProcessorAllocationScope,
+        token_id: TokenId,
+        logprob: f32,
+        top: &[(TokenId, f32)],
+    ) -> anyhow::Result<Self> {
+        Self::from_indexed(scope, token_id, logprob, top.len(), |index| top[index])
+    }
+    fn from_indexed(
+        scope: &crate::ProcessorAllocationScope,
+        token_id: TokenId,
+        logprob: f32,
+        top_len: usize,
+        pair: impl Fn(usize) -> (TokenId, f32),
+    ) -> anyhow::Result<Self> {
+        let length = top_len.checked_add(1).ok_or_else(|| anyhow::anyhow!(
+            "probability record has too many alternatives; reduce top_logprobs to fit this platform"
+        ))?;
+        let mut ids = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
+        let mut scores = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
+        ids.as_mut_slice()[0] = token_id;
+        scores.as_mut_slice()[0] = logprob;
+        for index in 0..top_len {
+            let (id, score) = pair(index);
+            ids.as_mut_slice()[index + 1] = id;
+            scores.as_mut_slice()[index + 1] = score;
+        }
+        Self::from_arrays(ids, scores, top_len)
+    }
+    pub(crate) fn from_arrays(
+        ids: crate::ProcessorArray<TokenId>,
+        scores: crate::ProcessorArray<f32>,
+        top_len: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ids.len() == scores.len() && top_len < ids.len(),
+            "probability arrays contain {} IDs and {} scores for {top_len} alternatives; preserve one selected slot and matching primitive storage before publication",
+            ids.len(),
+            scores.len()
+        );
+        Ok(Self {
+            numeric: std::sync::Arc::new(TokenProbabilityValues {
+                ids,
+                scores,
+                top_len,
+            }),
             prepared_top: None,
+        })
+    }
+    pub fn token_id(&self) -> TokenId {
+        self.numeric.ids.as_slice()[0]
+    }
+    pub fn logprob(&self) -> f32 {
+        self.numeric.scores.as_slice()[0]
+    }
+    pub fn top(&self) -> TopLogprobs<'_> {
+        let end = self.numeric.top_len + 1;
+        TopLogprobs {
+            ids: &self.numeric.ids.as_slice()[1..end],
+            scores: &self.numeric.scores.as_slice()[1..end],
         }
     }
     /// Unchosen alternatives expose the incremental delta of a fork at this
@@ -2535,8 +2630,8 @@ impl TokenLogprob {
     pub fn alternative_text(&self, index: usize) -> anyhow::Result<Option<&crate::Utf8Text>> {
         let texts = self.prepared_top.as_ref().ok_or_else(|| anyhow::anyhow!("probability alternative text was not prepared before commit; use the shared decoder publication boundary"))?;
         texts.validate_record(self)?;
-        let (id, _) = self.top.get(index).ok_or_else(|| anyhow::anyhow!("probability alternative index {index} exceeds {} scored entries; preserve the scored record", self.top.len()))?;
-        if *id == self.token_id {
+        let (id, _) = self.top().get(index).ok_or_else(|| anyhow::anyhow!("probability alternative index {index} exceeds {} scored entries; preserve the scored record", self.top().len()))?;
+        if id == self.token_id() {
             return Ok(None);
         }
         texts.text().get(index).map(Some).ok_or_else(|| anyhow::anyhow!("prepared probability alternative is missing its UTF8 owner; preserve the scored record"))

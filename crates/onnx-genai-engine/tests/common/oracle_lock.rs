@@ -104,16 +104,16 @@ pub fn assert_oracle_argmax(
         .expect("top_logprobs requested but absent")
         .get(index)
         .expect("scored token must exist")
-        .top;
+        .top();
     assert_eq!(
-        top.first().map(|(token, _)| *token),
+        top.first().map(|(token, _)| token),
         Some(oracle_token),
         "{label} argmax at index {index} is not the oracle token: {top:?}"
     );
     let logprob = |token: u32| {
         top.iter()
             .find(|(id, _)| *id == token)
-            .map(|(_, value)| *value)
+            .map(|(_, value)| value)
             .unwrap_or_else(|| {
                 panic!("token {token} missing from {label} top-8 at index {index}: {top:?}")
             })

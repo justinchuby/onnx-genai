@@ -170,22 +170,22 @@ fn phi35_mini_int4_token103_teacher_forced_oracle_is_411() -> anyhow::Result<()>
         .and_then(|entries| entries.first())
         .expect("top_logprobs requested but none returned");
     assert_eq!(
-        logprobs.top.first().map(|(id, _)| *id),
+        logprobs.top().first().map(|(id, _)| id),
         Some(NATIVE_DIVERGENCE_TOKEN),
         "top-ranked logprob token is not {NATIVE_DIVERGENCE_TOKEN}: {:?}",
-        logprobs.top,
+        logprobs.top(),
     );
     let lp_native = logprobs
-        .top
+        .top()
         .iter()
         .find(|(id, _)| *id == NATIVE_DIVERGENCE_TOKEN)
-        .map(|(_, lp)| *lp)
+        .map(|(_, lp)| lp)
         .expect("winner logprob missing");
     let lp_ort = logprobs
-        .top
+        .top()
         .iter()
         .find(|(id, _)| *id == ORT_DIVERGENCE_TOKEN)
-        .map(|(_, lp)| *lp)
+        .map(|(_, lp)| lp)
         .expect("ORT alternative token 408 must be in the native top-8 (it is the runner-up)");
     let gap = lp_native - lp_ort;
     assert!(
