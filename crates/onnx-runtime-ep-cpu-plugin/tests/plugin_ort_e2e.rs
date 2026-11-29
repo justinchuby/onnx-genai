@@ -986,42 +986,46 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
             Vec<ort::ONNXTensorElementDataType>,
         ),
     >::new();
-    for node in graph.nodes.values() {
-        assert!(
-            node.is_default_domain(),
-            "fixture schema bridge only accepts standard-domain nodes"
-        );
-        let types = |values: &[Option<onnx_runtime_ir::ValueId>]| {
-            values
-                .iter()
-                .map(|value| {
-                    graph.value(value.expect("fixture operand")).dtype.to_onnx()
-                        as ort::ONNXTensorElementDataType
-                })
-                .collect::<Vec<_>>()
-        };
-        let (inputs, outputs) = (types(&node.inputs), types(&node.outputs));
-        if let Some((old_inputs, old_outputs)) = signatures.get_mut(&node.op_type) {
-            // Missing trailing operands do not create new dtype alternatives.
-            if inputs.len() > old_inputs.len() {
-                old_inputs.extend_from_slice(&inputs[old_inputs.len()..]);
-            }
-            let mut inputs = inputs;
-            if old_inputs.len() > inputs.len() {
-                inputs.extend_from_slice(&old_inputs[inputs.len()..]);
-            }
-            assert_eq!(old_outputs.len(), outputs.len());
-            for (old, new) in old_inputs
-                .iter_mut()
-                .chain(old_outputs)
-                .zip(inputs.into_iter().chain(outputs))
-            {
-                if *old != new {
-                    *old = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    let mut scopes = vec![graph];
+    while let Some(graph) = scopes.pop() {
+        scopes.extend(graph.subgraphs.values());
+        for node in graph.nodes.values() {
+            assert!(
+                node.is_default_domain(),
+                "fixture schema bridge only accepts standard-domain nodes"
+            );
+            let types = |values: &[Option<onnx_runtime_ir::ValueId>]| {
+                values
+                    .iter()
+                    .map(|value| {
+                        graph.value(value.expect("fixture operand")).dtype.to_onnx()
+                            as ort::ONNXTensorElementDataType
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (inputs, outputs) = (types(&node.inputs), types(&node.outputs));
+            if let Some((old_inputs, old_outputs)) = signatures.get_mut(&node.op_type) {
+                // Missing trailing operands do not create new dtype alternatives.
+                if inputs.len() > old_inputs.len() {
+                    old_inputs.extend_from_slice(&inputs[old_inputs.len()..]);
                 }
+                let mut inputs = inputs;
+                if old_inputs.len() > inputs.len() {
+                    inputs.extend_from_slice(&old_inputs[inputs.len()..]);
+                }
+                assert_eq!(old_outputs.len(), outputs.len());
+                for (old, new) in old_inputs
+                    .iter_mut()
+                    .chain(old_outputs)
+                    .zip(inputs.into_iter().chain(outputs))
+                {
+                    if *old != new {
+                        *old = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+                    }
+                }
+            } else {
+                signatures.insert(node.op_type.clone(), (inputs, outputs));
             }
-        } else {
-            signatures.insert(node.op_type.clone(), (inputs, outputs));
         }
     }
     signatures
@@ -7965,9 +7969,43 @@ graph {
     }
 }
 
+/// Remove generated models on successful runs, skips, and assertion unwinding.
+struct TemporaryRoutedModel(PathBuf);
+impl Drop for TemporaryRoutedModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Materialize shared fixture literals as ordinary ONNX initializers.
+fn materialize_routed_fixture_literals(graph: &mut onnx_runtime_ir::Graph) {
+    use onnx_runtime_ir::{Attribute, DataType, TensorData, WeightRef};
+    for id in graph.nodes.keys().collect::<Vec<_>>() {
+        let node = graph.node(id);
+        if node.op_type != "Constant" {
+            continue;
+        }
+        let value = node.outputs[0].unwrap();
+        let tensor = match node.attributes.values().next().unwrap() {
+            Attribute::Ints(values) => TensorData::from_raw(
+                DataType::Int64,
+                vec![values.len()],
+                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+            Attribute::Float(value) => {
+                TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+            }
+            Attribute::Tensor(tensor) => tensor.clone(),
+            other => panic!("unexpected fixture constant: {other:?}"),
+        };
+        graph.set_initializer(value, WeightRef::Inline(tensor.into()));
+        graph.remove_node(id);
+    }
+}
+
 #[test]
 fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
-    use onnx_runtime_ir::{Attribute, DataType, TensorData, WeightRef, dequantize_packed::Format};
+    use onnx_runtime_ir::{DataType, TensorData, WeightRef, dequantize_packed::Format};
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     use onnx_runtime_session::{InferenceSession, Tensor};
     let _lock = lock_ort_ep();
@@ -8020,34 +8058,7 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
             );
         }
         graph.set_inputs(graph.inputs[..2].to_vec());
-        // Fixture literals become ordinary ONNX initializers, as in exported models.
-        for id in graph.nodes.keys().collect::<Vec<_>>() {
-            let node = graph.node(id);
-            if node.op_type != "Constant" {
-                continue;
-            }
-            let value = node.outputs[0].unwrap();
-            let tensor = match node.attributes.values().next().unwrap() {
-                Attribute::Ints(values) => TensorData::from_raw(
-                    DataType::Int64,
-                    vec![values.len()],
-                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ),
-                Attribute::Float(value) => {
-                    TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
-                }
-                Attribute::Tensor(tensor) => tensor.clone(),
-                other => panic!("unexpected fixture constant: {other:?}"),
-            };
-            graph.set_initializer(value, WeightRef::Inline(tensor.into()));
-            graph.remove_node(id);
-        }
-        for id in graph.values.keys().collect::<Vec<_>>() {
-            let value = graph.value_mut(id);
-            if value.name.is_none() {
-                value.name = Some(format!("value_{}", id.0));
-            }
-        }
+        materialize_routed_fixture_literals(&mut graph);
         let output = graph.outputs[0];
         graph.value_mut(output).name = Some("Y".into());
         let original_nodes = graph.num_nodes();
@@ -8062,15 +8073,18 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
         );
         let bytes =
             onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-        let path = std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
+        let model = TemporaryRoutedModel(
+            std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id())),
+        );
+        let path = &model.0;
+        std::fs::write(path, bytes).unwrap();
         unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
         ROUTED_SCHEMA_COMPUTES.store(0, std::sync::atomic::Ordering::Relaxed);
         let (_library, api, env, options, session, domain, schemas, status) = skip_if_missing!(
             unsafe {
                 conformance_setup_with_session_status(
                     name,
-                    &path,
+                    path,
                     true,
                     Some(ConformanceSchema::RoutedMoe(Box::new(graph.clone()))),
                     &[(c"session.allow_released_opsets_only", c"0")],
@@ -8146,7 +8160,227 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
             conformance_teardown_with_custom_domain(api, env, options, session, name, domain);
         }
         drop(schemas);
-        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Exercise native control flow and routed MoE together through the ORT ABI.
+/// The native-session companion asserts the private fused body structure; here
+/// fallback and schema-only execution are forbidden and captures change on Run.
+#[test]
+fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort() {
+    use onnx_runtime_ir::{DataType, Graph, Node, NodeId, dequantize_packed::Format, static_shape};
+    use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
+    use onnx_runtime_session::{InferenceSession, Tensor};
+    let _lock = lock_ort_ep();
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "nested routed MoE: plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(ep_path) }.expect("dlopen plugin");
+    for (name, formats) in [
+        ("nested_moe_affine", [None, None]),
+        (
+            "nested_moe_packed",
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+        ),
+    ] {
+        let fixture = fixture_banks(2, 32, 32, formats);
+        let mut body = fixture.graph;
+        materialize_routed_fixture_literals(&mut body);
+        let mut reference =
+            InferenceSession::from_graph(unfused_reference(&body, fixture.banks)).unwrap();
+        let mut graph = Graph::new();
+        graph.opset_imports = body.opset_imports.clone();
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        graph.add_input(condition);
+        let mut operands = Vec::new();
+        for &id in &body.inputs {
+            let value = body.value(id);
+            let name = value.name.clone().unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let parent = graph.create_named_value(&name, value.dtype, value.shape.clone());
+            graph.add_input(parent);
+            operands.push((name, value.dtype, shape));
+        }
+        body.set_inputs(Vec::new());
+        let source = body.value(body.outputs[0]);
+        let result = graph.create_named_value("result", source.dtype, source.shape.clone());
+        graph.add_output(result);
+        let owner = graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![result],
+        ));
+        // Make branch selection observable independently of fresh bank values.
+        let mut negative = body.clone();
+        let negated = negative.create_value(source.dtype, source.shape.clone());
+        negative.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(negative.outputs[0])],
+            vec![negated],
+        ));
+        negative.set_outputs(vec![negated]);
+        graph.subgraphs.insert((owner, "then_branch".into()), body);
+        graph
+            .subgraphs
+            .insert((owner, "else_branch".into()), negative);
+        let file = TemporaryRoutedModel(
+            std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id())),
+        );
+        let bytes =
+            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
+        std::fs::write(&file.0, bytes).unwrap();
+        unsafe { reset_ep_counter(&ep_lib, b"nxrt_ep_reset_compiled_node_count") };
+        ROUTED_SCHEMA_COMPUTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (_library, api, env, options, session, domain, schemas, status) = skip_if_missing!(
+            unsafe {
+                conformance_setup_with_session_status(
+                    name,
+                    &file.0,
+                    true,
+                    // ORT 1.32 also needs an If-29 syntax descriptor. Every
+                    // descriptor fails on Compute; the native EP owns execution.
+                    Some(ConformanceSchema::RoutedMoe(Box::new(graph.clone()))),
+                    &[(c"session.allow_released_opsets_only", c"0")],
+                    Some(ort::ORT_DISABLE_ALL),
+                )
+            },
+            "nested routed MoE: ORT unavailable"
+        );
+        assert!(schemas.is_some());
+        unsafe {
+            check_status(api, status, "CreateSession(nested routed MoE)");
+            assert_eq!(
+                read_ep_counter(&ep_lib, b"nxrt_ep_compiled_graph_node_count"),
+                1,
+                "If itself must be compiled by the native EP"
+            );
+            assert_eq!(
+                read_ep_counter(&ep_lib, b"nxrt_ep_compiled_node_count"),
+                1,
+                "ORT must not compile the body leaves separately"
+            );
+            // Reuse the same host storage across every Run, including the
+            // revisited branch: mutable captures cannot be cached by address.
+            let mut data = vec![vec![0u8]];
+            data.extend(
+                operands.iter().map(|(_, dtype, shape)| {
+                    vec![0u8; dtype.storage_bytes(shape.iter().product())]
+                }),
+            );
+            let addresses = data.iter().map(|bytes| bytes.as_ptr()).collect::<Vec<_>>();
+            let mut first = None;
+            for (iteration, selected) in [true, false, true].into_iter().enumerate() {
+                let tensors = operands
+                    .iter()
+                    .map(|(name, dtype, shape)| {
+                        let count = shape.iter().product::<usize>();
+                        let tensor = if *dtype == DataType::Float32 {
+                            let values = (0..count)
+                                .map(|i| {
+                                    if name == "router" {
+                                        (i % 3) as f32 - 1.
+                                    } else {
+                                        0.125
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            Tensor::from_f32(shape, &values).unwrap()
+                        } else {
+                            let mut bytes = vec![
+                                if name.starts_with('z') {
+                                    0x88
+                                } else {
+                                    0x99 + iteration as u8 * 0x11
+                                };
+                                count
+                            ];
+                            if name.starts_with('w') {
+                                let bank = usize::from(name == "w2");
+                                if let Some(format) = formats[bank] {
+                                    let (_, block_bytes) = format.block();
+                                    for block in bytes.chunks_exact_mut(block_bytes) {
+                                        block[..2].copy_from_slice(&[0, 0x30]); // f16 scale 0.125
+                                        block[2..].fill(if format == Format::Q4_0 {
+                                            0x99 + iteration as u8 * 0x11
+                                        } else {
+                                            1 + iteration as u8
+                                        });
+                                    }
+                                }
+                            }
+                            Tensor::from_raw(*dtype, shape.clone(), &bytes).unwrap()
+                        };
+                        (name.as_str(), tensor)
+                    })
+                    .collect::<Vec<_>>();
+                let refs = tensors
+                    .iter()
+                    .map(|(name, tensor)| (*name, tensor))
+                    .collect::<Vec<_>>();
+                let mut expected = reference.run(&refs).unwrap()[0].to_vec_f32();
+                assert!(expected.iter().any(|x| x.abs() > 0.01));
+                if !selected {
+                    expected.iter_mut().for_each(|x| *x = -*x);
+                }
+                data[0][0] = u8::from(selected);
+                for (bytes, (_, tensor)) in data[1..].iter_mut().zip(&tensors) {
+                    bytes.copy_from_slice(tensor.as_bytes());
+                }
+                assert_eq!(
+                    data.iter().map(|bytes| bytes.as_ptr()).collect::<Vec<_>>(),
+                    addresses
+                );
+                let mut inputs = vec![make_raw_tensor(
+                    api,
+                    &mut data[0],
+                    &[],
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                )];
+                inputs.extend(data[1..].iter_mut().zip(&operands).map(
+                    |(data, (_, dtype, shape))| {
+                        let dims = shape.iter().map(|&d| d as i64).collect::<Vec<_>>();
+                        make_raw_tensor(
+                            api,
+                            data,
+                            &dims,
+                            dtype.to_onnx() as ort::ONNXTensorElementDataType,
+                        )
+                    },
+                ));
+                let mut names = vec!["condition"];
+                names.extend(operands.iter().map(|(name, _, _)| name.as_str()));
+                reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+                let actual =
+                    run_and_collect_f32(api, session, &names, &inputs, &["result"]).remove(0);
+                assert_eq!(read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"), 1);
+                if iteration == 0 {
+                    first = Some(actual.clone());
+                }
+                if iteration == 2 {
+                    assert_ne!(
+                        actual,
+                        *first.as_ref().unwrap(),
+                        "a revisited branch must read changed banks"
+                    );
+                }
+                assert_eq!(actual.len(), expected.len());
+                for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 1e-5 * (1. + expected.abs()),
+                        "{name} iteration {iteration}, element {index}: {actual} != {expected}"
+                    );
+                }
+                for input in inputs {
+                    ((*api).ReleaseValue.unwrap())(input);
+                }
+            }
+            assert_eq!(
+                ROUTED_SCHEMA_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            conformance_teardown_with_custom_domain(api, env, options, session, name, domain);
+        }
+        drop(schemas);
     }
 }
 
