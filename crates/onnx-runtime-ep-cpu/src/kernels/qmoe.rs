@@ -900,6 +900,55 @@ struct DequantizedExpert {
 }
 
 impl DequantizedExpert {
+    fn view(&self) -> ExpertExecutionView<'_> {
+        ExpertExecutionView::Dense {
+            fc1: &self.fc1,
+            fc2: &self.fc2,
+            fc3: self.fc3.as_deref(),
+        }
+    }
+
+    fn refill(
+        &mut self,
+        expert: usize,
+        fc1: &QuantizedExperts<'_>,
+        fc2: &QuantizedExperts<'_>,
+        fc3: Option<&QuantizedExperts<'_>>,
+    ) -> Result<()> {
+        // Resolve every destination geometry before overwriting any projection.
+        for (source, len) in [(fc1, self.fc1.len()), (fc2, self.fc2.len())] {
+            source.validate_expert_output(expert, len)?;
+        }
+        match (fc3, self.fc3.as_deref()) {
+            (Some(source), Some(output)) => source.validate_expert_output(expert, output.len())?,
+            (None, None) => {}
+            _ => {
+                return Err(error(
+                    "serial expert refill changed its FC3 presence; retain the operation's resolved projection set",
+                ));
+            }
+        }
+        fc1.dequantize_expert_into(expert, &mut self.fc1)
+            .map_err(|source| EpError::Backend {
+                operation: "QMoE FC1 refill",
+                source: Box::new(source),
+            })?;
+        fc2.dequantize_expert_into(expert, &mut self.fc2)
+            .map_err(|source| EpError::Backend {
+                operation: "QMoE FC2 refill",
+                source: Box::new(source),
+            })?;
+        if let (Some(source), Some(output)) = (fc3, &mut self.fc3) {
+            source
+                .dequantize_expert_into(expert, output)
+                .map_err(|source| EpError::Backend {
+                    operation: "QMoE FC3 refill",
+                    source: Box::new(source),
+                })?;
+        }
+        Ok(())
+    }
+
     fn load(
         expert: usize,
         fc1: &QuantizedExperts<'_>,
@@ -993,6 +1042,9 @@ enum ExpertLease {
 /// The resolved execution choice travels through the prefetch worker too.
 enum ExpertExecution {
     Dense(Arc<DequantizedExpert>),
+    // Box avoids embedding the full payload in ordinary cache/prefetch channel
+    // messages while the serial path transfers unique ownership without refcounts.
+    OwnedDense(Box<DequantizedExpert>),
     RowStreamed(onnx_runtime_memory_api::MemoryError),
 }
 
@@ -1011,11 +1063,8 @@ enum ExpertExecutionView<'a> {
 impl ExpertExecution {
     fn view(&self) -> ExpertExecutionView<'_> {
         match self {
-            Self::Dense(weights) => ExpertExecutionView::Dense {
-                fc1: &weights.fc1,
-                fc2: &weights.fc2,
-                fc3: weights.fc3.as_deref(),
-            },
+            Self::Dense(weights) => weights.view(),
+            Self::OwnedDense(weights) => weights.view(),
             Self::RowStreamed(reason) => ExpertExecutionView::RowStreamed(reason),
         }
     }
@@ -1030,7 +1079,7 @@ struct SerialStreamingWindow<'operation, 'cache> {
     fc1: QuantizedExperts<'operation>,
     fc2: QuantizedExperts<'operation>,
     fc3: Option<QuantizedExperts<'operation>>,
-    grant: Option<Arc<DerivedWeightGrant>>,
+    payload: Option<Box<DequantizedExpert>>,
 }
 
 impl SerialStreamingWindow<'_, '_> {
@@ -1039,26 +1088,36 @@ impl SerialStreamingWindow<'_, '_> {
         expert: usize,
         compute: impl for<'weights> FnOnce(ExpertExecutionView<'weights>) -> Result<T>,
     ) -> Result<T> {
-        let memory = match &self.grant {
-            Some(grant) => ExpertMemoryScope::StreamingWindow(Arc::clone(grant)),
-            None => ExpertMemoryScope::OnDemand(&self.operation.cache.memory),
-        };
-        let weights = lease_route_first_expert(
+        let previous = self.payload.take();
+        let memory = ExpertMemoryScope::OnDemand(&self.operation.cache.memory);
+        let execution = lease_route_first_expert_with(
             self.operation,
             expert,
             &self.fc1,
             &self.fc2,
             self.fc3.as_ref(),
             &memory,
+            || match previous {
+                Some(mut payload) => {
+                    payload.refill(expert, &self.fc1, &self.fc2, self.fc3.as_ref())?;
+                    Ok(ExpertExecution::OwnedDense(payload))
+                }
+                None => memory.load(expert, &self.fc1, &self.fc2, self.fc3.as_ref()),
+            },
         )?;
-        if self.grant.is_none()
-            && let ExpertExecution::Dense(weights) = &weights
-        {
-            self.grant = weights._grant.clone();
-        }
-        // Only borrowed slices enter compute. The owned payload is destroyed
-        // here, including on error/unwind, before another expert can be loaded.
-        compute(weights.view())
+        let payload = match execution {
+            ExpertExecution::OwnedDense(payload) => payload,
+            ExpertExecution::Dense(payload) => Box::new(Arc::try_unwrap(payload).map_err(|_| error(
+                "serial zero-retention expert unexpectedly has another payload owner; report this internal ownership violation and retry with a fresh session"
+            ))?),
+            ExpertExecution::RowStreamed(reason) => return compute(ExpertExecutionView::RowStreamed(&reason)),
+        };
+        // A refill/read failure drops the taken payload before reaching compute.
+        // Compute errors preserve complete backing until operation exit; panic
+        // unwinds this local owner. No Arc or grant enters the callback.
+        let result = compute(payload.view());
+        self.payload = Some(payload);
+        result
     }
 }
 
@@ -1628,7 +1687,7 @@ impl<'cache> HostCacheOperation<'cache> {
             fc1: *fc1,
             fc2: *fc2,
             fc3: fc3.copied(),
-            grant: None,
+            payload: None,
         })
     }
 
@@ -2014,13 +2073,27 @@ fn lease_route_first_expert(
     fc3: Option<&QuantizedExperts<'_>>,
     memory: &ExpertMemoryScope<'_>,
 ) -> Result<ExpertExecution> {
+    lease_route_first_expert_with(host_cache, expert, fc1, fc2, fc3, memory, || {
+        memory.load(expert, fc1, fc2, fc3)
+    })
+}
+
+fn lease_route_first_expert_with(
+    host_cache: &HostCacheOperation<'_>,
+    expert: usize,
+    fc1: &QuantizedExperts<'_>,
+    fc2: &QuantizedExperts<'_>,
+    fc3: Option<&QuantizedExperts<'_>>,
+    memory: &ExpertMemoryScope<'_>,
+    transient: impl FnOnce() -> Result<ExpertExecution>,
+) -> Result<ExpertExecution> {
     let lease = host_cache.lease(expert, memory, |grant| {
         DequantizedExpert::load(expert, fc1, fc2, fc3, true, grant)
     })?;
     let (execution, read_from_mmap) = match lease {
         ExpertLease::Hit(weights) => (ExpertExecution::Dense(weights), false),
         ExpertLease::Filled(weights) => (ExpertExecution::Dense(weights), true),
-        ExpertLease::Transient => (memory.load(expert, fc1, fc2, fc3)?, true),
+        ExpertLease::Transient => (transient()?, true),
         ExpertLease::Refused(reason) => (ExpertExecution::RowStreamed(reason), true),
     };
     if read_from_mmap {
@@ -2390,12 +2463,50 @@ impl QuantizedExperts<'_> {
                 EpError::Memory(onnx_runtime_memory_api::MemoryError::AllocationFailed { tier: "host", requested, reason: format!("QMoE expert {expert} could not allocate its admitted f32 projection: {failure}; free Host memory or lower concurrent expert demand") })
             })?;
         output.resize(self.metadata.dequantized_elements, 0.0f32);
+        self.dequantize_expert_into(expert, &mut output)?;
+        Ok(output)
+    }
+
+    fn validate_expert_output(&self, expert: usize, len: usize) -> Result<()> {
+        if expert >= self.metadata.experts || len != self.metadata.dequantized_elements {
+            return Err(error(format!(
+                "expert {expert} refill length {len} does not match {} experts with {} decoded elements; use the resolved expert and complete projection buffer",
+                self.metadata.experts, self.metadata.dequantized_elements
+            )));
+        }
+        Ok(())
+    }
+
+    fn dequantize_expert_into(&self, expert: usize, output: &mut [f32]) -> Result<()> {
+        self.validate_expert_output(expert, output.len())?;
+        // A complete expert span is checked once per projection, rather than
+        // risking an indexing panic halfway through a corrupted source view.
+        let check = |label, width: usize, len: usize| -> Result<()> {
+            let end = expert
+                .checked_add(1)
+                .and_then(|count| count.checked_mul(self.metadata.out_features))
+                .and_then(|rows| rows.checked_mul(width))
+                .ok_or_else(|| {
+                    error("expert source span overflow; use a valid projection geometry")
+                })?;
+            if end > len {
+                return Err(error(format!(
+                    "expert {expert} {label} span ends at {end}, beyond source length {len}; provide the complete resolved projection backing"
+                )));
+            }
+            Ok(())
+        };
+        check("packed weights", self.metadata.packed_in, self.packed.len())?;
+        check("scales", self.metadata.blocks, self.scales.len())?;
+        if let Some(points) = self.zero_points {
+            check("zero points", self.metadata.zero_point_bytes, points.len())?;
+        }
         for row in 0..self.metadata.out_features {
             let output_range =
                 checked_range(row, self.metadata.in_features, "dequantized output row")?;
             self.decode_expert_row(expert, row, &mut output[output_range])?;
         }
-        Ok(output)
+        Ok(())
     }
 
     fn decode_expert_row(&self, expert: usize, row: usize, output: &mut [f32]) -> Result<()> {
@@ -5702,7 +5813,7 @@ mod tests {
                         // A failed full-payload construction cannot establish
                         // a window or strand its initially granted allowance.
                         assert!(window.with_expert(E, |_| Ok(())).is_err());
-                        assert!(window.grant.is_none());
+                        assert!(window.payload.is_none());
                         assert_eq!(books.used(Tier::Host), 0);
                         let blocker = match cache.memory().try_grant(bytes).unwrap() {
                             WeightAdmission::Granted(grant) => grant,
@@ -5725,7 +5836,7 @@ mod tests {
                                     Ok(())
                                 })
                                 .unwrap();
-                            assert!(window.grant.is_none());
+                            assert!(window.payload.is_none());
                             assert_eq!(
                                 books.claims() - window_before,
                                 original_attempts,
@@ -5734,10 +5845,37 @@ mod tests {
                         }
                         drop(blocker);
                         let before = (books.claims(), books.releases());
+                        let expected_banks = (0..E)
+                            .map(|expert| {
+                                (
+                                    fc1.dequantize_expert(expert).unwrap(),
+                                    fc2.dequantize_expert(expert).unwrap(),
+                                    fc3.map(|source| source.dequantize_expert(expert).unwrap()),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        assert_ne!(expected_banks[0].0, expected_banks[1].0);
+                        let mut first_backing = None;
                         for expert in [1, 0, 1] {
                             window
                                 .with_expert(expert, |view| {
-                                    assert!(matches!(view, ExpertExecutionView::Dense { .. }));
+                                    let ExpertExecutionView::Dense { fc1, fc2, fc3 } = view else {
+                                        panic!("full payload quota must stay dense")
+                                    };
+                                    let wanted = &expected_banks[expert];
+                                    assert_eq!(fc1, wanted.0);
+                                    assert_eq!(fc2, wanted.1);
+                                    assert_eq!(fc3, wanted.2.as_deref());
+                                    let backing = [
+                                        fc1.as_ptr() as usize,
+                                        fc2.as_ptr() as usize,
+                                        fc3.map_or(0, |v| v.as_ptr() as usize),
+                                    ];
+                                    if let Some(first) = first_backing {
+                                        assert_eq!(backing, first);
+                                    } else {
+                                        first_backing = Some(backing);
+                                    }
                                     if expert == 1 {
                                         let actual = run(view);
                                         assert!(
@@ -5772,6 +5910,44 @@ mod tests {
                         drop(window);
                         assert_eq!(books.used(Tier::Host), 0);
                         assert_eq!(books.releases(), before.1 + 1);
+                        // Fault a later projection after earlier FCs have been
+                        // overwritten. No mixed payload may reach compute, and
+                        // the failed slot must return its capacity before retry.
+                        for broken in 2..=if fc3.is_some() { 3 } else { 2 } {
+                            let mut window =
+                                operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
+                            window.with_expert(1, |_| Ok(())).unwrap();
+                            if broken == 2 {
+                                window.fc2.scales = &[];
+                            } else {
+                                window.fc3.as_mut().unwrap().scales = &[];
+                            }
+                            let called = std::cell::Cell::new(false);
+                            let failure = window
+                                .with_expert(0, |_| {
+                                    called.set(true);
+                                    Ok(())
+                                })
+                                .unwrap_err();
+                            assert!(failure.to_string().contains("scales span"), "{failure}");
+                            assert!(
+                                failure.to_string().contains(&format!("FC{broken}")),
+                                "{failure}"
+                            );
+                            assert!(!called.get());
+                            assert!(window.payload.is_none());
+                            assert_eq!(books.used(Tier::Host), 0);
+                            window.fc2 = *fc2;
+                            window.fc3 = fc3.copied();
+                            window
+                                .with_expert(1, |view| {
+                                    assert_eq!(run(view), expected);
+                                    Ok(())
+                                })
+                                .unwrap();
+                            drop(window);
+                            assert_eq!(books.used(Tier::Host), 0);
+                        }
                         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut window =
                                 operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
