@@ -55,6 +55,24 @@ enum Execution {
     FailAfterFirstToken,
 }
 
+fn textproto_blocks(kind: &str) -> regex::Regex {
+    regex::Regex::new(&format!(r"(?ms)^  {kind} \{{\r?\n.*?^  \}}")).unwrap()
+}
+
+#[test]
+fn textproto_block_matching_accepts_lf_and_crlf() {
+    for newline in ["\n", "\r\n"] {
+        for kind in ["node", "initializer", "value_info"] {
+            let source = format!("graph {{{newline}  {kind} {{{newline}  }}{newline}}}{newline}");
+            assert_eq!(
+                textproto_blocks(kind).find_iter(&source).count(),
+                1,
+                "{kind} block with {newline:?} line endings"
+            );
+        }
+    }
+}
+
 fn fixture(reasoning: bool) -> (tempfile::TempDir, axum::Router) {
     fixture_execution(reasoning, Execution::Complete)
 }
@@ -161,15 +179,15 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
     if execution == Execution::Continue {
         // This is a bounded test-fixture expansion, derived from its declared
         // position lookup. Production model dimensions remain untouched.
-        let node = regex::Regex::new(r"(?ms)^  node \{\n.*?^  \}").unwrap();
+        let node = textproto_blocks("node");
         let gather = node
             .find_iter(&source)
             .map(|m| m.as_str())
             .find(|n| n.contains("input: \"position_ids\"") && n.contains("op_type: \"Gather\""))
-            .unwrap();
+            .expect("fixture must declare a Gather node that consumes position_ids");
         let input = regex::Regex::new(r#"input: "([^"]+)""#).unwrap();
         let table = input.captures(gather).unwrap()[1].to_string();
-        let blocks = regex::Regex::new(r"(?ms)^  initializer \{\n.*?^  \}").unwrap();
+        let blocks = textproto_blocks("initializer");
         let dims = regex::Regex::new(r"dims: (\d+)").unwrap();
         let raw = regex::Regex::new(r#"raw_data: "(.*)""#).unwrap();
         let mut context = None;
@@ -197,7 +215,7 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
             })
             .into_owned();
         let context = context.expect("fixture must declare its position initializer");
-        let infos = regex::Regex::new(r"(?ms)^  value_info \{\n.*?^  \}").unwrap();
+        let infos = textproto_blocks("value_info");
         let dim = regex::Regex::new(r"dim_value: \d+").unwrap();
         source = infos
             .replace_all(&source, |captures: &regex::Captures<'_>| {
