@@ -1659,17 +1659,20 @@ fn legacy_initializer_inputs_execute_as_constants_not_runtime_feeds() {
             &[],
         );
         graph.add_output(out);
-        let result = InferenceSession::from_graph(graph);
+        let mut session = InferenceSession::from_graph(graph).unwrap();
+        let outputs = session.run(&[]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), vec![3.0, 4.0]);
+        let replacement = session
+            .host_tensor_allocator()
+            .unwrap()
+            .from_f32(&[2], &[7., 8.])
+            .unwrap();
+        let result = session.run(&[("weight", &replacement)]);
         if version < 4 {
-            let mut session = result.unwrap();
-            let outputs = session.run(&[]).unwrap();
-            assert_eq!(outputs[0].to_vec_f32(), vec![3.0, 4.0]);
+            assert!(result.unwrap_err().to_string().contains("weight"));
         } else {
-            let error = result
-                .err()
-                .expect("overridable defaults remain unsupported")
-                .to_string();
-            assert!(error.contains("overridable defaults"), "{error}");
+            assert_eq!(result.unwrap()[0].to_vec_f32(), vec![7., 8.]);
+            assert_eq!(session.run(&[]).unwrap()[0].to_vec_f32(), vec![3., 4.]);
         }
     }
 }

@@ -764,8 +764,26 @@ feeds. It trims absent trailing outputs and supplies anonymous scratch values
 for interior holes on a private execution graph, preserving producer slot
 positions and inferring scratch types/shapes. Source IR and serializer output
 retain the original holes. Lowered legacy graphs are marked IR 4 so re-encoding
-does not claim the old initializer-as-input requirement. IR >= 4 overridable defaults remain an explicit
-unsupported execution case rather than silently freezing their values.
+does not claim the old initializer-as-input requirement.
+
+For IR >= 4 (and unknown IR versions), dense initializer-backed inputs are
+optional runtime feeds. A supplied tensor validates against the declared input
+shape/dtype, including symbolic or unknown rank; omission resolves the original
+initializer's actual dimensions and restores its source bytes on every run.
+The source WeightStore stays immutable, while writable parameter staging and
+returned tensors retain their own governed allocation owners. Host/device
+bindings cannot supply the same input twice. Mutable defaults are excluded from
+constant preparation, source-only paging and invariant decode/workspace memo
+reuse.
+
+This execution contract requires an explicit provider capability. The Native CPU
+leaf executor implements it; graph-compiler CPU providers, heterogeneous execution
+and other providers refuse unless they implement the same semantics. Supported
+standalone string inputs retain their original defaults after override; the
+existing string-control-flow refusal remains explicit. Modern If/Loop/Scan body
+formals cannot also be initializer defaults; this ONNX restriction does not turn
+valid lexical captures into immutable constants. Sparse execution remains
+unsupported. This foundation does not itself discover or apply LoRA targets.
 
 Preserving source information does **not** implement sparse execution, arbitrary
 container kernels, function expansion semantics inside the matcher, or all ORT

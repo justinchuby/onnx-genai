@@ -657,7 +657,8 @@ impl Executor {
         // graph and weights plus this exact symbol map determine every planned
         // shape (including nested shapes and capacity bounds). New/evicted
         // specializations conservatively invalidate the metadata-only plan.
-        if let Some(memo) = &self.workspace_preparation_memo
+        if self.overridable_inputs.is_empty()
+            && let Some(memo) = &self.workspace_preparation_memo
             && memo.context == workspace_context
             && memo.symbols == symbols
             && memo.output_bindings.matches(&external)
@@ -1150,6 +1151,16 @@ impl Executor {
         for (&vid, value) in &external.inputs {
             let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
             self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;
+        }
+        for vid in self.omitted_initializer_inputs(inputs, external) {
+            let weight = &self.graph.initializers[&vid];
+            let name = self
+                .graph
+                .value(vid)
+                .name
+                .as_deref()
+                .unwrap_or("<unnamed default>");
+            self.bind_input_shape(name, vid, weight.dtype(), weight.dims(), &mut bindings)?;
         }
         Ok(bindings)
     }

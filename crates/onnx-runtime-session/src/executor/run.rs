@@ -201,6 +201,11 @@ impl Executor {
                 }
             }
         }
+        for vid in self.omitted_initializer_inputs(inputs, external) {
+            if self.value_shapes[&vid].is_none() {
+                resolved.insert(vid, self.graph.initializers[&vid].dims().to_vec());
+            }
+        }
         // Static build and every symbolic/dynamic readiness epoch converge on
         // this fail-closed transition: compile every currently-resolved leaf,
         // publish its executor-scoped producers, then require an honest
@@ -221,6 +226,7 @@ impl Executor {
             && stage2.plan.is_none()
             && activation_memory_planning_enabled();
         self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
+        self.restore_omitted_initializer_inputs(inputs, external)?;
         self.bind_run_inputs(inputs, stage2.excluded.is_none())?;
         drop(_phase_setup);
 
@@ -500,8 +506,14 @@ impl Executor {
         inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<()> {
+        let mut supplied = HashSet::new();
         for (name, _) in inputs {
             let vid = self.input_index[*name];
+            if !supplied.insert(vid) {
+                return Err(SessionError::Internal(format!(
+                    "input '{name}' is supplied more than once as a host tensor; provide exactly one value for each input"
+                )));
+            }
             if external.inputs.contains_key(&vid) {
                 return Err(SessionError::Internal(format!(
                     "input '{name}' is bound both as a host tensor and a persistent device buffer"
@@ -529,7 +541,7 @@ impl Executor {
     }
 
     fn decode_memo_eligible(&self, mode: RunMode, nested: bool) -> bool {
-        if self.has_unknown_rank {
+        if self.has_unknown_rank || !self.overridable_inputs.is_empty() {
             return false;
         }
 
@@ -721,6 +733,17 @@ impl Executor {
             }
         }
 
+        // An initializer-backed input can also be a graph output. Output-only
+        // bindings must not hide its mutable host/default input staging.
+        for &value in external.outputs.keys() {
+            if self.overridable_inputs.contains(&value)
+                && !external.inputs.contains_key(&value)
+                && self.value_dtypes[&value] != DataType::String
+                && let Some(shape) = resolved.get(&value)
+            {
+                self.ensure_buffer(value, self.value_dtypes[&value], shape)?;
+            }
+        }
         Ok(())
     }
 
