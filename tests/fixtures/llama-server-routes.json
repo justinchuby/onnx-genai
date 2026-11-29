@@ -1,301 +1,306 @@
 {
-  "commit": "8d60873dfb8619f2b5ed31adfbab07cccb40db5c",
+  "commit": "918fe468dbaae80bcdaf975c1b368023f2578ead",
   "source": "tools/server/server.cpp",
   "registrations": [
     {
       "method": "GET",
       "path": "/health",
-      "source_line": 174
-    },
-    {
-      "method": "GET",
-      "path": "/v1/health",
       "source_line": 175
     },
     {
       "method": "GET",
-      "path": "/metrics",
+      "path": "/v1/health",
       "source_line": 176
     },
     {
       "method": "GET",
-      "path": "/props",
+      "path": "/metrics",
       "source_line": 177
     },
     {
-      "method": "POST",
+      "method": "GET",
       "path": "/props",
       "source_line": 178
     },
     {
-      "method": "GET",
-      "path": "/models",
+      "method": "POST",
+      "path": "/props",
       "source_line": 179
     },
     {
       "method": "GET",
-      "path": "/v1/models",
+      "path": "/models",
       "source_line": 180
     },
     {
-      "method": "POST",
-      "path": "/completion",
+      "method": "GET",
+      "path": "/v1/models",
       "source_line": 181
     },
     {
       "method": "POST",
-      "path": "/completions",
+      "path": "/completion",
       "source_line": 182
     },
     {
       "method": "POST",
-      "path": "/v1/completions",
+      "path": "/completions",
       "source_line": 183
     },
     {
       "method": "POST",
-      "path": "/chat/completions",
+      "path": "/v1/completions",
       "source_line": 184
     },
     {
       "method": "POST",
-      "path": "/v1/chat/completions",
+      "path": "/chat/completions",
       "source_line": 185
     },
     {
       "method": "POST",
-      "path": "/v1/chat/completions/control",
+      "path": "/v1/chat/completions",
       "source_line": 186
     },
     {
       "method": "POST",
-      "path": "/v1/responses",
+      "path": "/v1/chat/completions/control",
       "source_line": 187
     },
     {
       "method": "POST",
-      "path": "/responses",
+      "path": "/v1/responses",
       "source_line": 188
     },
     {
       "method": "POST",
-      "path": "/v1/audio/transcriptions",
+      "path": "/responses",
       "source_line": 189
     },
     {
       "method": "POST",
-      "path": "/audio/transcriptions",
+      "path": "/v1/audio/transcriptions",
       "source_line": 190
     },
     {
       "method": "POST",
-      "path": "/tts",
+      "path": "/audio/transcriptions",
       "source_line": 191
     },
     {
       "method": "POST",
-      "path": "/v1/audio/speech",
+      "path": "/tts",
       "source_line": 192
     },
     {
       "method": "POST",
-      "path": "/audio/speech",
+      "path": "/v1/audio/speech",
       "source_line": 193
+    },
+    {
+      "method": "POST",
+      "path": "/audio/speech",
+      "source_line": 194
     },
     {
       "method": "WS",
       "path": "/v1/realtime",
-      "source_line": 194
-    },
-    {
-      "method": "POST",
-      "path": "/v1/messages",
       "source_line": 195
     },
     {
       "method": "POST",
-      "path": "/infill",
+      "path": "/v1/messages",
       "source_line": 196
     },
     {
       "method": "POST",
-      "path": "/embedding",
+      "path": "/infill",
       "source_line": 197
     },
     {
       "method": "POST",
-      "path": "/embeddings",
+      "path": "/embedding",
       "source_line": 198
     },
     {
       "method": "POST",
-      "path": "/v1/embeddings",
+      "path": "/embeddings",
       "source_line": 199
     },
     {
       "method": "POST",
-      "path": "/rerank",
+      "path": "/v1/embeddings",
       "source_line": 200
     },
     {
       "method": "POST",
-      "path": "/reranking",
+      "path": "/rerank",
       "source_line": 201
     },
     {
       "method": "POST",
-      "path": "/v1/rerank",
+      "path": "/reranking",
       "source_line": 202
     },
     {
       "method": "POST",
-      "path": "/v1/reranking",
+      "path": "/v1/rerank",
       "source_line": 203
     },
     {
       "method": "POST",
-      "path": "/v1/systemone",
+      "path": "/v1/reranking",
       "source_line": 204
     },
     {
       "method": "POST",
-      "path": "/tokenize",
+      "path": "/v1/systemone",
       "source_line": 205
     },
     {
       "method": "POST",
-      "path": "/detokenize",
+      "path": "/tokenize",
       "source_line": 206
     },
     {
       "method": "POST",
-      "path": "/apply-template",
+      "path": "/detokenize",
       "source_line": 207
     },
     {
       "method": "POST",
-      "path": "/chat/completions/input_tokens",
-      "source_line": 209
+      "path": "/apply-template",
+      "source_line": 208
     },
     {
       "method": "POST",
-      "path": "/v1/chat/completions/input_tokens",
+      "path": "/chat/completions/input_tokens",
       "source_line": 210
     },
     {
       "method": "POST",
-      "path": "/responses/input_tokens",
+      "path": "/v1/chat/completions/input_tokens",
       "source_line": 211
     },
     {
       "method": "POST",
-      "path": "/v1/responses/input_tokens",
+      "path": "/responses/input_tokens",
       "source_line": 212
     },
     {
       "method": "POST",
-      "path": "/v1/messages/count_tokens",
+      "path": "/v1/responses/input_tokens",
       "source_line": 213
     },
     {
-      "method": "GET",
-      "path": "/lora-adapters",
-      "source_line": 215
+      "method": "POST",
+      "path": "/v1/messages/count_tokens",
+      "source_line": 214
     },
     {
-      "method": "POST",
+      "method": "GET",
       "path": "/lora-adapters",
       "source_line": 216
     },
     {
+      "method": "POST",
+      "path": "/lora-adapters",
+      "source_line": 217
+    },
+    {
       "method": "GET",
       "path": "/slots",
-      "source_line": 218
+      "source_line": 219
     },
     {
       "method": "POST",
       "path": "/slots/:id_slot",
-      "source_line": 219
+      "source_line": 220
     },
     {
       "method": "GET",
       "path": "/v1/stream",
-      "source_line": 232
+      "source_line": 233
     },
     {
       "method": "POST",
       "path": "/v1/streams/lookup",
-      "source_line": 233
+      "source_line": 234
     },
     {
       "method": "DELETE",
       "path": "/v1/stream",
-      "source_line": 234
+      "source_line": 235
     },
     {
       "method": "GET",
-      "path": "/cors-proxy",
-      "source_line": 284
-    },
-    {
-      "method": "POST",
       "path": "/cors-proxy",
       "source_line": 285
     },
     {
-      "method": "GET",
+      "method": "POST",
       "path": "/cors-proxy",
-      "source_line": 290
+      "source_line": 286
     },
     {
-      "method": "POST",
+      "method": "GET",
       "path": "/cors-proxy",
       "source_line": 291
     },
     {
-      "method": "GET",
-      "path": "/tools",
-      "source_line": 308
+      "method": "POST",
+      "path": "/cors-proxy",
+      "source_line": 292
     },
     {
-      "method": "POST",
+      "method": "GET",
       "path": "/tools",
       "source_line": 309
     },
     {
-      "method": "GET",
+      "method": "POST",
       "path": "/tools",
-      "source_line": 320
+      "source_line": 310
     },
     {
-      "method": "POST",
+      "method": "GET",
       "path": "/tools",
       "source_line": 321
     },
     {
       "method": "POST",
+      "path": "/tools",
+      "source_line": 322
+    },
+    {
+      "method": "POST",
       "path": "/models",
-      "source_line": 557
+      "source_line": 552
     },
     {
       "method": "POST",
       "path": "/models/load",
-      "source_line": 558
+      "source_line": 553
     },
     {
       "method": "POST",
       "path": "/models/unload",
-      "source_line": 559
+      "source_line": 554
     },
     {
       "method": "GET",
       "path": "/models/sse",
-      "source_line": 560
+      "source_line": 555
     },
     {
       "method": "DELETE",
       "path": "/models",
-      "source_line": 561
+      "source_line": 556
+    },
+    {
+      "method": "GET",
+      "path": "/models/sse",
+      "source_line": 672
     }
   ]
 }

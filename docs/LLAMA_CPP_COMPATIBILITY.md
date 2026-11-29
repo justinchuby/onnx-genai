@@ -21,15 +21,18 @@ The Python launcher discovers optional reference/plugin paths without importing
 their Python packages or preloading their libraries. The default wheel has no
 ORT dependency; `ort` and `ort-cuda` extras supply explicit test/reference runs.
 
-The server embeds the official Llama Chat frontend with a small capability adapter from
-[llama.cpp commit 8d60873dfb8619f2b5ed31adfbab07cccb40db5c](https://github.com/ggml-org/llama.cpp/tree/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/ui/apps/chat).
-The integration patch gates automatically attached browser tools using the
-model's declared `nxrt_capabilities.tools`; a package with no tool protocol can
-chat without receiving an unsupported tool request. Ordinary llama-server
-connections, which do not send this extension, keep upstream behavior. The
-patch and its hash are checked in alongside asset provenance.
+The server embeds official Llama Chat 0.4.0 from
+[llama.cpp nightly b12843](https://github.com/ggml-org/llama.cpp/tree/918fe468dbaae80bcdaf975c1b368023f2578ead/ui/apps/chat)
+with a small patch connecting direct chat/control/replay fetches to upstream
+`config.json` server routing. The official static server can host the same
+application separately; it forwards no inference. See the
+[deployment instructions](../scripts/llama_chat/README.md).
+The baseline was refreshed after the v1.1.0 stable release. Detailed behavior
+citations below retain the source revisions where each implementation was
+reviewed; a refreshed route inventory does not itself prove complete behavioral
+parity. The patch and its hash are recorded with asset provenance.
 
-Start `onnx-genai serve MODEL` and open `http://127.0.0.1:8080/`.
+Start `nxrt serve MODEL` and open `http://127.0.0.1:8080/`.
 Node/npm and network access are not needed to build the Rust server or use its UI.
 The removed `run` REPL has no alias or migration shim. `generate`, `transcribe`,
 model inspection, profiling and command-line streaming remain available.
@@ -733,15 +736,16 @@ Existing nxrt sessions/admin/debug/image APIs remain available with their own
 contracts. Capability flags are derived from admitted package metadata; ONNX
 models are never advertised as GGUF models and unknown dimensions are not invented.
 
-Serve the UI and API on the same origin (the embedded default, or a reverse
-proxy). Cross-origin standalone hosting needs a proxy that explicitly configures
-CORS. No permissive CORS policy is enabled implicitly by embedding the UI.
+The embedded UI uses the API on its own origin. A separately hosted official
+application uses upstream `config.json` and the backend's explicit
+`--cors-origins` policy; no inference proxy is required. No permissive CORS policy
+is enabled implicitly by embedding the UI.
 
 ## Refreshing the upstream UI
 
 Run `python3 scripts/update_llama_chat.py` with git, Node >=20 and npm installed.
 The script fetches the exact commit, applies
-`scripts/llama_chat/capabilities.patch`, builds with the upstream lockfile, copies
+`scripts/llama_chat/server-config.patch`, builds with the upstream lockfile, copies
 the static output and license notices, and records asset SHA-256 hashes. To update upstream, change the explicit commit pin and review
 protocol changes before regenerating. Cargo embeds exact asset paths with
 `build.rs`; it never runs npm or downloads UI code. Keep assets and notices in
@@ -753,10 +757,10 @@ behavior; they are not representative language models or performance benchmarks.
 
 For a browser smoke test, build the server, install Playwright in a temporary
 Node environment, then run `node scripts/test_llama_chat.mjs /absolute/path/to/playwright/index.mjs`.
-The script uses loopback ports 18080–18082. It first verifies chat, persistence
+The script reserves available loopback ports dynamically. It first verifies chat, persistence
 and byte-exact completed replay. It then builds a temporary long-context version
 of the same fixture by repeating its declared position table and updating the
-matching shape/context metadata, with explicit size bounds. During a real
+matching shape/context and workflow sequence-capacity metadata, with explicit size bounds. During a real
 16,384-token ONNX generation, a fault proxy disconnects the first browser reader;
 the frontend must automatically resume from a nonzero byte offset. The page
 then reloads while the producer is still active and must attach again without
@@ -767,7 +771,7 @@ A fresh page then starts a long request, verifies a worker is active, clicks
 Stop, checks the explicit DELETE response, waits for worker release and confirms
 the cancelled stream is no longer replayable.
 Temporary fixtures, proxy, Chrome and server processes are cleaned up, with
-bounded startup/observer waits. Append an optional screenshot path after the
+bounded startup/observer waits. The complete 16k-output observer allows up to ten minutes on an unoptimized CPU build; this functional fixture is not a throughput benchmark. Append an optional screenshot path after the
 Playwright module path to save an image of the baseline chat. Coordinate this
 inference workload with other sessions using the shared host lock.
 

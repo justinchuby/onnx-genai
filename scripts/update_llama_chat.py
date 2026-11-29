@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild the pinned official Llama Chat assets. Requires git, Node >=20, npm.
 
-The checked-in capability patch is applied before building. Runtime/Cargo builds never run this script or
+The checked-in server configuration patch is applied before building. Runtime/Cargo builds never run this script or
 access npm. Review source/asset/license diffs and run compatibility tests after
 an upstream version change.
 """
@@ -14,10 +14,10 @@ import subprocess
 import tempfile
 
 UPSTREAM = "https://github.com/ggml-org/llama.cpp.git"
-COMMIT = "8d60873dfb8619f2b5ed31adfbab07cccb40db5c"
+COMMIT = "918fe468dbaae80bcdaf975c1b368023f2578ead"
 REPOSITORY = Path(__file__).resolve().parents[1]
 DESTINATION = REPOSITORY / "crates/onnx-genai-server/vendor/llama-chat"
-PATCH = REPOSITORY / "scripts/llama_chat/capabilities.patch"
+PATCH = REPOSITORY / "scripts/llama_chat/server-config.patch"
 
 
 def run(*args, cwd):
@@ -35,10 +35,15 @@ def install_build(source, destination):
         shutil.rmtree(assets)  # Only replace this script's generated vendor directory.
     shutil.copytree(app / "dist", assets)
     shutil.copyfile(app / "LICENSE", destination / "LICENSE")
+    cli = destination / "cli"
+    cli.mkdir(exist_ok=True)
+    shutil.copyfile(app / "cli/server.js", cli / "server.mjs")
     version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    (destination / "UPSTREAM").write_text(f"{UPSTREAM}\n{version}\nui/apps/chat\nBuilt with npm ci && npm run build; scripts/llama_chat/capabilities.patch applied.\n")
+    (destination / "UPSTREAM").write_text(f"{UPSTREAM}\n{version}\nui/apps/chat\nBuilt with npm ci && npm run build; scripts/llama_chat/server-config.patch applied.\nOfficial config.json transport and unmodified CLI static server.\n")
     provenance = {"repository": UPSTREAM, "commit": version,
                   "patch_sha256": hashlib.sha256(PATCH.read_bytes()).hexdigest(),
+                  "upstream_ui_version": json.loads((app / "package.json").read_text())["version"],
+                  "static_server_sha256": hashlib.sha256((app / "cli/server.js").read_bytes()).hexdigest(),
                   "package_lock_sha256": hashlib.sha256((app / "package-lock.json").read_bytes()).hexdigest()}
     (destination / "PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n")
     notices = []
@@ -67,7 +72,11 @@ def main():
         expected = json.loads((DESTINATION / "SHA256SUMS.json").read_text())
         provenance = json.loads((DESTINATION / "PROVENANCE.json").read_text())
         if provenance["commit"] != COMMIT or provenance["patch_sha256"] != hashlib.sha256(PATCH.read_bytes()).hexdigest():
-            raise SystemExit("UI provenance differs from the pinned commit/capability patch; rebuild and review")
+            raise SystemExit("UI provenance differs from the pinned commit/server configuration patch; rebuild and review")
+        if provenance.get("static_server_sha256") != hashlib.sha256((DESTINATION / "cli/server.mjs").read_bytes()).hexdigest():
+            raise SystemExit("Vendored official static server differs from its provenance; regenerate the pinned build")
+        if json.loads((assets / "config.json").read_text()) != {}:
+            raise SystemExit("Embedded UI config.json must be empty so APIs remain on the server origin")
         if actual != expected:
             raise SystemExit("Vendored Llama Chat assets differ from SHA256SUMS.json; rebuild the explicit upstream pin and review the asset diff")
         print(f"Verified {len(actual)} pinned Llama Chat assets")

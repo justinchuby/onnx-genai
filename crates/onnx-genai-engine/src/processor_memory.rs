@@ -341,6 +341,21 @@ impl ProcessorExternalAdmission {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Release only the part of a unique opaque grant no longer needed by its
+    /// actual backing. This never acquires capacity or creates a new failure.
+    pub(crate) fn shrink_to(&mut self, retained_bytes: u64) {
+        let released = self.bytes.saturating_sub(retained_bytes);
+        match self._grant.as_mut() {
+            Some(ProcessorPayloadGrant::Standalone { _lease }) => {
+                _lease.shrink(released);
+            }
+            Some(ProcessorPayloadGrant::Process { _reservation }) => {
+                _reservation.shrink(released);
+            }
+            None => {}
+        }
+        self.bytes -= released;
+    }
 }
 impl std::fmt::Debug for ProcessorExternalAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

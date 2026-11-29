@@ -677,7 +677,20 @@ impl Utf8Text {
         text: String,
         admission: crate::ProcessorExternalAdmission,
     ) -> anyhow::Result<Self> {
-        Self::from_shared_admitted_string(text, Arc::new(admission))
+        // Keep backing before funding in one owner even on bound-check errors.
+        let mut owner = (text, admission);
+        let retained_bytes = u64::try_from(owner.0.capacity())?;
+        anyhow::ensure!(
+            retained_bytes <= owner.1.bytes(),
+            "canonical UTF-8 String has capacity {retained_bytes} but only {} external bytes were admitted; reserve its actual decoder payload before allocating",
+            owner.1.bytes()
+        );
+        // The producer has returned and its temporary decode payloads have
+        // dropped. Retain the complete String capacity, not the historical
+        // decoder peak, without copying or a second fallible admission. Shared
+        // batch grants cannot be reduced here and use the separate constructor.
+        owner.1.shrink_to(retained_bytes);
+        Self::from_shared_admitted_string(owner.0, Arc::new(owner.1))
     }
     pub(crate) fn from_shared_admitted_string(
         text: String,
@@ -910,6 +923,37 @@ mod tests {
     }
 
     #[test]
+    fn unique_opaque_output_settles_temporary_peak_without_copy_or_second_admission()
+    -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(64);
+        let pointer = std::cell::Cell::new(std::ptr::null());
+        let text = Utf8Text::produce(&scope, 64, ROLE, || {
+            assert!(
+                scope.allocate::<u8>(1, ROLE).is_err(),
+                "the full peak is held before production"
+            );
+            let mut text = String::with_capacity(16);
+            text.push_str("word");
+            pointer.set(text.as_ptr());
+            Ok(text)
+        })?;
+        assert_eq!(text.as_str().as_ptr(), pointer.get());
+        let alias = text.slice(1..2)?;
+        let pressure = scope.allocate::<u8>(48, ROLE)?;
+        assert!(
+            scope.allocate::<u8>(1, ROLE).is_err(),
+            "all16 backing bytes stay funded, including unused String capacity"
+        );
+        drop(text);
+        assert_eq!(alias.as_str(), "o");
+        assert!(scope.allocate::<u8>(1, ROLE).is_err());
+        drop(alias);
+        assert_eq!(scope.allocate::<u8>(16, ROLE)?.len(), 16);
+        drop(pressure);
+        assert_eq!(scope.allocate::<u8>(64, ROLE)?.len(), 64);
+        Ok(())
+    }
+    #[test]
     fn opaque_string_is_admitted_before_production_and_mutable_forks_keep_readonly_views_valid()
     -> anyhow::Result<()> {
         let scope = ProcessorAllocationScope::standalone(64);
@@ -924,7 +968,11 @@ mod tests {
         );
         assert!(!called.get());
         drop(pressure);
-        let text = Utf8Text::produce(&scope, 16, ROLE, || Ok("é🙂".to_owned()))?;
+        let text = Utf8Text::produce(&scope, 16, ROLE, || {
+            let mut text = String::with_capacity(16);
+            text.push_str("é🙂");
+            Ok(text)
+        })?;
         let smile = text.slice(2..6)?;
         let original = text.as_str().as_ptr();
         let mut builder = Utf8TextBuilder::from_snapshot(scope.clone(), text, 64, ROLE)?;
@@ -936,7 +984,7 @@ mod tests {
         drop(builder);
         assert!(
             scope.allocate::<u8>(49, ROLE).is_err(),
-            "substring keeps the complete16-byte opaque admission alive"
+            "substring keeps the complete16-byte actual String capacity alive"
         );
         drop(smile);
         assert_eq!(scope.allocate::<u8>(64, ROLE)?.len(), 64);

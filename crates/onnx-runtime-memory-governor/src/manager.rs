@@ -3647,6 +3647,44 @@ impl ExternalCapacityReservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Return unused capacity after the corresponding backing has been freed,
+    /// retaining the rest of this already-admitted owner without a new claim.
+    /// Returns the amount actually returned, capped at this owner's capacity.
+    /// This does not resize backing; callers must retain enough allowance for
+    /// every allocation that still relies on this reservation.
+    pub fn shrink(&mut self, bytes: u64) -> u64 {
+        let returned = bytes.min(self.bytes);
+        if returned == 0 {
+            return 0;
+        }
+        let process_refund = self
+            ._process
+            .as_ref()
+            .map_or(0, |lease| returned.min(lease.bytes));
+        self.bytes -= returned;
+        {
+            let mut state = self.manager.inner.lock_state();
+            let record = state
+                .external_capacities
+                .get_mut(&self.id)
+                .expect("live external capacity owner remains registered until its drop");
+            record.bytes = self.bytes;
+            record.process_reserved_bytes -= process_refund;
+        }
+        // A delegated authority has no local process lease to refund: its
+        // parent's process allowance remains owned by the delegation. Keep
+        // even a zero-byte external record until Drop pins registrations.
+        // Governor settlement can reenter the manager; release every manager
+        // state/registration lock before either quota or authority callback.
+        if let Some(lease) = self._process.as_mut() {
+            lease.shrink(process_refund);
+        }
+        if let Some(lease) = self._grant.as_mut() {
+            lease.shrink(returned);
+        }
+        returned
+    }
 }
 impl fmt::Debug for ExternalCapacityReservation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

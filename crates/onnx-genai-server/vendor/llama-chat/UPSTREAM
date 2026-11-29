@@ -1,4 +1,5 @@
 https://github.com/ggml-org/llama.cpp.git
-8d60873dfb8619f2b5ed31adfbab07cccb40db5c
+918fe468dbaae80bcdaf975c1b368023f2578ead
 ui/apps/chat
-Built with npm ci && npm run build; scripts/llama_chat/capabilities.patch applied.
+Built with npm ci && npm run build; scripts/llama_chat/server-config.patch applied.
+Official config.json transport and unmodified CLI static server.
