@@ -18278,7 +18278,17 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
         self.cpu.allocate(bytes, alignment)
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
-        self.cpu.deallocate(buffer)
+        self.cpu.deallocate(buffer)?;
+        if self
+            .failure
+            .compare_exchange(9, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(EpError::KernelFailed(
+                "forced parked buffer deallocation error".into(),
+            ));
+        }
+        Ok(())
     }
     fn allocate_workspace(
         &self,
@@ -19472,4 +19482,188 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
     }
     drop(weights);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn run_input_scope_restores_borrowed_storage_after_kernel_error_or_unwind() {
+    for stage in [2, 3] {
+        let (mut executor, _, first, second) = run_storage_fixture(stage);
+        let a = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+        let b = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+        assert!(
+            (a.as_bytes().as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment)
+        );
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.run(&[("first", &a), ("second", &b)])
+        }));
+        if stage == 3 {
+            let panic = outcome.expect_err("injected kernel panic must unwind");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"forced output kernel panic")
+            );
+        } else {
+            assert!(
+                outcome
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("forced output kernel execution failure")
+            );
+        }
+        assert!(
+            executor.parked_input_buffers.is_empty(),
+            "stage {stage}: every caller-backed loan must end before unwinding reaches the caller"
+        );
+        for value in [first, second] {
+            assert!(!executor.buffers[&value].is_borrowed());
+        }
+        assert_ne!(
+            executor.buffers[&first].as_ptr().cast::<u8>(),
+            a.as_bytes().as_ptr()
+        );
+        assert!(matches!(
+            executor.workspace_completion,
+            WorkspaceCompletion::Pending
+        ));
+        drop(a);
+        drop(b);
+        let a = Tensor::from_f32(&[64], &[3.; 64]).unwrap();
+        let b = Tensor::from_f32(&[64], &[4.; 64]).unwrap();
+        let outputs = executor.run(&[("first", &a), ("second", &b)]).unwrap();
+        assert_eq!(outputs[0].as_bytes(), &[0x5a; 12]);
+        assert_eq!(outputs[1].as_bytes(), b.as_bytes());
+        assert!(executor.parked_input_buffers.is_empty());
+    }
+}
+
+#[test]
+fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
+    let ep = Arc::new(OutputWorkspaceProbeEp {
+        deferred: false,
+        failure: Arc::new(AtomicU8::new(3)),
+        cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        plans: Default::default(),
+    });
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([64]));
+    graph.add_input(input);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.set_initializer(
+        condition,
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Bool, vec![], vec![1]).into(),
+        ),
+    );
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("input", DataType::Float32, static_shape([64]));
+        let out = body.create_named_value("child_output", DataType::Float32, static_shape([3]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "OutputWorkspaceProbe",
+            vec![Some(capture)],
+            vec![out],
+        ));
+        body.add_output(out);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let tensor = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+    assert!(
+        (tensor.as_bytes().as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment)
+    );
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run(&[("input", &tensor)])
+    }));
+    assert!(outcome.is_err(), "nested kernel must execute and unwind");
+    assert!(executor.parked_input_buffers.is_empty());
+    assert!(!executor.buffers[&input].is_borrowed());
+    let child = &executor.subgraph_execs[&(node, "then_branch".into())];
+    assert_eq!(
+        child.compiled.len(),
+        1,
+        "must reach the actual child executor"
+    );
+    let nested = &child.compiled[0].exec;
+    assert!(nested.parked_input_buffers.is_empty());
+    assert!(!nested.buffers[&nested.input_index["input"]].is_borrowed());
+    assert!(nested.parent_workspace_policy.is_none());
+    assert!(matches!(
+        nested.workspace_completion,
+        WorkspaceCompletion::Pending
+    ));
+    drop(tensor);
+    let next = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+    assert_eq!(
+        executor.run(&[("input", &next)]).unwrap()[0].as_bytes(),
+        &[0x5a; 12]
+    );
+}
+
+#[test]
+fn input_loan_cleanup_drains_all_aliases_even_after_provider_deallocation_error() {
+    let (mut executor, ep, first, second) = run_storage_fixture(0);
+    let resolved = executor.resolve_all(&HashMap::new()).unwrap();
+    executor.size_buffers(&resolved).unwrap();
+    let a = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+    let b = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+    let mut originals = HashMap::new();
+    for (vid, tensor) in [(first, &a), (second, &b)] {
+        let slot = executor.buffers.get_mut(&vid).unwrap();
+        originals.insert(vid, slot.as_ptr());
+        // SAFETY: both caller tensors outlive cleanup, these handles are
+        // read-only and non-owning, and their owned buffers are parked below.
+        let borrowed = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                tensor.as_bytes().as_ptr() as *mut std::ffi::c_void,
+                slot.device(),
+                tensor.as_bytes().len(),
+                TensorLayout::contiguous().alignment,
+            )
+        };
+        let owned = std::mem::replace(slot, borrowed);
+        executor.parked_input_buffers.push((vid, owned));
+    }
+    // A sequence operation may replace a borrowed slot with a new owned buffer.
+    // Cleanup must preserve the replacement and free the parked original.
+    let replacement = ep
+        .allocate(b.as_bytes().len(), TensorLayout::contiguous().alignment)
+        .unwrap();
+    let replacement_ptr = replacement.as_ptr();
+    let borrowed = executor.buffers.insert(second, replacement).unwrap();
+    assert!(borrowed.is_borrowed());
+    ep.failure.store(9, Ordering::SeqCst);
+    let error = executor.unbind_borrowed_inputs().unwrap_err().to_string();
+    assert!(
+        error.contains("forced parked buffer deallocation error")
+            && error.contains("second")
+            && error.contains("output_workspace_probe")
+            && error.contains("inspect the provider allocator"),
+        "{error}"
+    );
+    assert_eq!(
+        ep.failure.load(Ordering::SeqCst),
+        0,
+        "the fallible provider callback must actually execute"
+    );
+    assert!(
+        executor.parked_input_buffers.is_empty(),
+        "a callback error must not leave later loans installed"
+    );
+    assert_eq!(executor.buffers[&first].as_ptr(), originals[&first]);
+    assert_eq!(executor.buffers[&second].as_ptr(), replacement_ptr);
+    for vid in [first, second] {
+        assert!(!executor.buffers[&vid].is_borrowed());
+    }
+    executor.unbind_borrowed_inputs().unwrap();
 }
