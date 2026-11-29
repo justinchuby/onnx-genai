@@ -1696,6 +1696,13 @@ pub struct LayerNormFactory {
 
 impl KernelFactory for LayerNormFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if let Some(attribute) = node.attr("stash_type")
+            && attribute.as_int() != Some(1)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "LayerNormalization: stash_type {attribute:?} is unsupported by this kernel; use FLOAT stash_type=1 or select an EP that implements the requested accumulation precision"
+            )));
+        }
         let axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1);
         let epsilon = node
             .attr("epsilon")
@@ -3242,25 +3249,7 @@ impl SkipLayerNormKernel {
         // num_groups; input_skip_bias_sum (slot 3) — length input.numel().
         let (mean_ptr, invstd_ptr, stat_dtype) =
             optional_stat_ptrs_typed(op, outputs, num_groups, input.dtype)?;
-        let sum_ptr = match outputs.get_mut(3) {
-            None => 0u64,
-            Some(t) => {
-                if t.dtype != input.dtype {
-                    return Err(EpError::KernelFailed(format!(
-                        "cuda_ep {op}: input_skip_bias_sum dtype {:?} must match input dtype {:?}",
-                        t.dtype, input.dtype
-                    )));
-                }
-                if t.numel() != input.numel() {
-                    return Err(EpError::KernelFailed(format!(
-                        "cuda_ep {op}: input_skip_bias_sum has {} elements, expected {}",
-                        t.numel(),
-                        input.numel()
-                    )));
-                }
-                cuptr(t.data_ptr_mut::<u8>() as *const c_void)
-            }
-        };
+        let sum_ptr = optional_sum_ptr_typed(op, outputs, input.numel(), input.dtype)?;
 
         let (groups_u, norm_i) = (
             u32::try_from(num_groups).map_err(|_| dim_overflow(op, "num_groups", num_groups))?,
@@ -3415,8 +3404,10 @@ fn optional_stat_ptrs_typed(
             stat_dtype = t.dtype;
         }
     }
-    if let (Some(mean), Some(invstd)) = (outputs.get(1), outputs.get(2))
-        && mean.dtype != invstd.dtype
+    if let (Some(mean), Some(invstd)) = (
+        outputs.get(1).filter(|output| !output.is_absent()),
+        outputs.get(2).filter(|output| !output.is_absent()),
+    ) && mean.dtype != invstd.dtype
     {
         return Err(EpError::KernelFailed(format!(
             "cuda_ep {op}: Mean dtype {:?} and InvStdDev dtype {:?} must match",
@@ -3426,6 +3417,32 @@ fn optional_stat_ptrs_typed(
     let mean = optional_out_ptr_typed(op, "Mean", outputs, 1, num_groups, stat_dtype)?;
     let invstd = optional_out_ptr_typed(op, "InvStdDev", outputs, 2, num_groups, stat_dtype)?;
     Ok((mean, invstd, stat_dtype))
+}
+
+fn optional_sum_ptr_typed(
+    op: &str,
+    outputs: &mut [TensorMut],
+    expect: usize,
+    dtype: DataType,
+) -> Result<CUdeviceptr> {
+    match outputs.get_mut(3).filter(|output| !output.is_absent()) {
+        None => Ok(0),
+        Some(t) => {
+            if t.dtype != dtype {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep {op}: input_skip_bias_sum dtype {:?} must match input dtype {dtype:?}",
+                    t.dtype
+                )));
+            }
+            if t.numel() != expect {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep {op}: input_skip_bias_sum has {} elements, expected {expect}",
+                    t.numel()
+                )));
+            }
+            Ok(cuptr(t.data_ptr_mut::<u8>() as *const c_void))
+        }
+    }
 }
 
 fn optional_out_ptr_typed(
@@ -3589,7 +3606,7 @@ fn optional_bf16_stat_ptr(
 mod tests {
     use half::{bf16, f16};
     use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider};
-    use onnx_runtime_ir::compute_contiguous_strides;
+    use onnx_runtime_ir::{DeviceId, compute_contiguous_strides};
 
     use super::*;
     use crate::CudaExecutionProvider;
@@ -3612,6 +3629,70 @@ mod tests {
             [2, 3, 0, 0]
         );
     }
+
+    #[test]
+    fn skip_layer_norm_optional_outputs_ignore_absent_storage_dtypes() {
+        let tensor_shape = [2usize, 4];
+        let tensor_strides = [4i64, 1];
+        let stat_shape = [2usize];
+        let stat_strides = [1i64];
+        let mut output = [0u8; 16];
+        let mut mean = [0u8; 4];
+        let mut invstd_scratch = [0u8; 8];
+        let mut sum_scratch = [0u8; 16];
+        let mut outputs = [
+            TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float16,
+                &tensor_shape,
+                &tensor_strides,
+                DeviceId::cpu(),
+            ),
+            TensorMut::new(
+                DevicePtrMut(mean.as_mut_ptr().cast()),
+                DataType::Float16,
+                &stat_shape,
+                &stat_strides,
+                DeviceId::cpu(),
+            ),
+            TensorMut::new(
+                DevicePtrMut(invstd_scratch.as_mut_ptr().cast()),
+                DataType::Float32,
+                &stat_shape,
+                &stat_strides,
+                DeviceId::cpu(),
+            )
+            .mark_absent(),
+            TensorMut::new(
+                DevicePtrMut(sum_scratch.as_mut_ptr().cast()),
+                DataType::Float16,
+                &tensor_shape,
+                &tensor_strides,
+                DeviceId::cpu(),
+            )
+            .mark_absent(),
+        ];
+
+        let (mean_ptr, invstd_ptr, stat_dtype) =
+            optional_stat_ptrs_typed("SkipLayerNormalization", &mut outputs, 2, DataType::Float16)
+                .expect(
+                    "an absent Float32 statistic must not conflict with a present f16 statistic",
+                );
+        assert_ne!(mean_ptr, 0);
+        assert_eq!(invstd_ptr, 0);
+        assert_eq!(stat_dtype, DataType::Float16);
+        assert_eq!(
+            optional_sum_ptr_typed(
+                "SkipLayerNormalization",
+                &mut outputs,
+                tensor_shape.iter().product(),
+                DataType::Float16,
+            )
+            .expect("an absent residual-sum slot must not expose scratch storage"),
+            0
+        );
+    }
+
     #[test]
     fn sources_expose_their_entry_points() {
         assert!(LAYERNORM_SRC.contains("layernorm_f32"));
