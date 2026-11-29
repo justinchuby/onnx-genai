@@ -192,7 +192,9 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
                     dims,
                     ..
                 } => (path.clone(), *offset, *dtype, dims.clone()),
-                WeightRef::Inline(_) => unreachable!(),
+                WeightRef::Inline(_) | WeightRef::Unresolved { .. } => {
+                    panic!("route-residency fixture requires an external initializer descriptor")
+                }
             };
             let layout = ExpertTensorLayout {
                 version: 1,

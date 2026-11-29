@@ -23,6 +23,12 @@ pub(crate) fn seed_metadata<'a>(
         {
             continue;
         }
+        if original.is_constant_initializer(value) {
+            graph
+                .to_mut()
+                .set_initializer(value, onnx_runtime_ir::WeightRef::Inline(tensor.clone()));
+            continue;
+        }
         let uses = original.uses(value);
         if uses.is_empty() {
             continue;
@@ -41,4 +47,49 @@ pub(crate) fn seed_metadata<'a>(
         }
     }
     graph
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    #[test]
+    fn local_initializer_facts_bind_existing_identity_without_boundary_aliases() {
+        let mut graph = Graph::new();
+        let local = graph.create_named_value("scale", DataType::Float32, static_shape([]));
+        graph.set_initializer(
+            local,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![],
+            },
+        );
+        let out = graph.create_value(DataType::Float32, static_shape([]));
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(local)],
+            vec![out],
+        ));
+        graph.add_output(out);
+        let tensor = Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            2f32.to_le_bytes().to_vec(),
+        ));
+        let metadata = HashMap::from([("scale".into(), tensor.clone())]);
+        let bound = seed_metadata(&graph, &metadata);
+        assert_eq!(bound.node(node).inputs, [Some(local)]);
+        assert_eq!(bound.initializers.len(), 1);
+        assert!(bound.required_outer_names().is_empty());
+        let WeightRef::Inline(payload) = &bound.initializers[&local] else {
+            panic!("bound inline metadata");
+        };
+        assert!(Arc::ptr_eq(payload, &tensor));
+        assert!(
+            matches!(graph.initializers[&local], WeightRef::Unresolved { .. }),
+            "source snapshot stays independent"
+        );
+    }
 }

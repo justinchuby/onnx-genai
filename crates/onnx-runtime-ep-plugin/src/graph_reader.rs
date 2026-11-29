@@ -55,6 +55,35 @@ fn trace_metadata_failure(kind: &str, reason: &str) {
     }
 }
 
+// ORTCHAR_T follows native filesystem encoding; never reinterpret Windows
+// UTF-16 as UTF-8 or replace non-UTF-8 Unix path bytes.
+#[cfg(not(windows))]
+unsafe fn read_ort_path(path: *const std::os::raw::c_char) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    if path.is_null() {
+        return Err(
+            "ORT returned a null filesystem path; expose the model/initializer file location"
+                .into(),
+        );
+    }
+    Ok(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()).into())
+}
+#[cfg(windows)]
+unsafe fn read_ort_path(path: *const u16) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    if path.is_null() {
+        return Err(
+            "ORT returned a null filesystem path; expose the model/initializer file location"
+                .into(),
+        );
+    }
+    let mut len = 0;
+    while unsafe { *path.add(len) } != 0 {
+        len += 1;
+    }
+    Ok(std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) }).into())
+}
+
 /// A reader that extracts nxrt IR from an ORT `OrtGraph*`.
 pub struct OutboundGraphReader {
     graph: Graph,
@@ -431,6 +460,18 @@ impl OutboundGraphReader {
                 .or_insert_with(|| Self::create_value(&mut ir_graph, &name, dtype, shape));
             ir_graph.add_output(vid);
         }
+
+        // Initializer identity is scope-local even when ORT queries this body
+        // as an independent callback root. This never rewrites boundary edges.
+        unsafe {
+            Self::read_initializer_refs(
+                api,
+                graph_ptr,
+                &mut ir_graph,
+                &value_map,
+                &constant_initializer_names,
+            )
+        }?;
 
         // ORT queries nested scopes independently as well as their owners.
         // Close only the callback root over ancestor captures; recursively
@@ -1273,6 +1314,174 @@ impl OutboundGraphReader {
         Ok(result)
     }
 
+    /// Preserve initializer provenance separately from storage availability.
+    /// File references and unresolved declarations never cache ORT values or
+    /// touch payloads; original callback input/output bindings remain unchanged.
+    unsafe fn read_initializer_refs(
+        api: *const ort::OrtApi,
+        source: *const ort::OrtGraph,
+        graph: &mut Graph,
+        values: &HashMap<String, ValueId>,
+        constants: &HashSet<String>,
+    ) -> Result<(), String> {
+        if constants.is_empty() {
+            return Ok(());
+        }
+        let can_read_external = unsafe { (*api).ValueInfo_GetExternalInitializerInfo }.is_some()
+            && unsafe { (*api).ReleaseExternalInitializerInfo }.is_some();
+        if !can_read_external {
+            trace_metadata_failure(
+                "external initializer reference",
+                "external metadata callbacks are unavailable; initializer storage remains unresolved",
+            );
+        }
+        let mut count = 0;
+        Self::check(unsafe {
+            ((*api)
+                .Graph_GetNumInitializers
+                .ok_or("Graph_GetNumInitializers is null")?)(source, &mut count)
+        })?;
+        let mut infos = vec![ptr::null(); count];
+        if count > 0 {
+            Self::check(unsafe {
+                ((*api)
+                    .Graph_GetInitializers
+                    .ok_or("Graph_GetInitializers is null")?)(
+                    source, infos.as_mut_ptr(), count
+                )
+            })?;
+        }
+        for info in infos {
+            if info.is_null() {
+                continue;
+            }
+            let mut name = ptr::null();
+            Self::check(unsafe {
+                ((*api).GetValueInfoName.ok_or("GetValueInfoName is null")?)(info, &mut name)
+            })?;
+            if name.is_null() {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            if !constants.contains(name.as_ref()) {
+                continue;
+            }
+            let Some(&value) = values.get(name.as_ref()) else {
+                continue;
+            };
+            let metadata = graph.value(value);
+            let dims = onnx_runtime_ir::as_static_shape(&metadata.shape).ok_or_else(|| format!("body initializer '{name}' has symbolic dimensions; provide its static storage shape"))?;
+            let weight = if can_read_external {
+                unsafe {
+                    Self::read_external_initializer_ref(api, source, info, metadata.dtype, &dims)
+                }
+                .map_err(|reason| format!("body initializer '{name}': {reason}"))?
+            } else {
+                None
+            };
+            // Constness is independent of payload availability. In-memory or
+            // unavailable storage must never turn a local into an outer capture.
+            graph.set_initializer(
+                value,
+                weight.unwrap_or_else(|| onnx_runtime_ir::WeightRef::Unresolved {
+                    dtype: metadata.dtype,
+                    dims,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    unsafe fn read_external_initializer_ref(
+        api: *const ort::OrtApi,
+        graph: *const ort::OrtGraph,
+        value: *const ort::OrtValueInfo,
+        dtype: DataType,
+        dims: &[usize],
+    ) -> Result<Option<onnx_runtime_ir::WeightRef>, String> {
+        let release = unsafe { (*api).ReleaseExternalInitializerInfo }.ok_or("ReleaseExternalInitializerInfo is null; provide ownership-safe external metadata callbacks")?;
+        let mut info = ptr::null_mut();
+        Self::check(unsafe {
+            ((*api)
+                .ValueInfo_GetExternalInitializerInfo
+                .ok_or("ValueInfo_GetExternalInitializerInfo is null")?)(
+                value, &mut info
+            )
+        })?;
+        if info.is_null() {
+            return Ok(None);
+        }
+        struct OwnedInfo {
+            info: *mut ort::OrtExternalInitializerInfo,
+            release: unsafe extern "C" fn(*mut ort::OrtExternalInitializerInfo),
+        }
+        impl Drop for OwnedInfo {
+            fn drop(&mut self) {
+                unsafe { (self.release)(self.info) };
+            }
+        }
+        let info = OwnedInfo { info, release };
+        let path = unsafe {
+            ((*api)
+                .ExternalInitializerInfo_GetFilePath
+                .ok_or("ExternalInitializerInfo_GetFilePath is null")?)(info.info)
+        };
+        let path = unsafe { read_ort_path(path) }?;
+        if path.as_os_str().is_empty() {
+            return Err(
+                "external initializer file path is empty; provide its weight file location".into(),
+            );
+        }
+        let path = if path.is_absolute() {
+            path
+        } else {
+            let mut model = ptr::null();
+            Self::check(unsafe {
+                ((*api)
+                    .Graph_GetModelPath
+                    .ok_or("Graph_GetModelPath is null; cannot resolve relative weight file")?)(
+                    graph, &mut model,
+                )
+            })?;
+            let model = unsafe { read_ort_path(model) }?;
+            if !model.is_absolute() {
+                return Err(format!(
+                    "model path {model:?} is not absolute; provide the source model location to resolve relative weight file {path:?}"
+                ));
+            }
+            model
+                .parent()
+                .ok_or("model path has no parent directory; provide the source model file")?
+                .join(path)
+        };
+        let raw_offset = unsafe {
+            ((*api)
+                .ExternalInitializerInfo_GetFileOffset
+                .ok_or("ExternalInitializerInfo_GetFileOffset is null")?)(info.info)
+        };
+        let offset = usize::try_from(raw_offset).map_err(|_| format!("external initializer offset {raw_offset} is not addressable; provide a nonnegative file offset"))?;
+        let length = unsafe {
+            ((*api)
+                .ExternalInitializerInfo_GetByteSize
+                .ok_or("ExternalInitializerInfo_GetByteSize is null")?)(info.info)
+        };
+        let expected = onnx_runtime_ir::checked_expected_bytes(dtype, dims)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| format!("external initializer dtype {dtype:?} shape {dims:?} has no addressable fixed-width byte size; provide a supported tensor layout"))?;
+        if length != expected || offset.checked_add(length).is_none() {
+            return Err(format!(
+                "external initializer file {path:?} offset {offset} length {length} disagrees with {dtype:?} shape {dims:?} ({expected} bytes) or exceeds addressable file ranges; correct external-data metadata"
+            ));
+        }
+        Ok(Some(onnx_runtime_ir::WeightRef::External {
+            path,
+            offset,
+            length,
+            dtype,
+            dims: dims.to_vec(),
+        }))
+    }
+
     unsafe fn read_metadata_layout(
         api: *const ort::OrtApi,
         info: *const ort::OrtTensorTypeAndShapeInfo,
@@ -1669,6 +1878,251 @@ mod tests {
     }
 
     #[test]
+    fn ort_filesystem_paths_preserve_native_encoding() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = [
+                b'w' as std::os::raw::c_char,
+                0xffu8 as std::os::raw::c_char,
+                0,
+            ];
+            let path = unsafe { read_ort_path(raw.as_ptr()) }.unwrap();
+            assert_eq!(path.as_os_str().as_bytes(), &[b'w', 0xff]);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let raw = [0xd83du16, 0xde00, 0xd800, 0];
+            let path = unsafe { read_ort_path(raw.as_ptr()) }.unwrap();
+            assert_eq!(path.as_os_str().encode_wide().collect::<Vec<_>>(), raw[..3]);
+        }
+    }
+
+    #[test]
+    fn external_body_weights_keep_owned_file_ranges_without_reading_ort_payloads() {
+        use onnx_runtime_ir::{WeightRef, static_shape};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[cfg(windows)]
+        type PathChar = u16;
+        #[cfg(not(windows))]
+        type PathChar = std::os::raw::c_char;
+        fn chars(path: &std::path::Path) -> Vec<PathChar> {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                path.as_os_str().encode_wide().chain([0]).collect()
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                path.as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .map(|&v| v as PathChar)
+                    .chain([0])
+                    .collect()
+            }
+        }
+        struct Fixture {
+            file: Vec<PathChar>,
+            model: Vec<PathChar>,
+            offset: i64,
+            length: usize,
+            releases: AtomicUsize,
+            payload_reads: AtomicUsize,
+        }
+        unsafe extern "C" fn count(
+            _: *const ort::OrtGraph,
+            out: *mut usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                *out = 1;
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn initializers(
+            graph: *const ort::OrtGraph,
+            out: *mut *const ort::OrtValueInfo,
+            _: usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                *out = graph.cast();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn name(
+            _: *const ort::OrtValueInfo,
+            out: *mut *const std::os::raw::c_char,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                *out = c"bank".as_ptr();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn info(
+            value: *const ort::OrtValueInfo,
+            out: *mut *mut ort::OrtExternalInitializerInfo,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                *out = value.cast_mut().cast();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn file(info: *const ort::OrtExternalInitializerInfo) -> *const PathChar {
+            unsafe { (*info.cast::<Fixture>()).file.as_ptr() }
+        }
+        unsafe extern "C" fn model(
+            graph: *const ort::OrtGraph,
+            out: *mut *const PathChar,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                *out = (*graph.cast::<Fixture>()).model.as_ptr();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn offset(info: *const ort::OrtExternalInitializerInfo) -> i64 {
+            unsafe { (*info.cast::<Fixture>()).offset }
+        }
+        unsafe extern "C" fn length(info: *const ort::OrtExternalInitializerInfo) -> usize {
+            unsafe { (*info.cast::<Fixture>()).length }
+        }
+        unsafe extern "C" fn release(info: *mut ort::OrtExternalInitializerInfo) {
+            unsafe {
+                (*info.cast::<Fixture>())
+                    .releases
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe extern "C" fn payload(
+            value: *const ort::OrtValueInfo,
+            _: *mut *const ort::OrtValue,
+        ) -> *mut ort::OrtStatus {
+            unsafe {
+                (*value.cast::<Fixture>())
+                    .payload_reads
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            ptr::null_mut()
+        }
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.Graph_GetNumInitializers = Some(count);
+        api.Graph_GetInitializers = Some(initializers);
+        api.GetValueInfoName = Some(name);
+        api.ValueInfo_GetExternalInitializerInfo = Some(info);
+        api.ExternalInitializerInfo_GetFilePath = Some(file);
+        api.ExternalInitializerInfo_GetFileOffset = Some(offset);
+        api.ExternalInitializerInfo_GetByteSize = Some(length);
+        api.ReleaseExternalInitializerInfo = Some(release);
+        api.Graph_GetModelPath = Some(model);
+        api.ValueInfo_GetInitializerValue = Some(payload);
+        let root = std::env::temp_dir().join(format!("nxrt-body-external-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("专家.bin");
+        let expected: Vec<_> = (0u8..32).collect();
+        std::fs::write(&path, [vec![0xaa; 8], expected.clone()].concat()).unwrap();
+        let mut fixture = Fixture {
+            file: chars(std::path::Path::new("专家.bin")),
+            model: chars(&root.join("model.onnx")),
+            offset: 8,
+            length: 32,
+            releases: AtomicUsize::new(0),
+            payload_reads: AtomicUsize::new(0),
+        };
+        let mut body = Graph::new();
+        let bank = body.create_named_value("bank", DataType::Uint8, static_shape([4, 8]));
+        let output = body.create_value(DataType::Uint8, static_shape([4, 8]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(bank)],
+            vec![output],
+        ));
+        body.add_output(output);
+        assert!(body.required_outer_names().contains("bank"));
+        let values = HashMap::from([("bank".into(), bank)]);
+        unsafe {
+            OutboundGraphReader::read_initializer_refs(
+                &api,
+                (&fixture as *const Fixture).cast(),
+                &mut body,
+                &values,
+                &HashSet::new(),
+            )
+        }
+        .unwrap();
+        assert!(
+            !body.is_initializer(bank),
+            "overridable defaults must retain their input semantics"
+        );
+        assert_eq!(fixture.releases.load(Ordering::SeqCst), 0);
+        let constants = HashSet::from(["bank".into()]);
+        unsafe {
+            OutboundGraphReader::read_initializer_refs(
+                &api,
+                (&fixture as *const Fixture).cast(),
+                &mut body,
+                &values,
+                &constants,
+            )
+        }
+        .unwrap();
+        assert!(
+            body.required_outer_names().is_empty(),
+            "body-local weights must not masquerade as ancestor captures"
+        );
+        let weight = &body.initializers[&bank];
+        let WeightRef::External {
+            path: imported,
+            offset,
+            length,
+            ..
+        } = weight
+        else {
+            panic!("file-backed initializer");
+        };
+        assert_eq!((imported, *offset, *length), (&path, 8, 32));
+        assert_eq!(fixture.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.payload_reads.load(Ordering::SeqCst), 0);
+        let mut store = onnx_runtime_loader::WeightStore::new();
+        store.map_external(imported).unwrap();
+        assert_eq!(store.bytes(weight).unwrap(), expected);
+        drop(store);
+        for (offset, length, needle) in [(-1, 32, "nonnegative"), (8, 31, "disagrees")] {
+            fixture.offset = offset;
+            fixture.length = length;
+            let error = unsafe {
+                OutboundGraphReader::read_external_initializer_ref(
+                    &api,
+                    (&fixture as *const Fixture).cast(),
+                    (&fixture as *const Fixture).cast(),
+                    DataType::Uint8,
+                    &[4, 8],
+                )
+            }
+            .unwrap_err();
+            assert!(error.contains(needle), "{error}");
+        }
+        assert_eq!(fixture.releases.load(Ordering::SeqCst), 3);
+        fixture.file = chars(std::path::Path::new(""));
+        let error = unsafe {
+            OutboundGraphReader::read_external_initializer_ref(
+                &api,
+                (&fixture as *const Fixture).cast(),
+                (&fixture as *const Fixture).cast(),
+                DataType::Uint8,
+                &[4, 8],
+            )
+        }
+        .unwrap_err();
+        assert!(error.contains("file path is empty"), "{error}");
+        assert_eq!(fixture.releases.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.payload_reads.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn owned_body_facts_are_scoped_and_preserve_formal_inputs() {
         use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
         for expected in [3f32, 7f32] {
@@ -1756,9 +2210,10 @@ mod tests {
             constant_initializer_names: metadata.keys().cloned().collect(),
             absent_output_dtypes: HashMap::new(),
         };
-        assert!(
-            reader.to_ir_graph().initializers.is_empty(),
-            "the callback root boundary must remain unchanged"
+        assert_eq!(
+            reader.to_ir_graph().inputs,
+            inputs,
+            "the callback boundary IDs remain unchanged"
         );
         let body = reader.into_owned_body();
         assert_eq!(body.inputs, inputs);

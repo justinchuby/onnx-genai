@@ -1783,6 +1783,16 @@ fn constant_equal(
     let tensor = if let Some(weight) = value.graph.initializers.get(&value.id) {
         match weight {
             WeightRef::Inline(tensor) => tensor.as_ref(),
+            WeightRef::Unresolved { .. } => {
+                return Err(PatternError::new(
+                    PatternErrorKind::MissingMetadata,
+                    SourceSpan::default(),
+                    format!(
+                        "literal at {:?} has unresolved initializer storage; bind real initializer bytes before matching",
+                        value.id
+                    ),
+                ));
+            }
             WeightRef::External { .. } => {
                 return Err(PatternError::new(
                     PatternErrorKind::MissingMetadata,

@@ -8,10 +8,9 @@ edge changes: the tracer sat mid-list happily for months, then startup tracing
 gave the loader a dependency on it and the next release died partway through,
 leaving some crates published at the new version and some not.
 
-Path-only dev-dependencies are excluded because Cargo accepts unpublished
-workspace test helpers when packaging and publishing a crate. Versioned
-dev-dependencies remain in the release graph because Cargo resolves them while
-writing the published package's lockfile.
+Versioned dev-dependencies are included because Cargo resolves registry versions
+while preparing a package. Cargo omits path-only dev-dependencies without a
+version from published manifests.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -73,9 +73,50 @@ def cargo_metadata(root: Path = ROOT) -> dict[str, Any]:
         detail = getattr(error, "stderr", None) or str(error)
         raise RuntimeError(f"cargo metadata failed: {detail.strip()}") from error
     try:
-        return json.loads(result.stdout)
+        metadata = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         raise RuntimeError(f"cargo metadata returned invalid JSON: {error}") from error
+    try:
+        workspace = tomllib.loads((root / "Cargo.toml").read_text())
+        for package in metadata["packages"]:
+            manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
+            for dependency in package["dependencies"]:
+                if dependency.get("kind") == "dev":
+                    dependency["publish_omitted"] = not versioned_dev_dependency(
+                        dependency, manifest, workspace
+                    )
+    except (OSError, KeyError, ValueError) as error:
+        raise RuntimeError(f"cannot inspect development dependencies for publication: {error}") from error
+    return metadata
+
+
+def versioned_dev_dependency(
+    dependency: dict[str, Any], manifest: dict[str, Any], workspace: dict[str, Any]
+) -> bool:
+    """Mirror Cargo's published-manifest rule, including inherited versions.
+
+    Metadata's `req = "*"` cannot distinguish an explicit wildcard version from
+    an omitted version, so inspect the actual declaration instead.
+    https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies
+    """
+    declaration_name = dependency.get("rename") or dependency["name"]
+    target = dependency.get("target")
+    section = manifest
+    if target is not None:
+        normalized_target = "".join(target.split())
+        sections = [
+            value for key, value in manifest.get("target", {}).items()
+            if "".join(key.split()) == normalized_target
+        ]
+        if len(sections) != 1:
+            raise ValueError(f"cannot resolve target {target!r} for dev-dependency {declaration_name!r}")
+        section = sections[0]
+    declaration = section.get("dev-dependencies", {}).get(declaration_name)
+    if declaration is None:
+        raise ValueError(f"cannot find dev-dependency declaration {declaration_name!r}")
+    if isinstance(declaration, dict) and declaration.get("workspace"):
+        declaration = workspace["workspace"]["dependencies"][declaration_name]
+    return isinstance(declaration, str) or "version" in declaration
 
 
 def _is_publishable(package: dict[str, Any]) -> bool:
@@ -193,7 +234,7 @@ def validate_publish_order(
             problems.append(f"{crate} has no dependency list in Cargo metadata")
             continue
         for dependency in dependencies:
-            if dependency.get("kind") == "dev" and dependency.get("req") in (None, "*"):
+            if dependency.get("kind") == "dev" and dependency.get("publish_omitted", False):
                 continue
             dependency_path = dependency.get("path")
             if not isinstance(dependency_path, str):

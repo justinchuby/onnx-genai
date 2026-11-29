@@ -18278,7 +18278,17 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
         self.cpu.allocate(bytes, alignment)
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
-        self.cpu.deallocate(buffer)
+        self.cpu.deallocate(buffer)?;
+        if self
+            .failure
+            .compare_exchange(9, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(EpError::KernelFailed(
+                "forced parked buffer deallocation error".into(),
+            ));
+        }
+        Ok(())
     }
     fn allocate_workspace(
         &self,
@@ -19244,4 +19254,416 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
+}
+
+#[test]
+fn captured_external_initializer_skips_materialization_from_the_first_branch_run() {
+    let path = weightstream_tmp_dir().join("control_flow_shared_bank.bin");
+    let values: Vec<f32> = (0..129).map(|index| index as f32 - 32.).collect();
+    std::fs::write(&path, f32_le(&values)).unwrap();
+    let mut weights = WeightStore::new();
+    weights.map_external(&path).unwrap();
+    let weights = Arc::new(weights);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let bank = graph.create_named_value("bank", DataType::Float32, static_shape([values.len()]));
+    graph.set_initializer(
+        bank,
+        WeightRef::External {
+            path: path.clone(),
+            offset: 0,
+            length: values.len() * 4,
+            dtype: DataType::Float32,
+            dims: vec![values.len()],
+        },
+    );
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let output =
+        graph.create_named_value("output", DataType::Float32, static_shape([values.len()]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let captured =
+            body.create_named_value("bank", DataType::Float32, static_shape([values.len()]));
+        let out = body.create_named_value(
+            "child_output",
+            DataType::Float32,
+            static_shape([values.len()]),
+        );
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(captured)],
+            vec![out],
+        ));
+        body.add_output(out);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let ep = auto_detect_cpu_ep().unwrap();
+    let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
+    let resolved = HashMap::from([(bank, vec![values.len()])]);
+    let external = ExternalBindings::default();
+    // Positive control: the former capture-materialization path really copies
+    // this bank; pointer checks below would catch retaining that path.
+    let copied = executor.value_tensor(bank, &resolved, &external).unwrap();
+    let source = weights
+        .bytes(&executor.graph.initializers[&bank])
+        .unwrap()
+        .as_ptr();
+    assert_ne!(copied.as_bytes().as_ptr(), source);
+    assert_eq!(copied.as_bytes().len(), values.len() * 4);
+    for name in ["then_branch", "else_branch"] {
+        let prepared = executor
+            .prepare_subgraph(node, name, &resolved, &HashMap::new(), &external)
+            .unwrap();
+        assert!(
+            prepared.captures.is_empty(),
+            "immutable bank never enters the copying path, including the first call"
+        );
+        let child = &executor.subgraph_execs[&prepared.key];
+        assert!(Arc::ptr_eq(&child.weights, &weights));
+        assert!(Arc::ptr_eq(&child.ep, &ep));
+    }
+    let expected: Vec<f32> = values.iter().map(|value| value.max(0.)).collect();
+    for predicate in [1, 0, 1, 0] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[predicate]).unwrap();
+        assert_eq!(
+            executor.run(&[("condition", &condition)]).unwrap()[0].to_vec_f32(),
+            expected
+        );
+        for child in executor.subgraph_execs.values() {
+            for plan in &child.compiled {
+                let (id, weight) = plan
+                    .exec
+                    .graph
+                    .initializers
+                    .iter()
+                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .unwrap();
+                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.exec.buffers[id].is_borrowed());
+                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+            }
+        }
+    }
+    assert_eq!(
+        executor.control_flow_stats.subgraph_runs, 4,
+        "do not broaden If memoization"
+    );
+    drop(executor);
+    drop(weights);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn captured_external_initializer_is_shared_in_loop_and_scan() {
+    let path = weightstream_tmp_dir().join("control_flow_loop_scan_bank.bin");
+    std::fs::write(&path, f32_le(&[1., 2.])).unwrap();
+    let mut store = WeightStore::new();
+    store.map_external(&path).unwrap();
+    let weights = Arc::new(store);
+    for op in ["Loop", "Scan"] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        let bank = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
+        graph.set_initializer(
+            bank,
+            WeightRef::External {
+                path: path.clone(),
+                offset: 0,
+                length: 8,
+                dtype: DataType::Float32,
+                dims: vec![2],
+            },
+        );
+        let mut body = Graph::new();
+        if op == "Loop" {
+            for (name, dtype) in [("iteration", DataType::Int64), ("continue", DataType::Bool)] {
+                let input = body.create_named_value(name, dtype, static_shape([]));
+                body.add_input(input);
+            }
+            body.add_output(body.inputs[1]);
+        }
+        let value = body.create_named_value("value", DataType::Float32, static_shape([2]));
+        body.add_input(value);
+        let capture = body.create_named_value("bank", DataType::Float32, static_shape([2]));
+        let sum = body.create_named_value("sum", DataType::Float32, static_shape([2]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(value), Some(capture)],
+            vec![sum],
+        ));
+        body.add_output(sum);
+        let input_shape = if op == "Loop" { vec![2] } else { vec![3, 2] };
+        let input = graph.create_named_value(
+            "input",
+            DataType::Float32,
+            static_shape(input_shape.clone()),
+        );
+        graph.add_input(input);
+        let mut inputs = Vec::new();
+        if op == "Loop" {
+            for (name, dtype, bytes) in [
+                ("trip_count", DataType::Int64, 3i64.to_le_bytes().to_vec()),
+                ("condition", DataType::Bool, vec![1]),
+            ] {
+                let id = graph.create_named_value(name, dtype, static_shape([]));
+                graph.set_initializer(
+                    id,
+                    WeightRef::Inline(
+                        onnx_runtime_ir::TensorData::from_raw(dtype, vec![], bytes).into(),
+                    ),
+                );
+                inputs.push(Some(id));
+            }
+        }
+        inputs.push(Some(input));
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            static_shape(input_shape.clone()),
+        );
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+        if op == "Scan" {
+            node.attributes
+                .insert("num_scan_inputs".into(), Attribute::Int(1));
+        }
+        let node = graph.insert_node(node);
+        graph.subgraphs.insert((node, "body".into()), body);
+        let ep = auto_detect_cpu_ep().unwrap();
+        let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
+        let source = weights
+            .bytes(&executor.graph.initializers[&bank])
+            .unwrap()
+            .as_ptr();
+        let input =
+            Tensor::from_f32(&input_shape, &vec![0.; input_shape.iter().product()]).unwrap();
+        let expected = if op == "Loop" {
+            vec![3., 6.]
+        } else {
+            vec![1., 2., 1., 2., 1., 2.]
+        };
+        for run in 1..=2 {
+            assert_eq!(
+                executor.run(&[("input", &input)]).unwrap()[0].to_vec_f32(),
+                expected,
+                "{op}"
+            );
+            let child = &executor.subgraph_execs[&(node, "body".into())];
+            assert!(
+                child.capture_names.is_empty(),
+                "{op} bank is not a run-scoped capture"
+            );
+            assert!(Arc::ptr_eq(&child.weights, &weights));
+            assert!(Arc::ptr_eq(&child.ep, &ep));
+            assert_eq!(child.stats().runs, run * 3, "{op} executes every iteration");
+            for plan in &child.compiled {
+                let (id, weight) = plan
+                    .exec
+                    .graph
+                    .initializers
+                    .iter()
+                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .unwrap();
+                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.exec.buffers[id].is_borrowed());
+                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+            }
+        }
+    }
+    drop(weights);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn run_input_scope_restores_borrowed_storage_after_kernel_error_or_unwind() {
+    for stage in [2, 3] {
+        let (mut executor, _, first, second) = run_storage_fixture(stage);
+        let a = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+        let b = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+        assert!(
+            (a.as_bytes().as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment)
+        );
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.run(&[("first", &a), ("second", &b)])
+        }));
+        if stage == 3 {
+            let panic = outcome.expect_err("injected kernel panic must unwind");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"forced output kernel panic")
+            );
+        } else {
+            assert!(
+                outcome
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("forced output kernel execution failure")
+            );
+        }
+        assert!(
+            executor.parked_input_buffers.is_empty(),
+            "stage {stage}: every caller-backed loan must end before unwinding reaches the caller"
+        );
+        for value in [first, second] {
+            assert!(!executor.buffers[&value].is_borrowed());
+        }
+        assert_ne!(
+            executor.buffers[&first].as_ptr().cast::<u8>(),
+            a.as_bytes().as_ptr()
+        );
+        assert!(matches!(
+            executor.workspace_completion,
+            WorkspaceCompletion::Pending
+        ));
+        drop(a);
+        drop(b);
+        let a = Tensor::from_f32(&[64], &[3.; 64]).unwrap();
+        let b = Tensor::from_f32(&[64], &[4.; 64]).unwrap();
+        let outputs = executor.run(&[("first", &a), ("second", &b)]).unwrap();
+        assert_eq!(outputs[0].as_bytes(), &[0x5a; 12]);
+        assert_eq!(outputs[1].as_bytes(), b.as_bytes());
+        assert!(executor.parked_input_buffers.is_empty());
+    }
+}
+
+#[test]
+fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
+    let ep = Arc::new(OutputWorkspaceProbeEp {
+        deferred: false,
+        failure: Arc::new(AtomicU8::new(3)),
+        cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        plans: Default::default(),
+    });
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([64]));
+    graph.add_input(input);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.set_initializer(
+        condition,
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(DataType::Bool, vec![], vec![1]).into(),
+        ),
+    );
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("input", DataType::Float32, static_shape([64]));
+        let out = body.create_named_value("child_output", DataType::Float32, static_shape([3]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "OutputWorkspaceProbe",
+            vec![Some(capture)],
+            vec![out],
+        ));
+        body.add_output(out);
+        graph.subgraphs.insert((node, name.into()), body);
+    }
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let tensor = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+    assert!(
+        (tensor.as_bytes().as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment)
+    );
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run(&[("input", &tensor)])
+    }));
+    assert!(outcome.is_err(), "nested kernel must execute and unwind");
+    assert!(executor.parked_input_buffers.is_empty());
+    assert!(!executor.buffers[&input].is_borrowed());
+    let child = &executor.subgraph_execs[&(node, "then_branch".into())];
+    assert_eq!(
+        child.compiled.len(),
+        1,
+        "must reach the actual child executor"
+    );
+    let nested = &child.compiled[0].exec;
+    assert!(nested.parked_input_buffers.is_empty());
+    assert!(!nested.buffers[&nested.input_index["input"]].is_borrowed());
+    assert!(nested.parent_workspace_policy.is_none());
+    assert!(matches!(
+        nested.workspace_completion,
+        WorkspaceCompletion::Pending
+    ));
+    drop(tensor);
+    let next = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+    assert_eq!(
+        executor.run(&[("input", &next)]).unwrap()[0].as_bytes(),
+        &[0x5a; 12]
+    );
+}
+
+#[test]
+fn input_loan_cleanup_drains_all_aliases_even_after_provider_deallocation_error() {
+    let (mut executor, ep, first, second) = run_storage_fixture(0);
+    let resolved = executor.resolve_all(&HashMap::new()).unwrap();
+    executor.size_buffers(&resolved).unwrap();
+    let a = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
+    let b = Tensor::from_f32(&[64], &[2.; 64]).unwrap();
+    let mut originals = HashMap::new();
+    for (vid, tensor) in [(first, &a), (second, &b)] {
+        let slot = executor.buffers.get_mut(&vid).unwrap();
+        originals.insert(vid, slot.as_ptr());
+        // SAFETY: both caller tensors outlive cleanup, these handles are
+        // read-only and non-owning, and their owned buffers are parked below.
+        let borrowed = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                tensor.as_bytes().as_ptr() as *mut std::ffi::c_void,
+                slot.device(),
+                tensor.as_bytes().len(),
+                TensorLayout::contiguous().alignment,
+            )
+        };
+        let owned = std::mem::replace(slot, borrowed);
+        executor.parked_input_buffers.push((vid, owned));
+    }
+    // A sequence operation may replace a borrowed slot with a new owned buffer.
+    // Cleanup must preserve the replacement and free the parked original.
+    let replacement = ep
+        .allocate(b.as_bytes().len(), TensorLayout::contiguous().alignment)
+        .unwrap();
+    let replacement_ptr = replacement.as_ptr();
+    let borrowed = executor.buffers.insert(second, replacement).unwrap();
+    assert!(borrowed.is_borrowed());
+    ep.failure.store(9, Ordering::SeqCst);
+    let error = executor.unbind_borrowed_inputs().unwrap_err().to_string();
+    assert!(
+        error.contains("forced parked buffer deallocation error")
+            && error.contains("second")
+            && error.contains("output_workspace_probe")
+            && error.contains("inspect the provider allocator"),
+        "{error}"
+    );
+    assert_eq!(
+        ep.failure.load(Ordering::SeqCst),
+        0,
+        "the fallible provider callback must actually execute"
+    );
+    assert!(
+        executor.parked_input_buffers.is_empty(),
+        "a callback error must not leave later loans installed"
+    );
+    assert_eq!(executor.buffers[&first].as_ptr(), originals[&first]);
+    assert_eq!(executor.buffers[&second].as_ptr(), replacement_ptr);
+    for vid in [first, second] {
+        assert!(!executor.buffers[&vid].is_borrowed());
+    }
+    executor.unbind_borrowed_inputs().unwrap();
 }

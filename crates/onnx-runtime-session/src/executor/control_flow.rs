@@ -68,6 +68,77 @@ impl Drop for ChildWorkspaceLoan<'_> {
     }
 }
 
+/// Close immutable lexical captures over their existing storage owners before
+/// preparing run-scoped captures. A nearer dynamic definition is never skipped.
+fn close_immutable_captures(
+    body: &mut Graph,
+    parent: &Graph,
+    parent_names: &HashMap<String, ValueId>,
+    weights: &WeightStore,
+) -> Result<()> {
+    for name in body.required_outer_names() {
+        let Some(&source) = parent_names.get(&name) else {
+            continue;
+        };
+        if parent.value(source).producer.is_some() || !parent.is_constant_initializer(source) {
+            continue;
+        }
+        let Some(weight) = parent.initializers.get(&source) else {
+            continue; // Sparse storage is not a readable dense bank.
+        };
+        if weights.bytes(weight).is_none() {
+            continue; // Unbound storage cannot become an execution capability.
+        }
+        let existing = body
+            .values
+            .iter()
+            .find(|(_, value)| value.name.as_deref() == Some(&name))
+            .map(|(id, _)| id);
+        let target = if let Some(id) = existing {
+            let value = body.value(id);
+            // required_outer_names already excludes these local definitions;
+            // keep the ownership guard explicit at the mutation boundary too.
+            if value.producer.is_some() || body.inputs.contains(&id) || body.is_initializer(id) {
+                continue;
+            }
+            let dtype_conflict = value
+                .tensor_dtype()
+                .is_some_and(|dtype| dtype != weight.dtype());
+            let shape_conflict = value.tensor_shape().is_some_and(|shape| {
+                shape.len() != weight.dims().len()
+                    || shape.iter().zip(weight.dims()).any(|(dim, expected)| {
+                        dim.as_static().is_some_and(|actual| actual != *expected)
+                    })
+            });
+            if dtype_conflict || shape_conflict {
+                return Err(SessionError::UnsupportedModel {
+                    reason: format!(
+                        "control-flow capture '{name}' declares {:?} shape {:?}, conflicting with immutable ancestor initializer {:?} shape {:?}; correct the child capture declaration",
+                        value.tensor_dtype(),
+                        value.tensor_shape(),
+                        weight.dtype(),
+                        weight.dims()
+                    ),
+                });
+            }
+            id
+        } else {
+            // Descendant-only captures still need an owner in this scope.
+            body.create_named_value(
+                &name,
+                weight.dtype(),
+                weight.dims().iter().copied().map(Dim::Static).collect(),
+            )
+        };
+        body.value_mut(target).set_tensor_facts(
+            weight.dtype(),
+            weight.dims().iter().copied().map(Dim::Static).collect(),
+        );
+        body.set_initializer(target, weight.clone());
+    }
+    Ok(())
+}
+
 impl ChildExecutor {
     /// Create the reusable wrapper for a loaded subgraph body.
     ///
@@ -694,12 +765,12 @@ impl Executor {
         self.store_raw_tensor_output(vid, dtype, dims, bytes, resolved, external)
     }
 
-    /// Prepare one selected control-flow subgraph and materialize only the free
-    /// variables that body actually captures. This avoids copying every named
-    /// value in the enclosing graph and, for Loop/Scan, keeps captures stable
-    /// across all iterations.
+    /// Prepare the child template before materializing captures, so immutable
+    /// ancestor initializers share their existing owners even on the first run.
+    /// Only dynamic free variables are copied; for Loop/Scan those captures stay
+    /// stable across all iterations.
     pub(super) fn prepare_subgraph(
-        &self,
+        &mut self,
         node_id: NodeId,
         attr_key: &str,
         resolved: &HashMap<ValueId, Vec<usize>>,
@@ -707,15 +778,8 @@ impl Executor {
         external: &ExternalBindings,
     ) -> Result<PreparedSubgraph> {
         let key = (node_id, attr_key.into());
-        let body = self.graph.subgraphs.get(&key).ok_or_else(|| {
-            SessionError::Internal(format!(
-                "control-flow node #{} references missing subgraph '{attr_key}'",
-                node_id.0
-            ))
-        })?;
-
-        let mut scope_names = body.required_outer_names().into_iter().collect::<Vec<_>>();
-        scope_names.sort();
+        self.ensure_subgraph_executor(&key)?;
+        let scope_names = self.subgraph_execs[&key].capture_names.clone();
         let mut captures = HashMap::with_capacity(scope_names.len());
         for name in scope_names {
             let tensor = if let Some(&vid) = self.name_index.get(&name) {
@@ -744,28 +808,20 @@ impl Executor {
         Ok(PreparedSubgraph { key, captures })
     }
 
-    /// Run a prepared control-flow body with changing formal inputs. Captures and
-    /// signature metadata are reused; only a concrete shape change rebuilds the
-    /// child executor.
-    pub(super) fn run_subgraph(
+    fn ensure_subgraph_executor(
         &mut self,
-        prepared: &PreparedSubgraph,
-        formal_inputs: &[&Tensor],
-    ) -> Result<Vec<Tensor>> {
-        if !self.subgraph_execs.contains_key(&prepared.key) {
-            let body = self
-                .graph
-                .subgraphs
-                .get(&prepared.key)
-                .cloned()
-                .ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "control-flow node #{} has no registered subgraph '{}'",
-                        prepared.key.0.0, prepared.key.1
-                    ))
-                })?;
+        key: &(NodeId, onnx_runtime_ir::GraphAttribute),
+    ) -> Result<()> {
+        if !self.subgraph_execs.contains_key(key) {
+            let mut body = self.graph.subgraphs.get(key).cloned().ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "control-flow node #{} has no registered subgraph '{}'",
+                    key.0.0, key.1
+                ))
+            })?;
+            close_immutable_captures(&mut body, &self.graph, &self.name_index, &self.weights)?;
             let mut child = ChildExecutor::new(
-                format!("node#{}/{}", prepared.key.0.0, prepared.key.1),
+                format!("node#{}/{}", key.0.0, key.1),
                 body,
                 self.graph.opset_imports.clone(),
                 self.weights.clone(),
@@ -774,9 +830,20 @@ impl Executor {
             )?;
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
-            self.subgraph_execs.insert(prepared.key.clone(), child);
+            self.subgraph_execs.insert(key.clone(), child);
         }
 
+        Ok(())
+    }
+
+    /// Run a prepared control-flow body with changing formal inputs. Captures and
+    /// signature metadata are reused; only a concrete shape change rebuilds the
+    /// child executor.
+    pub(super) fn run_subgraph(
+        &mut self,
+        prepared: &PreparedSubgraph,
+        formal_inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>> {
         self.restore_completed_workspaces();
         let replacement = self.workspace_replacement();
         let owners = self.workspaces.active_mut();
@@ -1893,5 +1960,169 @@ impl TensorStackAccumulator {
             dtype,
         )?;
         Ok((dtype, shape, bytes))
+    }
+}
+
+#[cfg(test)]
+mod initializer_capture_tests {
+    use super::*;
+    use onnx_runtime_ir::{TensorData, static_shape};
+
+    fn close(body: &mut Graph, parent: &Graph, weights: &WeightStore) -> Result<()> {
+        let names = parent
+            .values
+            .iter()
+            .filter_map(|(id, value)| value.name.clone().map(|name| (name, id)))
+            .collect();
+        close_immutable_captures(body, parent, &names, weights)
+    }
+
+    fn parent() -> (Graph, ValueId, Arc<TensorData>) {
+        let mut parent = Graph::new();
+        let bank = parent.create_named_value("bank", DataType::Float32, static_shape([2]));
+        let payload = Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [1f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ));
+        parent.set_initializer(bank, WeightRef::Inline(payload.clone()));
+        (parent, bank, payload)
+    }
+
+    fn body() -> (Graph, ValueId) {
+        let mut body = Graph::new();
+        let bank = body.create_named_value("bank", DataType::Float32, static_shape([2]));
+        let output = body.create_named_value("output", DataType::Float32, static_shape([2]));
+        body.insert_node(Node::new(NodeId(0), "Relu", vec![Some(bank)], vec![output]));
+        body.add_output(output);
+        (body, bank)
+    }
+
+    #[test]
+    fn immutable_capture_retains_the_exact_inline_owner_and_identity() {
+        let (parent, _, payload) = parent();
+        let (mut body, bank) = body();
+        close(&mut body, &parent, &WeightStore::new()).unwrap();
+        assert!(body.required_outer_names().is_empty());
+        let WeightRef::Inline(owner) = &body.initializers[&bank] else {
+            panic!("inline owner")
+        };
+        assert!(Arc::ptr_eq(owner, &payload));
+        drop(parent);
+        drop(payload);
+        assert_eq!(owner.data.len(), 8);
+        assert_eq!(body.node(NodeId(0)).inputs, [Some(bank)]);
+    }
+
+    #[test]
+    fn mutable_defaults_and_nearer_dynamic_definitions_are_never_sealed() {
+        let (mut parent, bank, _) = parent();
+        parent.add_input(bank);
+        let (mut body, _) = body();
+        close(&mut body, &parent, &WeightStore::new()).unwrap();
+        assert!(body.initializers.is_empty());
+        assert!(body.required_outer_names().contains("bank"));
+        parent.initializers.remove(&bank);
+        close(&mut body, &parent, &WeightStore::new()).unwrap();
+        assert!(body.initializers.is_empty());
+    }
+
+    #[test]
+    fn produced_ancestor_is_never_treated_as_immutable_storage() {
+        let (mut parent, bank, _) = parent();
+        let input = parent.create_named_value("dynamic", DataType::Float32, static_shape([2]));
+        parent.add_input(input);
+        parent.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![bank],
+        ));
+        let (mut child, _) = body();
+        close(&mut child, &parent, &WeightStore::new()).unwrap();
+        assert!(child.initializers.is_empty());
+        assert!(child.required_outer_names().contains("bank"));
+    }
+
+    #[test]
+    fn local_formals_initializers_and_producers_shadow_ancestor_storage() {
+        for mode in 0..3 {
+            let (parent, _, ancestor) = parent();
+            let (mut body, bank) = body();
+            match mode {
+                0 => body.add_input(bank),
+                1 => body.set_initializer(
+                    bank,
+                    WeightRef::Unresolved {
+                        dtype: DataType::Float32,
+                        dims: vec![2],
+                    },
+                ),
+                _ => {
+                    let input =
+                        body.create_named_value("dynamic", DataType::Float32, static_shape([2]));
+                    body.add_input(input);
+                    body.insert_node(Node::new(
+                        NodeId(1),
+                        "Identity",
+                        vec![Some(input)],
+                        vec![bank],
+                    ));
+                }
+            }
+            close(&mut body, &parent, &WeightStore::new()).unwrap();
+            assert!(
+                !matches!(body.initializers.get(&bank), Some(WeightRef::Inline(owner)) if Arc::ptr_eq(owner, &ancestor))
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_storage_stays_dynamic_and_conflicting_declarations_fail() {
+        let (mut parent, bank, _) = parent();
+        parent.set_initializer(
+            bank,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![2],
+            },
+        );
+        let (mut child, _) = body();
+        close(&mut child, &parent, &WeightStore::new()).unwrap();
+        assert!(child.initializers.is_empty());
+        let (parent, _, _) = self::parent();
+        for (dtype, dims) in [(DataType::Int64, vec![2]), (DataType::Float32, vec![3])] {
+            let (mut child, bank) = body();
+            child
+                .value_mut(bank)
+                .set_tensor_facts(dtype, static_shape(dims));
+            let error = close(&mut child, &parent, &WeightStore::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("capture 'bank'")
+                    && error.contains("correct the child capture declaration"),
+                "{error}"
+            );
+            assert!(child.initializers.is_empty());
+        }
+    }
+
+    #[test]
+    fn descendant_only_capture_shares_the_owner_through_each_scope() {
+        let (parent, _, payload) = parent();
+        let (grandchild, bank) = body();
+        let mut middle = Graph::new();
+        middle
+            .subgraphs
+            .insert((NodeId(0), "body".into()), grandchild);
+        close(&mut middle, &parent, &WeightStore::new()).unwrap();
+        assert!(middle.required_outer_names().is_empty());
+        let mut grandchild = middle.subgraphs[&(NodeId(0), "body".into())].clone();
+        close(&mut grandchild, &middle, &WeightStore::new()).unwrap();
+        let WeightRef::Inline(owner) = &grandchild.initializers[&bank] else {
+            panic!("inline owner")
+        };
+        assert!(Arc::ptr_eq(owner, &payload));
     }
 }

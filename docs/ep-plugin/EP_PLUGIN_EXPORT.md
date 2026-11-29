@@ -390,10 +390,28 @@ and registered subgraphs receive the owned graph. Immutable payload owners are
 shared; no ORT pointer survives the callback, byte arrays stay excluded, and the
 callback root graph keeps its original bindings.
 
+Body-local initializer identity is retained independently of payload availability.
+`WeightRef::Unresolved` records a proven local initializer's dtype and shape when
+its source has not supplied storage. It remains a local constant, including when
+it shadows an ancestor's tensor name. Bounded immutable metadata binds directly
+to an existing local initializer identity; boundary values still receive private
+aliases. Literal matching reports missing storage, encoding rejects the unbound
+initializer, and native execution requires explicit storage binding. Diagnostic
+text round trips preserve the unresolved state rather than fabricating bytes.
+
+When ORT exposes current external-file metadata, the reader retains a
+`WeightRef::External` reference. It copies native filesystem paths and validates
+static dtype/shape bytes, nonnegative offsets and checked ranges. A relative
+weight location requires the absolute source model path reported by ORT. Each
+external-info object is released; this path never obtains initializer values or
+tensor payloads. A native compiler can resolve file references through the
+existing read-only WeightStore mapping seam. ORT graph/value pointers never
+become retained weight storage.
+
 The shared mock's real-ORT If test verifies whole-graph transport and dispatch.
 The production CPU plugin still needs a general control-flow graph compiler;
 retaining these facts supplies matching input rather than implementing that
-compiler. Large body-local initializer binding and parent-scope constant facts
+compiler. Large inline body-local initializer binding and parent-scope constant facts
 must be handled explicitly in that work.
 
 Opset-13+ Unsqueeze with runtime axes uses the native shape registry, including

@@ -37,6 +37,47 @@ def metadata(packages: list[dict]):
 
 
 class PublishOrderTests(unittest.TestCase):
+    def test_path_only_dev_dependency_is_omitted_but_explicit_wildcard_is_not(self):
+        dependency = {"name": "helper", "kind": "dev", "req": "*"}
+        for declaration, expected in [
+            ({"path": "../helper"}, False),
+            ({"path": "../helper", "version": "*"}, True),
+            ("*", True),
+        ]:
+            with self.subTest(declaration=declaration):
+                self.assertEqual(check_publish_order.versioned_dev_dependency(
+                    dependency, {"dev-dependencies": {"helper": declaration}}, {}
+                ), expected)
+
+    def test_inherited_renamed_target_dev_dependency_uses_workspace_version(self):
+        dependency = {"name": "helper", "rename": "alias", "target": 'cfg( unix )'}
+        manifest = {"target": {"cfg(unix)": {"dev-dependencies": {
+            "alias": {"workspace": True}
+        }}}}
+        for declaration, expected in [
+            ({"path": "helper"}, False),
+            ({"path": "helper", "version": "*"}, True),
+        ]:
+            with self.subTest(declaration=declaration):
+                self.assertEqual(check_publish_order.versioned_dev_dependency(
+                    dependency, manifest, {"workspace": {"dependencies": {"alias": declaration}}}
+                ), expected)
+
+    def test_missing_dev_declaration_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "cannot find dev-dependency declaration 'helper'"):
+            check_publish_order.versioned_dev_dependency({"name": "helper"}, {}, {})
+
+    def test_explicit_wildcard_dev_dependency_still_requires_publication(self):
+        consumer = package("consumer", "/repo/consumer/Cargo.toml",
+                           dependencies=[("helper", "dev")])
+        consumer["dependencies"][0].update(req="*", publish_omitted=False)
+        graph = metadata([consumer, package("helper", "/repo/helper/Cargo.toml", publish=[])])
+        problems, edges = check_publish_order.validate_publish_order(
+            ["consumer"], graph, frozenset()
+        )
+        self.assertTrue(any("helper, which is omitted" in problem for problem in problems), problems)
+        self.assertEqual(edges, 1)
+
     def test_managed_compiler_is_an_owned_dependency_published_before_engine(self):
         packages = [
             package("onnx-genai-llguidance", "/repo/vendor/llguidance/Cargo.toml"),
@@ -147,6 +188,7 @@ class PublishOrderTests(unittest.TestCase):
             ),
             package("test-helper", "/repo/test-helper/Cargo.toml", publish=[]),
         ]
+        packages[0]["dependencies"][0]["publish_omitted"] = True
         graph = metadata(packages)
 
         problems, edges = check_publish_order.validate_publish_order(

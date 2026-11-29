@@ -545,6 +545,9 @@ fn encode_weight(
     weights: Option<&WeightStore>,
 ) -> Result<TensorProto, LoaderError> {
     match weight {
+        WeightRef::Unresolved { dtype, dims } => Err(LoaderError::GraphBuild(format!(
+            "initializer {name:?} has unresolved {dtype:?} storage for shape {dims:?}; bind inline or external storage before encoding the model"
+        ))),
         WeightRef::Inline(t) => {
             let mut tp = encode_tensor(t);
             tp.name = name;

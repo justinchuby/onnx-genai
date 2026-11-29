@@ -1916,7 +1916,10 @@ impl Executor {
                 continue;
             }
             let bytes = weights.bytes(weight).ok_or_else(|| {
-                SessionError::Internal(format!("weight bytes unavailable for value#{}", vid.0))
+                SessionError::Internal(format!(
+                    "initializer {:?} (value#{}) has no bound storage for {dtype:?} shape {:?}; bind unresolved references to inline data or attach the mapped external WeightStore before building the executor",
+                    value.name.as_deref().unwrap_or("<unnamed>"), vid.0, weight.dims(),
+                ))
             })?;
             if initializer_span.is_some() {
                 initializer_count += 1;

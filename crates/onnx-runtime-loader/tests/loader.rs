@@ -659,6 +659,9 @@ fn load_bytes_with_weights_inline_survives() {
                 found_inline = true;
             }
             WeightRef::External { .. } => {}
+            WeightRef::Unresolved { .. } => {
+                panic!("loading an embedded initializer must retain its readable storage");
+            }
         }
     }
     assert!(found_inline, "expected at least one inline initializer");

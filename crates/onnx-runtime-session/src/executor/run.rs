@@ -17,6 +17,26 @@ fn activation_memory_planning_enabled() -> bool {
     phase_profile::activation_plan_enabled()
 }
 
+/// Own the executor borrow for the entire run so no caller-backed buffer can
+/// survive a return or unwind. Successful runs report cleanup errors explicitly;
+/// Drop is the final unwind/early-return safety net and never installs storage.
+struct RunInputScope<'a> {
+    executor: &'a mut Executor,
+    returned: bool,
+}
+
+impl Drop for RunInputScope<'_> {
+    fn drop(&mut self) {
+        if !self.returned {
+            self.executor.workspace_completion = WorkspaceCompletion::Pending;
+        }
+        // Drain all loans even when provider deallocation reports an error.
+        // During unwind the original panic remains the primary failure.
+        let _ = self.executor.unbind_borrowed_inputs();
+        self.executor.string_values.clear();
+    }
+}
+
 impl Executor {
     pub(super) fn begin_device_validation_submission(
         &mut self,
@@ -70,6 +90,31 @@ impl Executor {
     }
 
     pub(super) fn run_scoped_mode(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        outer_scope: &HashMap<String, Tensor>,
+        external: &ExternalBindings,
+        mode: RunMode,
+        validation_submission: Option<DeviceValidationSubmission>,
+        artifact_requirement: Option<CapturedProviderArtifactRequirement>,
+    ) -> Result<ScopedRunResult> {
+        let mut scope = RunInputScope {
+            executor: self,
+            returned: false,
+        };
+        let result = scope.executor.run_scoped_mode_inner(
+            inputs,
+            outer_scope,
+            external,
+            mode,
+            validation_submission,
+            artifact_requirement,
+        );
+        scope.returned = true;
+        result
+    }
+
+    fn run_scoped_mode_inner(
         &mut self,
         inputs: &[(&str, &Tensor)],
         outer_scope: &HashMap<String, Tensor>,
@@ -731,8 +776,8 @@ impl Executor {
                 .get_mut(&vid)
                 .expect("sized input backing remains installed");
             // SAFETY: the caller's Tensor outlives this run; classification above
-            // proved alignment, range and read-only use. Normal run cleanup
-            // restores the owned backing before this call releases `inputs`.
+            // proved alignment, range and read-only use. RunInputScope restores
+            // owned backing on return or unwind before `inputs` can be released.
             let borrowed = unsafe {
                 DeviceBuffer::from_borrowed_parts(
                     bytes.as_ptr() as *mut std::ffi::c_void,
@@ -758,6 +803,7 @@ impl Executor {
     /// deallocated; `DeviceBuffer` has no `Drop`, and `deallocate` is a no-op
     /// free for borrowed handles anyway.
     pub(super) fn unbind_borrowed_inputs(&mut self) -> Result<()> {
+        let mut first_error = None;
         while let Some((vid, owned)) = self.parked_input_buffers.pop() {
             match self.buffers.insert(vid, owned) {
                 // The expected case: the borrowed alias is dropped (it owns
@@ -772,12 +818,20 @@ impl Executor {
                         .buffers
                         .insert(vid, installed)
                         .expect("value was just inserted");
-                    self.ep.deallocate(parked)?;
+                    if let Err(error) = self.ep.deallocate(parked) {
+                        first_error.get_or_insert_with(|| SessionError::Internal(format!(
+                            "restore input {:?} (value#{}) after runtime storage replacement: provider '{}' failed to release its parked allocation: {error}; inspect the provider allocator before reusing this executor",
+                            self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>"), vid.0, self.ep.name()
+                        )));
+                    }
                 }
                 None => {}
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
