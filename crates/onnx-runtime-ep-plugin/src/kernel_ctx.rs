@@ -124,13 +124,13 @@ pub(crate) fn validate_dims(
 /// EP: even a zero-length Rust slice requires a non-null aligned pointer.
 fn present_tensor_data(
     data: *const c_void,
-    has_zero_elements: bool,
+    shape: &[usize],
     context: impl std::fmt::Display,
 ) -> Result<*const c_void, String> {
     if !data.is_null() {
         return Ok(data);
     }
-    if has_zero_elements {
+    if shape.contains(&0) {
         // All supported raw numeric element alignments fit u128 alignment.
         // This pointer represents zero accessible bytes and is never dereferenced.
         return Ok(std::ptr::dangling::<u128>().cast());
@@ -458,7 +458,7 @@ pub(crate) unsafe fn read_inputs_into(
         // `shape` and `strides` are `DimVec`s, so an ordinary rank costs no
         // allocation at all; only a tensor of rank > `INLINE_RANK` reaches the
         // allocator, and then it is charged below.
-        let (shape, elements, _) = validate_dims(dims, dtype, format_args!("input {i}"))?;
+        let (shape, _, _) = validate_dims(dims, dtype, format_args!("input {i}"))?;
         let strides = contiguous_strides(&shape).map_err(|e| format!("input {i} strides: {e}"))?;
         crate::dispatch_probe::count_n(
             crate::dispatch_probe::Event::DispatchAlloc,
@@ -474,7 +474,7 @@ pub(crate) unsafe fn read_inputs_into(
         }
         let data = present_tensor_data(
             data,
-            elements == 0,
+            &shape,
             format_args!("input {i} dtype {dtype:?} shape {shape:?}"),
         )?;
         let device = unsafe { value_device(api, value, i) }?;
@@ -578,7 +578,7 @@ pub(crate) unsafe fn allocate_output(
     }
     let data = present_tensor_data(
         data.cast_const(),
-        shape.contains(&0),
+        shape,
         format_args!("output {index} dtype {dtype:?} shape {shape:?}"),
     )?
     .cast_mut();
@@ -1149,9 +1149,9 @@ mod tests {
     #[test]
     fn normalization_preserves_existing_nonnull_storage() {
         let data = std::ptr::dangling::<u128>().cast::<c_void>();
-        for empty in [false, true] {
+        for shape in [&[2usize, 3][..], &[2, 0, 3][..]] {
             assert_eq!(
-                present_tensor_data(data, empty, "input storage").unwrap(),
+                present_tensor_data(data, shape, "input storage").unwrap(),
                 data
             );
         }
@@ -1939,6 +1939,150 @@ mod tests {
             );
         }
     }
+    #[cfg(target_pointer_width = "64")]
+    mod stride_preflight_tests {
+        use super::*;
+        thread_local! {
+            static INPUT_DATA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static OUTPUT_ALLOC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static OUTPUT_DATA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        static BAD_DIMS: [i64; 3] = [0, i64::MAX, i64::MAX];
+        unsafe extern "C" fn bad_reference(
+            _: *const ort::OrtValue,
+            dtype: *mut ort::ONNXTensorElementDataType,
+            dims: *mut *const i64,
+            count: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *dtype = ORT_ELEM_FLOAT;
+                *dims = BAD_DIMS.as_ptr();
+                *count = 3;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn bad_dims(
+            _: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut i64,
+            count: usize,
+        ) -> ort::OrtStatusPtr {
+            let n = count.min(3);
+            unsafe {
+                std::ptr::copy_nonoverlapping(BAD_DIMS.as_ptr(), out, n);
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn input_data(
+            value: *const ort::OrtValue,
+            out: *mut *const std::ffi::c_void,
+        ) -> ort::OrtStatusPtr {
+            INPUT_DATA.with(|n| n.set(n.get() + 1));
+            unsafe { fake_get_tensor_data(value, out) }
+        }
+        unsafe extern "C" fn output_alloc(
+            ctx: *mut ort::OrtKernelContext,
+            index: usize,
+            dims: *const i64,
+            count: usize,
+            out: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            OUTPUT_ALLOC.with(|n| n.set(n.get() + 1));
+            unsafe { fake_get_output(ctx, index, dims, count, out) }
+        }
+        unsafe extern "C" fn output_data(
+            value: *mut ort::OrtValue,
+            out: *mut *mut std::ffi::c_void,
+        ) -> ort::OrtStatusPtr {
+            OUTPUT_DATA.with(|n| n.set(n.get() + 1));
+            unsafe { fake_get_mutable_data(value, out) }
+        }
+        #[test]
+        fn both_input_shape_routes_reject_suffix_before_reading_data_then_recover() {
+            let _guard = shape_counters_reset();
+            let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+            for borrowed in [false, true] {
+                let mut api = api_with_both_shape_routes();
+                api.GetTensorData = Some(input_data);
+                if borrowed {
+                    api.GetTensorElementTypeAndShapeDataReference = Some(bad_reference);
+                } else {
+                    api.GetTensorElementTypeAndShapeDataReference = None;
+                    api.GetDimensions = Some(bad_dims);
+                }
+                INPUT_DATA.with(|n| n.set(0));
+                let error = unsafe { read_inputs(&api, ctx) }
+                    .err()
+                    .expect("bad suffix must fail");
+                assert!(
+                    error.contains("input 0")
+                        && error.contains("axis 0")
+                        && error.contains("suffix product"),
+                    "{error}"
+                );
+                assert_eq!(INPUT_DATA.with(std::cell::Cell::get), 0);
+                if borrowed {
+                    api.GetTensorElementTypeAndShapeDataReference = Some(counting_shape_reference);
+                } else {
+                    api.GetDimensions = Some(legacy_get_dims);
+                }
+                let input = unsafe { read_inputs(&api, ctx) }.expect("legal call after refusal");
+                assert_eq!(input[0].shape.as_slice(), &[2, 3, 4]);
+                assert_eq!(INPUT_DATA.with(std::cell::Cell::get), 1);
+            }
+        }
+        #[test]
+        fn outputs_refuse_suffix_and_ort_dimension_overflow_before_external_allocation() {
+            let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+            api.KernelContext_GetOutput = Some(output_alloc);
+            api.GetTensorMutableData = Some(output_data);
+            let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+            OUTPUT_ALLOC.with(|n| n.set(0));
+            OUTPUT_DATA.with(|n| n.set(0));
+            let error = unsafe {
+                allocate_output(
+                    &api,
+                    ctx,
+                    2,
+                    &[0, i64::MAX as usize, i64::MAX as usize],
+                    DataType::Float32,
+                    false,
+                )
+            }
+            .err()
+            .expect("bad suffix must fail");
+            assert!(
+                error.contains("output 2")
+                    && error.contains("axis 0")
+                    && error.contains("suffix product"),
+                "{error}"
+            );
+            let error =
+                unsafe { allocate_output(&api, ctx, 3, &[usize::MAX], DataType::Uint2, false) }
+                    .err()
+                    .expect("ORT dimension must not wrap");
+            assert!(
+                error.contains("output 3") && error.contains("dimension range"),
+                "{error}"
+            );
+            assert_eq!(
+                (
+                    OUTPUT_ALLOC.with(std::cell::Cell::get),
+                    OUTPUT_DATA.with(std::cell::Cell::get)
+                ),
+                (0, 0)
+            );
+            let out = unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, false) }
+                .expect("legal output after refusal");
+            assert_eq!(out.strides.as_slice(), &[2, 1]);
+            assert_eq!(
+                (
+                    OUTPUT_ALLOC.with(std::cell::Cell::get),
+                    OUTPUT_DATA.with(std::cell::Cell::get)
+                ),
+                (1, 1)
+            );
+        }
+    }
 }
 
 /// A hand-built `OrtApi` that answers just enough of the C API for
@@ -2185,150 +2329,5 @@ mod dispatch_cost {
         assert_eq!(a[0].strides, b[0].strides);
         assert_eq!(a[0].dtype, b[0].dtype);
         assert_eq!(a[0].data_ptr, b[0].data_ptr);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    mod stride_preflight_tests {
-        use super::*;
-        thread_local! {
-            static INPUT_DATA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-            static OUTPUT_ALLOC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-            static OUTPUT_DATA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
-        static BAD_DIMS: [i64; 3] = [0, i64::MAX, i64::MAX];
-        unsafe extern "C" fn bad_reference(
-            _: *const ort::OrtValue,
-            dtype: *mut ort::ONNXTensorElementDataType,
-            dims: *mut *const i64,
-            count: *mut usize,
-        ) -> ort::OrtStatusPtr {
-            unsafe {
-                *dtype = ORT_ELEM_FLOAT;
-                *dims = BAD_DIMS.as_ptr();
-                *count = 3;
-            }
-            std::ptr::null_mut()
-        }
-        unsafe extern "C" fn bad_dims(
-            _: *const ort::OrtTensorTypeAndShapeInfo,
-            out: *mut i64,
-            count: usize,
-        ) -> ort::OrtStatusPtr {
-            let n = count.min(3);
-            unsafe {
-                std::ptr::copy_nonoverlapping(BAD_DIMS.as_ptr(), out, n);
-            }
-            std::ptr::null_mut()
-        }
-        unsafe extern "C" fn input_data(
-            value: *const ort::OrtValue,
-            out: *mut *const std::ffi::c_void,
-        ) -> ort::OrtStatusPtr {
-            INPUT_DATA.with(|n| n.set(n.get() + 1));
-            unsafe { fake_get_tensor_data(value, out) }
-        }
-        unsafe extern "C" fn output_alloc(
-            ctx: *mut ort::OrtKernelContext,
-            index: usize,
-            dims: *const i64,
-            count: usize,
-            out: *mut *mut ort::OrtValue,
-        ) -> ort::OrtStatusPtr {
-            OUTPUT_ALLOC.with(|n| n.set(n.get() + 1));
-            unsafe { fake_get_output(ctx, index, dims, count, out) }
-        }
-        unsafe extern "C" fn output_data(
-            value: *mut ort::OrtValue,
-            out: *mut *mut std::ffi::c_void,
-        ) -> ort::OrtStatusPtr {
-            OUTPUT_DATA.with(|n| n.set(n.get() + 1));
-            unsafe { fake_get_mutable_data(value, out) }
-        }
-        #[test]
-        fn both_input_shape_routes_reject_suffix_before_reading_data_then_recover() {
-            let _guard = shape_counters_reset();
-            let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
-            for borrowed in [false, true] {
-                let mut api = api_with_both_shape_routes();
-                api.GetTensorData = Some(input_data);
-                if borrowed {
-                    api.GetTensorElementTypeAndShapeDataReference = Some(bad_reference);
-                } else {
-                    api.GetTensorElementTypeAndShapeDataReference = None;
-                    api.GetDimensions = Some(bad_dims);
-                }
-                INPUT_DATA.with(|n| n.set(0));
-                let error = unsafe { read_inputs(&api, ctx) }
-                    .err()
-                    .expect("bad suffix must fail");
-                assert!(
-                    error.contains("input 0")
-                        && error.contains("axis 0")
-                        && error.contains("suffix product"),
-                    "{error}"
-                );
-                assert_eq!(INPUT_DATA.with(std::cell::Cell::get), 0);
-                if borrowed {
-                    api.GetTensorElementTypeAndShapeDataReference = Some(counting_shape_reference);
-                } else {
-                    api.GetDimensions = Some(legacy_get_dims);
-                }
-                let input = unsafe { read_inputs(&api, ctx) }.expect("legal call after refusal");
-                assert_eq!(input[0].shape, [2, 3, 4]);
-                assert_eq!(INPUT_DATA.with(std::cell::Cell::get), 1);
-            }
-        }
-        #[test]
-        fn outputs_refuse_suffix_and_ort_dimension_overflow_before_external_allocation() {
-            let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
-            api.KernelContext_GetOutput = Some(output_alloc);
-            api.GetTensorMutableData = Some(output_data);
-            let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
-            OUTPUT_ALLOC.with(|n| n.set(0));
-            OUTPUT_DATA.with(|n| n.set(0));
-            let error = unsafe {
-                allocate_output(
-                    &api,
-                    ctx,
-                    2,
-                    &[0, i64::MAX as usize, i64::MAX as usize],
-                    DataType::Float32,
-                    false,
-                )
-            }
-            .err()
-            .expect("bad suffix must fail");
-            assert!(
-                error.contains("output 2")
-                    && error.contains("axis 0")
-                    && error.contains("suffix product"),
-                "{error}"
-            );
-            let error =
-                unsafe { allocate_output(&api, ctx, 3, &[usize::MAX], DataType::Uint2, false) }
-                    .err()
-                    .expect("ORT dimension must not wrap");
-            assert!(
-                error.contains("output 3") && error.contains("dimension range"),
-                "{error}"
-            );
-            assert_eq!(
-                (
-                    OUTPUT_ALLOC.with(std::cell::Cell::get),
-                    OUTPUT_DATA.with(std::cell::Cell::get)
-                ),
-                (0, 0)
-            );
-            let out = unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, false) }
-                .expect("legal output after refusal");
-            assert_eq!(out.strides, [2, 1]);
-            assert_eq!(
-                (
-                    OUTPUT_ALLOC.with(std::cell::Cell::get),
-                    OUTPUT_DATA.with(std::cell::Cell::get)
-                ),
-                (1, 1)
-            );
-        }
     }
 }
