@@ -611,6 +611,13 @@ impl ChatCompletionRequest {
             .ok_or_else(||anyhow::anyhow!("continue_final_message requires a final assistant message; append the assistant text to continue"))?;
         anyhow::ensure!(
             !last
+                .content
+                .as_ref()
+                .is_some_and(ChatMessageContent::has_tool_references),
+            "continue_final_message cannot resume tool_reference content as a text prefix; disable continuation and provide the full typed conversation"
+        );
+        anyhow::ensure!(
+            !last
                 .tool_calls
                 .as_ref()
                 .is_some_and(|calls| !calls.is_empty()),
@@ -706,8 +713,18 @@ impl ChatCompletionRequest {
         !self.grammar_lazy && self.response_schema().is_some()
     }
 
+    pub(crate) fn has_tool_references(&self) -> bool {
+        self.messages.iter().any(|message| {
+            message
+                .content
+                .as_ref()
+                .is_some_and(ChatMessageContent::has_tool_references)
+        })
+    }
+
     pub(crate) fn has_tool_context(&self) -> bool {
-        self.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+        self.has_tool_references()
+            || self.tools.as_ref().is_some_and(|tools| !tools.is_empty())
             || self.tool_choice.is_some()
             || self.messages.iter().any(|message| {
                 message
@@ -767,7 +784,8 @@ pub enum ChatMessageContent {
 
 /// Content part `type` values this server understands, quoted in every
 /// rejection so a client learns the accepted set from the error alone.
-const SUPPORTED_CONTENT_PART_TYPES: &str = "\"text\", \"image_url\", \"input_audio\"";
+const SUPPORTED_CONTENT_PART_TYPES: &str =
+    "\"text\", \"image_url\", \"input_audio\", \"tool_reference\"";
 
 /// OpenAI's chat `content` is either a plain string or an array of typed parts.
 ///
@@ -838,6 +856,7 @@ fn content_part(index: usize, value: serde_json::Value) -> Result<ChatMessageCon
         "input_audio" => {
             "{\"type\": \"input_audio\", \"input_audio\": {\"data\": \"<base64>\", \"format\": \"wav\"}}"
         }
+        "tool_reference" => "{\"type\": \"tool_reference\", \"name\": \"request_function_name\"}",
         other => {
             return Err(format!(
                 "What: chat message content part {index} was rejected. \
@@ -857,7 +876,49 @@ fn content_part(index: usize, value: serde_json::Value) -> Result<ChatMessageCon
 
 impl ChatMessageContent {
     pub(crate) fn text(&self) -> String {
-        self.render(None)
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    ChatMessageContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn has_tool_references(&self) -> bool {
+        matches!(self, Self::Parts(parts) if parts.iter().any(|part| matches!(part, ChatMessageContentPart::ToolReference { .. })))
+    }
+
+    pub(crate) fn template_content(
+        &self,
+        image_placeholder: Option<&str>,
+    ) -> anyhow::Result<onnx_genai_ort::TemplateContent> {
+        use onnx_genai_ort::{TemplateContent, TemplateContentPart};
+        if !self.has_tool_references() {
+            return self.render(image_placeholder).map(TemplateContent::Text);
+        }
+        let Self::Parts(parts) = self else {
+            return self.render(image_placeholder).map(TemplateContent::Text);
+        };
+        Ok(TemplateContent::Parts(
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    ChatMessageContentPart::Text { text } => {
+                        Some(TemplateContentPart::Text { text: text.clone() })
+                    }
+                    ChatMessageContentPart::ToolReference { name } => {
+                        Some(TemplateContentPart::ToolReference { name: name.clone() })
+                    }
+                    ChatMessageContentPart::ImageUrl { .. } => image_placeholder
+                        .map(|text| TemplateContentPart::MediaMarker { text: text.into() }),
+                    ChatMessageContentPart::InputAudio { .. } => None,
+                })
+                .collect(),
+        ))
     }
 
     /// Render the parts as prompt text, writing `image_placeholder` wherever an
@@ -869,19 +930,24 @@ impl ChatMessageContent {
     /// re-associate the text with the wrong picture, so each image is rendered
     /// in place. Without a placeholder (a model with no image contract) the
     /// parts are dropped as before — the request is rejected shortly after.
-    pub(crate) fn render(&self, image_placeholder: Option<&str>) -> String {
-        match self {
+    pub(crate) fn render(&self, image_placeholder: Option<&str>) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            !self.has_tool_references(),
+            "tool_reference content requires a model-authored chat template that renders typed references; provide a template instead of a plain prompt"
+        );
+        Ok(match self {
             Self::Text(text) => text.clone(),
             Self::Parts(parts) => parts
                 .iter()
                 .filter_map(|part| match part {
                     ChatMessageContentPart::Text { text } => Some(text.as_str()),
                     ChatMessageContentPart::ImageUrl { .. } => image_placeholder,
-                    ChatMessageContentPart::InputAudio { .. } => None,
+                    ChatMessageContentPart::InputAudio { .. }
+                    | ChatMessageContentPart::ToolReference { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join(""),
-        }
+        })
     }
 
     pub(crate) fn image_urls(&self) -> impl Iterator<Item = &str> {
@@ -892,7 +958,9 @@ impl ChatMessageContent {
         .iter()
         .filter_map(|part| match part {
             ChatMessageContentPart::ImageUrl { image_url } => Some(image_url.url.as_str()),
-            ChatMessageContentPart::Text { .. } | ChatMessageContentPart::InputAudio { .. } => None,
+            ChatMessageContentPart::Text { .. }
+            | ChatMessageContentPart::InputAudio { .. }
+            | ChatMessageContentPart::ToolReference { .. } => None,
         })
     }
 
@@ -904,7 +972,9 @@ impl ChatMessageContent {
         .iter()
         .filter_map(|part| match part {
             ChatMessageContentPart::InputAudio { input_audio } => Some(input_audio),
-            ChatMessageContentPart::Text { .. } | ChatMessageContentPart::ImageUrl { .. } => None,
+            ChatMessageContentPart::Text { .. }
+            | ChatMessageContentPart::ImageUrl { .. }
+            | ChatMessageContentPart::ToolReference { .. } => None,
         })
     }
 }
@@ -921,6 +991,7 @@ pub enum ChatMessageContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
     InputAudio { input_audio: InputAudio },
+    ToolReference { name: String },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -982,16 +1053,69 @@ pub struct ChatMessageToolCallFunction {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChatTool {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ChatToolFunction,
 }
 
+impl<'de> Deserialize<'de> for ChatTool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = serde_json::Value::deserialize(deserializer)?;
+        let object = wire.as_object_mut().ok_or_else(|| {
+            D::Error::custom(
+                "each tool must be an object with type=function and a function definition",
+            )
+        })?;
+        let sibling = object.remove("defer_loading");
+        let function = object.get_mut("function").and_then(serde_json::Value::as_object_mut).ok_or_else(|| D::Error::custom(
+            "tools.function must be an object containing the function name and optional parameters"
+        ))?;
+        let from_function = function.contains_key("defer_loading");
+        if let Some(value) = function.get("defer_loading").or(sibling.as_ref()) {
+            let field = if from_function {
+                "tools.function.defer_loading"
+            } else {
+                "tools.defer_loading"
+            };
+            if !value.is_boolean() {
+                return Err(D::Error::custom(format!(
+                    "{field} must be a boolean, received {}; use true or false",
+                    json_kind(value)
+                )));
+            }
+        }
+        if !from_function && let Some(value) = sibling {
+            function.insert("defer_loading".into(), value);
+        }
+        #[derive(Deserialize)]
+        struct CanonicalTool {
+            #[serde(rename = "type")]
+            kind: String,
+            function: ChatToolFunction,
+        }
+        let parsed: CanonicalTool = serde_path_to_error::deserialize(wire).map_err(|error| {
+            D::Error::custom(format!(
+                "invalid tool definition at {}: {}",
+                error.path(),
+                error.inner()
+            ))
+        })?;
+        Ok(Self {
+            kind: parsed.kind,
+            function: parsed.function,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatToolFunction {
     pub name: String,
+    /// Deferred definitions remain available to the model-authored template;
+    /// discovery and execution belong to the external harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1454,5 +1578,69 @@ mod continuation_tests {
             request(json!("answer"), json!("reasoning_content")).continuation_mode(),
             ChatContinuation::Reasoning
         );
+    }
+}
+
+#[cfg(test)]
+mod deferred_tool_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn deferred_function_flag_wins_and_serializes_one_canonical_boolean() {
+        for (function_flag, sibling_flag, expected) in [
+            (None, None, false),
+            (None, Some(json!(true)), true),
+            (None, Some(json!(false)), false),
+            (Some(json!(false)), Some(json!(true)), false),
+            (Some(json!(true)), Some(json!(false)), true),
+            (Some(json!(false)), Some(json!("ignored sibling")), false),
+        ] {
+            let mut wire = json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}});
+            if let Some(flag) = function_flag {
+                wire["function"]["defer_loading"] = flag;
+            }
+            if let Some(flag) = sibling_flag {
+                wire["defer_loading"] = flag;
+            }
+            let tool: ChatTool = serde_json::from_value(wire).unwrap();
+            assert_eq!(tool.function.defer_loading, expected);
+            let canonical = serde_json::to_value(tool).unwrap();
+            assert!(canonical.get("defer_loading").is_none());
+            assert_eq!(
+                canonical["function"].get("defer_loading"),
+                expected.then_some(&Value::Bool(true))
+            );
+        }
+    }
+
+    #[test]
+    fn active_deferred_flag_rejects_non_boolean_with_field_context() {
+        for value in [Value::Null, json!(0), json!("true"), json!([]), json!({})] {
+            for at_function in [false, true] {
+                let mut wire = json!({"type":"function","function":{"name":"lookup"}});
+                if at_function {
+                    wire["function"]["defer_loading"] = value.clone();
+                    wire["defer_loading"] = json!(false);
+                } else {
+                    wire["defer_loading"] = value.clone();
+                }
+                let error = serde_json::from_value::<ChatTool>(wire)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(if at_function {
+                        "tools.function.defer_loading"
+                    } else {
+                        "tools.defer_loading"
+                    }),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("boolean") && error.contains("true or false"),
+                    "{error}"
+                );
+            }
+        }
     }
 }

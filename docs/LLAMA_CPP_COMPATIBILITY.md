@@ -1202,6 +1202,37 @@ and capability checks; a
 text-only model must reject them before opening an SSE response. The linked
 Native VLM and text-only HTTP fixtures check buffered/streamed content and usage,
 call-ID preservation, bad-image refusal and retry. Their definitions require
-fresh revision-bound execution. Deferred `tool_reference` content and
-`defer_loading` template metadata remain unfinished. All tool execution belongs
-to the external harness.
+fresh revision-bound execution. All tool execution belongs to the external
+harness.
+
+
+### Deferred tool definitions and references
+
+Tool definitions preserve boolean `defer_loading` for the model-authored chat
+program. An explicit `function.defer_loading` takes precedence over the sibling
+flag, including `false`; only the selected value is validated. Omitted flags
+mean false. Serialization emits a true annotation on the function, without
+inventing server-side loading or execution. Responses flat function definitions
+and Anthropic tools normalize into this same representation.
+
+Chat content accepts ordered `tool_reference` parts with `name`. Anthropic tool
+results normalize `tool_reference.tool_name` to that typed name. Each reference
+must name a function supplied in the request's tool definitions. The renderer
+retains text, references and positional image markers as typed parts, along
+with the original call/result IDs. Ordinary content continues to reach templates
+as a string. A historical reference retains its tool definitions even when
+`tool_choice` disables new calls; the generation policy remains disabled.
+
+A plain prompt has no rule for interpreting a reference, so that path returns
+an actionable error instead of dropping the reference. A final assistant answer
+prefix containing a reference cannot be used for partial-message continuation.
+The public Rust template API represents content as `TemplateContent::Text` or
+`Parts`; callers requesting plain text use its fallible `plain_text` method.
+Responses function-call outputs retain their upstream text/image domain and do
+not accept tool references as an additional output block type.
+
+The linked Native CPU HTTP definitions cover both text and VLM fixtures,
+metadata precedence, typed order and identity, disabled new calls, buffered/SSE
+text and usage, invalid flag/reference refusal and same-router retry. Source
+links require an execution receipt for the revision being evaluated; they do
+not establish the full model/device or reconnect compatibility matrix.

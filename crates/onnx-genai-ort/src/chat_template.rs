@@ -93,11 +93,45 @@ impl<'de> Deserialize<'de> for ChatRole {
     }
 }
 
+/// Content passed to a model-authored Hugging Face template. References stay
+/// typed rather than being concatenated into a string and silently lost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TemplateContent {
+    Text(String),
+    Parts(Vec<TemplateContentPart>),
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TemplateContentPart {
+    Text { text: String },
+    MediaMarker { text: String },
+    ToolReference { name: String },
+}
+impl TemplateContent {
+    /// Plain prompt paths cannot interpret model-authored tool references.
+    pub fn plain_text(&self) -> Result<Cow<'_, str>> {
+        match self {
+            Self::Text(text) => Ok(Cow::Borrowed(text)),
+            Self::Parts(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    match part {
+                        TemplateContentPart::Text { text: value } | TemplateContentPart::MediaMarker { text: value } => text.push_str(value),
+                        TemplateContentPart::ToolReference { .. } => return Err(OrtError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
+                    }
+                }
+                Ok(Cow::Owned(text))
+            }
+        }
+    }
+}
+
 /// A single chat message passed to a Hugging Face chat template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
-    pub content: String,
+    pub content: TemplateContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,7 +150,7 @@ impl ChatMessage {
     pub fn new(role: impl Into<ChatRole>, content: impl Into<String>) -> Self {
         Self {
             role: role.into(),
-            content: content.into(),
+            content: TemplateContent::Text(content.into()),
             reasoning_content: None,
             tool_calls: None,
             name: None,
@@ -134,6 +168,11 @@ impl ChatMessage {
 
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(ChatRole::Assistant, content)
+    }
+
+    pub fn with_content_parts(mut self, parts: Vec<TemplateContentPart>) -> Self {
+        self.content = TemplateContent::Parts(parts);
+        self
     }
 
     pub fn with_tool_calls(mut self, tool_calls: Value) -> Self {
@@ -811,6 +850,52 @@ mod tests {
 
     fn sample_messages() -> Vec<ChatMessage> {
         vec![ChatMessage::system("be brief"), ChatMessage::user("hello")]
+    }
+
+    #[test]
+    fn typed_references_and_deferred_definitions_reach_model_template_in_order() {
+        let template = ChatTemplate::builtin_default().with_source_override("{% for p in messages[0].content %}{% if p.type == 'text' %}{{ p.text }}{% elif p.type == 'media_marker' %}{{ p.text }}{% elif p.type == 'tool_reference' %}{% for t in tools if t.function.name == p.name %}[{{ t.function.name }}:{{ t.function.defer_loading }}]{% endfor %}{% endif %}{% endfor %}");
+        let message = ChatMessage::new("tool", "").with_content_parts(vec![
+            TemplateContentPart::Text {
+                text: "before".into(),
+            },
+            TemplateContentPart::ToolReference {
+                name: "lookup".into(),
+            },
+            TemplateContentPart::MediaMarker {
+                text: "<image>".into(),
+            },
+            TemplateContentPart::Text {
+                text: "after".into(),
+            },
+        ]);
+        let rendered = template
+            .render(
+                std::slice::from_ref(&message),
+                Some(r#"[{"type":"function","function":{"name":"lookup","defer_loading":true}}]"#),
+                true,
+            )
+            .unwrap();
+        assert_eq!(rendered, "before[lookup:true]<image>after");
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            wire["content"][1],
+            serde_json::json!({"type":"tool_reference","name":"lookup"})
+        );
+        let recovered: ChatMessage = serde_json::from_value(wire).unwrap();
+        assert_eq!(recovered, message);
+        assert!(
+            message
+                .content
+                .plain_text()
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+        assert_eq!(
+            ChatMessage::user("plain").content.plain_text().unwrap(),
+            "plain"
+        );
     }
 
     #[test]
