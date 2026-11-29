@@ -2746,6 +2746,7 @@ fn mapped_layernorm_literals_require_resolved_immutable_well_formed_bytes() {
             match weight {
                 WeightRef::External { path, .. } => self.0.get(path).map(Vec::as_slice),
                 WeightRef::Inline(tensor) => Some(&tensor.data),
+                WeightRef::Unresolved { .. } => None,
             }
         }
     }
