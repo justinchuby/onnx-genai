@@ -36,7 +36,8 @@
         "hf_argv_boundaries",
         "reasoning_defaults_cli",
         "native_parallel_cli",
-        "native_parallel_auto"
+        "native_parallel_auto",
+        "browser_official_audio_upload"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
@@ -560,7 +561,8 @@
         "audio_state_file_http",
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
-        "audio_invalid_native_http"
+        "audio_invalid_native_http",
+        "browser_official_audio_upload"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -5243,6 +5245,19 @@
       "source_markers": [
         "native_chat_malformed_audio_refuses_json_before_sse_and_preserves_retry"
       ]
+    },
+    "browser_official_audio_upload": {
+      "kind": "browser",
+      "source": "scripts/test_llama_audio_ui.mjs",
+      "execution_contract": "Real Chrome official embedded application, physical file chooser, unmodified assets, explicit Native CPU decoder and authored audio feature program; fresh single-audio conversations under the shared workload lock. A matching source/binary/browser receipt is required. No inference interception, browser fetch override, multi-attachment/history/realtime/device or recognition-quality claim.",
+      "assertions": "The admitted model advertises audio. The official unrestricted file chooser uploads original WAV silence and original MP3 signal without byte changes and converts original Ogg signal to WAV in the browser. Actual input_audio payloads drive world versus hello Native output without bias or undeclared tools; the application renders actual SSE content. Execution metrics observe exactly four selected tokens and processing returns to zero; fixture/assets/source/binary/wire hashes and browser errors are recorded.",
+      "source_markers": [
+        "waitForEvent('filechooser')",
+        "encoded.equals(item.bytes)",
+        "actualSelectedTokens",
+        "officialUi",
+        "browserErrors"
+      ]
     }
   },
   "routes": [
@@ -5959,7 +5974,8 @@
         "audio_native_without_ort_http",
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
-        "audio_invalid_native_http"
+        "audio_invalid_native_http",
+        "browser_official_audio_upload"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
