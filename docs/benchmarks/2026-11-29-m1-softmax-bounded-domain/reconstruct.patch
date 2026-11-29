@@ -1,0 +1,12 @@
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs b/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs
+index 84b7cc4f9..43b26c5c8 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs
+@@ -560,3 +560,7 @@ mod tests {
+ #[cfg(test)]
+ #[path = "softmax_neon_unroll_tests.rs"]
+ mod unroll_tests;
++
++#[cfg(test)]
++#[path = "softmax_neon_bounded_tests.rs"]
++mod bounded_tests;

@@ -1,0 +1,7 @@
+   Compiling onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)
+   Compiling onnx-runtime-ep-cpu v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu)
+    Finished `test` profile [unoptimized] target(s) in 22.87s
+     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_cpu-d7c0f567211e4c44)
+kernels::softmax::softmax_neon::bounded_tests::bounded_exp_domain_rejects_repairs_and_preserves_general_bits: test
+
+1 test, 0 benchmarks

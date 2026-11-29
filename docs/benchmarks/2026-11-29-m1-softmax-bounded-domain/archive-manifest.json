@@ -1,0 +1,162 @@
+{
+  "host-analysis.json": {
+    "bytes": 8336,
+    "sha256": "61452111a7b62fc8bdfecf675111fe5b649331c223092a32b20ce74948e39462"
+  },
+  "processes-manifest.json": {
+    "bytes": 200955,
+    "sha256": "9952213df76522a7239ca559b97600ca4b03c8732b6e750a927475b6185604aa"
+  },
+  "reconstruct.patch": {
+    "bytes": 467,
+    "sha256": "440cb47ed2ef01df1e58eca0ef338319ebdb3a88a3b08bcaa109fc17374885b0"
+  },
+  "build.stderr": {
+    "bytes": 807,
+    "sha256": "9cad49213298243f8b0beadafd31a16729c6b4127787722ea62b9ec78e1c3ea4"
+  },
+  "README.md": {
+    "bytes": 6400,
+    "sha256": "2c78d8cb131db7f3724c38060654caa8244b1b264fd0e05a9b8d596efe25ce19"
+  },
+  "build.jsonl": {
+    "bytes": 144690,
+    "sha256": "815272b9f950f9a8f0c13785b18f02282cf110d733f8fffd16b840104df67fd3"
+  },
+  "analysis.json": {
+    "bytes": 14483,
+    "sha256": "f37a8168ac12cdbce07ff5a6f5042a6b97608d9f218898f8775ce9beb39ea0ad"
+  },
+  "processes.tar.gz": {
+    "bytes": 2256089,
+    "sha256": "ef01f4b15e41aa3f3acb55de450a2fb4cc31f23dc900a026a85804851cb6c4a8"
+  },
+  "receipt.json": {
+    "bytes": 150697,
+    "sha256": "6cfa29563e056cac7884f787839b6b157c54d812256ab1795d949aa7fa6cffb2"
+  },
+  "reproduce/nxrt-serial-runner.py": {
+    "bytes": 557,
+    "sha256": "39133ee79f6777c020340f02fe297e23bd49c15f55efafbfb56f1d1fe47c038e"
+  },
+  "reproduce/nxrt-softmax-bounded-study.py": {
+    "bytes": 8132,
+    "sha256": "2992e4c19bd62c4f9ef7b619a51a1e048e1e8a3d1c2b13e59daef827f45abb9c"
+  },
+  "reproduce/nxrt-analyze-softmax-bounded.py": {
+    "bytes": 2728,
+    "sha256": "1cdc228c5342c1b8408dabc8cbdf91f09b4e8e5c84bcfa8611ae4e240a2b2686"
+  },
+  "reproduce/nxrt-softmax-bounded-protocol.txt": {
+    "bytes": 3182,
+    "sha256": "159797bc12c47bdafd63e7b978ceabc804b4dff39ad237f05e390bb43113301a"
+  },
+  "source/Cargo.toml": {
+    "bytes": 15196,
+    "sha256": "323773a6ee5d1a2b46a4633347aad14d4501b314a85b1fb09f551f902758e73b"
+  },
+  "source/Cargo.lock": {
+    "bytes": 126690,
+    "sha256": "ef44a30b4bdbb9807f4c8c05a1f3fa9f0ecb2af991e3e3e9edffcc5b843bff8d"
+  },
+  "validation/nxrt-softmax-row-numerical-source.rs": {
+    "bytes": 12781,
+    "sha256": "12f8f66b7cbda71db912ca9c6765b1e28bdbac2ddee1e57abb5ee685cbce0092"
+  },
+  "validation/nxrt-softmax-process-validation.json": {
+    "bytes": 652,
+    "sha256": "2e2a6bdbbf58a00a1db43b887806c219000ceaaf45524bbc3026e9301681699d"
+  },
+  "validation/nxrt-softmax-bounded-analyzer-controls.json": {
+    "bytes": 599,
+    "sha256": "f4d919fb6f9d7739bc9fcc323c7e01040a95f76c6c68703c9cbca030505adb90"
+  },
+  "validation/nxrt-softmax-row-validation.json": {
+    "bytes": 2282,
+    "sha256": "a908578c8b5f0fe0009de84ca46c4250276a108d31e0c89f8b55123107709056"
+  },
+  "validation/nxrt-softmax-bounded-validation.json": {
+    "bytes": 2454,
+    "sha256": "bea204fd30bfbdf29239d3f730e9f5babff232760b2c73cc9329328d3e781841"
+  },
+  "validation/nxrt-softmax-process-validation-1.log": {
+    "bytes": 303,
+    "sha256": "742bc0c08005097f53fee8f69b1944cde368e9a4d9436d39fa35a58f8244f674"
+  },
+  "validation/nxrt-softmax-row-2.log": {
+    "bytes": 527,
+    "sha256": "8e806cb79b562462e8b5b71b44a028993cbca6cc3cf0c6c8c2d707789793e5d5"
+  },
+  "validation/nxrt-softmax-row-3.log": {
+    "bytes": 303,
+    "sha256": "ab59c01ae8e2b93844f92e6bf8b2b9ac2870b87d2767d6897aa07d18438a8a84"
+  },
+  "validation/nxrt-softmax-process-validation-0.log": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "validation/nxrt-input-presence-validation.py": {
+    "bytes": 3386,
+    "sha256": "f9dd41882563482eee2410af3c146abba0a9024b553f2aeb1c3c975f1441b8a5"
+  },
+  "validation/nxrt-softmax-bounded-validation.py": {
+    "bytes": 1720,
+    "sha256": "a448b185219d8507f6fc7b8ed56212996b62cb4a196c2670fd1ddd6cac5f388b"
+  },
+  "validation/nxrt-softmax-bounded-design.md": {
+    "bytes": 2782,
+    "sha256": "07372d5d79de1bd2bcdd66ab1a85f61ddb78814b618f64816383025aab41c3b6"
+  },
+  "validation/nxrt-softmax-row-1.log": {
+    "bytes": 665,
+    "sha256": "f40bcbcc419f7abe71ad249395e460d9251b072423af32ca7044afce5164a2c2"
+  },
+  "validation/nxrt-softmax-row-0.log": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "validation/nxrt-softmax-row-validation.py": {
+    "bytes": 1941,
+    "sha256": "f9718de63e3945da40e155a7d371752e41f576b0f9f9f8154f75a09e1b94269d"
+  },
+  "validation/nxrt-softmax-bounded-0.log": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "validation/nxrt-softmax-bounded-launch.py": {
+    "bytes": 1379,
+    "sha256": "bfdac5c15e1f4e39a5e6f42dfa4023c2ce3713e647fb4dc6c2fe06397afe2074"
+  },
+  "validation/nxrt-softmax-bounded-1.log": {
+    "bytes": 552,
+    "sha256": "efb2db5bfd2a5350cc314493755506bcd9d0e1e104cb23f69bb4eb82d65ed0df"
+  },
+  "validation/nxrt-softmax-bounded-3.log": {
+    "bytes": 303,
+    "sha256": "0eb668d04a3db8fb9542d24a8d051ac25e4ebade33a02b6ed53b7d0d4b924e33"
+  },
+  "validation/nxrt-softmax-bounded-2.log": {
+    "bytes": 408,
+    "sha256": "e054c8f1811810c4842c551da33c551b6c7940f299647232ef2ee24ec28fd40d"
+  },
+  "source/crates/onnx-runtime-ep-cpu/Cargo.toml": {
+    "bytes": 5363,
+    "sha256": "eb5e75675cbf314b43ed0b66613f1278e5b1622cd32b3e50d6a5fb66eca22a2c"
+  },
+  "source/crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs": {
+    "bytes": 88897,
+    "sha256": "1206aabf8cc78538a2fa0beb11cad40359a90075a4ee3c41cbcea40ddcb938cb"
+  },
+  "source/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": {
+    "bytes": 23968,
+    "sha256": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9"
+  },
+  "source/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": {
+    "bytes": 16885,
+    "sha256": "ab71093ee345c94d02d79a9438353815ccfc653cdbd8828b2de7acdd62acb476"
+  },
+  "source/crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_unroll_tests.rs": {
+    "bytes": 8706,
+    "sha256": "c03a94589e69ebfa830200e086f7488479836b3fa09efc924537ebaeb2ca3aba"
+  }
+}

@@ -1919,3 +1919,23 @@ accelerated-path guards, numerical comparisons and actual allocation tests remai
 BNNS/NEON/GEMM selection and math, output staging, dtype checks and resources are
 unchanged. This removes redundant production state and decisions; it establishes
 no new N-D capability, inference latency, memory saving or family graduation.
+
+
+## Bounded ARM64 Softmax remains an unadopted candidate
+
+A NaN-propagating row-minimum reduction can prove a finite row's shifted
+arguments lie in [-87,0], allowing the native exponential to omit unreachable
+NaN/subnormal repairs without changing sampled exponent or complete-row bits.
+The classification adds work to rows that fail that proof. The measured
+candidate also extracts a generic finish loop; the comparison does not isolate
+classification or repair-removal cost.
+
+The [M1 Max default-build screening](../benchmarks/2026-11-29-m1-softmax-bounded-domain/README.md)
+retains all 324 formal processes and 36 smoke processes. Four narrow-range cells
+resolve complete-process CPU reductions, but wide-range 1x16 and 32x1024 resolve
+increases and block unconditional adoption. The largest narrow-range cell fails
+the predeclared setup-fraction control; it remains recorded as unqualified.
+No cohort was rerun for sign/noise or removed. Keep the current general native
+row path; the candidate exists only in archived source/reconstruction evidence.
+No scratch, quota, public API or production dispatch change is adopted, and no
+MLAS parity, family graduation, full-model or GPU performance conclusion follows.

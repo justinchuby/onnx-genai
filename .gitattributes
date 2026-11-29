@@ -77,3 +77,8 @@ docs/benchmarks/2026-11-29-m1-qmoe-serial-window/**/reconstruct.patch whitespace
 # Preserve raw owned-refill build/source/measurement evidence byte-for-byte.
 docs/benchmarks/2026-11-29-m1-qmoe-owned-refill/** -text
 docs/benchmarks/2026-11-29-m1-qmoe-owned-refill/validation/*.log whitespace=-blank-at-eof
+
+# Frozen bounded-domain Softmax candidate and complete raw evidence.
+docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/** -text
+docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab
+docs/benchmarks/2026-11-29-m1-softmax-bounded-domain/validation/*.log whitespace=-blank-at-eof

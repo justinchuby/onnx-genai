@@ -1,0 +1,78 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-row-0.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "12f8f66b7cbda71db912ca9c6765b1e28bdbac2ddee1e57abb5ee685cbce0092"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::softmax::softmax_neon::bounded_tests::",
+      "--",
+      "--list"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-row-1.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "12f8f66b7cbda71db912ca9c6765b1e28bdbac2ddee1e57abb5ee685cbce0092"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::softmax::softmax_neon::bounded_tests::",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-row-2.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "12f8f66b7cbda71db912ca9c6765b1e28bdbac2ddee1e57abb5ee685cbce0092"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "--tests",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-row-3.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "12f8f66b7cbda71db912ca9c6765b1e28bdbac2ddee1e57abb5ee685cbce0092"
+    }
+  }
+]
