@@ -316,6 +316,13 @@ impl GraphKernelCompiler for NativeGraphCompiler {
     }
 }
 
+struct OwnedHostOutput(Tensor);
+impl AsRef<[u8]> for OwnedHostOutput {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 pub(super) struct NativeGraphKernel {
     pub(super) executor: std::sync::Mutex<Executor>,
     inputs: Vec<(String, usize)>,
@@ -391,7 +398,7 @@ impl Kernel for NativeGraphKernel {
                 present.then(|| KernelSizedOutput {
                     shape: tensor.shape.clone(),
                     dtype: tensor.dtype,
-                    bytes: tensor.as_bytes().to_vec(),
+                    bytes: onnx_runtime_ep_api::HostOutputBytes::retain(OwnedHostOutput(tensor)),
                 })
             })
             .collect())

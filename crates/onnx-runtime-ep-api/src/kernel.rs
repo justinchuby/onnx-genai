@@ -509,13 +509,14 @@ pub struct ViewOutput {
 /// runtime allocates its final tensor.
 ///
 /// This is an opt-in escape hatch for operators such as `Unique`, where
-/// discovering an output extent is the algorithm itself. The bytes own their
-/// storage and therefore cannot borrow an input or kernel temporary.
+/// discovering an output extent is the algorithm itself. The payload owns its
+/// vector or retains the real host storage owner; it cannot borrow an input or
+/// kernel temporary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelSizedOutput {
     pub shape: Vec<usize>,
     pub dtype: DataType,
-    pub bytes: Vec<u8>,
+    pub bytes: crate::HostOutputBytes,
 }
 
 /// Validate every returned payload before allocating or publishing any outputs.
