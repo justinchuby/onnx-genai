@@ -243,15 +243,17 @@ pub(crate) unsafe fn device_from_memory_info(
         ));
     }
     let index = raw_id as u32;
-    let normalized = name.trim().to_ascii_lowercase();
-    let device_type = match normalized.as_str() {
-        "cuda" => DeviceType::Cuda,
-        "rocm" => DeviceType::Rocm,
-        "coreml" => DeviceType::CoreMl,
-        "mlx" | "metal" => DeviceType::Mlx,
-        "webgpu" | "webgpu_buffer" => DeviceType::WebGpu,
-        "qnn" => DeviceType::Qnn,
-        "openvino" => DeviceType::OpenVino,
+    let normalized = name.trim();
+    let device_type = match normalized {
+        n if n.eq_ignore_ascii_case("cuda") => DeviceType::Cuda,
+        n if n.eq_ignore_ascii_case("rocm") => DeviceType::Rocm,
+        n if n.eq_ignore_ascii_case("coreml") => DeviceType::CoreMl,
+        n if n.eq_ignore_ascii_case("mlx") || n.eq_ignore_ascii_case("metal") => DeviceType::Mlx,
+        n if n.eq_ignore_ascii_case("webgpu") || n.eq_ignore_ascii_case("webgpu_buffer") => {
+            DeviceType::WebGpu
+        }
+        n if n.eq_ignore_ascii_case("qnn") => DeviceType::Qnn,
+        n if n.eq_ignore_ascii_case("openvino") => DeviceType::OpenVino,
         _ if raw_device_type == ort::OrtMemoryInfoDeviceType_CPU => DeviceType::Cpu,
         _ => DeviceType::Custom(raw_device_type_code(raw_device_type, context)?),
     };
@@ -1293,12 +1295,12 @@ mod tests {
         /// still passed (it only asserts the legacy *shape* entry point is
         /// untouched).
         ///
-        /// Three per input: `KernelContext_GetInput`,
+        /// Seven per input: `KernelContext_GetInput`,
         /// `GetTensorElementTypeAndShapeDataReference`, `GetTensorData`, plus
-        /// the one shared `GetInputCount`. The legacy path pinned elsewhere in
-        /// this file costs `1 + 7`.
+        /// four residency queries and the one shared `GetInputCount`. The legacy
+        /// path pinned elsewhere in this file costs `1 + 11`.
         #[test]
-        fn the_reference_hook_path_costs_exactly_three_ort_calls_per_input() {
+        fn the_reference_hook_path_costs_exactly_seven_ort_calls_per_input() {
             let api = api_with_both_shape_routes();
             let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
 
@@ -1311,7 +1313,7 @@ mod tests {
             assert_eq!(inputs.len(), 1);
             assert_eq!(
                 d.event(Event::OrtFfiCall),
-                1 + 3,
+                1 + 7,
                 "per-input FFI round trips on the reference-hook path changed; if \
                  this is an intentional improvement, lower the number -- if it went \
                  up, the batching this PR exists for has regressed"
@@ -2161,6 +2163,37 @@ mod dispatch_cost {
         std::ptr::null_mut()
     }
 
+    unsafe extern "C" fn fake_get_tensor_memory_info(
+        _value: *const ort::OrtValue,
+        out: *mut *const ort::OrtMemoryInfo,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = std::ptr::dangling::<ort::OrtMemoryInfo>() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_memory_device_type(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut ort::OrtMemoryInfoDeviceType,
+    ) {
+        unsafe { *out = ort::OrtMemoryInfoDeviceType_CPU };
+    }
+
+    unsafe extern "C" fn fake_memory_name(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut *const std::ffi::c_char,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = c"Cpu".as_ptr() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_memory_id(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut i32,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 0 };
+        std::ptr::null_mut()
+    }
+
     /// `OrtApi` is a large struct of nullable function pointers; zeroing it
     /// yields `None` in every slot (guaranteed by the null-pointer optimization
     /// for `Option<extern "C" fn>`), which is exactly "this host offers no
@@ -2177,16 +2210,20 @@ mod dispatch_cost {
         api.GetDimensions = Some(dims);
         api.ReleaseTensorTypeAndShapeInfo = Some(release);
         api.GetTensorData = Some(tensor_data);
+        api.GetTensorMemoryInfo = Some(fake_get_tensor_memory_info);
+        api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
+        api.MemoryInfoGetName = Some(fake_memory_name);
+        api.MemoryInfoGetId = Some(fake_memory_id);
         api
     }
 
-    /// Reading one present input costs eight round trips into ORT: one shared
-    /// `GetInputCount`, then seven per input.
+    /// Reading one present input costs twelve round trips into ORT: one shared
+    /// `GetInputCount`, then eleven per input (including four residency queries).
     ///
     /// Batching these is the point of #1246 and its successors; the count is
     /// pinned here so a regression cannot quietly restore them one at a time.
     #[test]
-    fn reading_one_input_costs_exactly_eight_ort_calls() {
+    fn reading_one_input_costs_exactly_twelve_ort_calls() {
         let api = fake_api();
         let before = dispatch_probe::snapshot();
         let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
@@ -2196,7 +2233,7 @@ mod dispatch_cost {
         assert_eq!(inputs[0].shape, vec![2, 3]);
         assert_eq!(
             d.event(Event::OrtFfiCall),
-            1 + 7,
+            1 + 11,
             "per-input FFI round trips changed; if this is an intentional \
              improvement, lower the number — if it went up, justify it"
         );
@@ -2248,7 +2285,7 @@ mod dispatch_cost {
         let d = dispatch_probe::snapshot().since(&before);
 
         assert_eq!(inputs.len(), 3);
-        assert_eq!(d.event(Event::OrtFfiCall), 1 + 3 * 7);
+        assert_eq!(d.event(Event::OrtFfiCall), 1 + 3 * 11);
         assert_eq!(
             d.event(Event::DispatchAlloc),
             1,
