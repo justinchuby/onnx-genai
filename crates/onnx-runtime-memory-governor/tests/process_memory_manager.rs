@@ -2197,6 +2197,117 @@ fn external_capacity_is_admitted_owned_and_rolled_back_without_allocator_facts()
 }
 
 #[test]
+fn external_capacity_shrink_returns_only_its_own_unused_authority_and_process_grants() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        16,
+        ProcessMemoryLimits {
+            host_bytes: 12,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let reserve = |bytes| {
+        fixture.manager.reserve_external_capacity(
+            &fixture.authority,
+            &fixture.holder,
+            Tier::Host,
+            MemoryRole::Weights,
+            bytes,
+        )
+    };
+    let mut first = reserve(8).unwrap();
+    assert_eq!(first.shrink(0), 0);
+    assert_eq!(first.shrink(3), 3);
+    assert_eq!(first.bytes(), 5);
+    assert_eq!(fixture.governor.used(Tier::Host), 5);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 5);
+    let snapshot = fixture.manager.snapshot().unwrap();
+    assert_eq!(snapshot.external_capacities.len(), 1);
+    assert_eq!(snapshot.external_capacities[0].bytes, 5);
+    assert_eq!(snapshot.external_capacities[0].process_reserved_bytes, 5);
+    let second = reserve(7).expect("returned process headroom must be reusable");
+    assert_eq!(fixture.manager.process_used(Tier::Host), 12);
+    assert!(reserve(1).is_err());
+    assert_eq!(first.shrink(u64::MAX), 5);
+    assert_eq!(first.shrink(1), 0);
+    assert_eq!(first.bytes(), 0);
+    assert_eq!(fixture.governor.used(Tier::Host), 7);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 7);
+    let snapshot = fixture.manager.snapshot().unwrap();
+    assert_eq!(snapshot.external_capacities[0].bytes, 0);
+    assert_eq!(snapshot.external_capacities[0].process_reserved_bytes, 0);
+    drop(second);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert!(
+        fixture.manager.unregister_holder(&fixture.holder).is_err(),
+        "a narrowed owner keeps its registration alive until the owner drops"
+    );
+    drop(first);
+    assert!(
+        fixture
+            .manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .is_empty()
+    );
+    fixture.manager.unregister_holder(&fixture.holder).unwrap();
+}
+
+#[test]
+fn external_capacity_shrink_preserves_the_parent_process_delegation() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        16,
+        ProcessMemoryLimits {
+            host_bytes: 16,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    fixture
+        .manager
+        .delegate_authority_capacity(&fixture.authority, Tier::Host, 16)
+        .unwrap();
+    let reserve = |bytes| {
+        fixture.manager.reserve_external_capacity(
+            &fixture.authority,
+            &fixture.holder,
+            Tier::Host,
+            MemoryRole::Weights,
+            bytes,
+        )
+    };
+    let mut first = reserve(16).unwrap();
+    assert_eq!(first.shrink(8), 8);
+    assert_eq!(fixture.governor.used(Tier::Host), 8);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    let snapshot = fixture.manager.snapshot().unwrap();
+    assert_eq!(snapshot.external_capacities[0].bytes, 8);
+    assert_eq!(snapshot.external_capacities[0].process_reserved_bytes, 0);
+    let second = reserve(8).expect("authority headroom is reusable within its existing delegation");
+    assert_eq!(fixture.governor.used(Tier::Host), 16);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    assert!(reserve(1).is_err());
+    assert_eq!(first.shrink(u64::MAX), 8);
+    assert_eq!(fixture.governor.used(Tier::Host), 8);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    drop(first);
+    drop(second);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    assert!(fixture.manager.set_process_limit(Tier::Host, 15).is_err());
+    assert!(
+        fixture
+            .manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .is_empty()
+    );
+}
+
+#[test]
 fn external_capacity_authority_denial_refunds_process_and_rejects_foreign_handles() {
     let fixture = Fixture::new(
         DeviceKey::HOST,

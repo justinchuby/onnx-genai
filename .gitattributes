@@ -49,7 +49,7 @@ scripts/hooks/* text eol=lf
 # Unified-diff context prefixes intentionally precede upstream tabs/blank lines.
 # Keep this reproducible source patch byte-exact; its TypeScript is formatted
 # and tested in the pinned upstream checkout before assets are regenerated.
-scripts/llama_chat/capabilities.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+scripts/llama_chat/server-config.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 
 # Published compiler provenance hashes exact archive bytes on every platform.
 vendor/llguidance/** -text
@@ -57,3 +57,8 @@ vendor/llguidance/** -text
 vendor/llguidance/tests/test_bias_cache.rs whitespace=-blank-at-eol
 vendor/llguidance/tests/test_json_primitives.rs whitespace=-blank-at-eol
 vendor/llguidance/tests/test_json_x_guidance.rs whitespace=-blank-at-eol
+
+# Preserve exact upstream resource, notice and provenance bytes on every checkout.
+crates/onnx-genai-server/vendor/llama-chat/** -text
+# Generated strings contain intentional whitespace inside template literals.
+crates/onnx-genai-server/vendor/llama-chat/assets/** whitespace=-blank-at-eol,-space-before-tab

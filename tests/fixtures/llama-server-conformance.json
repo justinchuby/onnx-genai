@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "8d60873dfb8619f2b5ed31adfbab07cccb40db5c",
+  "upstream_commit": "918fe468dbaae80bcdaf975c1b368023f2578ead",
   "acceptance": [
     {
       "id": "frontend_cli",
@@ -28,12 +28,13 @@
         "cors_mapped_listener",
         "browser_cors_transport",
         "cors_accepted_socket",
-        "cors_socket_failure"
+        "cors_socket_failure",
+        "browser_separate_official_ui"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
         "CLI Cargo-built runtime fixtures and maintained [binding wheel smoke](../crates/onnx-genai-python/tests/python_wheel_smoke.py) / [installed console smoke](../crates/onnx-genai-cli/tests/python_wheel_smoke.py) cover synthetic Native CPU workflows without ORT. Remaining installed-artifact acceptance includes release/LTO builds, free-threaded wheels, Linux/Windows, other interpreter versions and broader model/device/format/config permutations; fresh final-revision runs remain required.",
-        "CORS transport driver proves browser fetch behavior from independent test pages, not separately hosted official frontend application acceptance. Fresh revision/browser/proxy/TLS/model/device combinations remain open; source links are definitions only."
+        "CORS transport evidence remains a blank-page fetch contract. The separately hosted official application has its own bounded driver definition; final exact source/binary/browser receipt is still required. Broader revision/browser/proxy/TLS/model/device combinations and WebSocket/media acceptance remain open."
       ]
     },
     {
@@ -246,7 +247,8 @@
         "aliases_responses",
         "aliases_stream",
         "aliases_counts",
-        "aliases_embeddings"
+        "aliases_embeddings",
+        "browser_separate_official_ui"
       ],
       "remaining": [
         "Collect current revision-bound runtime receipts and browser evidence; finish all open requirements; self-review and merge according to repository/user rules."
@@ -1939,6 +1941,23 @@
       "execution_contract": "Actual synthetic Native CPU generation with pressure after result/callback preparation but before durable commit; no arbitrary worker/model/device claim",
       "assertions": "Pressure injected at the real BeforeSemanticCommit checkpoint publishes no callback and preserves zero physical/logical session lengths; same-Engine/session retry matches an independent cold Engine for token IDs, text and probability records.",
       "source_markers": []
+    },
+    "browser_separate_official_ui": {
+      "kind": "browser",
+      "source": "scripts/test_llama_separate_ui.mjs",
+      "execution_contract": "Real Chrome loading the pinned official application from a distinct static origin and making direct authenticated requests to a real synthetic Native CPU server. Fresh exact binary/source/browser receipt under the shared lock is required; this is a driver definition, not an executed result. Official config.json routing without an integration fetch override; no inference proxy, page.route, WebSocket/media/GPU or full-model claim. Static-host observations must stay within 512 requests without truncation.",
+      "assertions": "The official UI loads its operator-controlled config.json, uses the official transport without an injected fetch adapter, receives401, accepts a key through its login, discovers real models/props, submits authenticated SSE chat and renders its wire text without undeclared tools. Stop cancels an actually active Native worker with DELETE204, releases the worker and discards replay404. Unknown/API requests to the static host fail immediately, observation drop count must remain0, and clean source revision/tree, binary hash, asset provenance and fixture hashes are recorded.",
+      "source_markers": [
+        "officialServerConfigWithoutIntegrationFetchOverride",
+        "authUi401ThenKeyLogin",
+        "modelsAndProps",
+        "authenticatedCrossOriginChatSseRendered",
+        "actualNativeActiveStop",
+        "staticUiObservation",
+        "truncated observations cannot prove no-proxy behavior",
+        "server binary changed during browser acceptance",
+        "Promise.race([runScenario(), uiRequestFault])"
+      ]
     }
   },
   "routes": [

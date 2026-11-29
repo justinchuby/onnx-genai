@@ -484,6 +484,82 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn retained_stream_deltas_release_canonical_decode_peaks_and_keep_exact_backing_funded()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+        };
+        use std::sync::Arc;
+        const BUDGET: u64 = 65536;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": "1.0", "added_tokens": [], "decoder": {"type": "Fuse"},
+                "model": {"type": "BPE", "vocab": {"word": 0}, "merges": []}
+            }))?,
+        )?;
+        let tokenizer = Tokenizer::from_file(path)?;
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: BUDGET,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            BUDGET,
+            0,
+        )));
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        let mut ids = Vec::new();
+        let mut retained = Vec::new();
+        let mut retained_capacity = 0;
+        let mut first_capacity = 0;
+        for _ in 0..256 {
+            ids.push(0);
+            let admission = publication_admission(&tokenizer, &ids, &scope)?;
+            let text = decoder.step(&tokenizer, 0)?;
+            assert_eq!(text, "word");
+            let pointer = text.as_ptr();
+            if retained.is_empty() {
+                first_capacity = text.capacity() as u64;
+            }
+            retained_capacity += text.capacity() as u64;
+            let published = crate::Utf8Text::from_admitted_string(text, admission)?;
+            assert_eq!(
+                published.as_str().as_ptr(),
+                pointer,
+                "settlement must not reallocate"
+            );
+            retained.push(published);
+            assert_eq!(books.used(Tier::Host), retained_capacity);
+            assert_eq!(manager.process_used(Tier::Host), retained_capacity);
+            let snapshot = manager.snapshot()?;
+            assert_eq!(
+                snapshot
+                    .external_capacities
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum::<u64>(),
+                retained_capacity
+            );
+        }
+        let alias = retained[0].slice(1..2)?;
+        drop(retained);
+        assert_eq!(alias.as_str(), "o");
+        assert_eq!(books.used(Tier::Host), first_capacity);
+        assert_eq!(manager.process_used(Tier::Host), first_capacity);
+        drop(alias);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.external_capacities.is_empty());
+        Ok(())
+    }
+    #[test]
     fn empty_prefix_skips_vocabulary_clone_admission_but_funds_decoder_created_output()
     -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;

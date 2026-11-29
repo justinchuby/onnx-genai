@@ -1,0 +1,217 @@
+diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/lib/services/chat.service.ts
+--- a/ui/apps/chat/src/lib/services/chat.service.ts
++++ b/ui/apps/chat/src/lib/services/chat.service.ts
+@@ -52,6 +52,7 @@
+ 	imageContentPart,
+ 	toolResultMediaParts
+ } from '#lib/utils/media-content-parts.ts';
++import { serverUrl } from '#lib/utils/server-config.ts';
+ import { streamIdentity } from '#lib/utils/stream-identity.ts';
+ 
+ /** How stored messages are shaped for the model a request goes to. */
+@@ -103,7 +104,7 @@
+ 	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
+ 		try {
+ 			const url = model ? `${API_SLOTS.LIST}?model=${encodeURIComponent(model)}` : API_SLOTS.LIST;
+-			const res = await fetch(url, { signal });
++			const res = await fetch(serverUrl(url), { signal });
+ 
+ 			if (!res.ok) return true;
+ 
+@@ -825,7 +826,7 @@
+ 	 * conv::model identity when a model was bound at POST time.
+ 	 */
+ 	static async lookupStreamSessions(conversationIds: string[]): Promise<ApiStreamSession[]> {
+-		const resp = await fetch(API_STREAM.LOOKUP, {
++		const resp = await fetch(serverUrl(API_STREAM.LOOKUP), {
+ 			body: JSON.stringify({ conversation_ids: conversationIds }),
+ 			headers: getJsonHeaders(),
+ 			method: 'POST'
+@@ -925,7 +926,7 @@
+ 		}
+ 
+ 		try {
+-			const response = await fetch(API_CHAT.COMPLETIONS, {
++			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
+ 				body: JSON.stringify(requestBody),
+ 				headers: getJsonHeaders(),
+ 				method: 'POST',
+@@ -1311,7 +1312,7 @@
+ 				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
+ 			}
+ 
+-			const response = await fetch(API_CHAT.COMPLETIONS, {
++			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
+ 				body: JSON.stringify(requestBody),
+ 				headers,
+ 				method: 'POST',
+@@ -1423,7 +1424,7 @@
+ 		if (model) body.model = model;
+ 
+ 		try {
+-			const res = await fetch(API_CHAT.CONTROL, {
++			const res = await fetch(serverUrl(API_CHAT.CONTROL), {
+ 				body: JSON.stringify(body),
+ 				headers: getJsonHeaders(),
+ 				method: 'POST'
+@@ -1454,7 +1455,7 @@
+ 		const query = `${STREAM_QUERY_PARAMS.CONV_ID}=${encodeURIComponent(streamId)}`;
+ 		const offset = from === undefined ? '' : `&${STREAM_QUERY_PARAMS.FROM}=${from}`;
+ 
+-		return `${API_STREAM.BASE}?${query}${offset}`;
++		return serverUrl(`${API_STREAM.BASE}?${query}${offset}`);
+ 	}
+ 
+ 	/**
+diff --git a/ui/apps/chat/tests/unit/chat-service-server-config.test.ts b/ui/apps/chat/tests/unit/chat-service-server-config.test.ts
+new file mode 100644
+--- /dev/null
++++ b/ui/apps/chat/tests/unit/chat-service-server-config.test.ts
+@@ -0,0 +1,147 @@
++import { ChatService } from '#lib/services/chat.service.ts';
++import { MessageRole } from '#lib/enums/index.ts';
++import { setServerBase } from '#lib/utils/server-config.ts';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++vi.mock('$app/paths', () => ({ asset: (path: string) => `./${path}` }));
++
++const server = 'https://inference.example/llama';
++const messages = [{ content: 'hello', role: MessageRole.USER }];
++
++beforeEach(() => {
++	setServerBase(server);
++});
++
++afterEach(() => {
++	setServerBase('');
++	vi.restoreAllMocks();
++	vi.unstubAllGlobals();
++});
++
++describe('ChatService with a separately hosted server', () => {
++	it('sends the actual completion request to the configured server with its body and signal', async () => {
++		vi.spyOn(ChatService, 'normalizeMessagesForApi').mockResolvedValue(messages);
++		const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () =>
++			Response.json({
++				choices: [{ message: { content: 'reply', role: 'assistant' } }],
++				model: 'fixture'
++			})
++		);
++		vi.stubGlobal('fetch', request);
++		const controller = new AbortController();
++
++		await expect(
++			ChatService.sendMessage(messages, { stream: false }, undefined, controller.signal)
++		).resolves.toBe('reply');
++
++		expect(request).toHaveBeenCalledOnce();
++		const [url, init] = request.mock.calls[0] as unknown as [string, RequestInit];
++		expect(url).toBe(`${server}/v1/chat/completions`);
++		expect(init.method).toBe('POST');
++		expect(init.signal).toBe(controller.signal);
++		expect(JSON.parse(init.body as string).messages).toEqual(messages);
++	});
++
++	it('warms the same configured completion endpoint without requesting generated tokens', async () => {
++		vi.spyOn(ChatService, 'normalizeMessagesForApi').mockResolvedValue(messages);
++		const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () =>
++			Response.json({ timings: { cache_n: 2, prompt_n: 3 } })
++		);
++		vi.stubGlobal('fetch', request);
++
++		await expect(ChatService.preEncode(messages)).resolves.toEqual({
++			cache_n: 2,
++			predicted_n: 0,
++			prompt_n: 3
++		});
++
++		const [url, init] = request.mock.calls[0] as unknown as [string, RequestInit];
++		expect(url).toBe(`${server}/v1/chat/completions`);
++		expect(JSON.parse(init.body as string).n_predict).toBe(0);
++	});
++
++	it('targets live reasoning control at the same server and keeps the completion identity', async () => {
++		const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () =>
++			Response.json({ success: true })
++		);
++		vi.stubGlobal('fetch', request);
++
++		await expect(ChatService.stopReasoning('completion-1', 'model/a')).resolves.toBe(true);
++
++		const [url, init] = request.mock.calls[0] as unknown as [string, RequestInit];
++		expect(url).toBe(`${server}/v1/chat/completions/control`);
++		expect(init.method).toBe('POST');
++		expect(JSON.parse(init.body as string)).toEqual({
++			action: 'reasoning_end',
++			id: 'completion-1',
++			model: 'model/a'
++		});
++	});
++
++	it('uses the configured slot status, including model query and caller cancellation', async () => {
++		const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () =>
++			Response.json([{ is_processing: true }])
++		);
++		vi.stubGlobal('fetch', request);
++		const controller = new AbortController();
++
++		await expect(ChatService.areAllSlotsIdle('model/a', controller.signal)).resolves.toBe(false);
++
++		expect(request).toHaveBeenCalledWith(`${server}/slots?model=model%2Fa`, {
++			signal: controller.signal
++		});
++	});
++
++	it('looks up, probes, resumes and cancels streams on the configured server', async () => {
++		const request = vi
++			.fn<(url: string, init: RequestInit) => Promise<Response>>()
++			.mockResolvedValueOnce(Response.json([]))
++			.mockResolvedValueOnce(new Response('data: {}\n\n'))
++			.mockResolvedValueOnce(new Response('data: {}\n\n'))
++			.mockResolvedValueOnce(new Response(null, { status: 204 }));
++		vi.stubGlobal('fetch', request);
++		vi.spyOn(ChatService, 'getStreamState').mockReturnValue({
++			bytesReceived: 17,
++			model: 'model/a',
++			updatedAt: 0
++		});
++		const controller = new AbortController();
++
++		await expect(ChatService.lookupStreamSessions(['conv::model/a'])).resolves.toEqual([]);
++		await expect(ChatService.probeResumeStatus('conv::model/a')).resolves.toBe(200);
++		await expect(
++			ChatService.resumeStream('conv', controller.signal, 'model/a')
++		).resolves.toBeInstanceOf(Response);
++		await ChatService.cancelServerStream('conv', 'model/a');
++
++		expect(request.mock.calls.map(([url]) => url)).toEqual([
++			`${server}/v1/streams/lookup`,
++			`${server}/v1/stream?conv_id=conv%3A%3Amodel%2Fa&from=0`,
++			`${server}/v1/stream?conv_id=conv%3A%3Amodel%2Fa&from=17`,
++			`${server}/v1/stream?conv_id=conv%3A%3Amodel%2Fa`
++		]);
++		expect(request.mock.calls[0][1].method).toBe('POST');
++		expect(JSON.parse(request.mock.calls[0][1].body as string)).toEqual({
++			conversation_ids: ['conv::model/a']
++		});
++		expect(request.mock.calls[1][1].signal!.aborted).toBe(true);
++		expect(request.mock.calls[2][1].signal).toBe(controller.signal);
++		expect(request.mock.calls[3][1].method).toBe('DELETE');
++	});
++
++	it('keeps embedded deployments on their own origin and resolves later config changes at call time', async () => {
++		const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () =>
++			Response.json({ success: true })
++		);
++		vi.stubGlobal('fetch', request);
++		setServerBase('');
++		await ChatService.stopReasoning('embedded');
++		expect(
++			new URL(request.mock.calls[0][0] as unknown as string, 'https://chat.example/').href
++		).toBe('https://chat.example/v1/chat/completions/control');
++
++		setServerBase('https://second.example/api');
++		await ChatService.stopReasoning('separate');
++		expect(request.mock.calls[1][0]).toBe('https://second.example/api/v1/chat/completions/control');
++	});
++});

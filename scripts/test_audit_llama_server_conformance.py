@@ -640,7 +640,12 @@ class ExecutionTests(unittest.TestCase):
     def test_browser_or_empty_run_is_not_silently_passed(self):
         inventory = json.loads((audit.ROOT / audit.INVENTORY).read_text())
         with tempfile.TemporaryDirectory() as directory:
-            for ids in [[], ["browser"]]:
+            for ids in [
+                [],
+                ["browser"],
+                ["browser_cors_transport"],
+                ["browser_separate_official_ui"],
+            ]:
                 args = self.args(directory)
                 args.run = ids
                 with self.assertRaises(ValueError):

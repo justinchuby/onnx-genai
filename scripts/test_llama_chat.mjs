@@ -50,8 +50,17 @@ async function longContextFixture() {
     assert(context, 'fixture position initializer was not found');
     graph = graph.replace(/^  value_info \{\n[\s\S]*?^  \}/gm, block =>
       block.includes(`name: "${tableName}"`) ? block.replace(/dim_value: \d+/, `dim_value: ${context}`) : block);
+    let capacities = 0;
     const metadata = (await readFile('tests/fixtures/tiny-llm/inference_metadata.yaml', 'utf8'))
-      .replace(/max_sequence_length: \d+/, `max_sequence_length: ${context}`);
+      .replace(/max_sequence_length: \d+/, `max_sequence_length: ${context}`)
+      .replace(/^      package\.sequence_capacity:\n[\s\S]*?(?=^      [^ ]|^    outputs:)/gm, block => {
+        const capacity = block.match(/^        default: (\d+)$/m);
+        assert(capacity && Number(capacity[1]) === context / 2048,
+          'fixture sequence capacity must match its original position table');
+        capacities++;
+        return block.replace(/^        default: \d+$/m, `        default: ${context}`);
+      });
+    assert.equal(capacities, 1, 'fixture must declare exactly one bounded sequence capacity');
     await writeFile(join(directory, 'model.onnx.textproto'), graph);
     await writeFile(join(directory, 'inference_metadata.yaml'), metadata);
     await copyFile('tests/fixtures/tiny-llm/tokenizer.json', join(directory, 'tokenizer.json'));
@@ -179,7 +188,7 @@ async function stopActiveGeneration(browser, origin, outputTokens) {
   }
 }
 
-async function activeReload(browser) {
+async function activeReload(browser, serverBinary) {
   const fixture = await longContextFixture();
   const backendPort = await unusedPort();
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
@@ -245,7 +254,9 @@ async function activeReload(browser) {
     // Open an independent observer only AFTER the old browser reader has been
     // torn down and automatic reattachment has succeeded. It cannot keep the
     // original reader alive and mask a disconnect-cancels regression.
-    const retained = await fetch(`${backendOrigin}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`, { signal: AbortSignal.timeout(90000) });
+    // Keep the full 16k workload on unoptimized CPU builds; this is a bounded
+    // functional smoke, not a hardware-independent throughput requirement.
+    const retained = await fetch(`${backendOrigin}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`, { signal: AbortSignal.timeout(600000) });
     assert(retained.ok);
     const wire = await retained.text();
     assert(wire.includes('data: [DONE]'), `generation did not finish: ${wire.slice(-1500)} ${diagnostics}`);
@@ -253,7 +264,7 @@ async function activeReload(browser) {
       .map(line => JSON.parse(line.slice(6)));
     const answer = values.flatMap(row => row.choices ?? []).map(choice => choice.delta?.content ?? '').join('');
     assert.equal(answer.split(' ').length, fixture.outputTokens, 'generation did not run its actual output budget');
-    await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden', timeout: 90000 });
+    await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden', timeout: 600000 });
     const messages = page.getByLabel('Assistant message with actions', { exact: true });
     await messages.last().waitFor({ timeout: 30000 });
     assert.equal(await messages.count(), 1, 'reload created duplicate assistant messages');
@@ -283,71 +294,77 @@ async function activeReload(browser) {
   }
 }
 
-const serverBinary = process.argv[4] || 'target/debug/onnx-genai-server';
-const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
-const port = await unusedPort();
-const origin = `http://127.0.0.1:${port}`;
-const server = spawn(serverBinary, [
-  'tests/fixtures/tiny-llm', '--addr', `127.0.0.1:${port}`, '--max-output-tokens', '32'
-], { stdio: ['ignore', 'pipe', 'pipe'] });
-let diagnostics = '';
-for (const stream of [server.stdout, server.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-32000); });
-let browser;
-try {
-  await waitForServer(origin, server, () => diagnostics);
-  console.log('Tiny-fixture server ready');
-  browser = await chromium.launch({ channel: 'chrome', headless: true });
-  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
-  const errors = [];
-  const completions = [];
-  page.on('pageerror', error => errors.push(error.message));
-  page.on('response', response => {
-    if (new URL(response.url()).pathname.endsWith('/v1/chat/completions')) completions.push(response);
-  });
-  await page.goto(origin, { waitUntil: 'networkidle' });
-  console.log('Initial UI:', (await page.locator('body').innerText()).slice(0, 1800));
-  const input = page.getByRole('textbox').last();
-  await input.waitFor({ state: 'visible', timeout: 15000 });
-  await input.fill('hello');
-  const responsePromise = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/v1/chat/completions'), { timeout: 30000 });
-  await input.press('Enter');
-  const firstResponse = await responsePromise;
-  assert(firstResponse.ok(), `chat request failed: ${firstResponse.status()} ${await firstResponse.text()}`);
-  await firstResponse.finished();
-  // Navigation can retire Chrome's response-body handle. Capture the completed
-  // wire bytes once while that document is live, then compare replay after reload.
-  const originalWire = await firstResponse.text();
-  const conversationId = (await firstResponse.request().allHeaders())['x-conversation-id'];
-  assert(conversationId, 'UI did not identify its conversation for resumable streaming');
-  const payload = firstResponse.request().postDataJSON();
-  assert(!payload.tools?.length, 'UI attached tools to a model that explicitly declares no tool protocol');
-  const wireAnswer = originalWire.split('\n')
-    .filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
-    .flatMap(line => JSON.parse(line.slice(6)).choices ?? [])
-    .map(choice => choice.delta?.content ?? '').join('');
-  assert(wireAnswer.trim(), 'server streamed no answer content');
-  await page.getByLabel('Assistant message with actions', { exact: true }).first().waitFor({ timeout: 30000 });
-  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden', timeout: 30000 });
-  assert(completions.some(response => response.ok()), 'UI did not submit a successful chat request');
-  for (const response of completions) {
-    assert(response.ok(), `chat request failed: ${response.status()} ${await response.text()}`);
+export { longContextFixture, unusedPort, waitForServer };
+
+async function main() {
+  const serverBinary = process.argv[4] || 'target/debug/onnx-genai-server';
+  const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
+  const port = await unusedPort();
+  const origin = `http://127.0.0.1:${port}`;
+  const server = spawn(serverBinary, [
+    'tests/fixtures/tiny-llm', '--addr', `127.0.0.1:${port}`, '--max-output-tokens', '32'
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let diagnostics = '';
+  for (const stream of [server.stdout, server.stderr]) stream.on('data', data => { diagnostics = (diagnostics + data).slice(-32000); });
+  let browser;
+  try {
+    await waitForServer(origin, server, () => diagnostics);
+    console.log('Tiny-fixture server ready');
+    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+    const errors = [];
+    const completions = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('response', response => {
+      if (new URL(response.url()).pathname.endsWith('/v1/chat/completions')) completions.push(response);
+    });
+    await page.goto(origin, { waitUntil: 'networkidle' });
+    console.log('Initial UI:', (await page.locator('body').innerText()).slice(0, 1800));
+    const input = page.getByRole('textbox').last();
+    await input.waitFor({ state: 'visible', timeout: 15000 });
+    await input.fill('hello');
+    const responsePromise = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/v1/chat/completions'), { timeout: 30000 });
+    await input.press('Enter');
+    const firstResponse = await responsePromise;
+    assert(firstResponse.ok(), `chat request failed: ${firstResponse.status()} ${await firstResponse.text()}`);
+    await firstResponse.finished();
+    // Navigation can retire Chrome's response-body handle. Capture the completed
+    // wire bytes once while that document is live, then compare replay after reload.
+    const originalWire = await firstResponse.text();
+    const conversationId = (await firstResponse.request().allHeaders())['x-conversation-id'];
+    assert(conversationId, 'UI did not identify its conversation for resumable streaming');
+    const payload = firstResponse.request().postDataJSON();
+    assert(!payload.tools?.length, 'UI attached tools to a model that explicitly declares no tool protocol');
+    const wireAnswer = originalWire.split('\n')
+      .filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
+      .flatMap(line => JSON.parse(line.slice(6)).choices ?? [])
+      .map(choice => choice.delta?.content ?? '').join('');
+    assert(wireAnswer.trim(), 'server streamed no answer content');
+    await page.getByLabel('Assistant message with actions', { exact: true }).first().waitFor({ timeout: 30000 });
+    await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden', timeout: 30000 });
+    assert(completions.some(response => response.ok()), 'UI did not submit a successful chat request');
+    for (const response of completions) {
+      assert(response.ok(), `chat request failed: ${response.status()} ${await response.text()}`);
+    }
+    const answer = await page.getByLabel('Assistant message with actions', { exact: true }).first().innerText();
+    assert(answer.includes(wireAnswer), 'UI did not render the streamed answer');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByLabel('User message with actions', { exact: true }).first().waitFor({ timeout: 15000 });
+    assert((await page.locator('body').innerText()).includes('hello'), 'conversation was not restored after reload');
+    const replay = await page.evaluate(async ({ origin, conversationId }) => {
+      const response = await fetch(`${origin}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`);
+      return { status: response.status, body: await response.text() };
+    }, { origin, conversationId });
+    assert.equal(replay.status, 200, 'completed conversation was not available for replay');
+    assert.equal(replay.body, originalWire, 'browser replay changed the original streamed bytes');
+    assert.deepEqual(errors, [], 'browser runtime errors');
+    if (process.argv[3]) await page.screenshot({ path: process.argv[3], fullPage: true });
+    console.log(JSON.stringify({ result: 'passed', successfulChatRequests: completions.length, answer, pageErrors: errors }));
+    await activeReload(browser, serverBinary);
+  } finally {
+    if (browser) await browser.close();
+    await stopServer(server);
   }
-  const answer = await page.getByLabel('Assistant message with actions', { exact: true }).first().innerText();
-  assert(answer.includes(wireAnswer), 'UI did not render the streamed answer');
-  await page.reload({ waitUntil: 'networkidle' });
-  await page.getByLabel('User message with actions', { exact: true }).first().waitFor({ timeout: 15000 });
-  assert((await page.locator('body').innerText()).includes('hello'), 'conversation was not restored after reload');
-  const replay = await page.evaluate(async ({ origin, conversationId }) => {
-    const response = await fetch(`${origin}/v1/stream?conv_id=${encodeURIComponent(conversationId)}&from=0`);
-    return { status: response.status, body: await response.text() };
-  }, { origin, conversationId });
-  assert.equal(replay.status, 200, 'completed conversation was not available for replay');
-  assert.equal(replay.body, originalWire, 'browser replay changed the original streamed bytes');
-  assert.deepEqual(errors, [], 'browser runtime errors');
-  if (process.argv[3]) await page.screenshot({ path: process.argv[3], fullPage: true });
-  console.log(JSON.stringify({ result: 'passed', successfulChatRequests: completions.length, answer, pageErrors: errors }));
-  await activeReload(browser);
-} finally {
-  if (browser) await browser.close();
-  await stopServer(server);
+
 }
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

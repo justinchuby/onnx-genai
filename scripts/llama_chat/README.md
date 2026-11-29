@@ -1,0 +1,69 @@
+# Official Llama Chat on a separate origin
+
+The frontend and route inventory are pinned to llama.cpp nightly `b12843`
+(`918fe468dbaae80bcdaf975c1b368023f2578ead`, 2026-11-28), including Llama Chat
+0.4.0. The latest stable release checked during this refresh was v1.1.0
+(2026-11-26). Nightly source and stable release versions are distinct.
+
+The application reads its upstream `config.json` before starting. Embedded
+assets contain `{}`, so APIs remain on the nxrt server origin. A static host
+can supply:
+
+```json
+{ "server": "https://api.example" }
+```
+
+Use a trusted operator-controlled file on the UI origin. API keys belong in the
+official application's login, never in a public configuration file. Configure
+the backend's CORS policy for the actual UI origin; use HTTPS for both public
+origins to satisfy browser mixed-content rules.
+
+For a checked-in static deployment example, run in separate terminals:
+
+```sh
+nxrt serve MODEL --api-key-file /secure/keys.txt --cors-origins http://127.0.0.1:8081
+node scripts/llama_chat/standalone-host.mjs http://127.0.0.1:8080 8081
+```
+
+The small launcher uses the **unmodified upstream CLI static server**, vendored
+with its source hash and license. It answers `config.json` and serves official
+assets without HTML injection or a fetch override. Its example accepts an API
+origin mounted at `/`; prefix/proxy/TLS deployments require their own acceptance.
+The browser calls the configured backend directly. Static API requests return
+404 or 405; the host never forwards inference, tools or a CORS proxy. Optional
+request diagnostics belong to the caller and are off by default.
+
+The upstream snapshot uses `serverUrl` for normal API helpers but still bypasses
+it in several direct chat/control/replay/slot fetches. The checked-in
+`server-config.patch` connects those calls to the same official configuration.
+It does not implement another routing layer or change inference requests.
+Default upstream capability-driven plain chat is retained; tool execution stays
+with an external harness, and nxrt provides no `/tools` or `/cors-proxy` runtime.
+Voice/media URL configuration is not proof that all media modes work.
+
+Refresh assets with `python3 scripts/update_llama_chat.py`; Cargo builds never
+run npm or download UI code. The update records the upstream revision, routing
+patch, npm lockfile, static-server source hash, dependency notices and every
+asset hash. Keep these artifacts together.
+
+Validation (browser work runs under the shared workload lock):
+
+```sh
+node --test scripts/llama_chat/standalone-host.test.mjs
+python3 scripts/update_llama_chat.py --check
+node scripts/test_llama_separate_ui.mjs /path/to/playwright/index.mjs \
+  /path/to/onnx-genai-server /tmp/separate-ui-receipt.json /tmp/separate-ui.png
+```
+
+The real Chrome driver loads the official application from its own origin,
+observes `config.json` without an integration fetch override, logs in through the API-key UI, discovers
+the model/props, renders Native SSE text and cancels an active Native producer.
+It uses no inference proxy, page.route interception or test-only fetch override.
+It records clean source revision/tree, binary/asset/fixture hashes, actual API
+responses and a bounded 512-request static-host observation window; unknown
+API traffic or truncated observations fail the run.
+
+The conformance inventory links this driver as `browser_separate_official_ui`,
+separately from embedded chat and blank-page CORS tests. A definition or source
+inventory is not a passing browser receipt. A successful final receipt requires
+all assertions plus `staticUiObservation.unknown: 0` and `dropped: 0`.

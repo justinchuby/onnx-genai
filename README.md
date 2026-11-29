@@ -127,6 +127,19 @@ inference runs through our server. The terminal REPL has been removed.
 See [llama.cpp compatibility](docs/LLAMA_CPP_COMPATIBILITY.md) for supported
 protocols, capability limits and the upstream refresh procedure.
 
+To host the same official UI on a separate origin, run these in two terminals
+and enter the key through the application's login:
+
+```bash
+./target/release/onnx-genai-server ./path/to/model --api-key-file /secure/keys.txt --cors-origins http://127.0.0.1:8081
+node scripts/llama_chat/standalone-host.mjs http://127.0.0.1:8080 8081
+```
+
+Open `http://127.0.0.1:8081/`. Browser API traffic goes directly to the trusted
+server; the static host is not a proxy. See [deployment and browser acceptance](scripts/llama_chat/README.md)
+for upstream `config.json` configuration and the exact receipt command.
+A driver definition is not a final binary/browser passing result.
+
 `generate` keeps one-shot streaming, Ctrl-C cancellation and `--profile` /
 `--profile-trace` diagnostics. Terminal stats go to stderr unless `--no-stats`
 is set; piped stdout contains generated text.

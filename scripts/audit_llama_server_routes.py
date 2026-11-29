@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM_COMMIT = "8d60873dfb8619f2b5ed31adfbab07cccb40db5c"
+UPSTREAM_COMMIT = "918fe468dbaae80bcdaf975c1b368023f2578ead"
 FIXTURE = ROOT / "tests/fixtures/llama-server-routes.json"
 REPORT = ROOT / "docs/LLAMA_CPP_ENDPOINT_MATRIX.md"
 # Tool execution and MCP transport belong to the external harness. Keep their
