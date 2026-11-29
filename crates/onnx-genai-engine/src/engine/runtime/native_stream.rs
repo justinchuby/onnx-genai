@@ -458,4 +458,106 @@ mod tests {
         same_physical_state(&mut engine, &mut reference)?;
         Ok(())
     }
+    fn check_named_session_after_first_committed_callback(cancel: bool) -> anyhow::Result<()> {
+        let mut engine = engine()?;
+        let mut reference = self::engine()?;
+        let session = engine.create_session()?;
+        let reference_session = reference.create_session()?;
+        // Start with an actual retained conversation, then ask both engines
+        // to extend it. The control completes one ordinary atomic token turn.
+        engine.generate_in_session(session, request(vec![4], 1, false))?;
+        reference.generate_in_session(reference_session, request(vec![4], 1, false))?;
+        let before = engine.native_sessions[&session].tokens.clone();
+        let mut prompt = before.to_vec();
+        prompt.push(5);
+        let expected =
+            reference.generate_in_session(reference_session, request(prompt.clone(), 1, false))?;
+        let forwards = Arc::new(AtomicUsize::new(0));
+        let observed = forwards.clone();
+        let authority = crate::GenerationControl::new()
+            .with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::AfterDecoderForward {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+            .into_streaming()?;
+        let cancellation = authority.clone();
+        let mut events = Vec::new();
+        let error = engine.generate_committed_stream_with_tool_policy_callbacks(
+            Some(session), request(prompt, 3, false), ToolCallPolicy::Disabled,
+            authority, None, Some(&mut |event| {
+                events.push(event);
+                if cancel {
+                    anyhow::ensure!(cancellation.cancel(), "the first delivered callback must latch cancellation before response completion");
+                    Ok(())
+                } else {
+                    anyhow::bail!("intentional first committed callback delivery failure")
+                }
+            }),
+        ).expect_err("post-commit cancellation or delivery failure must stop this response");
+        if cancel {
+            assert!(
+                error.downcast_ref::<GenerationCancelled>().is_some(),
+                "{error:#}"
+            );
+        } else {
+            assert!(
+                format!("{error:#}")
+                    .contains("intentional first committed callback delivery failure"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(
+            forwards.load(Ordering::SeqCst),
+            1,
+            "delivery failure/cancellation must prevent another Native forward"
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].token_id, expected.token_ids[0]);
+        assert!(
+            engine.native_sessions[&session].tokens.len() > before.len(),
+            "the delivered token must remain committed instead of restoring the pre-request conversation"
+        );
+        assert_eq!(
+            engine.native_sessions[&session].tokens,
+            reference.native_sessions[&reference_session].tokens
+        );
+        assert!(engine.native_sessions[&session].poison.is_none());
+        assert_eq!(engine.native_active_session, Some(session));
+        same_physical_state(&mut engine, &mut reference)?;
+        assert!(
+            engine.take_committed_workflow_publications().is_empty(),
+            "an interrupted response must not publish response-level final workflow output"
+        );
+        // Resume the same conversation, not merely another request on the
+        // worker. Exact output and KV parity catch stale decoder state as well
+        // as a logical-history-only restoration that superficially succeeds.
+        let mut continuation = engine.native_sessions[&session].tokens.to_vec();
+        continuation.push(5);
+        let actual =
+            engine.generate_in_session(session, request(continuation.clone(), 2, false))?;
+        let expected =
+            reference.generate_in_session(reference_session, request(continuation, 2, false))?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(
+            engine.native_sessions[&session].tokens,
+            reference.native_sessions[&reference_session].tokens
+        );
+        same_physical_state(&mut engine, &mut reference)?;
+        Ok(())
+    }
+
+    #[test]
+    fn named_stream_callback_cancel_preserves_committed_prefix_and_continuation()
+    -> anyhow::Result<()> {
+        check_named_session_after_first_committed_callback(true)
+    }
+
+    #[test]
+    fn named_stream_callback_error_preserves_committed_prefix_and_continuation()
+    -> anyhow::Result<()> {
+        check_named_session_after_first_committed_callback(false)
+    }
 }
