@@ -8,8 +8,10 @@ edge changes: the tracer sat mid-list happily for months, then startup tracing
 gave the loader a dependency on it and the next release died partway through,
 leaving some crates published at the new version and some not.
 
-Dev-dependencies are included because Cargo resolves registry versions while
-preparing a package, even though consumers do not build them.
+Path-only dev-dependencies are excluded because Cargo accepts unpublished
+workspace test helpers when packaging and publishing a crate. Versioned
+dev-dependencies remain in the release graph because Cargo resolves them while
+writing the published package's lockfile.
 """
 
 from __future__ import annotations
@@ -191,6 +193,8 @@ def validate_publish_order(
             problems.append(f"{crate} has no dependency list in Cargo metadata")
             continue
         for dependency in dependencies:
+            if dependency.get("kind") == "dev" and dependency.get("req") in (None, "*"):
+                continue
             dependency_path = dependency.get("path")
             if not isinstance(dependency_path, str):
                 continue
