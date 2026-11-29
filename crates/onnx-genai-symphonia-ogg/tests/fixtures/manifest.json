@@ -1,0 +1,88 @@
+{
+  "oracle": "libopus 1.6.1",
+  "sample_rate": 48000,
+  "channels": 1,
+  "frames_per_coded_frame": 120,
+  "fixtures": [
+    {
+      "name": "code3-32",
+      "pre_skip": 0,
+      "origin": 0,
+      "packet_frame_counts": [
+        32
+      ],
+      "raw_frames": 3840,
+      "trim_end": 0,
+      "presented_frames": 3840,
+      "ogg_sha256": "4468eba6f9c3d8777b5ed2a09a49727d70d96f8d990499976163b41099b2fdbe",
+      "pcm_sha256": "edd97209e2294df303d12f4f4e4fbead207a5ff773348367f3602fa258bc96b4"
+    },
+    {
+      "name": "code3-40",
+      "pre_skip": 0,
+      "origin": 0,
+      "packet_frame_counts": [
+        40
+      ],
+      "raw_frames": 4800,
+      "trim_end": 0,
+      "presented_frames": 4800,
+      "ogg_sha256": "1cdb6e87217e90450428e99000f73600b9078f416749db6748428a5319c1e981",
+      "pcm_sha256": "ca4ec328e3b79ee811f4713d4599d907b3f45c366da8d92f873001a0349b9644"
+    },
+    {
+      "name": "code3-48",
+      "pre_skip": 0,
+      "origin": 0,
+      "packet_frame_counts": [
+        48
+      ],
+      "raw_frames": 5760,
+      "trim_end": 0,
+      "presented_frames": 5760,
+      "ogg_sha256": "492b855ecfa88e8567bd26d2282b85ecb3c899a71f24204f78590313deb4f4a6",
+      "pcm_sha256": "532ce91a7790c4d26d9a1a5b2dc190fc70df6f55245b3ab1216e6e54a84a877f"
+    },
+    {
+      "name": "nonzero-origin",
+      "pre_skip": 2500,
+      "origin": 48000,
+      "packet_frame_counts": [
+        32,
+        48
+      ],
+      "raw_frames": 9600,
+      "trim_end": 17,
+      "presented_frames": 7083,
+      "ogg_sha256": "a4e9ba32c0d98bc5169acf8c5a6e75e1d8d88f9347a80ba086f8be814c73d60c",
+      "pcm_sha256": "4460a58928f69203647537bb634f9166b566ee55e1ef63b82bbca9094b92586b"
+    },
+    {
+      "name": "nonzero-single-eos",
+      "pre_skip": 2500,
+      "origin": 48000,
+      "packet_frame_counts": [
+        32
+      ],
+      "raw_frames": 3840,
+      "trim_end": 0,
+      "presented_frames": 1340,
+      "ogg_sha256": "69d158fdc7a4a983983607e289a0de365f84c5495557e8b0d40f5043f0f7f84c",
+      "pcm_sha256": "94c9dcf84958834a0132e0c76410ae95faa044db078790cc23f4942e2b7fee80"
+    },
+    {
+      "name": "cropped",
+      "pre_skip": 2500,
+      "origin": 51840,
+      "packet_frame_counts": [
+        16,
+        32
+      ],
+      "raw_frames": 5760,
+      "trim_end": 17,
+      "presented_frames": 3243,
+      "ogg_sha256": "6bbc24f3775d71fd7220dbceaae1a482bcbc7e6a5fcfa5276b5f21ba78f378aa",
+      "pcm_sha256": "0f0aafe1a5a1cc24c95f5bd2caed10aceb82908cea06ddd69f71a45a4144e9a6"
+    }
+  ]
+}

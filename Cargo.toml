@@ -6,6 +6,7 @@ members = [
     "crates/onnx-genai",
     "crates/onnx-genai-preprocess",
     "crates/onnx-genai-symphonia-mkv",
+    "crates/onnx-genai-symphonia-ogg",
     "crates/onnx-genai-metadata",
     "crates/onnx-genai-genai-config",
     "crates/onnx-genai-comfyui-config",
@@ -202,6 +203,7 @@ onnx-genai-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
 # Internal crates
 onnx-genai = { path = "crates/onnx-genai", version = "=0.1.0-dev.6" }
 onnx-genai-preprocess = { path = "crates/onnx-genai-preprocess", version = "=0.1.0-dev.6" }
+onnx-genai-symphonia-ogg = { path = "crates/onnx-genai-symphonia-ogg", version = "=0.1.0-dev.6" }
 onnx-genai-symphonia-mkv = { path = "crates/onnx-genai-symphonia-mkv", version = "=0.1.0-dev.6" }
 onnx-genai-metadata = { path = "crates/onnx-genai-metadata", version = "=0.1.0-dev.6" }
 onnx-genai-genai-config = { path = "crates/onnx-genai-genai-config", version = "=0.1.0-dev.6" }

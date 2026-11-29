@@ -10,7 +10,7 @@ use rustfft::{Fft, FftPlanner};
 
 mod opus;
 
-// One private content probe; replace only Matroska's reader, never global codecs.
+// One private content probe; maintain Ogg/Matroska clocks, never global codecs.
 fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
     static PROBE: std::sync::LazyLock<symphonia::core::formats::probe::Probe> =
         std::sync::LazyLock::new(|| {
@@ -18,6 +18,9 @@ fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
             symphonia::default::register_enabled_formats(&mut probe);
             // Preferred also prevents external Cargo feature unification from making
             // an old standard-tier MKV reader a silent fallback for rejected Opus.
+            probe.register_format_at_tier::<onnx_genai_symphonia_ogg::OggReader<'_>>(
+                symphonia::core::common::Tier::Preferred,
+            );
             probe.register_format_at_tier::<onnx_genai_symphonia_mkv::MkvReader<'_>>(
                 symphonia::core::common::Tier::Preferred,
             );

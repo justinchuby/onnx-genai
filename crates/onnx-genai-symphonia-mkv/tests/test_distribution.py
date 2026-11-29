@@ -70,7 +70,9 @@ class DistributionTests(unittest.TestCase):
             selected = [
                 entry
                 for entry in includes
-                if isinstance(entry, dict) and entry.get("from") == "out-dir"
+                if isinstance(entry, dict)
+                and entry.get("from") == "out-dir"
+                and entry.get("crate_name") == distribution.PACKAGE
             ]
             self.assertEqual(len(selected), 1, package)
             entry = selected[0]

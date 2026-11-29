@@ -1,0 +1,59 @@
+{
+  "package": "symphonia-format-ogg",
+  "version": "0.6.1",
+  "archive_url": "https://crates.io/api/v1/crates/symphonia-format-ogg/0.6.1/download",
+  "archive_sha256": "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994",
+  "repository": "https://github.com/pdeljanov/Symphonia",
+  "revision": "ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee",
+  "license": "MPL-2.0",
+  "files": [
+    {
+      "path": "LICENSE",
+      "upstream_sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+    },
+    {
+      "path": "README.md",
+      "upstream_sha256": "8036ebf1eccbf580c20a1be83f23aee6561eaa5b527b24cded64da0e29c2da11"
+    },
+    {
+      "path": "src/common.rs",
+      "upstream_sha256": "4b9c472ed862231c14ac33cd92656ab7d18e3a0308bf4e4c79c05e528e818386"
+    },
+    {
+      "path": "src/demuxer.rs",
+      "upstream_sha256": "65381f790c175510bb3764e1fc45c3b0a0b8e2317cdb6cb9a4110e31ca6dd3d0"
+    },
+    {
+      "path": "src/lib.rs",
+      "upstream_sha256": "b17fff135e895c6e757d737222d7f7c80cb556a0a097412fcd6b46473e13d37a"
+    },
+    {
+      "path": "src/logical.rs",
+      "upstream_sha256": "e0dc7115d935af0efecbb6b432f12afc2a12e375daa15f6eaff72d0c3dac86f5"
+    },
+    {
+      "path": "src/mappings/flac.rs",
+      "upstream_sha256": "11bbc74050bb255bf214432f7cdc6f9a7dbaf5935d390b5658f9fc5f344fab27"
+    },
+    {
+      "path": "src/mappings/mod.rs",
+      "upstream_sha256": "130b9ff62d740d3dda0789a3edb9ce3f06b8a55d837cdfc6239b1016d4cc0775"
+    },
+    {
+      "path": "src/mappings/opus.rs",
+      "upstream_sha256": "eaaa841c291fe641968f109c899f59ffc7138d61d99e2bfc03d73c6f2e62142f"
+    },
+    {
+      "path": "src/mappings/vorbis.rs",
+      "upstream_sha256": "ce9fed7d2195de230b4f7f8fda0ada0afb7bb842ca462ac1a7e6f9d575c68dd5"
+    },
+    {
+      "path": "src/page.rs",
+      "upstream_sha256": "c29a4ca46af8f602c2ae5fc401664ba8f1094ea5702079056e1e2b3469e22ae7"
+    },
+    {
+      "path": "src/physical.rs",
+      "upstream_sha256": "013a14928167373ae5441d04dc42a90030ca9d760729b4c784c23e0d436f42f0"
+    }
+  ]
+}

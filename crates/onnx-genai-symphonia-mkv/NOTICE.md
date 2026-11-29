@@ -50,3 +50,19 @@ change notes and build script. Source distributions carry the canonical reader
 crate, including an identical `NOTICE.md`; wheel staging never maintains a second
 copy of the reader source. The bundled snapshot identifies the exact covered
 source used by that artifact; the repository URL above is additional discovery.
+
+## Maintained Symphonia Ogg reader
+
+`onnx-genai-symphonia-ogg` is a maintained MPL-2.0 derivative of the published
+`symphonia-format-ogg` 0.6.1 source. It corrects Opus code-3 packet timing and
+RFC 7845 initial granule presentation. Original file notices and license are
+retained, and the exact archive and copied-file hashes accompany the source.
+
+- Original archive: <https://crates.io/api/v1/crates/symphonia-format-ogg/0.6.1/download>
+- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-symphonia-ogg>
+
+GenAI Python/CLI wheels carry its full corresponding covered source, original
+archive, license and change notes under
+`<python-package>/_third_party/onnx-genai-symphonia-ogg-<version>/`. Source
+distributions carry the canonical crate. Binary redistributors must preserve
+these notices and make their modified covered files available under MPL-2.0.

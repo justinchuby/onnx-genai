@@ -955,8 +955,11 @@ Ogg and WebM/Matroska Opus have distinct bounded presentation contracts.
 WebM/Matroska concatenates valid packet intervals using exact priming/discard
 trims; it does not render an A/V timeline or certify browser-produced files.
 MP4 Opus remains unsupported pending identification-header and edit-list
-presentation support. Cropped/nonzero-origin Ogg and Ogg code 3 packets with
-32–48 frames also remain unsupported; see the full
+presentation support. The maintained Ogg reader admits legal code-3 packets
+with 32–48 frames and exact positive-origin/cropped presentation, including
+single-EOS origin inference. Independent coded/PCM and timestamp regressions are
+defined; current-revision execution is required before treating them as passing
+acceptance. See the full
 [encoded-audio contract](AUDIO_PREPROCESSING.md#encoded-audio-formats) for all
 container, capability and resource limits. Additional DSP operations, window/mel conventions
 and codecs remain open; this does not imply full audio parity.

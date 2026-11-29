@@ -184,17 +184,21 @@ order is converted to canonical positioned-channel order before arithmetic
 mono averaging. The original recording-rate header does not change the 48 kHz
 decoding clock; authored `resample` still controls subsequent conversion.
 
-This is a bounded Ogg Opus capability, not every Opus presentation convention.
-It requires a complete seekable recording with a zero-origin `1/48000` track
-clock and matching exact duration/frame-count metadata. Cropped/nonzero-origin
-streams, missing final granules, unreferenced elementary channels and other
-mapping families fail explicitly. Ogg code 3 packets with 32–48 frames also fail:
-Symphonia 0.6.1 masks their frame count to five bits, damaging page timestamps.
-The runtime independently checks the six-bit RFC count and refuses those packets
-until a published demuxer repair is available. It never trusts the damaged packet
-duration to cut PCM. Typed packet PTS and valid-duration/end-trim metadata must
-agree with the independent raw TOC cursor and final granule; a final granule
-preceding already declared valid audio is rejected.
+Ogg Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-ogg` reader with an
+exact `1/48000` clock and final granule. The code-3 frame count uses all six RFC
+bits, supporting legal 32–48 frame packets within 120 ms. The first page's
+granule and decoded duration establish a non-negative coded origin. This includes
+positive-origin and cropped streams, and single-EOS streams whose granule exceeds
+their raw duration. Pre-skip still discards exactly its declared count from the
+remaining decoded packets; it is not subtracted from an absolute granule twice.
+The final granule crops the end relative to the coded origin. No leading silence
+is synthesized. Invalid negative initial clocks, EOS before pre-skip, missing
+exact final granules and discontinuities fail explicitly; backward EOS granules
+cannot silently truncate previously declared valid audio.
+
+The maintained source/archive hashes and exact libopus-coded PCM fixtures are
+packaged with the reader. Source tests alone are not fresh runtime acceptance;
+see its README for exact validation commands.
 
 WebM/Matroska Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-mkv` reader,
 registered in one private content probe with unchanged published Symphonia core

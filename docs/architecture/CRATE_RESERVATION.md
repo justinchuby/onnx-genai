@@ -115,3 +115,10 @@ legacy import alias or registry/path fallback. It retains unchanged published
 archive, copied-file hashes, notices and modified source. Registry-only package
 and consumer verification are required before a release; no crate publication is
 part of adding this source to the repository.
+
+`onnx-genai-symphonia-ogg` is the separate workspace-owned MPL-2.0 Ogg reader
+maintained from Symphonia 0.6.1, with declared Opus initial-granule semantics
+and six-bit packet timing. Publish it before `onnx-genai-preprocess`. Like the
+Matroska reader it keeps exact published core/common types and distributes
+corresponding source, original archive, notices and provenance in crates and
+GenAI wheels. There is no registry/path fallback or legacy alias.
