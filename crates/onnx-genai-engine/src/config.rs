@@ -2404,6 +2404,31 @@ pub struct TokenLogprob {
     pub logprob: f32,
     /// Highest-probability tokens and their natural-log probabilities, sorted descending.
     pub top: Vec<(TokenId, f32)>,
+    pub(crate) prepared_top: Option<crate::canonical_decode_bound::PreparedAlternativeText>,
+}
+impl TokenLogprob {
+    /// Numeric scoring precedes decoder/physical commit. Only the shared
+    /// token publication boundary may attach its contextual alternative proof.
+    pub fn new(token_id: TokenId, logprob: f32, top: Vec<(TokenId, f32)>) -> Self {
+        Self {
+            token_id,
+            logprob,
+            top,
+            prepared_top: None,
+        }
+    }
+    /// Unchosen alternatives expose the incremental delta of a fork at this
+    /// boundary, without imposing hypothetical EOF. A selected alternative
+    /// uses the actual committed fragment, including any terminal tail.
+    pub fn alternative_text(&self, index: usize) -> anyhow::Result<Option<&crate::Utf8Text>> {
+        let texts = self.prepared_top.as_ref().ok_or_else(|| anyhow::anyhow!("probability alternative text was not prepared before commit; use the shared decoder publication boundary"))?;
+        texts.validate_record(self)?;
+        let (id, _) = self.top.get(index).ok_or_else(|| anyhow::anyhow!("probability alternative index {index} exceeds {} scored entries; preserve the scored record", self.top.len()))?;
+        if *id == self.token_id {
+            return Ok(None);
+        }
+        texts.text().get(index).map(Some).ok_or_else(|| anyhow::anyhow!("prepared probability alternative is missing its UTF8 owner; preserve the scored record"))
+    }
 }
 
 /// Cumulative decoder measurements at a committed token boundary.

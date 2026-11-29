@@ -560,4 +560,156 @@ mod tests {
     -> anyhow::Result<()> {
         check_named_session_after_first_committed_callback(false)
     }
+    #[test]
+    fn native_probability_fork_budget_failure_restores_named_and_cached_state_before_retry()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+        for name in [
+            "model.onnx.textproto",
+            "inference_metadata.yaml",
+            "tokenizer.json",
+        ] {
+            std::fs::copy(fixture.join(name), root.path().join(name))?;
+        }
+        let path = root.path().join("tokenizer.json");
+        let mut tokenizer: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        tokenizer["decoder"] = serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"|"}]});
+        std::fs::write(path, serde_json::to_vec(&tokenizer)?)?;
+        let load = || {
+            Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    limits: crate::ResourceLimits {
+                        host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        };
+        for named in [false, true] {
+            let mut engine = load()?;
+            let mut reference = load()?;
+            let session = named.then(|| engine.create_session()).transpose()?;
+            let reference_session = named.then(|| reference.create_session()).transpose()?;
+            let mut prompt = vec![4];
+            if let (Some(session), Some(control_session)) = (session, reference_session) {
+                let mut warm = request(prompt.clone(), 1, false);
+                warm.options.max_constraint_bytes = 4096;
+                engine.generate_in_session(session, warm.clone())?;
+                reference.generate_in_session(control_session, warm)?;
+                prompt = engine.native_sessions[&session].tokens.to_vec();
+                prompt.push(5);
+            }
+            let before = session.map(|id| engine.native_sessions[&id].tokens.clone());
+            let physical_before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let mut scored = request(prompt.clone(), 1, false);
+            // 4KiB response cap keeps the actual required workspace small.
+            scored.options.max_constraint_bytes = 4096;
+            scored.options.top_logprobs = Some(2);
+            scored.options.logprob_source = crate::config::LogprobSource::Model;
+            let expected = match reference_session {
+                Some(id) => reference.generate_in_session(id, scored.clone())?,
+                None => reference.generate(scored.clone())?,
+            };
+            let scope = engine.processor_allocation_scope()?;
+            let tokenizer = engine.tokenizer.as_ref().unwrap();
+            let required = crate::canonical_decode_bound::TokenPrefixBudget::default()
+                .extended(tokenizer, expected.token_ids[0], &scope)?
+                .fork_bytes(tokenizer)?;
+            let free = u64::try_from(
+                required
+                    .checked_sub(1)
+                    .context("candidate fork must require a nonempty payload grant")?,
+            )?;
+
+            let pressure = Arc::new(std::sync::Mutex::new(None));
+            let held = pressure.clone();
+            let forwards = Arc::new(AtomicUsize::new(0));
+            let observed = forwards.clone();
+            let control = crate::GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::AfterDecoderForward {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    let available = scope
+                        .memory_governor()
+                        .available(onnx_runtime_memory_api::Tier::Host);
+                    let bytes = available.checked_sub(free).context(
+                        "probability fixture requires room for a real bounded pressure allocation",
+                    )?;
+                    *held.lock().unwrap() = Some(scope.allocate::<u8>(
+                        usize::try_from(bytes)?,
+                        crate::ProcessorAllocationRole::Scratch,
+                    )?);
+                }
+                Ok(())
+            });
+            let mut callbacks = 0;
+            let mut callback = |_| {
+                callbacks += 1;
+                Ok(())
+            };
+            let error = match session {
+                Some(id) => engine.generate_in_session_with_tool_policy_callbacks(
+                    id,
+                    scored.clone(),
+                    ToolCallPolicy::Disabled,
+                    Some(control),
+                    None,
+                    Some(&mut callback),
+                ),
+                None => engine.generate_with_tool_policy_callbacks(
+                    scored.clone(),
+                    ToolCallPolicy::Disabled,
+                    Some(control),
+                    None,
+                    Some(&mut callback),
+                ),
+            }
+            .expect_err("a real top decoder fork must be denied before publication under pressure");
+            assert!(
+                format!("{error:#}").contains("admit contextual probability decoder fork"),
+                "{error:#}"
+            );
+            assert_eq!(forwards.load(Ordering::SeqCst), 1);
+            assert_eq!(callbacks, 0);
+            if let Some(id) = session {
+                assert_eq!(engine.native_sessions[&id].tokens, before.unwrap());
+                assert!(engine.native_sessions[&id].poison.is_none());
+            } else {
+                assert!(
+                    engine
+                        .native_sessions
+                        .values()
+                        .all(|session| session.tokens.is_empty())
+                );
+            }
+            drop(pressure.lock().unwrap().take());
+            let physical_after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(physical_after.len(), physical_before.len());
+            assert_eq!(
+                physical_after.host_contents(),
+                physical_before.host_contents()
+            );
+            assert_eq!(
+                physical_after.cpu_kv_snapshot(),
+                physical_before.cpu_kv_snapshot()
+            );
+            let actual = match session {
+                Some(id) => engine.generate_in_session(id, scored.clone())?,
+                None => engine.generate(scored.clone())?,
+            };
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(
+                actual.logprobs, expected.logprobs,
+                "retry must retain exact selected and contextual alternative text"
+            );
+            same_physical_state(&mut engine, &mut reference)?;
+        }
+        Ok(())
+    }
 }

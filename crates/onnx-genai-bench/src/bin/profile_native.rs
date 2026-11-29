@@ -10,10 +10,9 @@ use onnx_genai_engine::logits::{
     MinPProcessor, PenaltiesProcessor, TemperatureProcessor, TopKProcessor, TopPProcessor,
 };
 use onnx_genai_engine::{
-    DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, FinishReason, GenerateOptions,
-    GeneratePrompt, GenerateRequest, GenerateResult, NativeDecodeDevice, NativeDecodeSession,
-    PipelineGenerateRequest, ProcessorChain, SpeculativeMode, SpeculativeStats, TokenLogprob,
-    parse_resource_limit,
+    DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt,
+    GenerateRequest, NativeDecodeDevice, NativeDecodeSession, PipelineGenerateRequest,
+    ProcessorChain, SpeculativeMode, SpeculativeStats, TokenLogprob, parse_resource_limit,
 };
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use onnx_genai_ort::{DataType, Tokenizer, Value, available_execution_providers, profile};
@@ -436,7 +435,6 @@ fn tokenizer_file(path: &Path) -> PathBuf {
 fn generate(
     session: &mut NativeDecodeSession,
     prompt_tokens: &[u32],
-    tokenizer: &Tokenizer,
     tokens: usize,
     args: &Args,
 ) -> Result<onnx_genai_engine::TokenIds> {
@@ -450,7 +448,7 @@ fn generate(
     // otherwise the penalty/min-p run host-side on the output logits, outside
     // the captured graph replay.
     let chain = sampling_chain(args);
-    let result = native_session_generate(session, prompt_tokens, &options, &chain, tokenizer)?;
+    let result = native_session_generate(session, prompt_tokens, &options, &chain)?;
     Ok(result.token_ids)
 }
 
@@ -469,13 +467,18 @@ fn generate(
 /// reintroducing a second workflow-aware loop, at the cost of only supporting
 /// greedy decoding: a non-default sampling policy is refused with an
 /// actionable message rather than silently ignored.
+/// Raw kernel profiling owns numeric scores, not the Engine's finalized
+/// contextual publication proof. Dumping these numbers needs no detokenizer.
+struct RawProfileGeneration {
+    token_ids: onnx_genai_engine::TokenIds,
+    logprobs: Option<Vec<TokenLogprob>>,
+}
 fn native_session_generate(
     session: &mut NativeDecodeSession,
     prompt_tokens: &[u32],
     options: &GenerateOptions,
     chain: &ProcessorChain,
-    tokenizer: &Tokenizer,
-) -> Result<GenerateResult> {
+) -> Result<RawProfileGeneration> {
     if !options.greedy || !chain.preserves_argmax() {
         // `chain.preserves_argmax()` is the same eligibility test the engine's
         // own device-greedy fast path uses (`processors::device_sampling_plan`):
@@ -551,38 +554,9 @@ fn native_session_generate(
                 .context("decode produced no logits")?
         };
     }
-    let token_ids = token_ids.freeze();
-    let text_fragments = if logprobs.is_some() {
-        onnx_genai_engine::TokenTextFragments::prepare_owned(
-            Some(tokenizer),
-            token_ids.clone(),
-            &Default::default(),
-            chain.allocation_scope(),
-        )?
-    } else {
-        onnx_genai_engine::TokenTextFragments::empty()
-    };
-    let logprobs = logprobs
-        .map(|entries| {
-            onnx_genai_engine::GenerationLogprobs::prepare(
-                entries,
-                text_fragments.clone(),
-                &token_ids,
-            )
-        })
-        .transpose()?;
-    Ok(GenerateResult {
-        timings: None,
-        retained_cache_tokens: 0,
-        text_fragments,
-        preserved_tokens: Default::default(),
-        text: onnx_genai_engine::Utf8Text::empty(),
-        token_ids,
-        finish_reason: FinishReason::MaxTokens,
-        tool_calls: Vec::new(),
-        prefix_cache_hit_len: 0,
+    Ok(RawProfileGeneration {
+        token_ids: token_ids.freeze(),
         logprobs,
-        budget_cap: None,
     })
 }
 
@@ -664,11 +638,7 @@ fn token_logprob(logits: &[f32], k: usize) -> TokenLogprob {
         ranked.push((selected, selected_logprob));
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     }
-    TokenLogprob {
-        token_id: selected,
-        logprob: selected_logprob,
-        top: ranked,
-    }
+    TokenLogprob::new(selected, selected_logprob, ranked)
 }
 
 /// Prompt ids parsed from `--prompt-ids`, published once by [`init_prompt_ids`]
@@ -3869,7 +3839,6 @@ fn main() -> Result<()> {
             &ProcessorChain::new(onnx_genai_engine::ProcessorAllocationScope::standalone(
                 1024 * 1024 * 1024,
             )),
-            &tokenizer,
         )?;
         let logprobs = result
             .logprobs
@@ -3908,13 +3877,7 @@ fn main() -> Result<()> {
         // warmup/measurement loops below run with zero tracing overhead.
         let (ctx, collector) = onnx_runtime_tracer::TraceContext::in_memory();
         session.set_trace_context(ctx);
-        std::hint::black_box(generate(
-            &mut session,
-            &prompt_tokens,
-            &tokenizer,
-            args.tokens,
-            &args,
-        )?);
+        std::hint::black_box(generate(&mut session, &prompt_tokens, args.tokens, &args)?);
         session.set_trace_context(onnx_runtime_tracer::TraceContext::noop());
         let json = collector.to_chrome_json();
         std::fs::write(trace_path, &json)
@@ -3927,13 +3890,7 @@ fn main() -> Result<()> {
     }
 
     for _ in 0..args.warmups {
-        std::hint::black_box(generate(
-            &mut session,
-            &prompt_tokens,
-            &tokenizer,
-            args.tokens,
-            &args,
-        )?);
+        std::hint::black_box(generate(&mut session, &prompt_tokens, args.tokens, &args)?);
     }
     profile::reset();
     onnx_runtime_ep_cuda::reset_global_offload_stats();
@@ -3947,7 +3904,7 @@ fn main() -> Result<()> {
     let mut reference_tokens = None;
     for _ in 0..args.runs {
         let start = Instant::now();
-        let tokens = generate(&mut session, &prompt_tokens, &tokenizer, args.tokens, &args)?;
+        let tokens = generate(&mut session, &prompt_tokens, args.tokens, &args)?;
         elapsed += start.elapsed();
         generated += tokens.len();
         if let Some(reference) = &reference_tokens {

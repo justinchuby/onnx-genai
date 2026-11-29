@@ -1252,22 +1252,18 @@ mod probability_tests {
             },
             pieces: vec![vec![0xc3]],
         };
-        let probability = onnx_genai_engine::TokenLogprob {
-            token_id: 0,
-            logprob: f32::NEG_INFINITY,
-            top: vec![(0, f32::NEG_INFINITY)],
-        };
+        let probability = onnx_genai_engine::TokenLogprob::new(
+            0,
+            f32::NEG_INFINITY,
+            vec![(0, f32::NEG_INFINITY)],
+        );
         let value = output.render(&probability, &[0xc3]).unwrap();
         assert_eq!(value["token"], "");
         assert_eq!(value["bytes"], json!([195]));
         assert_eq!(value["logprob"], json!(f32::MIN));
         assert_eq!(value["top_logprobs"][0]["token"], "");
         assert_eq!(value["top_logprobs"][0]["bytes"], json!([195]));
-        let underflow = onnx_genai_engine::TokenLogprob {
-            logprob: -1000.0,
-            top: vec![(0, -1000.0)],
-            ..probability.clone()
-        };
+        let underflow = onnx_genai_engine::TokenLogprob::new(0, -1000.0, vec![(0, -1000.0)]);
         assert_eq!(
             output.render(&underflow, b"x").unwrap()["logprob"],
             json!(f32::MIN)

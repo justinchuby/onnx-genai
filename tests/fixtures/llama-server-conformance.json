@@ -71,7 +71,8 @@
         "native_stream_delivery",
         "native_stream_publication_identity",
         "native_stream_publication_worker",
-        "native_stream_publication_entry"
+        "native_stream_publication_entry",
+        "probability_context_native_retry"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -131,7 +132,9 @@
         "native_stream_publication_identity",
         "native_stream_publication_worker",
         "native_stream_publication_entry",
-        "native_stream_effect_admission"
+        "native_stream_effect_admission",
+        "empty_replace_http_tools",
+        "empty_replace_http_projection"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants."
@@ -177,10 +180,32 @@
         "native_probability_text_owner",
         "native_stream_state",
         "native_stream_partial_tool",
-        "native_stream_zero_terminal"
+        "native_stream_zero_terminal",
+        "empty_replace_unicode",
+        "empty_replace_byte_groups",
+        "empty_replace_composition",
+        "empty_replace_atomic_work",
+        "empty_replace_static_caps",
+        "empty_replace_process_quota",
+        "empty_replace_mask_language",
+        "empty_replace_projected_json",
+        "empty_replace_http_json",
+        "empty_replace_http_raw",
+        "empty_replace_http_unicode",
+        "empty_replace_http_tools",
+        "empty_replace_http_quota",
+        "empty_replace_http_projection",
+        "probability_context_fork",
+        "probability_context_revision",
+        "probability_context_native_retry",
+        "probability_context_legacy",
+        "probability_context_identity",
+        "probability_context_linear_bound",
+        "probability_context_bound_equivalence",
+        "probability_context_legacy_collision"
       ],
       "remaining": [
-        "Bounded nonempty literal Replace after proven fused byte decoders is source-linked; Regex/empty contextual Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
+        "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
         "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result."
@@ -2527,6 +2552,248 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "empty_replace_unicode": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::fused_empty_replace_matches_canonical_unicode_boundaries_at_every_split",
+      "execution_contract": "Pure bounded decoder state against canonical tokenizers0.23.2; no inference/device claim",
+      "assertions": "Empty String replacement matches scalar-boundary canonical output across every byte split; empty inputs and repeated EOF add nothing.",
+      "source_markers": []
+    },
+    "empty_replace_byte_groups": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::empty_replace_preserves_canonical_fallback_special_and_empty_token_groups",
+      "execution_contract": "Pure decoder canonical differential tests; distinct ByteLevel/ByteFallback and preserved/skipped special semantics",
+      "assertions": "Empty/ordinary/special tokens and invalid or partial fallback groups preserve exact canonical output.",
+      "source_markers": []
+    },
+    "empty_replace_composition": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::empty_replace_composition_obeys_scalar_order_and_strip_empty_streams",
+      "execution_contract": "Bounded composed decoder with canonical oracle only on defined tokenizers Strip inputs; independent nxrt contracts for upstream panic domains",
+      "assertions": "Ordered empty/nonempty replacements and nonoverlapping Strip match canonical output without retracting bytes; empty/overlapping two-sided Strip retains independent explicit nxrt expectations without treating an upstream oracle panic as equivalence.",
+      "source_markers": []
+    },
+    "empty_replace_atomic_work": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::empty_replace_rejection_preserves_initial_boundary_and_charges_intermediate_expansion",
+      "execution_contract": "Pure bounded processor state; no HTTP resource claim",
+      "assertions": "Rejected expansion/work preserves the initial-boundary state and funded retry; later deletion cannot erase intermediate work.",
+      "source_markers": []
+    },
+    "empty_replace_static_caps": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::empty_replace_specification_limit_and_unresolved_regex_remain_explicit",
+      "execution_contract": "Metadata capability preflight; no universal decoder coverage",
+      "assertions": "Oversized specification, contextual Regex Replace and nonfused fallback scope remain explicit refusals.",
+      "source_markers": []
+    },
+    "empty_replace_process_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::empty_replace_workspace_enforces_process_quota_and_publisher_clone_lifetime",
+      "execution_contract": "Actual process/authority governor and publication clone lifetime",
+      "assertions": "Process quota denies before decoder workspace allocation, rolls back authority grant, and clone ownership retains then releases all workspace.",
+      "source_markers": []
+    },
+    "empty_replace_mask_language": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "target": "lib",
+      "test": "response_constraint::tests::empty_replace_candidate_masks_match_exhaustive_canonical_completion_language",
+      "execution_contract": "Small finite language enumerated through canonical tokenizer, compared to candidate masks; no model/device claim",
+      "assertions": "Mask and EOS eligibility match exhaustive canonical completions for distinct tokens with equal pieces, scalar insertions and history rewinds.",
+      "source_markers": []
+    },
+    "empty_replace_projected_json": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "target": "lib",
+      "test": "response_constraint::tests::empty_replace_projected_json_checks_published_content_after_reasoning",
+      "execution_contract": "Governed projected JSON processor using declared reasoning markers",
+      "assertions": "Published inserted whitespace closes the declared reasoning field and exposes JSON7 while rejecting JSON8; rewind restores insertion state.",
+      "source_markers": []
+    },
+    "empty_replace_http_json": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_json_buffered_sse_and_logprobs_use_canonical_boundaries",
+      "execution_contract": "Synthetic real Native CPU decoder; buffered/SSE/logprob HTTP, no broad model/device claim",
+      "assertions": "JSON7 constraint masks higher-biased wrong token and preserves exact inserted whitespace across buffered output, SSE and probability text.",
+      "source_markers": []
+    },
+    "empty_replace_http_raw": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_raw_gbnf_and_lark_keep_original_vocabulary_bytes",
+      "execution_contract": "Synthetic real Native CPU decoder through raw GBNF and raw llguidance Lark HTTP",
+      "assertions": "Both raw grammars select original vocabulary pieces and publish transformed content in buffered/SSE modes.",
+      "source_markers": []
+    },
+    "empty_replace_http_unicode": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_unicode_and_invalid_eof_match_canonical_decoder_and_logprobs",
+      "execution_contract": "Real Native CPU input-dependent analytical head and independent canonical tokenizer oracle",
+      "assertions": "Split Unicode plus invalid byte at EOF preserves canonical content; each selected ID has one score with exact committed text/bytes, selected top text equals that fragment, and unchosen alternatives use the live prefix fork without mutating it.",
+      "source_markers": []
+    },
+    "empty_replace_http_tools": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_tool_projection_preserves_committed_calls_and_static_rejection",
+      "execution_contract": "Synthetic real Native CPU forced tool grammar with ordered decoder composition",
+      "assertions": "Actual empty insertion then literal replacement preserves required tool arguments and buffered/SSE publication; malformed tool schemas reject before admission.",
+      "source_markers": []
+    },
+    "empty_replace_http_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_workspace_denial_precedes_sse_and_independent_request_recovers",
+      "execution_contract": "Actual HTTP request preparation against Native host governor",
+      "assertions": "Empty replacement request returns resource-limit JSON before SSE when workspace cannot be admitted; independently funded request produces exact canonical text.",
+      "source_markers": []
+    },
+    "empty_replace_http_projection": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_empty_replace_declared_reasoning_projection_constrains_only_published_json",
+      "execution_contract": "Synthetic real Native CPU with authored response template and implicit reasoning prefill",
+      "assertions": "Declared transformed marker ends reasoning and constrains generated JSON content; both no-Empty baseline and inserted-boundary cases preserve the established implicit-prefill Include policy (old), without publishing the generated marker.",
+      "source_markers": []
+    },
+    "probability_context_fork": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/canonical_decode_bound.rs",
+      "target": "lib",
+      "test": "canonical_decode_bound::tests::probability_alternative_forks_preserve_pending_unicode_and_refund_denied_workspace",
+      "execution_contract": "Real finite processor scope, prepared literal catalogue and decoder fork; no inference/device claim",
+      "assertions": "Pending Unicode and zero-width insertion survive counterfactual forks; denied preparation refunds all row/ID/scratch grants and funded retry preserves the source; retained UTF8/ID owners outlive decoder and refund at final drop.",
+      "source_markers": []
+    },
+    "probability_context_revision": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/canonical_decode_bound.rs",
+      "target": "lib",
+      "test": "canonical_decode_bound::tests::probability_alternative_rejects_prefix_revision_without_mutating_source_decoder",
+      "execution_contract": "Canonical incremental decoder with independently understood nonmonotonic regex; no universal contextual Regex support",
+      "assertions": "A counterfactual that changes already emitted X to ab rejects before publication, leaves source decoder unchanged and refunds preparation capacity.",
+      "source_markers": []
+    },
+    "probability_context_native_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_probability_fork_budget_failure_restores_named_and_cached_state_before_retry",
+      "execution_contract": "Real synthetic Native CPU forward, actual bounded pressure allocation and named/cached rollback; no CUDA/whole-RSS claim",
+      "assertions": "AfterForward pressure denies the probability decoder snapshot before physical commit/callback; exact logical/KV baselines survive and a funded same-request retry matches reference text, scores, contextual metadata and physical state.",
+      "source_markers": []
+    },
+    "probability_context_legacy": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_contextual_probability_legacy_offsets_and_score_only_sse_keep_selected_ids",
+      "execution_contract": "Real Native CPU analytical head via legacy completion HTTP; buffered and SSE",
+      "assertions": "Selected fragments and offsets [0,0,4] follow committed bytes; empty-content score events preserve every ID, and top alternatives reflect the correct pending-scalar prefix.",
+      "source_markers": []
+    },
+    "probability_context_identity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/generation_probabilities.rs",
+      "target": "lib",
+      "test": "generation_probabilities::tests::probability_text_rejects_mixed_decoder_origins_with_matching_positions_and_ids",
+      "execution_contract": "Private finalized probability constructor with real bounded text owners; no inference or governed numeric-SoA claim",
+      "assertions": "Rows with matching positions/selected/top IDs but different decoder request origins cannot form one finalized probability capability.",
+      "source_markers": []
+    },
+    "probability_context_linear_bound": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/decode_loop.rs",
+      "target": "lib",
+      "test": "decode_loop::tests::buffered_score_only_publication_bound_inspects_each_selected_spelling_once",
+      "execution_contract": "Shared score-only decode loop without callback; metadata lookup instrumentation, no model throughput claim",
+      "assertions": "128 accepted tokens perform exactly 128 bound spelling lookups, retain canonical text and selected-row proof; publication does not rescan history.",
+      "source_markers": []
+    },
+    "probability_context_bound_equivalence": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/canonical_decode_bound.rs",
+      "target": "lib",
+      "test": "canonical_decode_bound::tests::accumulated_publication_bounds_equal_prefix_scan_and_settle_actual_capacity",
+      "execution_contract": "Decoder metadata bounds and actual governed owners; no inference claim",
+      "assertions": "Cumulative raw/count admission equals prefix-scanning admission at empty and multibyte prefixes, performs no historical lookup, preserves String backing and refunds all owners.",
+      "source_markers": []
+    },
+    "probability_context_legacy_collision": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/literal_replace_http.rs",
+      "target": "test:literal_replace_http",
+      "test": "native_legacy_pending_byte_collision_preserves_selected_score_buffered_and_sse",
+      "execution_contract": "Real Native CPU two-leading-byte analytical head; Legacy and Chat buffered/SSE HTTP",
+      "assertions": "C3 selected and C2 alternative render empty with different finite scores: Legacy selected key equals selected score while Chat preserves both entries.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -3102,7 +3369,13 @@
         "literal_http_byte_eof",
         "literal_http_quota",
         "literal_http_preflight",
-        "literal_http_tool_lark"
+        "literal_http_tool_lark",
+        "empty_replace_http_json",
+        "empty_replace_http_raw",
+        "empty_replace_http_quota",
+        "empty_replace_http_projection",
+        "empty_replace_http_tools",
+        "probability_context_legacy"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output.",
       "remaining": [

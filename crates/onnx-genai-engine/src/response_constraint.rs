@@ -2697,6 +2697,129 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn empty_replace_candidate_masks_match_exhaustive_canonical_completion_language() {
+        let base = byte_tokenizer(
+            true,
+            &[(4, "a"), (5, "b"), (6, "c"), (7, "ab"), (8, "a_alt")],
+        );
+        let mut value: Value =
+            serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+        // Two different model IDs must remain distinct despite equal decoded
+        // continuations: a token-local pre-transform maps a_alt to a.
+        value["decoder"] = json!({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"a_alt"},"content":"a"},{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"|"}]});
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(path).unwrap();
+        let constraint = ContentConstraint::text(
+            &tokenizer,
+            &crate::config::TextGrammar::Regex(r"\|a\|b\|".into()),
+            ProjectionKind::Plain,
+            "",
+            4096,
+            ConstraintTokens::decoded(vec![3], &Default::default(), None),
+        )
+        .unwrap();
+        let ordinary = [4, 5, 6, 7, 8];
+        let candidates = [3, 4, 5, 6, 7, 8].map(|token_id| TokenCandidate {
+            token_id,
+            text: "",
+            is_eos: token_id == 3,
+        });
+        let mut suffixes = vec![vec![]];
+        for a in ordinary {
+            suffixes.push(vec![a]);
+            for b in ordinary {
+                suffixes.push(vec![a, b]);
+            }
+        }
+        for history in [vec![], vec![4], vec![8], vec![7], vec![4, 5], vec![8, 5]] {
+            let context = ProcessorContext {
+                generated_tokens: &history,
+                ..Default::default()
+            };
+            let mask = constraint
+                .mask_owned_for_test(&context, &candidates)
+                .unwrap();
+            for (index, candidate) in candidates.iter().enumerate() {
+                let expected = if candidate.is_eos {
+                    tokenizer.decode(&history).unwrap() == "|a|b|"
+                } else {
+                    suffixes.iter().any(|suffix| {
+                        let ids = history
+                            .iter()
+                            .copied()
+                            .chain([candidate.token_id])
+                            .chain(suffix.iter().copied())
+                            .collect::<Vec<_>>();
+                        tokenizer.decode(&ids).unwrap() == "|a|b|"
+                    })
+                };
+                assert_eq!(
+                    mask[index], expected,
+                    "history={history:?} candidate={}",
+                    candidate.token_id
+                );
+            }
+            assert_eq!(
+                constraint
+                    .can_finish(
+                        &context,
+                        &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
+                    )
+                    .unwrap(),
+                tokenizer.decode(&history).unwrap() == "|a|b|"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_replace_projected_json_checks_published_content_after_reasoning() {
+        let base = byte_tokenizer(true, &[(22, "[/r]7"), (23, "[/r]8")]);
+        let mut value: Value =
+            serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+        value["decoder"] = json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":" "}]});
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(path).unwrap();
+        let mut options = GenerateOptions {
+            max_new_tokens: 2,
+            max_constraint_bytes: 4096,
+            eos_token_id: Some(3),
+            constraint: Some(GenerateConstraint::JsonSchema {
+                schema: json!({"const":7}).to_string(),
+                prefix: String::new(),
+            }),
+            ..Default::default()
+        };
+        let template = ResponseTemplate::compile(&json!({"start_anchor":"A","fields":{"reasoning_content":{"open":"[r]","close":" [ / r ] "},"content":{"content_args":{"strip":false}}}})).unwrap();
+        project(&mut options, template, "A[r]old", &tokenizer);
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+        let initial = mask(&chain, &[]);
+        assert!(
+            initial[22].is_finite(),
+            "the published zero-width spaces must still permit JSON 7"
+        );
+        assert!(
+            !initial[23].is_finite(),
+            "reasoning projection must not hide invalid JSON 8"
+        );
+        assert!(mask(&chain, &[22])[3].is_finite());
+        assert_eq!(
+            mask(&chain, &[]),
+            initial,
+            "history rewind restores the initial insertion boundary"
+        );
+    }
 }
 
 #[cfg(test)]

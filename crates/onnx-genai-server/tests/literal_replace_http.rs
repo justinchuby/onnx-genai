@@ -15,6 +15,59 @@ mod decoder {
         "/../../tests/fixtures/build_literal_decoder.rs"
     ));
 }
+fn load_router(root: &Path) -> axum::Router {
+    app(AppState::load_with_config(
+        root,
+        Some("literal".into()),
+        ServerConfig {
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap())
+}
+fn empty_fixture() -> (tempfile::TempDir, axum::Router) {
+    let root = tempfile::tempdir().unwrap();
+    decoder::build(
+        root.path(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        false,
+    );
+    let path = root.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tokenizer["decoder"]["decoders"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"Replace","pattern":{"String":""},"content":" "}));
+    std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let router = load_router(root.path());
+    (root, router)
+}
+fn unicode_probability_fixture() -> (tempfile::TempDir, axum::Router, String) {
+    let root = tempfile::tempdir().unwrap();
+    decoder::invalid_group(
+        root.path(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        true,
+    );
+    let path = root.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tokenizer["decoder"]["decoders"][2] =
+        json!({"type":"Replace","pattern":{"String":""},"content":"|"});
+    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    // Independent canonical tokenizer oracle, not the streaming transform.
+    let canonical = onnx_genai_ort::Tokenizer::from_file(&path)
+        .unwrap()
+        .decode(&[22, 23, 24])
+        .unwrap();
+    assert_eq!(canonical, "|é|�|");
+    let router = load_router(root.path());
+    (root, router, canonical)
+}
 fn fixture(split: bool) -> (tempfile::TempDir, axum::Router) {
     let root = tempfile::tempdir().unwrap();
     decoder::build(
@@ -156,12 +209,28 @@ async fn native_literal_byte_runs_match_canonical_replacement_at_eof_in_buffered
 #[tokio::test]
 async fn native_literal_workspace_denial_is_json_before_sse_and_valid_independent_request_recovers()
 {
+    workspace_denial_case(false).await;
+}
+#[tokio::test]
+async fn native_empty_replace_workspace_denial_precedes_sse_and_independent_request_recovers() {
+    workspace_denial_case(true).await;
+}
+async fn workspace_denial_case(empty: bool) {
     let root = tempfile::tempdir().unwrap();
     decoder::build(
         root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
         false,
     );
+    if empty {
+        let path = root.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        tokenizer["decoder"]["decoders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"Replace","pattern":{"String":""},"content":" "}));
+        std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    }
     let load = |cap| {
         app(AppState::load_with_config(
             root.path(),
@@ -229,7 +298,7 @@ async fn native_literal_workspace_denial_is_json_before_sse_and_valid_independen
             count = Some(n);
         }
     }
-    assert_eq!(text, "7");
+    assert_eq!(text, if empty { " 7 " } else { "7" });
     assert_eq!(count, Some(1));
 }
 
@@ -331,6 +400,13 @@ async fn native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_rem
 
 #[tokio::test]
 async fn native_literal_tool_lark_masks_decoded_envelope_before_http_and_sse_publication() {
+    tool_lark_case(false).await;
+}
+#[tokio::test]
+async fn native_empty_replace_tool_projection_preserves_committed_calls_and_static_rejection() {
+    tool_lark_case(true).await;
+}
+async fn tool_lark_case(empty: bool) {
     let root = tempfile::tempdir().unwrap();
     decoder::build(
         root.path(),
@@ -342,6 +418,21 @@ async fn native_literal_tool_lark_masks_decoded_envelope_before_http_and_sse_pub
     let path = root.path().join("tokenizer.json");
     let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     tokenizer["decoder"]["decoders"][2]["content"] = json!(envelope);
+    if empty {
+        let stages = tokenizer["decoder"]["decoders"].as_array_mut().unwrap();
+        stages.push(json!({"type":"Replace","pattern":{"String":""},"content":"|"}));
+        // A following ordinary literal consumes the genuinely inserted scalar
+        // boundaries. Ignoring insertion leaves this authored pattern unmatched.
+        let inserted = format!(
+            "|{}",
+            envelope
+                .chars()
+                .map(|c| format!("{c}|"))
+                .collect::<String>()
+        );
+        stages.push(json!({"type":"Replace","pattern":{"String":inserted},"content":envelope}));
+    }
+
     std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
     // Keep the authored tool prompt within this real fixture's 16-token context.
     std::fs::write(
@@ -441,7 +532,19 @@ async fn native_literal_tool_lark_masks_decoded_envelope_before_http_and_sse_pub
 #[tokio::test]
 async fn native_literal_probability_results_without_callbacks_and_sse_render_precommitted_text_and_retry()
  {
-    let (_root, router) = fixture(false);
+    probability_case(false).await;
+}
+#[tokio::test]
+async fn native_empty_replace_json_buffered_sse_and_logprobs_use_canonical_boundaries() {
+    probability_case(true).await;
+}
+async fn probability_case(empty: bool) {
+    let (_root, router) = if empty {
+        empty_fixture()
+    } else {
+        fixture(false)
+    };
+    let expected = if empty { " 7 " } else { "7" };
     for stream in [false, true, false] {
         let body = json!({"model":"literal","messages":[{"role":"user","content":"hello"}],"response_format":{"type":"json_schema","json_schema":{"name":"seven","schema":{"const":7}}},"max_tokens":1,"temperature":0,"logit_bias":{"22":1000,"23":1001},"logprobs":true,"top_logprobs":2,"stream":stream,"stream_options":{"include_usage":true}});
         let (status, wire) = request(router.clone(), body).await;
@@ -462,7 +565,7 @@ async fn native_literal_probability_results_without_callbacks_and_sse_render_pre
                 }
                 if let Some(entries) = value["choices"][0]["logprobs"]["content"].as_array() {
                     for entry in entries {
-                        assert_eq!(entry["token"], "7");
+                        assert_eq!(entry["token"], expected);
                         assert!(entry["logprob"].as_f64().unwrap().is_finite());
                         scores += 1;
                     }
@@ -471,19 +574,374 @@ async fn native_literal_probability_results_without_callbacks_and_sse_render_pre
                     count = Some(tokens);
                 }
             }
-            assert_eq!(text, "7");
+            assert_eq!(text, expected);
             assert_eq!(scores, 1);
             assert_eq!(count, Some(1));
         } else {
             let value: Value = serde_json::from_str(&wire).unwrap();
-            assert_eq!(value["choices"][0]["message"]["content"], "7");
+            assert_eq!(value["choices"][0]["message"]["content"], expected);
             assert_eq!(value["usage"]["completion_tokens"], 1);
             let entries = value["choices"][0]["logprobs"]["content"]
                 .as_array()
                 .unwrap();
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0]["token"], "7");
+            assert_eq!(entries[0]["token"], expected);
             assert!(entries[0]["logprob"].as_f64().unwrap().is_finite());
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_empty_replace_raw_gbnf_and_lark_keep_original_vocabulary_bytes() {
+    let (_root, router) = empty_fixture();
+    for grammar in [
+        "root ::= \"@source@\"",
+        "%llguidance {\"no_forcing\":true}\nstart: \"@source@\"",
+    ] {
+        for stream in [false, true] {
+            let (status, wire) = request(router.clone(), json!({"model":"literal","messages":[{"role":"user","content":"hello"}],"grammar":grammar,"max_tokens":1,"temperature":0,"logit_bias":{"22":1000,"23":1001},"stream":stream})).await;
+            assert_eq!(status, StatusCode::OK, "{wire}");
+            if stream {
+                let content = wire
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter_map(|value| {
+                        value["choices"][0]["delta"]["content"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .collect::<String>();
+                assert_eq!(content, " 7 ");
+                assert!(wire.contains("data: [DONE]"));
+            } else {
+                let value: Value = serde_json::from_str(&wire).unwrap();
+                assert_eq!(value["choices"][0]["message"]["content"], " 7 ");
+                assert_eq!(value["usage"]["completion_tokens"], 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_empty_replace_unicode_and_invalid_eof_match_canonical_decoder_and_logprobs() {
+    let (_root, router, canonical) = unicode_probability_fixture();
+    for stream in [false, true] {
+        let (status,wire)=request(router.clone(),json!({"model":"literal","messages":[{"role":"user","content":"hello"}],"max_tokens":3,"temperature":0,"stream":stream,"logprobs":true,"top_logprobs":2})).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let values = if stream {
+            wire.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            vec![serde_json::from_str::<Value>(&wire).unwrap()]
+        };
+        let mut text = String::new();
+        let mut probability_text = String::new();
+        let mut count = 0;
+        for value in &values {
+            let field = if stream { "delta" } else { "message" };
+            if let Some(content) = value["choices"][0][field]["content"].as_str() {
+                text.push_str(content);
+            }
+            if let Some(entries) = value["choices"][0]["logprobs"]["content"].as_array() {
+                for entry in entries {
+                    let selected = ["", "|é|", "�|"][count];
+                    let alternative = ["|<|p|a|d|>|", "|�|<|p|a|d|>|", "<|p|a|d|>|"][count];
+                    assert_eq!(
+                        entry["token"], selected,
+                        "each selected ID must use its actual committed delta: {wire}"
+                    );
+                    assert_eq!(entry["bytes"], json!(selected.as_bytes()), "{wire}");
+                    assert_eq!(
+                        entry["top_logprobs"][0]["token"], selected,
+                        "selected top item must share the exact committed delta: {wire}"
+                    );
+                    assert_eq!(
+                        entry["top_logprobs"][1]["token"], alternative,
+                        "unchosen top item must fork the existing Unicode/insertion state: {wire}"
+                    );
+                    probability_text.push_str(entry["token"].as_str().unwrap());
+                    assert!(entry["logprob"].as_f64().unwrap().is_finite());
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(text, canonical, "{wire}");
+        assert_eq!(probability_text, canonical, "{wire}");
+        assert_eq!(count, 3, "{wire}");
+        if stream {
+            assert!(wire.contains("data: [DONE]"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_empty_replace_declared_reasoning_projection_constrains_only_published_json() {
+    // Ordinary implicit assistant prefill uses PrefixOutput::Include;
+    // only explicit continue_final_message excludes it. Compare the exact
+    // same Native/template contract without the new decoder stage first.
+    for empty in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        decoder::build(
+            root.path(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            false,
+        );
+        let path = root.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        tokenizer["decoder"]["decoders"][2]["content"] = json!("[/r]7");
+        let stages = tokenizer["decoder"]["decoders"].as_array_mut().unwrap();
+        stages.push(json!({"type":"Replace","pattern":{"String":"@bad@"},"content":"[/r]8"}));
+        if empty {
+            stages.push(json!({"type":"Replace","pattern":{"String":""},"content":" "}));
+        }
+        std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        let closer = if empty { " [ / r ] " } else { "[/r]" };
+        std::fs::write(root.path().join("tokenizer_config.json"),json!({"chat_template":"A[r]old","response_template":{"start_anchor":"A","fields":{"reasoning_content":{"open":"[r]","close":closer},"content":{"content_args":{"strip":false}}}}}).to_string()).unwrap();
+        let router = load_router(root.path());
+        for stream in [false, true] {
+            let (status,wire)=request(router.clone(),json!({"model":"literal","messages":[{"role":"user","content":"hello"}],"response_format":{"type":"json_schema","json_schema":{"name":"seven","schema":{"const":7}}},"max_tokens":1,"temperature":0,"logit_bias":{"22":1000,"23":1001},"stream":stream})).await;
+            assert_eq!(status, StatusCode::OK, "{wire}");
+            let values = if stream {
+                wire.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![serde_json::from_str::<Value>(&wire).unwrap()]
+            };
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            for value in values {
+                let field = if stream { "delta" } else { "message" };
+                if let Some(text) = value["choices"][0][field]["content"].as_str() {
+                    content.push_str(text);
+                }
+                if let Some(text) = value["choices"][0][field]["reasoning_content"].as_str() {
+                    reasoning.push_str(text);
+                }
+            }
+            assert_eq!(content, if empty { "7 " } else { "7" }, "{wire}");
+            assert_eq!(
+                reasoning, "old",
+                "implicit prefill must follow the established Include contract, with no generated marker leaking: {wire}"
+            );
+            if stream {
+                assert!(wire.contains("data: [DONE]"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_contextual_probability_legacy_offsets_and_score_only_sse_keep_selected_ids() {
+    let (_root, router, canonical) = unicode_probability_fixture();
+    for stream in [false, true] {
+        let response = router.clone().oneshot(Request::post("/v1/completions").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"model":"literal","prompt":[4],"max_tokens":3,"temperature":0,"stream":stream,"logprobs":2,"stream_options":{"include_usage":true}}).to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let wire = String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let values = if stream {
+            wire.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            vec![serde_json::from_str::<Value>(&wire).unwrap()]
+        };
+        let mut text = String::new();
+        let mut tokens = Vec::new();
+        let mut offsets = Vec::new();
+        let mut alternatives = Vec::new();
+        for value in &values {
+            if let Some(fragment) = value["choices"][0]["text"].as_str() {
+                text.push_str(fragment);
+            }
+            if let Some(entries) = value["choices"][0]["logprobs"]["tokens"].as_array() {
+                tokens.extend(entries.iter().map(|v| v.as_str().unwrap().to_owned()));
+            }
+            if let Some(entries) = value["choices"][0]["logprobs"]["text_offset"].as_array() {
+                offsets.extend(entries.iter().map(|v| v.as_u64().unwrap()));
+            }
+            if let Some(entries) = value["choices"][0]["logprobs"]["top_logprobs"].as_array() {
+                alternatives.extend(entries.iter().cloned());
+            }
+        }
+        assert_eq!(text, canonical, "{wire}");
+        assert_eq!(
+            tokens,
+            ["", "|é|", "�|"],
+            "one score for every selected ID, including the first pending UTF8 piece: {wire}"
+        );
+        assert_eq!(
+            offsets,
+            [0, 0, 4],
+            "offsets must follow committed bytes, not isolated-token decoding: {wire}"
+        );
+        assert_eq!(alternatives.len(), 3, "{wire}");
+        for (index, alternative) in alternatives.iter().enumerate() {
+            assert!(
+                alternative.get(tokens[index].as_str()).is_some(),
+                "selected alternative must use committed delta: {wire}"
+            );
+            let other = ["|<|p|a|d|>|", "|�|<|p|a|d|>|", "<|p|a|d|>|"][index];
+            assert!(
+                alternative.get(other).is_some(),
+                "counterfactual must use the actual prefix: {wire}"
+            );
+        }
+        if stream {
+            assert_eq!(wire.matches("data: [DONE]").count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_legacy_pending_byte_collision_preserves_selected_score_buffered_and_sse() {
+    let (root, _, _) = unicode_probability_fixture();
+    let path = root.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    assert_eq!(vocab.remove("ÿ"), Some(json!(24)));
+    assert!(vocab.insert("Â".into(), json!(24)).is_none()); // C2 and selected C3 both remain pending.
+    let width = vocab.len();
+    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let model = root.path().join("model.onnx.textproto");
+    let source = std::fs::read_to_string(&model).unwrap();
+    let mut values = String::new();
+    for row in 0..width {
+        let selected = if row == 22 { 23 } else { 22 };
+        for col in 0..width {
+            // Finite alternative score, negligible but nonzero mass. The
+            // selected CDF rounds to one, so sampling retains the intended ID.
+            values.push_str(if col == selected {
+                " float_data: 14"
+            } else if col == 24 {
+                " float_data: -86"
+            } else {
+                " float_data: -1000"
+            });
+        }
+    }
+    assert_eq!(
+        source
+            .lines()
+            .filter(|line| line.contains("initializer {name:\"literal_transition\""))
+            .count(),
+        1
+    );
+    let source = source.lines().map(|line| if line.contains("initializer {name:\"literal_transition\"") {
+        format!("  initializer {{name:\"literal_transition\" dims:{width} dims:{width} data_type:1 {values}}}")
+    } else { line.to_owned() }).collect::<Vec<_>>().join("\n");
+    std::fs::write(model, source).unwrap();
+    let router = load_router(root.path());
+    for stream in [false, true] {
+        for chat in [false, true] {
+            let mut body = json!({"model":"literal","max_tokens":2,"temperature":1,"samplers":["temperature"],"seed":1,"stream":stream});
+            let endpoint = if chat {
+                body["messages"] = json!([{"role":"user","content":"hello"}]);
+                body["logprobs"] = json!(true);
+                body["top_logprobs"] = json!(2);
+                "/v1/chat/completions"
+            } else {
+                body["prompt"] = json!([4]);
+                body["logprobs"] = json!(2);
+                "/v1/completions"
+            };
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(endpoint)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let wire = String::from_utf8(
+                to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{wire}");
+            let frames = if stream {
+                assert_eq!(wire.matches("data: [DONE]").count(), 1);
+                wire.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|line| *line != "[DONE]")
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![serde_json::from_str::<Value>(&wire).unwrap()]
+            };
+            if chat {
+                let rows = frames
+                    .iter()
+                    .filter_map(|frame| frame["choices"][0]["logprobs"]["content"].as_array())
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(rows.len(), 2, "{wire}");
+                assert_eq!(rows[0]["token"], "", "{wire}");
+                let top = rows[0]["top_logprobs"].as_array().unwrap();
+                assert_eq!(
+                    top.len(),
+                    2,
+                    "Chat must preserve separate candidate IDs: {wire}"
+                );
+                assert!(top.iter().all(|row| row["token"] == ""), "{wire}");
+                assert_eq!(top[0]["logprob"], rows[0]["logprob"], "{wire}");
+                assert_eq!(top[0]["logprob"].as_f64(), Some(0.0), "{wire}");
+                assert_eq!(top[1]["logprob"].as_f64(), Some(-100.0), "{wire}");
+            } else {
+                let scores = frames
+                    .iter()
+                    .filter_map(|frame| {
+                        frame["choices"][0]["logprobs"]["token_logprobs"].as_array()
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                let tokens = frames
+                    .iter()
+                    .filter_map(|frame| frame["choices"][0]["logprobs"]["tokens"].as_array())
+                    .flatten()
+                    .collect::<Vec<_>>();
+                let tops = frames
+                    .iter()
+                    .filter_map(|frame| frame["choices"][0]["logprobs"]["top_logprobs"].as_array())
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(tokens, [&json!(""), &json!("|é|")], "{wire}");
+                assert_eq!(scores.len(), 2, "{wire}");
+                assert_eq!(tops.len(), 2, "{wire}");
+                assert_eq!(
+                    tops[0].as_object().unwrap().len(),
+                    1,
+                    "two lead IDs collapse to one Legacy key: {wire}"
+                );
+                for index in 0..2 {
+                    assert_eq!(
+                        &tops[index][tokens[index].as_str().unwrap()],
+                        scores[index],
+                        "selected key must retain selected score: {wire}"
+                    );
+                    assert_eq!(scores[index].as_f64(), Some(0.0), "{wire}");
+                }
+            }
         }
     }
 }
