@@ -2871,3 +2871,43 @@ fn layernorm_fusion_requires_a_provably_nonempty_normalized_suffix() {
         graph.validate().unwrap();
     }
 }
+
+#[test]
+fn projection_fusion_preserves_unrepresentable_dtype_boundaries_and_validation() {
+    for dtype in [
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float64,
+        DataType::Int64,
+        DataType::Undefined,
+    ] {
+        let mut graph = matmul_add_graph();
+        // The existing single-output fused contract cannot encode a different
+        // intermediate dtype. Retain the actual nodes and their validation.
+        let intermediate = graph
+            .values
+            .iter()
+            .find(|(_, value)| value.name.as_deref() == Some("m"))
+            .unwrap()
+            .0;
+        graph.value_mut(intermediate).dtype = dtype;
+        OpFusion::new()
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 2, "{dtype:?}");
+        assert!(graph.nodes.values().any(|node| node.op_type == "MatMul"));
+        assert!(graph.nodes.values().any(|node| node.op_type == "Add"));
+    }
+    let mut graph = matmul_add_graph();
+    for value in graph.values.values_mut() {
+        value.dtype = DataType::Int64;
+    }
+    OpFusion::new()
+        .run(&mut graph, &PassContext::new())
+        .unwrap();
+    assert_eq!(
+        graph.num_nodes(),
+        2,
+        "a floating fused implementation cannot erase integer operator semantics"
+    );
+}

@@ -22,7 +22,7 @@ use super::add::broadcast_apply;
 use super::check_arity;
 use super::matmul::{MatMulPrepack, matmul_dense_prepacked};
 use super::relu::relu_in_place;
-use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use crate::dtype::{round_projection_boundary, to_dense_f32_widen, write_dense_f32_narrow};
 
 /// f32 `Relu(MatMul(A, B) + bias)` kernel with initializer-only prepacking.
 #[derive(Default)]
@@ -110,11 +110,14 @@ impl Kernel for FusedGemmKernel {
 
         // MatMul(A, B) into a dense buffer laid out over the output shape.
         let mut out = matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack)?;
+        round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         // Broadcast-add the bias in place, matching a standalone `Add`.
         let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
         let bias_shape = inputs[2].shape;
         let out_shape = outputs[0].shape.to_vec();
         broadcast_apply(&bias, bias_shape, &out_shape, |i, v| out[i] += v)?;
+        // Add also publishes the declared dtype before Relu reads it.
+        round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         // Elementwise Relu, matching a standalone `Relu` on the biased result.
         relu_in_place(&mut out);
         write_dense_f32_narrow("FusedGemm", &mut outputs[0], &out)
@@ -236,5 +239,33 @@ mod tests {
         //   = [-4, 1, -8, 7, 0, -3, -12, 11] -> Relu
         //   = [0, 1, 0, 7, 0, 0, 0, 11].
         assert_eq!(out.to_f32(), vec![0., 1., 0., 7., 0., 0., 0., 11.]);
+    }
+}
+
+#[cfg(test)]
+mod mixed_projection_boundary_tests {
+    use super::*;
+    use crate::kernels::testutil::Owned;
+    #[test]
+    fn standalone_mixed_projection_relu_retains_its_wide_expression() {
+        let x = half::f16::from_bits(0x3555).to_f32();
+        let b = half::f16::from_bits(0x0201).to_f32();
+        let a = Owned::f32(&[1, 1], &[x]);
+        let weight = Owned::f16(&[1, 1], &[x]);
+        let bias = Owned::f16(&[1], &[b]);
+        let mut output = Owned::zeros(onnx_runtime_ir::DataType::Float16, &[1, 1]);
+        let mut kernel = FusedGemmKernel::default();
+        kernel.set_constant_inputs(&[false, true, true]);
+        kernel
+            .execute(
+                &[a.view(), weight.view(), bias.view()],
+                &mut [output.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(
+            output.bytes,
+            0x2f1c_u16.to_le_bytes(),
+            "standalone mixed floating contract must not acquire a source boundary that was never declared"
+        );
     }
 }

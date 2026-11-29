@@ -40,3 +40,32 @@ F64 fused/unfused semantics without changing the existing F32/half fast paths.
 These kernels preserve the declared projection contracts. This does not claim
 that every other CPU floating operator has an F64 implementation, or complete
 automatic LoRA application/format/HTTP compatibility.
+
+## Fused operator precision boundaries
+
+The CPU convenience fusions `FusedMatMulBias` and `FusedGemm` represent
+`MatMul -> Add` and `MatMul -> Add -> Relu`. Each original ONNX output has its
+own declared dtype. A half-precision MatMul therefore rounds before Add reads
+it, even when a wider accumulator keeps that intermediate in registers. Add
+similarly publishes its dtype before Relu. The fused kernels preserve these
+boundaries in their existing result storage, without a new tensor allocation.
+Homogeneous F64 already retains that precision throughout the existing wide
+path. Standalone mixed-floating fused extensions keep their established wider
+expression contract; the optimizer cannot substitute them for a source chain
+with different intermediate types. A single ONNX Gemm keeps its existing
+alpha/beta/bias semantics.
+
+The generic optimizer admits these fusions when their declared participants
+and intermediates share an implemented floating dtype. Different or unknown
+intermediate types, and nonfloating arithmetic, retain their original operators
+and validation. This does not remove any standalone operator dtype capability.
+A missing precision contract cannot silently erase an operator boundary.
+
+The type rule agrees with the official ONNX reference
+[MatMul](https://github.com/onnx/onnx/blob/main/onnx/reference/ops/op_matmul.py)
+and [Add](https://github.com/onnx/onnx/blob/main/onnx/reference/ops/op_add.py)
+implementations. The `projection_rounding_boundaries` Session integration
+fixture checks independent F16/BF16 bit oracles, half intermediate overflow and
+F64 extremes while positively proving the actual CPU fusion remains present.
+Source definitions require revision-bound execution receipts; they are not a
+claim that every backend or mixed-type fusion has been validated.

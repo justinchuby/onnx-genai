@@ -27,7 +27,7 @@ use super::matmul::{
 use super::matmul::{matmul_geometry, try_half_decode_gemv};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::backend::CpuBackend;
-use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use crate::dtype::{round_projection_boundary, to_dense_f32_widen, write_dense_f32_narrow};
 
 /// f32 `MatMul(A, B) + bias` kernel with initializer-only MatMul prepacking.
 #[derive(Default)]
@@ -172,6 +172,7 @@ impl Kernel for FusedMatMulBiasKernel {
                     None
                 };
                 if let Some(mut result) = result {
+                    round_projection_boundary(&mut result, inputs, outputs[0].dtype);
                     let bias = to_dense_f32_widen("FusedMatMulBias", &inputs[2])?;
                     // Add 1-D bias in-place.
                     let bias_shape = inputs[2].shape;
@@ -207,6 +208,7 @@ impl Kernel for FusedMatMulBiasKernel {
             if let Some(mut result) =
                 try_half_decode_gemv(&self.prepack, &inputs[0], &inputs[1], &geom)?
             {
+                round_projection_boundary(&mut result, inputs, outputs[0].dtype);
                 let bias = to_dense_f32_widen("FusedMatMulBias", &inputs[2])?;
                 let bias_shape = inputs[2].shape;
                 if bias_shape.len() == 1 && bias_shape[0] == result.len() {
@@ -263,6 +265,7 @@ impl Kernel for FusedMatMulBiasKernel {
         // Fallback: allocate intermediate buffer (non-f32 output, strided, or
         // broadcast bias that needs the generic broadcast_apply path).
         let mut out = matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack)?;
+        round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         if is_1d_bias {
             let n = bias_shape[0];
             for chunk in out.chunks_exact_mut(n) {
@@ -598,5 +601,33 @@ mod route_tests {
                  GEMV SIMD -- the route regressed to the f32 dense path"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mixed_projection_boundary_tests {
+    use super::*;
+    use crate::kernels::testutil::Owned;
+    #[test]
+    fn standalone_mixed_projection_retains_its_wide_expression() {
+        let x = half::f16::from_bits(0x3555).to_f32();
+        let b = half::f16::from_bits(0x0201).to_f32();
+        let a = Owned::f32(&[1, 1], &[x]);
+        let weight = Owned::f16(&[1, 1], &[x]);
+        let bias = Owned::f16(&[1], &[b]);
+        let mut output = Owned::zeros(onnx_runtime_ir::DataType::Float16, &[1, 1]);
+        let mut kernel = FusedMatMulBiasKernel::default();
+        kernel.set_constant_inputs(&[false, true, true]);
+        kernel
+            .execute(
+                &[a.view(), weight.view(), bias.view()],
+                &mut [output.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(
+            output.bytes,
+            0x2f1c_u16.to_le_bytes(),
+            "standalone mixed floating contract must not acquire a source boundary that was never declared"
+        );
     }
 }

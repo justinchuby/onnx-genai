@@ -222,6 +222,23 @@ impl FusionPattern {
         let Some(bias) = graph.node(add).input_values().find(|&v| v != mm_out) else {
             return false;
         };
+        // One fused projection has one declared intermediate/output dtype.
+        // Unknown or different intermediate types require a richer precision
+        // contract, so retain the original operators rather than silently
+        // deleting their rounding boundaries. Standalone dtype support stays.
+        let dtype = graph.value(matched.output).dtype;
+        if !matches!(
+            dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        ) || matched.nodes.iter().any(|&id| {
+            graph
+                .node(id)
+                .input_values()
+                .chain(graph.node(id).output_values())
+                .any(|value| graph.value(value).dtype != dtype)
+        }) {
+            return false;
+        }
         let mm_shape = &graph.value(mm_out).shape;
         let bias_shape = &graph.value(bias).shape;
         if bias_shape.len() > mm_shape.len() {
