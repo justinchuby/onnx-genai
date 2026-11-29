@@ -3473,7 +3473,8 @@ Unique regression preserves kernel-sized omitted-output behavior.
 The current packed grouped projection uses the existing operation lane for a
 route permutation, retains one decoded block on the stack, and preserves the
 original per-output accumulation order. It adds one index word per route for
-nonempty multi-route calls; no expert run obtains its own allocation or grant.
+nonempty multi-route calls whose activation rows can be borrowed; snapshot
+rows retain only their normalized route indices; no expert run obtains its own allocation or grant.
 
 The complete fused routed-MoE kernel still processes token routes individually.
 A follow-up should use a bounded token tile and execute top-k ranks in order.
@@ -3492,3 +3493,12 @@ intermediate banks, a second pool, or quota operations in tile/rank/expert loops
 A bank-level `dot_many` can accept borrowed tile rows and caller-owned sums;
 packed banks share decoded blocks, while affine banks initially preserve their
 existing dot implementation. This design is not yet implemented or benchmarked.
+
+
+The native executor currently lends the complete retained workspace capacity
+(`prepared.buffer.len()`), rather than clipping it to the selected kernel's
+minimum requirement. A routed tile implementation can therefore keep B=1 as
+the admission minimum and grow tiles only within the actual borrowed capacity,
+subject to an explicit expansion cap. The plugin adapter path must be audited
+separately before claiming the same capacity behavior there. No capacity or
+performance change for fused routed tiles has been implemented yet.

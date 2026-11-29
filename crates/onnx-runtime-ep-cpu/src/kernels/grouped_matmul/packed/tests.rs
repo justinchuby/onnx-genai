@@ -114,7 +114,11 @@ fn every_profile_and_strided_x_routes_match_previous_accumulation_bits() {
                     requirement(&k, &inputs, &output.view_mut()).bytes,
                     bytes(
                         8 + Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len(),
-                        8
+                        if Rows::new(PACKED_OP, "X", &inputs[0]).unwrap().scratch_len() == 0 {
+                            8
+                        } else {
+                            4
+                        }
                     ) as u64
                 );
                 assert!(k.supports_strided_input(0) && k.supports_strided_input(2));
@@ -333,7 +337,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     use std::sync::Arc;
-    let expected = bytes(72, 8);
+    let expected = bytes(72, 4);
     let books = Arc::new(RecordingGovernor::new_host(expected as u64));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
@@ -382,7 +386,11 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         let request = requirement(&k, inputs, &y.view_mut());
         assert_eq!(
             request.bytes,
-            bytes(if iteration % 2 == 0 { 8 } else { 72 }, 8) as u64
+            if iteration % 2 == 0 {
+                bytes(8, 8)
+            } else {
+                bytes(72, 4)
+            } as u64
         );
         let mut allocation = provider
             .allocate_workspace(request.bytes as usize, request.alignment, request.role())
@@ -438,7 +446,7 @@ fn metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometr
                 .unwrap();
             assert_eq!(
                 req.bytes,
-                bytes(8 + row, 8) as u64,
+                bytes(8 + row, if row == 0 { 8 } else { 4 }) as u64,
                 "{} mode={mode}",
                 format.name()
             );
