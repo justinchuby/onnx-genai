@@ -517,12 +517,16 @@ fn load_weights(
     let mut span = trace_span("load.external_weights", "load");
     let store = weights::load_weights(model, model_dir, name_map)?;
     if let Some(span) = span.as_mut() {
+        let mut unresolved_count = 0_u64;
         let mut inline_count = 0_u64;
         let mut inline_bytes = 0_u64;
         let mut external_count = 0_u64;
         let mut external_bytes = 0_u64;
         for weight in store.weights.values() {
             match weight {
+                WeightRef::Unresolved { .. } => {
+                    unresolved_count += 1;
+                }
                 WeightRef::Inline(tensor) => {
                     inline_count += 1;
                     inline_bytes += tensor.data.len() as u64;
@@ -536,6 +540,7 @@ fn load_weights(
         span.set_args(
             Args::new()
                 .with("initializers", store.weights.len() as u64)
+                .with("unresolved_initializers", unresolved_count)
                 .with("inline_initializers", inline_count)
                 .with("inline_bytes", inline_bytes)
                 .with("external_initializers", external_count)

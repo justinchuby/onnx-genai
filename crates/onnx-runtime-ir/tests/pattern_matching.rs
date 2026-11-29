@@ -1949,6 +1949,56 @@ fn constants_preserve_dtype_rank_immutability_and_storage_errors() {
     );
 }
 
+#[test]
+fn unresolved_initializer_is_local_but_cannot_prove_a_literal_until_bound() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let x = graph.create_named_value("x", DataType::Int64, vec![]);
+    graph.add_input(x);
+    let constant = graph.create_named_value("local", DataType::Int64, vec![]);
+    graph.set_initializer(
+        constant,
+        WeightRef::Unresolved {
+            dtype: DataType::Int64,
+            dims: vec![],
+        },
+    );
+    let output = graph.create_value(DataType::Int64, vec![]);
+    let root = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(constant)],
+        vec![output],
+    ));
+    graph.add_output(output);
+    graph.validate().unwrap();
+    assert!(graph.is_constant_initializer(constant));
+    assert!(graph.required_outer_names().is_empty());
+    let pattern = Pattern::parse_ort("(x)=>return Add(x,3)").unwrap();
+    let error = MatchSession::new(&graph)
+        .unwrap()
+        .match_at(&pattern, root, Default::default())
+        .unwrap_err();
+    assert_eq!(error.kind, PatternErrorKind::MissingMetadata);
+    assert!(
+        error.message.contains("bind real initializer bytes"),
+        "{error}"
+    );
+    graph.set_initializer(
+        constant,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 3i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    assert!(
+        MatchSession::new(&graph)
+            .unwrap()
+            .match_at(&pattern, root, Default::default())
+            .unwrap()
+            .is_some()
+    );
+}
+
 fn branch(name: &str) -> Graph {
     let mut graph = Graph::new();
     let capture = graph.create_value(DataType::Float32, vec![2.into()]);
@@ -1956,6 +2006,61 @@ fn branch(name: &str) -> Graph {
     let (_, output) = op(&mut graph, "Identity", &[Some(capture)], 1);
     graph.set_outputs(output);
     graph
+}
+
+#[test]
+fn unresolved_body_initializer_shadows_same_named_ancestor_without_escaping() {
+    let library = library(
+        "pattern Branch(x){y=Identity(x);return y}
+pattern Conditional(c){y=If(c,then_branch=Branch,else_branch=Branch);return y}",
+    )
+    .unwrap();
+    let pattern = library.pattern("Conditional").unwrap();
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
+    graph.add_input(condition);
+    let outer = input(&mut graph, "bank");
+    let (root, outputs) = op(&mut graph, "If", &[Some(condition)], 1);
+    let mut local = branch("bank");
+    let local_value = local.node(NodeId(0)).inputs[0].unwrap();
+    local.set_initializer(
+        local_value,
+        WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims: vec![2],
+        },
+    );
+    let otherwise = branch("bank");
+    for (name, body) in [("then_branch", local), ("else_branch", otherwise)] {
+        graph
+            .node_mut(root)
+            .attributes
+            .insert(name.into(), Attribute::Graph(Box::new(body.clone())));
+        graph.subgraphs.insert((root, name.into()), body);
+    }
+    graph.set_outputs(outputs);
+    assert_eq!(graph.captured_inputs_by_node()[&root], [outer]);
+    let session = MatchSession::new(&graph).unwrap();
+    let matched = session
+        .match_at(&pattern, root, Default::default())
+        .unwrap()
+        .unwrap();
+    let error = matched
+        .instance("y.then_branch")
+        .unwrap()
+        .resolve_input("x", &graph)
+        .unwrap_err();
+    assert!(error.message.contains("local to this body"), "{error}");
+    assert_eq!(
+        matched
+            .instance("y.else_branch")
+            .unwrap()
+            .resolve_input("x", &graph)
+            .unwrap()
+            .id(),
+        outer
+    );
 }
 
 #[test]

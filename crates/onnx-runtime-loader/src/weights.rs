@@ -219,6 +219,7 @@ pub struct ExpertTensorLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NonPageableReason {
     InlineTensor,
+    UnresolvedInitializer,
     UnsupportedLayoutVersion(u32),
     NotExpertMajor,
     ShapeMismatch {
@@ -234,7 +235,8 @@ pub enum NonPageableReason {
 }
 
 /// Pageability classification. Non-pageable tensors remain valid and use the
-/// existing resident/materializing execution path.
+/// existing resident/materializing execution path. Unresolved initializer
+/// declarations require storage binding before either execution path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pageability {
     Pageable,
@@ -275,6 +277,16 @@ impl WeightRegionCatalog {
         let dtype = weight.dtype();
         let dims = weight.dims();
         let (path, tensor_offset, tensor_len) = match weight {
+            WeightRef::Unresolved { .. } => {
+                return Self::non_pageable(
+                    None,
+                    0,
+                    0,
+                    dtype,
+                    layout,
+                    NonPageableReason::UnresolvedInitializer,
+                );
+            }
             WeightRef::Inline(tensor) => {
                 return Self::non_pageable(
                     None,
@@ -754,6 +766,7 @@ impl WeightStore {
     pub fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
         match weight {
             WeightRef::Inline(t) => Some(&t.data),
+            WeightRef::Unresolved { .. } => None,
             WeightRef::External {
                 path,
                 offset,

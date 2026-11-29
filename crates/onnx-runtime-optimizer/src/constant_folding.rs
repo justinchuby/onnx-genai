@@ -252,7 +252,7 @@ fn inline_const(graph: &Graph, value: ValueId) -> Option<&TensorData> {
     }
     match graph.initializers.get(&value)? {
         WeightRef::Inline(t) => Some(t),
-        WeightRef::External { .. } => None,
+        WeightRef::External { .. } | WeightRef::Unresolved { .. } => None,
     }
 }
 

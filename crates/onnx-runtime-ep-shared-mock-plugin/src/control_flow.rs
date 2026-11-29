@@ -49,15 +49,34 @@ pub(super) fn claim(graph: &Graph) -> Result<Vec<NodeId>> {
                 },
             )
             .map_err(|error| EpError::KernelFailed(error.to_string()))?;
-        claims.extend(matches.into_iter().map(|matched| {
-            matched
-                .value("out")
-                .unwrap()
-                .unwrap()
-                .value()
-                .producer
-                .unwrap()
-        }));
+        for matched in matches {
+            let then = matched
+                .instance("out.then_branch")
+                .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+            let otherwise = matched
+                .instance("out.else_branch")
+                .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+            // Child headers are independent scoped parameters. This compiler
+            // implements one shared lexical capture, not arbitrary local inputs.
+            let (Ok(then), Ok(otherwise)) = (
+                then.resolve_input("x", graph),
+                otherwise.resolve_input("x", graph),
+            ) else {
+                continue;
+            };
+            if then.id() != otherwise.id() {
+                continue;
+            }
+            claims.push(
+                matched
+                    .value("out")
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .producer
+                    .unwrap(),
+            );
+        }
     }
     Ok(claims)
 }

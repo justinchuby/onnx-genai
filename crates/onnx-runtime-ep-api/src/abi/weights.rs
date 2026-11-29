@@ -79,6 +79,7 @@ pub(super) fn host_ort_value_for_weight(weight: &WeightRef) -> Option<Box<HostOr
     }
     let (dtype, dims, data) = match weight {
         WeightRef::Inline(tensor) => (tensor.dtype, tensor.dims.clone(), tensor.data.to_vec()),
+        WeightRef::Unresolved { .. } => return None,
         WeightRef::External {
             path,
             offset,

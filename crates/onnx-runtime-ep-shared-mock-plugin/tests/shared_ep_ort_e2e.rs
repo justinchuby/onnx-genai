@@ -238,11 +238,21 @@ unsafe fn create_session_on_our_ep(
     env: *mut ort::OrtEnv,
     device: *const ort::OrtEpDevice,
     model: &Path,
+    optimization: Option<ort::GraphOptimizationLevel>,
 ) -> (*mut ort::OrtSession, *mut ort::OrtSessionOptions) {
     let mut options: *mut ort::OrtSessionOptions = ptr::null_mut();
     let status = unsafe { ((*api).CreateSessionOptions.unwrap())(&mut options) };
     unsafe { check_status(api, status, "CreateSessionOptions") };
 
+    if let Some(level) = optimization {
+        unsafe {
+            check_status(
+                api,
+                ((*api).SetSessionGraphOptimizationLevel.unwrap())(options, level),
+                "SetSessionGraphOptimizationLevel",
+            )
+        };
+    }
     let devices: [*const ort::OrtEpDevice; 1] = [device];
     let status = unsafe {
         ((*api).SessionOptionsAppendExecutionProvider_V2.unwrap())(
@@ -403,7 +413,7 @@ fn shared_ep_session_runs_and_workspace_is_plumbed() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let got = run_1x4(
             api,
@@ -472,7 +482,7 @@ fn shared_ep_routed_subgraph_intermediates_come_from_ort_scratch() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let got = run_1x4(
             api,
@@ -557,8 +567,8 @@ fn shared_ep_two_sessions_share_one_instance() {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
 
-        let (session_a, options_a) = create_session_on_our_ep(api, env, device, &model);
-        let (session_b, options_b) = create_session_on_our_ep(api, env, device, &model);
+        let (session_a, options_a) = create_session_on_our_ep(api, env, device, &model, None);
+        let (session_b, options_b) = create_session_on_our_ep(api, env, device, &model, None);
 
         let got_a = run_1x4(
             api,
@@ -630,7 +640,7 @@ fn shared_ep_shutdown_runs_once_at_library_unregister() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let got = run_1x4(
             api,
@@ -695,7 +705,7 @@ fn session_persistent_workspace_reuses_provider_backing_until_session_release() 
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
         let mut address = 0;
         for run in 0..8 {
             let got = run_1x4(
@@ -855,7 +865,7 @@ fn workspace_plans_do_not_repeat_for_an_unchanged_shape() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let first = run_1x4(
             api,
@@ -937,7 +947,7 @@ fn a_changed_shape_gets_its_own_workspace_plan() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let mut expected_plans = 0usize;
         // rows → (x, y) with a distinct value per element so a wrong-length
@@ -1000,7 +1010,7 @@ fn a_provider_workspace_never_asks_ort_where_the_operands_live() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         for run in 1..=RUNS {
             let got = run_1x4(
@@ -1057,7 +1067,7 @@ fn only_the_nodes_that_receive_a_workspace_query_placement() {
     unsafe {
         let env = register_plugin(api, &reg_name, &fx.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, &model, None);
 
         let got = run_1x4(
             api,
@@ -1241,14 +1251,76 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
     let Some(f) = Fixture::acquire("real ORT control flow") else {
         return;
     };
-    let workspace_before = f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed");
-    let api = f.api;
     let model =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control_flow.onnx.textproto");
+    exercise_control_flow(&f, &model, &[3., -2.], &[3., 0.], 3, None);
+}
+
+#[test]
+fn body_local_external_initializer_is_not_a_lexical_capture_in_real_ort() {
+    let _serial = lock_ort_ep();
+    let Some(f) = Fixture::acquire("real ORT external body initializer") else {
+        return;
+    };
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/control_flow.onnx.textproto"),
+    )
+    .unwrap();
+    let marker = "name: \"then\"";
+    assert!(source.contains(marker));
+    let initializer = r#"name: "then"
+        initializer { name: "body_bank" data_type: 1 dims: 129
+          data_location: EXTERNAL
+          external_data { key: "location" value: "body-weights.bin" }
+          external_data { key: "offset" value: "0" }
+          external_data { key: "length" value: "516" }
+        }"#;
+    let text = source
+        .replacen(marker, initializer, 1)
+        .replacen(
+            "op_type: \"Identity\" input: \"captured\"",
+            "op_type: \"Identity\" input: \"body_bank\"",
+            1,
+        )
+        .replace("dim_value: 2", "dim_value: 129")
+        .replace("dim_value: 4", "dim_value: 258");
+    let x: Vec<_> = [3f32, -2.].into_iter().cycle().take(129).collect();
+    let expected: Vec<_> = (0..129).map(|i| i as f32 + 10.).collect();
+    let root = std::env::temp_dir().join(format!("nxrt-external-body-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let model = root.join("model.onnx");
+    std::fs::write(&model, onnx_std::textproto::to_binary(&text).unwrap()).unwrap();
+    let weights = root.join("body-weights.bin");
+    std::fs::write(
+        &weights,
+        expected
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    // Preserve the Identity source node so an incorrect lexical match cannot
+    // disappear into ORT constant folding and make the negative test vacuous.
+    exercise_control_flow(&f, &model, &x, &expected, 0, Some(ort::ORT_DISABLE_ALL));
+    std::fs::remove_file(weights).unwrap();
+    std::fs::remove_file(model).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+fn exercise_control_flow(
+    f: &Fixture,
+    model: &Path,
+    x_data: &[f32],
+    then_expected: &[f32],
+    expected_executions: usize,
+    optimization: Option<ort::GraphOptimizationLevel>,
+) {
+    let workspace_before = f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed");
+    let api = f.api;
     unsafe {
         let env = register_plugin(api, c"nxrt_mock_compile_only", &f.plugin_path);
         let device = find_our_ep_device(api, env);
-        let (session, options) = create_session_on_our_ep(api, env, device, &model);
+        let (session, options) = create_session_on_our_ep(api, env, device, model, optimization);
         let before = f.counter("nxrt_mock_shared_ep_control_flow_executed");
         let mut memory = ptr::null_mut();
         check_status(
@@ -1260,8 +1332,8 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
             ),
             "CPU memory info",
         );
-        for mut condition in [1u8, 0, 1] {
-            let mut x = [3f32, -2.];
+        for (run, mut condition) in [1u8, 0, 1].into_iter().enumerate() {
+            let mut x = x_data.to_vec();
             let mut x_value = ptr::null_mut();
             let mut cond_value = ptr::null_mut();
             check_status(
@@ -1269,8 +1341,8 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
                 ((*api).CreateTensorWithDataAsOrtValue.unwrap())(
                     memory,
                     x.as_mut_ptr().cast(),
-                    8,
-                    [2i64].as_ptr(),
+                    x.len() * std::mem::size_of::<f32>(),
+                    [x.len() as i64].as_ptr(),
                     1,
                     ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                     &mut x_value,
@@ -1305,6 +1377,11 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
                 ),
                 "control flow Run",
             );
+            assert_eq!(
+                f.counter("nxrt_mock_shared_ep_control_flow_executed") - before,
+                usize::from(expected_executions != 0) * (run + 1),
+                "only the accepted shared lexical-capture pattern may run the mock If kernel"
+            );
             let mut shape = ptr::null_mut();
             check_status(
                 api,
@@ -1318,9 +1395,10 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
                 "output size",
             );
             let expected = if condition != 0 {
-                vec![3., 0.]
+                then_expected.to_vec()
             } else {
-                vec![3., 0., 3., 0.]
+                let values: Vec<_> = x_data.iter().map(|&v| v.max(0.)).collect();
+                [values.clone(), values].concat()
             };
             assert_eq!(count, expected.len());
             let mut data = ptr::null_mut();
@@ -1340,7 +1418,7 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
         }
         assert_eq!(
             f.counter("nxrt_mock_shared_ep_control_flow_executed") - before,
-            3,
+            expected_executions,
             "correct values alone cannot prove EP execution; host If fallback must not satisfy this test"
         );
         ((*api).ReleaseMemoryInfo.unwrap())(memory);
@@ -1357,7 +1435,7 @@ fn whole_graph_control_flow_executes_on_the_ep_in_real_ort() {
     }
     assert_eq!(
         f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed") - workspace_before,
-        3,
+        expected_executions,
         "each claimed dynamic-output execution must consume nonempty prepared workspace"
     );
 }

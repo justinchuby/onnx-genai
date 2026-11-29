@@ -609,7 +609,12 @@ fn parse_initializer(
             id
         }
     };
-    let weight = if kind == "<inline data omitted>" {
+    let weight = if kind == "<unresolved data omitted>" {
+        WeightRef::Unresolved {
+            dtype: typed.dtype,
+            dims,
+        }
+    } else if kind == "<inline data omitted>" {
         WeightRef::Inline(placeholder_tensor(typed.dtype, dims, line)?.into())
     } else if kind == "<external data omitted>" {
         let numel = checked_numel(&dims, line)?;

@@ -68,10 +68,12 @@ impl PassContext {
     }
 
     /// Resolve an initializer's raw bytes. Inline initializers are always
-    /// available; external references require an attached resolver.
+    /// available; external references require an attached resolver. Unresolved
+    /// declarations need explicit storage binding before payload-dependent passes.
     pub fn initializer_bytes<'b>(&'b self, weight: &'b WeightRef) -> Option<&'b [u8]> {
         match weight {
             WeightRef::Inline(tensor) => Some(&tensor.data),
+            WeightRef::Unresolved { .. } => None,
             WeightRef::External { .. } => self.initializer_resolver.as_deref()?.bytes(weight),
         }
     }

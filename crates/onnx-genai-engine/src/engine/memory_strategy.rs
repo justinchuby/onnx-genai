@@ -944,7 +944,10 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
                 return GraphMemoryEvidence {
                     access_pattern: WeightAccessPattern::Unknown,
                     per_layer_weight_bytes,
-                    reason: format!("initializer geometry overflows at node {}", node_id.0),
+                    reason: format!(
+                        "initializer storage is unresolved or its byte geometry overflows at node {}",
+                        node_id.0
+                    ),
                 };
             };
             let Some(total) = bytes.checked_add(weight_bytes) else {
@@ -994,6 +997,7 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
 fn weight_bytes(weight: &WeightRef) -> Option<u64> {
     let bytes = match weight {
         WeightRef::Inline(tensor) => tensor.checked_expected_bytes()?,
+        WeightRef::Unresolved { .. } => return None,
         WeightRef::External { length, .. } => *length,
     };
     u64::try_from(bytes).ok()

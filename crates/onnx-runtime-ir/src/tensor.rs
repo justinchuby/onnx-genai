@@ -252,8 +252,14 @@ pub struct SparseTensorData {
 /// Small weights may be inlined; large weights are memory-mapped from an
 /// external file at load time (see `docs/architecture/ORT2.md` §12). The IR only stores the
 /// *reference*; the loader/`onnx-runtime-memory` crate performs the mmap.
+/// Metadata-only graph snapshots preserve initializer identity as `Unresolved`
+/// until their source owner supplies an inline payload or an external file range.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WeightRef {
+    /// Proven initializer identity in a metadata-only graph snapshot. Its owner
+    /// has not supplied storage yet. Matchers may inspect type/shape/provenance,
+    /// but consumers must bind real storage before reading, executing or encoding.
+    Unresolved { dtype: DataType, dims: Vec<usize> },
     /// Immutable inline bytes shared by graph/source clones. This owner
     /// preserves payload lifetime; it does not prove pre-allocation admission.
     Inline(Arc<TensorData>),
@@ -272,7 +278,7 @@ impl WeightRef {
     pub fn dtype(&self) -> DataType {
         match self {
             WeightRef::Inline(t) => t.dtype,
-            WeightRef::External { dtype, .. } => *dtype,
+            WeightRef::External { dtype, .. } | WeightRef::Unresolved { dtype, .. } => *dtype,
         }
     }
 
@@ -280,7 +286,7 @@ impl WeightRef {
     pub fn dims(&self) -> &[usize] {
         match self {
             WeightRef::Inline(t) => &t.dims,
-            WeightRef::External { dims, .. } => dims,
+            WeightRef::External { dims, .. } | WeightRef::Unresolved { dims, .. } => dims,
         }
     }
 }
