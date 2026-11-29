@@ -44,6 +44,23 @@ Topological sorting, GraphView partition convexity, partition boundaries and
 native liveness all include these dependencies. Formal operator input lists
 remain separate from captures, preserving operator schemas and optional slots.
 
+Nested session executors prepare their template before copying dynamic captures.
+A readable, immutable initializer in the nearest parent scope becomes a local
+initializer backed by the same inline owner or external-file descriptor. The
+child retains the identical provider instance and WeightStore, so external
+weights use the existing mapping and workspace loans retain their provider
+identity. Descendant-only captures acquire an intermediate local owner and can
+share it again at the next nesting level. Conflicting child type/shape facts
+fail with the capture name and the expected storage metadata.
+
+Overridable initializer defaults and ordinary inputs remain dynamic. Local
+formals, initializers and producers shadow ancestor storage; unavailable
+initializer bytes do not grant a storage capability. Dynamic captures keep their
+existing copy path. Inline storage retains the existing alignment policy, which
+can require a one-time child initialization copy; external host mappings retain
+their existing dtype-aligned borrowed-buffer path. This does not expand If output
+memoization, retain run-scoped pointers or create additional memory governors.
+
 Nested session executors close their graph over actual ancestor bindings before
 claiming it. ORT also invokes GetCapability independently on nested scopes; the
 outbound reader closes only such a callback root using the enclosing node's
