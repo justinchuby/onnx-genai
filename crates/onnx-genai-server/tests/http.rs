@@ -1832,11 +1832,11 @@ async fn tool_result_history_rejections_are_actionable_before_generation() {
                 {
                     "role": "tool",
                     "tool_call_id": "call_weather",
-                    "content": [{"type": "text", "text": "Paris"}]
+                    "content": [{"type": "tool_reference", "name": "undeclared_lookup"}]
                 },
                 {"role": "tool", "tool_call_id": "call_time", "content": "UTC"}
             ]),
-            "must be a text string",
+            "must name a function declared in request.tools",
         ),
     ];
 
