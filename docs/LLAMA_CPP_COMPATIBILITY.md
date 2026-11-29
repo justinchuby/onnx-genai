@@ -1184,3 +1184,24 @@ that a particular revision, browser, platform or execution provider passed.
 
 Upstream policy and flags: [HTTP middleware](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-http.cpp)
 and [argument definitions](https://github.com/ggml-org/llama.cpp/blob/master/common/arg.cpp).
+
+### External tool-result content
+
+Responses `function_call_output.output` accepts a string or ordered `input_text`
+and `input_image` blocks. Anthropic `tool_result.content` accepts a string,
+text-only blocks (joined without separators), or ordered text/image blocks.
+Image sources use the same image conversion as ordinary Anthropic messages.
+An Anthropic missing/null result is empty text; `is_error` does not rewrite its contents.
+Ordinary content in an Anthropic message is emitted before its separate tool
+result messages, preserving result order and each original call ID, as in the
+pinned upstream converter.
+
+The shared call-history gate admits typed result parts while retaining call-ID
+and duplicate-result validation. Images enter the model's declared preprocessing
+and capability checks; a
+text-only model must reject them before opening an SSE response. The linked
+Native VLM and text-only HTTP fixtures check buffered/streamed content and usage,
+call-ID preservation, bad-image refusal and retry. Their definitions require
+fresh revision-bound execution. Deferred `tool_reference` content and
+`defer_loading` template metadata remain unfinished. All tool execution belongs
+to the external harness.
