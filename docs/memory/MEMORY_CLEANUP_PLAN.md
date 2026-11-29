@@ -220,7 +220,7 @@ Upstream comparison, inspected at fixed revisions:
 
 | Capability | Current nxrt position | Next integration boundary |
 |---|---|---|
-| Reuse an expert across a token batch | CPU `BlockQuantizedMoE` already groups routed tokens and resolves each projection once per expert group | Preserve grouping and numerical tests; do not add a parallel batching authority |
+| Reuse an expert across a token batch | CPU `BlockQuantizedMoE` groups routed tokens; standard CPU `PackedGroupedMatMul` also reuses canonical decoded blocks for repeated experts with borrowable activation rows | Preserve grouping and exact arithmetic; [M1 Max measurements](../benchmarks/2026-11-28-m1-packed-grouped-reuse/README.md) cover the standard packed projection. Whole fused routed-MoE token tiling remains the next bounded integration boundary |
 | Compute cold experts from compressed weights | CPU `BlockQuantizedMoE` decodes rows when a complete expert f32 projection set exceeds the existing dense-cache budget; fitting sets retain dense GEMM/cache | All 15 formats reuse canonical decoders; this bounds decoded-weight scratch per call. Quantized-domain dots and GPU overlap remain separate work |
 | Use CPU and GPU experts within one layer | Static engine placement is advisory; native sessions still own one EP | Requires an executable partition and synchronization contract, plus real-device numerical and failure tests |
 | Overlap expert loading and compute | CPU QMoE has a guarded route-first prefetch path; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards; do not copy callbacks into a second unaccounted scheduler |
@@ -3467,3 +3467,28 @@ allocating scratch. This distinction follows the storage contract rather than
 an operator allowlist, and adds no inference-time type inference or resource
 admission. Mixed Float32/Int64/Bool tests pin positional typing; the real ORT
 Unique regression preserves kernel-sized omitted-output behavior.
+
+### Next CPU fusion boundary: bounded routed tiles (design)
+
+The current packed grouped projection uses the existing operation lane for a
+route permutation, retains one decoded block on the stack, and preserves the
+original per-output accumulation order. It adds one index word per route for
+nonempty multi-route calls; no expert run obtains its own allocation or grant.
+
+The complete fused routed-MoE kernel still processes token routes individually.
+A follow-up should use a bounded token tile and execute top-k ranks in order.
+Within one rank wave, group active tokens by expert, reuse projection blocks,
+and finish each down dot before adding `dot * probability` to Y. This preserves
+each token's original rank order. Filter threshold/NaN probabilities before
+reading bank values, and preserve the existing gate/up activation formula.
+
+An internal tile plan should retain the existing Y staging and baseline row
+scratch, adding only `B * intermediate` activated values, `B * k` probabilities
+and expert IDs, a `B` permutation and reusable O(B) sums. Snapshot `B * hidden`
+activation values only when row layout requires it. Derive B with checked
+arithmetic from an explicit budget for expansion beyond the B=1 baseline;
+widths exceeding that extra budget select B=1. Avoid token-count-sized
+intermediate banks, a second pool, or quota operations in tile/rank/expert loops.
+A bank-level `dot_many` can accept borrowed tile rows and caller-owned sums;
+packed banks share decoded blocks, while affine banks initially preserve their
+existing dot implementation. This design is not yet implemented or benchmarked.

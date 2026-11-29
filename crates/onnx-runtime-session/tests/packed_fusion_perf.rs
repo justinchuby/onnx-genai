@@ -19,7 +19,7 @@ fn constant(g: &mut Graph, dtype: DataType, shape: &[usize], bytes: Vec<u8>) -> 
 enum Workload {
     MatMul(usize),
     Gather,
-    Grouped,
+    Grouped { repeated: bool },
 }
 
 fn fixture(
@@ -42,14 +42,22 @@ fn fixture(
             vec![("I", Tensor::from_i64(&[4], &[8191, 200, -2, 0]).unwrap())],
             "Gather",
         ),
-        Workload::Grouped => (
+        Workload::Grouped { repeated } => (
             vec![8, 512, k],
             vec![4, 2, 512],
             vec![
                 ("A", Tensor::from_f32(&[4, k], &vec![0.125; 4 * k]).unwrap()),
                 (
                     "I",
-                    Tensor::from_i64(&[4, 2], &[0, 7, 1, 6, 2, 5, 3, 4]).unwrap(),
+                    Tensor::from_i64(
+                        &[4, 2],
+                        if repeated {
+                            &[0, 7, 0, 7, 0, 7, 0, 7]
+                        } else {
+                            &[0, 7, 1, 6, 2, 5, 3, 4]
+                        },
+                    )
+                    .unwrap(),
                 ),
             ],
             "GroupedMatMul",
@@ -127,11 +135,11 @@ fn fixture(
             vec![Some(ids[0]), Some(rhs)]
         }
         Workload::Gather => vec![Some(weight), Some(ids[0])],
-        Workload::Grouped => vec![Some(ids[0]), Some(weight), Some(ids[1])],
+        Workload::Grouped { .. } => vec![Some(ids[0]), Some(weight), Some(ids[1])],
     };
     let y = g.create_named_value("Y", DataType::Float32, static_shape(output));
     let mut node = Node::new(NodeId(0), op, node_inputs, vec![y]);
-    if matches!(workload, Workload::Grouped) {
+    if matches!(workload, Workload::Grouped { .. }) {
         node.attributes.insert("transB".into(), Attribute::Int(1));
     }
     g.insert_node(node);
@@ -146,7 +154,8 @@ fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
         (Workload::MatMul(1), "BlockQuantizedMatMul"),
         (Workload::MatMul(64), "BlockQuantizedMatMul"),
         (Workload::Gather, "DequantizePackedGather"),
-        (Workload::Grouped, "PackedGroupedMatMul"),
+        (Workload::Grouped { repeated: false }, "PackedGroupedMatMul"),
+        (Workload::Grouped { repeated: true }, "PackedGroupedMatMul"),
     ] {
         for format in [Format::Q8_0, Format::Q4K] {
             let (g, inputs, decoded_bytes) = fixture(workload, format, false);

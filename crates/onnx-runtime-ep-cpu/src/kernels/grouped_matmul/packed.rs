@@ -20,10 +20,17 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 }
 impl Packed {
     fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
+        let indices = if l.k != 0 && l.routes > 1 {
+            l.routes.checked_mul(2).ok_or_else(|| {
+                error("routing order workspace length overflows; reduce group_indices dimensions")
+            })?
+        } else {
+            l.routes
+        };
         ValueIndexWorkspace::new(
             PACKED_OP,
             [("Y staging", l.lanes), ("activation row", row_elements)],
-            ("routing indices", l.routes),
+            ("routing indices and order", indices),
         )
     }
     fn run(
@@ -66,20 +73,89 @@ impl Packed {
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
         unsafe {
-            plan.with_buffers(workspace, |[output, row_scratch], routes| {
+            plan.with_buffers(workspace, |[output, row_scratch], indices| {
+                let (routes, order) = indices.split_at_mut(l.routes);
                 route_source
                     .copy_into(l.groups, routes)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let Some(rows) = rows {
                     let bank = bank.read();
                     let mut values = [0f32; 256];
-                    for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate()
-                    {
-                        let activation = rows.get(token, row_scratch)?;
-                        for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
-                            let expert = routes[token * l.selections + selection];
-                            for (column, out) in row.iter_mut().enumerate() {
-                                *out = bank.dot(expert * l.n + column, activation, &mut values);
+                    let reusable_rows = rows.scratch_len() == 0 && !order.is_empty();
+                    if reusable_rows {
+                        // Sort an occurrence permutation within the same admitted
+                        // lane. Source route values and output positions stay intact.
+                        for (index, slot) in order.iter_mut().enumerate() {
+                            *slot = index;
+                        }
+                        order.sort_unstable_by_key(|&index| routes[index]);
+                    }
+                    let repeated_experts = reusable_rows
+                        && order
+                            .windows(2)
+                            .any(|pair| routes[pair[0]] == routes[pair[1]]);
+                    if repeated_experts {
+                        // Same-expert occurrences share decoded blocks, not a
+                        // decoded bank. All reads use the existing operation lane.
+                        let mut start = 0;
+                        while start < order.len() {
+                            let expert = routes[order[start]];
+                            let mut end = start + 1;
+                            while end < order.len() && routes[order[end]] == expert {
+                                end += 1;
+                            }
+                            let occurrences = &order[start..end];
+                            if occurrences.len() == 1 {
+                                let occurrence = occurrences[0];
+                                let activation =
+                                    rows.get(occurrence / l.selections, row_scratch)?;
+                                for (column, out) in output
+                                    [occurrence * l.n..(occurrence + 1) * l.n]
+                                    .iter_mut()
+                                    .enumerate()
+                                {
+                                    *out = bank.dot(expert * l.n + column, activation, &mut values);
+                                }
+                            } else {
+                                let width = bank.block_width();
+                                for column in 0..l.n {
+                                    for block in 0..l.k / width {
+                                        let weights = bank.decode_block(
+                                            expert * l.n + column,
+                                            block,
+                                            &mut values,
+                                        );
+                                        let offset = block * width;
+                                        for &occurrence in occurrences {
+                                            let activation =
+                                                rows.get(occurrence / l.selections, row_scratch)?;
+                                            let out = &mut output[occurrence * l.n + column];
+                                            let mut sum = *out;
+                                            for (&a, &weight) in activation[offset..offset + width]
+                                                .iter()
+                                                .zip(weights)
+                                            {
+                                                sum += a * weight;
+                                            }
+                                            *out = sum;
+                                        }
+                                    }
+                                }
+                            }
+                            start = end;
+                        }
+                    } else {
+                        // Unique routes and strided/unaligned rows retain the
+                        // original one-snapshot-per-token traversal.
+                        for (token, outputs) in
+                            output.chunks_exact_mut(l.selections * l.n).enumerate()
+                        {
+                            let activation = rows.get(token, row_scratch)?;
+                            for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
+                                let expert = routes[token * l.selections + selection];
+                                for (column, out) in row.iter_mut().enumerate() {
+                                    *out = bank.dot(expert * l.n + column, activation, &mut values);
+                                }
                             }
                         }
                     }
