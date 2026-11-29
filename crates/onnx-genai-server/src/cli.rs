@@ -202,6 +202,17 @@ pub struct ServeArgs {
     /// own default in place. Falls back to ONNX_GENAI_DEFAULT_REASONING_EFFORT.
     #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT", value_enum)]
     pub default_reasoning_effort: Option<ReasoningEffort>,
+    /// Default thinking token budget: -1 unrestricted, 0 immediate close, N>0 limited.
+    #[arg(
+        long,
+        env = "LLAMA_ARG_THINK_BUDGET",
+        default_value = "-1",
+        allow_hyphen_values = true
+    )]
+    pub reasoning_budget: crate::ReasoningBudgetTokens,
+    /// Default message sampled before the declared reasoning closer on exhaustion.
+    #[arg(long, env = "LLAMA_ARG_THINK_BUDGET_MESSAGE", default_value = "")]
+    pub reasoning_budget_message: String,
 
     /// Maximum concurrent server sessions before least-recently-used eviction. Falls back to ONNX_GENAI_MAX_SESSIONS.
     #[arg(long, env = "ONNX_GENAI_MAX_SESSIONS", default_value_t = 256)]
@@ -339,6 +350,10 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         replay_buffer_bytes: args.replay_buffer_bytes,
         sse_ping_interval: args.sse_ping_interval,
         default_reasoning_effort: args.default_reasoning_effort,
+        reasoning_defaults: crate::ReasoningDefaults {
+            budget: args.reasoning_budget,
+            message: args.reasoning_budget_message.clone(),
+        },
         max_sessions: args.max_sessions,
         max_queue_depth: args.max_queue_depth,
         ort_session_workers: args.ort_session_workers,
@@ -412,6 +427,39 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[test]
+    fn reasoning_cli_defaults_overrides_and_range_are_typed() {
+        let args = TestCli::try_parse_from(["test", "model"]).unwrap();
+        let config = server_config_from_args(&args.serve).unwrap();
+        assert_eq!(
+            config.reasoning_defaults,
+            crate::ReasoningDefaults::default()
+        );
+        for value in ["-1", "0", "17", "2147483647"] {
+            let args = TestCli::try_parse_from([
+                "test",
+                "model",
+                "--reasoning-budget",
+                value,
+                "--reasoning-budget-message",
+                "finish now",
+            ])
+            .unwrap();
+            let config = server_config_from_args(&args.serve).unwrap();
+            assert_eq!(
+                config.reasoning_defaults.budget.tokens(),
+                value.parse::<i32>().unwrap()
+            );
+            assert_eq!(config.reasoning_defaults.message, "finish now");
+        }
+        for value in ["-2", "2147483648", "1.5", "unlimited"] {
+            let error = TestCli::try_parse_from(["test", "model", "--reasoning-budget", value])
+                .unwrap_err();
+            assert!(error.to_string().contains("reasoning-budget"));
+            assert!(error.to_string().contains("reasoning budget"));
+        }
     }
 
     #[test]

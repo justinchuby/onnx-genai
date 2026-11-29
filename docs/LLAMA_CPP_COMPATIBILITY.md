@@ -155,8 +155,30 @@ coverage; these checks do not establish unrestricted streaming parity.
 
 Reasoning budgets use `reasoning_budget_tokens` or its upstream
 `thinking_budget_tokens` spelling; the former takes precedence if both are sent.
-`-1` leaves the counter unlimited, and `0` forces a close as soon as a declared
-reasoning block is active. Chat derives its opener/closers and final assistant
+`--reasoning-budget N` (`LLAMA_ARG_THINK_BUDGET`) configures the server default,
+with `-1` unrestricted, `0` an immediate close and positive values a token budget
+through 2147483647. Explicit `0` or a positive request value overrides it.
+Chat and the existing Responses/Messages/audio-chat adapters inherit this default
+when the request budget is omitted, null or `-1`. Native `/completion`/`/infill`
+and legacy `/v1/completions` inherit it only when omitted/null; their explicit
+`-1` keeps the budget unrestricted. If both request spellings are supplied,
+`reasoning_budget_tokens` wins, including its `-1` value.
+`--reasoning-budget-message TEXT` (`LLAMA_ARG_THINK_BUDGET_MESSAGE`) supplies the
+chat default text sampled before the closer. Omitted/null chat messages inherit
+it; an explicit empty `reasoning_budget_message` suppresses it. Raw/native and
+legacy requests do not inject the operator message: supply their request message
+explicitly. The operator defaults are unrestricted and an empty message.
+These protocol differences follow the pinned upstream
+[chat lowering](https://github.com/ggml-org/llama.cpp/blob/918fe468dbaae80bcdaf975c1b368023f2578ead/tools/server/server-common.cpp)
+and [raw schema](https://github.com/ggml-org/llama.cpp/blob/918fe468dbaae80bcdaf975c1b368023f2578ead/tools/server/server-schema.cpp).
+The existing nxrt raw `thinking_budget_tokens` spelling and validated
+metadata/tokenizer closer behavior remain supported; this is not a claim of
+byte-for-byte parity for every raw-schema combination.
+A model without a declared or explicit reasoning protocol retains its existing
+inapplicable-budget behavior; defaults never guess delimiters.
+As in the pinned upstream `task_params::to_json(true)` props subset, `/props`
+does not add `reasoning_budget_tokens` or `reasoning_budget_message` fields.
+`0` forces a close as soon as a declared reasoning block is active. Chat derives its opener/closers and final assistant
 prefill from `response_template`. Implicit reasoning channels may end at a
 content opener. Patterned boundaries require an explicit matching delimiter;
 forcing requires a lossless tokenizer round-trip. Native/legacy callers may

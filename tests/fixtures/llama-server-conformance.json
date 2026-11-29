@@ -29,12 +29,14 @@
         "browser_cors_transport",
         "cors_accepted_socket",
         "cors_socket_failure",
-        "browser_separate_official_ui"
+        "browser_separate_official_ui",
+        "reasoning_defaults_cli"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
         "CLI Cargo-built runtime fixtures and maintained [binding wheel smoke](../crates/onnx-genai-python/tests/python_wheel_smoke.py) / [installed console smoke](../crates/onnx-genai-cli/tests/python_wheel_smoke.py) cover synthetic Native CPU workflows without ORT. Remaining installed-artifact acceptance includes release/LTO builds, free-threaded wheels, Linux/Windows, other interpreter versions and broader model/device/format/config permutations; fresh final-revision runs remain required.",
-        "CORS transport evidence remains a blank-page fetch contract. The separately hosted official application has its own bounded driver definition; final exact source/binary/browser receipt is still required. Broader revision/browser/proxy/TLS/model/device combinations and WebSocket/media acceptance remain open."
+        "CORS transport evidence remains a blank-page fetch contract. The separately hosted official application has its own bounded driver definition; final exact source/binary/browser receipt is still required. Broader revision/browser/proxy/TLS/model/device combinations and WebSocket/media acceptance remain open.",
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
       ]
     },
     {
@@ -46,10 +48,13 @@
         "tokenizer",
         "templates",
         "aliases_counts",
-        "counts_media"
+        "counts_media",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
       "remaining": [
-        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
+        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
       ]
     },
     {
@@ -94,10 +99,13 @@
         "server_cli_infill_limits",
         "infill_context_sse",
         "infill_context_spm",
-        "infill_context_cancel"
+        "infill_context_cancel",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
       "remaining": [
-        "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template."
+        "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template.",
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
       ]
     },
     {
@@ -134,10 +142,13 @@
         "native_stream_publication_entry",
         "native_stream_effect_admission",
         "empty_replace_http_tools",
-        "empty_replace_http_projection"
+        "empty_replace_http_projection",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
       "remaining": [
-        "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants."
+        "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
       ]
     },
     {
@@ -202,13 +213,18 @@
         "probability_context_identity",
         "probability_context_linear_bound",
         "probability_context_bound_equivalence",
-        "probability_context_legacy_collision"
+        "probability_context_legacy_collision",
+        "reasoning_defaults_cli",
+        "reasoning_defaults_precedence",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
-        "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result."
+        "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
       ]
     },
     {
@@ -3263,6 +3279,58 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "reasoning_defaults_cli": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::reasoning_cli_defaults_overrides_and_range_are_typed",
+      "execution_contract": "Typed CLI parser/configuration; no inference execution",
+      "assertions": "Default -1/empty message, explicit -1/0/positive/max budgets and message propagation; invalid negative/overflow/noninteger budgets carry actionable field errors.",
+      "source_markers": [
+        "reasoning_cli_defaults_overrides_and_range_are_typed"
+      ]
+    },
+    "reasoning_defaults_precedence": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/reasoning_request.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "reasoning_request::tests::reasoning_operator_defaults_preserve_wire_precedence_and_explicit_empty_message",
+      "execution_contract": "Request lowering against typed operator defaults; no model execution",
+      "assertions": "Chat omitted/null/-1 budgets inherit; raw/legacy explicit -1 is unrestricted, omitted/null inherits, canonical spelling wins, and explicit empty message differs from inherited chat message.",
+      "source_markers": [
+        "reasoning_operator_defaults_preserve_wire_precedence_and_explicit_empty_message"
+      ]
+    },
+    "reasoning_defaults_ort_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/reasoning_request.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "reasoning_request::tests::reasoning_operator_defaults_real_ort_http_and_transport_precedence",
+      "execution_contract": "Real tiny-llm fixture through explicit ORT and in-process HTTP; source-defined test, runtime not yet executed",
+      "assertions": "Native-protocol exact token receipts and legacy logprob receipts distinguish raw defaults/-1/message rules from chat; chat buffered/SSE and Responses/Messages buffered/SSE prove default inheritance and overrides; operator zero/unrestricted execute; props omits upstream-unpublished fields. Length-limited Responses must retain error:null, incomplete/max_output_tokens, exact projected output and usage; its sole SSE terminal is response.incomplete. Messages must report max_tokens with exact projected buffered/delta output, usage and one message_stop.",
+      "source_markers": [
+        "reasoning_operator_defaults_real_ort_http_and_transport_precedence"
+      ]
+    },
+    "reasoning_defaults_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/reasoning_request.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "reasoning_request::tests::reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence",
+      "execution_contract": "Real tiny-llm fixture through explicit Native CPU (native-backend feature) and in-process HTTP; source-defined test, runtime not yet executed",
+      "assertions": "Native-protocol exact token receipts and legacy logprob receipts distinguish raw defaults/-1/message rules from chat; chat buffered/SSE and Responses/Messages buffered/SSE prove default inheritance and overrides; operator zero/unrestricted execute; props omits upstream-unpublished fields. Length-limited Responses must retain error:null, incomplete/max_output_tokens, exact projected output and usage; its sole SSE terminal is response.incomplete. Messages must report max_tokens with exact projected buffered/delta output, usage and one message_stop.",
+      "source_markers": [
+        "reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence"
+      ]
     }
   },
   "routes": [
@@ -3417,11 +3485,14 @@
       "path": "/props",
       "scope": "server",
       "evidence": [
-        "discovery"
+        "discovery",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Admitted metadata, no-load polling and health aliases.",
+      "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
+        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {
@@ -3574,11 +3645,14 @@
       "evidence": [
         "native_completion",
         "progress",
-        "sampling"
+        "sampling",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Actual completion output tokens/counts, stop state and progress.",
+      "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Continuous batching progress and full parameter/backend acceptance."
+        "Continuous batching progress and full parameter/backend acceptance.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {
@@ -3924,11 +3998,14 @@
         "empty_replace_http_quota",
         "empty_replace_http_projection",
         "empty_replace_http_tools",
-        "probability_context_legacy"
+        "probability_context_legacy",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Actual streamed generation/usage, tools and raw constrained output.",
+      "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations."
+        "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {
@@ -3962,11 +4039,14 @@
       "scope": "server",
       "evidence": [
         "legacy_completion",
-        "sampling"
+        "sampling",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Mixed prompt batches, result indices, usage and real sampling.",
+      "assertions": "Mixed prompt batches, result indices, usage and real sampling. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
+        "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {
@@ -3996,11 +4076,14 @@
         "native_stream_prefix_rollback",
         "native_stream_named_callback_cancel",
         "native_stream_named_callback_error",
-        "native_stream_cold_reset"
+        "native_stream_cold_reset",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
+      "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open."
+        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {
@@ -4056,11 +4139,14 @@
         "native_stream_prefix_rollback",
         "native_stream_named_callback_cancel",
         "native_stream_named_callback_error",
-        "native_stream_cold_reset"
+        "native_stream_cold_reset",
+        "reasoning_defaults_ort_http",
+        "reasoning_defaults_native_http"
       ],
-      "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases.",
+      "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
-        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open."
+        "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open.",
+        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {

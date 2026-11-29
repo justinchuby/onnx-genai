@@ -30,11 +30,19 @@ pub(crate) struct ReasoningRequest {
     reasoning_budget_end_tags: Option<Vec<String>>,
     reasoning_budget_end_tag: Option<String>,
     #[serde(default)]
-    reasoning_budget_message: String,
+    reasoning_budget_message: Option<String>,
     #[serde(default)]
     pub(crate) reasoning_control: bool,
     generation_prompt: Option<String>,
 }
+/// The upstream chat wrapper normalizes -1 and injects its operator message.
+/// Raw/legacy schema requests instead preserve explicit -1 and message absence.
+#[derive(Clone, Copy)]
+pub(crate) enum DefaultsContext {
+    Chat,
+    Raw,
+}
+
 pub(crate) enum BudgetContext<'a> {
     Raw,
     Chat {
@@ -69,6 +77,23 @@ impl ReasoningRequest {
         }
         Ok(parsed)
     }
+    /// Resolve protocol-specific operator inheritance before sampler admission.
+    pub(crate) fn with_defaults(
+        mut self,
+        defaults: &crate::ReasoningDefaults,
+        context: DefaultsContext,
+    ) -> Self {
+        let requested = self.reasoning_budget_tokens.or(self.thinking_budget_tokens);
+        self.reasoning_budget_tokens = Some(match (requested, context) {
+            (None, _) | (Some(-1), DefaultsContext::Chat) => i64::from(defaults.budget.tokens()),
+            (Some(tokens), _) => tokens,
+        });
+        if matches!(context, DefaultsContext::Chat) && self.reasoning_budget_message.is_none() {
+            self.reasoning_budget_message = Some(defaults.message.clone());
+        }
+        self
+    }
+
     fn limit(&self) -> Option<usize> {
         self.reasoning_budget_tokens
             .or(self.thinking_budget_tokens)
@@ -156,7 +181,11 @@ impl ReasoningRequest {
             && self.limit().is_none()
             && !self.has_explicit_protocol()
             && self.generation_prompt.is_none()
-            && self.reasoning_budget_message.is_empty();
+            && self
+                .reasoning_budget_message
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty();
         match self.apply_protocol(options, tokenizer, context) {
             Err(error) if hint_only => {
                 tracing::debug!(reason=%format!("{error:#}"),"optional reasoning control is unavailable for this tokenizer/template contract");
@@ -258,7 +287,7 @@ impl ReasoningRequest {
         );
         let mut forced_tokens = tokenizer
             .encode_with_options(
-                &self.reasoning_budget_message,
+                self.reasoning_budget_message.as_deref().unwrap_or_default(),
                 TokenizationOptions {
                     add_special: false,
                     parse_special: true,
@@ -356,6 +385,67 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn reasoning_operator_defaults_preserve_wire_precedence_and_explicit_empty_message() {
+        let defaults = crate::ReasoningDefaults {
+            budget: crate::ReasoningBudgetTokens::new(7).unwrap(),
+            message: "finish".into(),
+        };
+        for (fields, expected, message) in [
+            (json!({}), 7, "finish"),
+            (json!({"reasoning_budget_tokens":-1}), 7, "finish"),
+            (json!({"thinking_budget_tokens":-1}), 7, "finish"),
+            (json!({"reasoning_budget_tokens":0}), 0, "finish"),
+            (json!({"thinking_budget_tokens":2}), 2, "finish"),
+            (
+                json!({"reasoning_budget_tokens":-1,"thinking_budget_tokens":0}),
+                7,
+                "finish",
+            ),
+            (
+                json!({"reasoning_budget_tokens":0,"thinking_budget_tokens":2}),
+                0,
+                "finish",
+            ),
+            (json!({"reasoning_budget_message":""}), 7, ""),
+            (
+                json!({"reasoning_budget_message":"override"}),
+                7,
+                "override",
+            ),
+            (json!({"reasoning_budget_message":null}), 7, "finish"),
+        ] {
+            let controls = ReasoningRequest::extract(&request(fields))
+                .unwrap()
+                .with_defaults(&defaults, DefaultsContext::Chat);
+            assert_eq!(controls.limit(), Some(expected));
+            assert_eq!(controls.reasoning_budget_message.as_deref(), Some(message));
+        }
+        for (fields, limit, message) in [
+            (json!({}), Some(7), None),
+            (json!({"reasoning_budget_tokens":null}), Some(7), None),
+            (json!({"reasoning_budget_tokens":-1}), None, None),
+            (json!({"thinking_budget_tokens":-1}), None, None),
+            (json!({"reasoning_budget_tokens":0}), Some(0), None),
+            (json!({"reasoning_budget_message":""}), Some(7), Some("")),
+            (
+                json!({"reasoning_budget_message":"override"}),
+                Some(7),
+                Some("override"),
+            ),
+        ] {
+            let controls = ReasoningRequest::extract(&request(fields))
+                .unwrap()
+                .with_defaults(&defaults, DefaultsContext::Raw);
+            assert_eq!(controls.limit(), limit);
+            assert_eq!(controls.reasoning_budget_message.as_deref(), message);
+        }
+        let controls = ReasoningRequest::extract(&request(json!({"reasoning_budget_tokens":-1})))
+            .unwrap()
+            .with_defaults(&crate::ReasoningDefaults::default(), DefaultsContext::Chat);
+        assert_eq!(controls.limit(), None);
+    }
+
     #[test]
     fn reasoning_budget_wire_precedence_and_range_match_upstream_fields() {
         let parsed = ReasoningRequest::extract(&request(
@@ -596,6 +686,483 @@ mod tests {
             .await
             .unwrap()
     }
+    #[tokio::test]
+    async fn reasoning_operator_defaults_real_ort_http_and_transport_precedence() {
+        operator_defaults_http_case(onnx_genai::engine::EngineDecodeBackend::Ort).await;
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence() {
+        operator_defaults_http_case(onnx_genai::engine::EngineDecodeBackend::Native).await;
+    }
+    async fn operator_defaults_http_case(backend: onnx_genai::engine::EngineDecodeBackend) {
+        use tower::ServiceExt as _;
+        let (_scratch, state) = model_state_with_config(crate::ServerConfig {
+            engine_config: onnx_genai::EngineConfig {
+                decode_backend: backend,
+                native_device: Some(
+                    onnx_genai_engine::native_decode_device::NativeDecodeDevice::Cpu,
+                ),
+                ..Default::default()
+            },
+            reasoning_defaults: crate::ReasoningDefaults {
+                budget: crate::ReasoningBudgetTokens::new(1).unwrap(),
+                message: "tok24".into(),
+            },
+            ..Default::default()
+        });
+        let router = crate::app(state);
+        for (fields, budget, message_id, raw_expected) in [
+            (json!({}), 1, Some(24), vec![4, 23, 4, 4]),
+            (
+                json!({"reasoning_budget_tokens":-1,"thinking_budget_tokens":0}),
+                1,
+                Some(24),
+                vec![4, 4, 4, 4],
+            ),
+            (
+                json!({"thinking_budget_tokens":-1}),
+                1,
+                Some(24),
+                vec![4, 4, 4, 4],
+            ),
+            (
+                json!({"reasoning_budget_tokens":0,"thinking_budget_tokens":9}),
+                0,
+                Some(24),
+                vec![23, 4, 4],
+            ),
+            (
+                json!({"thinking_budget_tokens":2}),
+                2,
+                Some(24),
+                vec![4, 4, 23, 4, 4],
+            ),
+            (
+                json!({"reasoning_budget_message":""}),
+                1,
+                None,
+                vec![4, 23, 4],
+            ),
+            (
+                json!({"reasoning_budget_message":"tok25"}),
+                1,
+                Some(25),
+                vec![4, 25, 23, 4],
+            ),
+        ] {
+            let count = budget + usize::from(message_id.is_some()) + 2;
+            // Native token receipts prove that forcing was selected by the real
+            // decoder; HTTP serialization cannot fabricate these token IDs.
+            let mut raw = json!({"prompt":"hello tok22", "generation_prompt":"tok22",
+                "reasoning_budget_start_tag":"tok22", "reasoning_budget_end_tag":"tok23",
+                "n_predict":count, "temperature":0, "logit_bias":{"4":1000},
+                "return_tokens":true,"cache_prompt":false});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/completion")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(raw.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["tokens"], json!(raw_expected), "{value}");
+            // Legacy completion uses the same defaults, including explicit
+            // request overrides. Its logprob records expose actual selection.
+            raw["max_tokens"] = json!(count);
+            raw.as_object_mut().unwrap().remove("n_predict");
+            raw.as_object_mut().unwrap().remove("return_tokens");
+            raw["logprobs"] = json!(0);
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/v1/completions")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(raw.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["usage"]["completion_tokens"], count);
+            assert_eq!(
+                value["choices"][0]["logprobs"]["tokens"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+            let selected_text = value["choices"][0]["logprobs"]["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|token| token.as_str().unwrap())
+                .collect::<String>();
+            assert_eq!(
+                selected_text.matches("hello").count(),
+                raw_expected.iter().filter(|&&id| id == 4).count(),
+                "{value}"
+            );
+            assert_eq!(
+                selected_text.contains("tok24"),
+                raw_expected.contains(&24),
+                "{value}"
+            );
+            assert_eq!(
+                selected_text.contains("tok25"),
+                raw_expected.contains(&25),
+                "{value}"
+            );
+            for stream in [false, true] {
+                let mut chat = json!({"messages":[{"role":"user","content":"hello"}],
+                    "max_tokens":count,"temperature":0,"logit_bias":{"4":1000},"stream":stream,"logprobs":true});
+                chat.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let response = post(router.clone(), chat).await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    status,
+                    axum::http::StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let mut reasoning = String::new();
+                let mut content = String::new();
+                if stream {
+                    for line in std::str::from_utf8(&bytes)
+                        .unwrap()
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                    {
+                        if line == "[DONE]" {
+                            continue;
+                        }
+                        let chunk: Value = serde_json::from_str(line).unwrap();
+                        assert!(chunk.get("error").is_none(), "{chunk}");
+                        content.push_str(
+                            chunk["choices"][0]["delta"]["content"]
+                                .as_str()
+                                .unwrap_or(""),
+                        );
+                        reasoning.push_str(
+                            chunk["choices"][0]["delta"]["reasoning_content"]
+                                .as_str()
+                                .unwrap_or(""),
+                        );
+                    }
+                } else {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(value["usage"]["completion_tokens"], count);
+                    reasoning = value["choices"][0]["message"]["reasoning_content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .into();
+                    assert_eq!(value["choices"][0]["message"]["content"], "hello");
+                }
+                if stream {
+                    assert_eq!(content, "hello");
+                }
+                assert_eq!(reasoning.matches("hello").count(), budget, "{reasoning:?}");
+                assert_eq!(
+                    reasoning.contains("tok24"),
+                    message_id == Some(24),
+                    "{reasoning:?}"
+                );
+                assert_eq!(
+                    reasoning.contains("tok25"),
+                    message_id == Some(25),
+                    "{reasoning:?}"
+                );
+            }
+        }
+        // Operator zero and unrestricted defaults execute too; these are not
+        // inferred from a request override or a standalone parser test.
+        for (default_budget, count, expected) in [(0, 3, vec![23, 4, 4]), (-1, 2, vec![4, 4])] {
+            let (_scratch, state) = model_state_with_config(crate::ServerConfig {
+                engine_config: onnx_genai::EngineConfig {
+                    decode_backend: backend,
+                    native_device: Some(
+                        onnx_genai_engine::native_decode_device::NativeDecodeDevice::Cpu,
+                    ),
+                    ..Default::default()
+                },
+                reasoning_defaults: crate::ReasoningDefaults {
+                    budget: crate::ReasoningBudgetTokens::new(default_budget).unwrap(),
+                    message: "tok24".into(),
+                },
+                ..Default::default()
+            });
+            let response=crate::app(state).oneshot(axum::http::Request::post("/completion")
+                .header("content-type","application/json")
+                .body(axum::body::Body::from(json!({"prompt":"hello tok22", "generation_prompt":"tok22",
+                    "reasoning_budget_start_tag":"tok22","reasoning_budget_end_tag":"tok23",
+                    "n_predict":count,"temperature":0,"logit_bias":{"4":1000},"return_tokens":true,"cache_prompt":false}).to_string())).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["tokens"], json!(expected), "{value}");
+        }
+        // Both adapters inherit defaults and preserve request overrides,
+        // including streaming adapters and Anthropic's thinking alias.
+        for path in ["/v1/responses", "/v1/messages"] {
+            for stream in [false, true] {
+                for fields in [
+                    json!({}),
+                    json!({"reasoning_budget_tokens":-1}),
+                    json!({"reasoning_budget_tokens":0,"reasoning_budget_message":""}),
+                ] {
+                    let expects_message = fields.get("reasoning_budget_message").is_none();
+                    let mut body = if path == "/v1/responses" {
+                        json!({"input":"hello","max_output_tokens":4,"temperature":0,"logit_bias":{"4":1000},"stream":stream})
+                    } else {
+                        json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":4,
+                            "thinking":{"type":"enabled","budget_tokens":-1},
+                            "temperature":0,"logit_bias":{"4":1000},"stream":stream})
+                    };
+                    body.as_object_mut()
+                        .unwrap()
+                        .extend(fields.as_object().unwrap().clone());
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::post(path)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    let text = std::str::from_utf8(&bytes).unwrap();
+                    assert_eq!(status, axum::http::StatusCode::OK, "{path}: {text}");
+                    let expected_reasoning = if expects_message { "hello tok24" } else { "" };
+                    let expected_content = tokenizer()
+                        .decode(&vec![4; if expects_message { 1 } else { 3 }])
+                        .unwrap();
+                    if stream {
+                        let events = text
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .filter(|line| *line != "[DONE]")
+                            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                            .collect::<Vec<_>>();
+                        for chunk in &events {
+                            assert!(
+                                chunk.get("error").is_none_or(Value::is_null),
+                                "{path}: {chunk}"
+                            );
+                            assert!(
+                                chunk["type"] != "error" && chunk["type"] != "response.failed",
+                                "{path}: {chunk}"
+                            );
+                        }
+                        let mut reasoning = String::new();
+                        let mut content = String::new();
+                        if path == "/v1/responses" {
+                            let terminals = events
+                                .iter()
+                                .filter(|chunk| {
+                                    matches!(
+                                        chunk["type"].as_str(),
+                                        Some("response.completed" | "response.incomplete")
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(terminals.len(), 1, "{text}");
+                            assert_eq!(terminals[0]["type"], "response.incomplete", "{text}");
+                            assert_eq!(
+                                events.last().unwrap()["type"],
+                                "response.incomplete",
+                                "{text}"
+                            );
+                            assert_responses_budget_length(
+                                &terminals[0]["response"],
+                                expected_reasoning,
+                                &expected_content,
+                            );
+                            for chunk in &events {
+                                match chunk["type"].as_str() {
+                                    Some("response.reasoning_summary_text.delta") => {
+                                        reasoning.push_str(chunk["delta"].as_str().unwrap())
+                                    }
+                                    Some("response.output_text.delta") => {
+                                        content.push_str(chunk["delta"].as_str().unwrap())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            assert_eq!(
+                                events
+                                    .iter()
+                                    .filter(|chunk| chunk["type"] == "message_stop")
+                                    .count(),
+                                1,
+                                "{text}"
+                            );
+                            assert_eq!(events.last().unwrap()["type"], "message_stop", "{text}");
+                            let finishes = events
+                                .iter()
+                                .filter(|chunk| chunk["type"] == "message_delta")
+                                .collect::<Vec<_>>();
+                            assert_eq!(finishes.len(), 1, "{text}");
+                            assert_eq!(finishes[0]["delta"]["stop_reason"], "max_tokens", "{text}");
+                            assert!(finishes[0]["delta"]["stop_sequence"].is_null(), "{text}");
+                            assert_eq!(finishes[0]["usage"]["output_tokens"], 4, "{text}");
+                            assert!(
+                                finishes[0]["usage"]["input_tokens"]
+                                    .as_u64()
+                                    .is_some_and(|n| n > 0),
+                                "{text}"
+                            );
+                            for chunk in &events {
+                                if chunk["type"] == "content_block_delta" {
+                                    match chunk["delta"]["type"].as_str() {
+                                        Some("thinking_delta") => reasoning
+                                            .push_str(chunk["delta"]["thinking"].as_str().unwrap()),
+                                        Some("text_delta") => content
+                                            .push_str(chunk["delta"]["text"].as_str().unwrap()),
+                                        _ => panic!("unexpected Messages delta: {chunk}"),
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(reasoning, expected_reasoning, "{path}: {text}");
+                        assert_eq!(content, expected_content, "{path}: {text}");
+                    } else {
+                        let value: Value = serde_json::from_slice(&bytes).unwrap();
+                        if path == "/v1/responses" {
+                            assert_responses_budget_length(
+                                &value,
+                                expected_reasoning,
+                                &expected_content,
+                            );
+                        } else {
+                            assert_eq!(value["type"], "message", "{value}");
+                            assert!(value.get("error").is_none(), "{value}");
+                            assert_eq!(value["stop_reason"], "max_tokens", "{value}");
+                            assert!(value["stop_sequence"].is_null(), "{value}");
+                            assert_eq!(value["usage"]["output_tokens"], 4, "{value}");
+                            assert!(
+                                value["usage"]["input_tokens"]
+                                    .as_u64()
+                                    .is_some_and(|n| n > 0),
+                                "{value}"
+                            );
+                            let blocks = value["content"].as_array().unwrap();
+                            let reasoning = blocks
+                                .iter()
+                                .filter(|block| block["type"] == "thinking")
+                                .map(|block| block["thinking"].as_str().unwrap())
+                                .collect::<String>();
+                            let content = blocks
+                                .iter()
+                                .filter(|block| block["type"] == "text")
+                                .map(|block| block["text"].as_str().unwrap())
+                                .collect::<String>();
+                            assert_eq!(reasoning, expected_reasoning, "{value}");
+                            assert_eq!(content, expected_content, "{value}");
+                        }
+                    }
+                    assert_eq!(
+                        text.contains("tok24"),
+                        expects_message,
+                        "{path} stream={stream}: {text}"
+                    );
+                }
+            }
+        }
+        // Upstream props uses task_params::to_json(true), whose metrics subset
+        // intentionally omits these reasoning configuration fields.
+        let response = router
+            .oneshot(
+                axum::http::Request::get("/props")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let params = &value["default_generation_settings"]["params"];
+        assert!(params.get("reasoning_budget_tokens").is_none());
+        assert!(params.get("reasoning_budget_message").is_none());
+    }
+
+    fn assert_responses_budget_length(value: &Value, reasoning: &str, content: &str) {
+        assert_eq!(value["object"], "response", "{value}");
+        assert_eq!(value.get("error"), Some(&Value::Null), "{value}");
+        assert_eq!(value["status"], "incomplete", "{value}");
+        assert_eq!(
+            value["incomplete_details"]["reason"], "max_output_tokens",
+            "{value}"
+        );
+        assert_eq!(value["usage"]["output_tokens"], 4, "{value}");
+        let input = value["usage"]["input_tokens"].as_u64().unwrap();
+        assert!(input > 0, "{value}");
+        assert_eq!(value["usage"]["total_tokens"], input + 4, "{value}");
+        let items = value["output"].as_array().unwrap();
+        let actual_reasoning = items
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .flat_map(|item| item["summary"].as_array().unwrap())
+            .map(|part| part["text"].as_str().unwrap())
+            .collect::<String>();
+        let actual_content = items
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .flat_map(|item| item["content"].as_array().unwrap())
+            .map(|part| part["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(actual_reasoning, reasoning, "{value}");
+        assert_eq!(actual_content, content, "{value}");
+    }
+
     #[tokio::test]
     async fn reasoning_budget_wire_real_onnx_closes_reasoning_in_buffered_and_logprob_sse() {
         let (_scratch, state) = model_state();

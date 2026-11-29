@@ -4083,7 +4083,7 @@ fn completion_suffix_maps_to_fim_generation() {
     }))
     .unwrap();
 
-    let prepared = prepare_completion(&request, &handle, 4096).unwrap();
+    let prepared = prepare_completion(&request, &handle, &ServerConfig::default()).unwrap();
     match prepared.generation {
         CompletionGeneration::Fim { tokens, options } => {
             assert_eq!(
