@@ -62,7 +62,8 @@
         "audio_input_mapping_refusal",
         "audio_wav_features",
         "audio_handle_media",
-        "audio_prompt_reasoning"
+        "audio_prompt_reasoning",
+        "model_props_source_path"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -5181,6 +5182,17 @@
       "source_markers": [
         "native_audio_slot_file_survives_server_reload_and_changed_waveform"
       ]
+    },
+    "model_props_source_path": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::llama_compat::model_props_source_path_is_independent_of_alias_and_router_selection",
+      "execution_contract": "Two actual admitted Native CPU fixture handles through in-process HTTP; no-load selected-model props; fresh exact-revision runtime receipt required.",
+      "assertions": "Router-wide props have no unrelated model_path. Selecting either alias returns the admitted package source path, independently of the alias; the existing single-model discovery case also checks its source path and unchanged no-load LRU timestamp.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -5356,7 +5368,8 @@
         "discovery",
         "reasoning_defaults_ort_http",
         "reasoning_defaults_native_http",
-        "native_parallel_props_total_slots"
+        "native_parallel_props_total_slots",
+        "model_props_source_path"
       ],
       "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [

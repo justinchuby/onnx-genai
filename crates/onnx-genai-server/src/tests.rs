@@ -8178,6 +8178,29 @@ mod llama_compat {
     }
 
     #[tokio::test]
+    async fn model_props_source_path_is_independent_of_alias_and_router_selection() {
+        let router = app(two_model_state());
+        let (status, router_props) = call(router.clone(), "GET", "/props", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(router_props["role"], "router");
+        assert!(router_props.get("model_path").is_none());
+        let expected =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        for alias in ["model-a", "model-b"] {
+            let (status, props) = call(
+                router.clone(),
+                "GET",
+                &format!("/props?model={alias}&autoload=false"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{props}");
+            assert_eq!(props["model_alias"], alias);
+            assert_eq!(props["model_path"], expected.to_string_lossy().as_ref());
+        }
+    }
+
+    #[tokio::test]
     async fn discovery_and_properties_describe_the_admitted_model() {
         let state = tiny_state();
         let handle = state.registry.lookup_loaded("").unwrap().unwrap();
@@ -8197,6 +8220,13 @@ mod llama_compat {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(props["role"], "model");
         assert_eq!(props["model_alias"], "tiny-llm");
+        assert_eq!(
+            props["model_path"],
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-llm")
+                .to_string_lossy()
+                .as_ref()
+        );
         assert_eq!(props["modalities"]["vision"], false);
         assert!(props["chat_template"].is_string());
         assert_eq!(

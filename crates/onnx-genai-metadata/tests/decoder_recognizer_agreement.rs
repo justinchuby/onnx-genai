@@ -395,6 +395,14 @@ const MATRIX: &[Row] = &[
         None,
     ),
     row(
+        "tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder/inference_metadata.yaml",
+        1,
+        SingleGraph,
+        Some("decoder"),
+        true,
+        Some("decoder"),
+    ),
+    row(
         "tests/fixtures/onnx_genai_workflows/codec/inference_metadata.yaml",
         2,
         Composite,
