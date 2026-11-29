@@ -1,4 +1,5 @@
 use super::{BankFormat, error};
+use crate::kernels::host_rows::TileRows;
 use crate::kernels::{affine_bank, packed_bank};
 use onnx_runtime_ep_api::{Result, TensorMetadata, TensorView};
 use onnx_runtime_ir::DataType;
@@ -79,30 +80,6 @@ impl<'a> Prepared<'a> {
 }
 /// Tile rows are either direct immutable input loans or already admitted dense
 /// snapshots/activations. Occurrence IDs are local to this tile.
-pub(super) enum TileRows<'a, 'input> {
-    Borrowed {
-        rows: &'a super::Rows<'input>,
-        start: usize,
-        width: usize,
-    },
-    Dense {
-        values: &'a [f32],
-        width: usize,
-    },
-}
-impl TileRows<'_, '_> {
-    fn width(&self) -> usize {
-        match self {
-            Self::Borrowed { width, .. } | Self::Dense { width, .. } => *width,
-        }
-    }
-    pub(super) fn get(&self, index: usize) -> Result<&[f32]> {
-        match self {
-            Self::Borrowed { rows, start, .. } => rows.borrowed_row(start + index),
-            Self::Dense { values, width } => Ok(&values[index * width..(index + 1) * width]),
-        }
-    }
-}
 pub(super) trait Dot {
     fn dot(&self, row: usize, x: &[f32], scratch: &mut [f32; 256]) -> f32;
     fn dot_many(

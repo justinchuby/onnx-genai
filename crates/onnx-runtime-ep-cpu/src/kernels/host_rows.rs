@@ -118,3 +118,29 @@ impl<'a> Rows<'a> {
         }
     }
 }
+
+/// Borrowed or admitted dense activation rows shared by routed projections.
+pub(super) enum TileRows<'a, 'input> {
+    Borrowed {
+        rows: &'a Rows<'input>,
+        start: usize,
+        width: usize,
+    },
+    Dense {
+        values: &'a [f32],
+        width: usize,
+    },
+}
+impl TileRows<'_, '_> {
+    pub(super) fn width(&self) -> usize {
+        match self {
+            Self::Borrowed { width, .. } | Self::Dense { width, .. } => *width,
+        }
+    }
+    pub(super) fn get(&self, index: usize) -> Result<&[f32]> {
+        match self {
+            Self::Borrowed { rows, start, .. } => rows.borrowed_row(start + index),
+            Self::Dense { values, width } => Ok(&values[index * width..(index + 1) * width]),
+        }
+    }
+}

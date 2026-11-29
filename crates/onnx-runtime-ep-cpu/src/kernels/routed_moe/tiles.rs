@@ -1,10 +1,8 @@
 //! Opportunistic rank-ordered token tiles within an existing operation loan.
 use std::num::NonZeroUsize;
 
-use super::{
-    Actual, Dot, Geometry, Result, RoutedMoe, THRESHOLD, WorkspaceView, banks::TileRows, error,
-};
-use crate::kernels::typed_workspace::ValueIndexWorkspace;
+use super::{Actual, Dot, Geometry, Result, RoutedMoe, THRESHOLD, WorkspaceView, error};
+use crate::kernels::{host_rows::TileRows, typed_workspace::ValueIndexWorkspace};
 
 // Expansion beyond the existing single-token minimum, never a new admission.
 // Bounding bytes rather than model dimensions keeps wide projections portable.

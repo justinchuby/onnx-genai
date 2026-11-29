@@ -209,6 +209,16 @@ placement also stays on ORT scratch. No capability is inferred from EP names,
 stream pointers or host submission locks. Return failures retire the lane and
 preserve provider settlement/quarantine diagnostics without assuming refunds.
 
+Standard CPU `PackedGroupedMatMul` extends the same optional-capacity contract
+to strided or unaligned activation rows. Its minimum remains output staging,
+one activation-row snapshot and normalized routes. A bounded snapshot tile plus
+occurrence order may prefer at most 256 KiB extra; wide rows that cannot fit a
+second snapshot keep exact minimum. Borrowed rows retain their existing grouping.
+Both row kinds use the same grouped projection loop and share the operator-neutral
+`host_rows::TileRows` representation with fused routed MoE. Full route validation
+precedes snapshot/weight reads, and full Y staging is published only after all
+tiles. No tile or expert acquires resources independently.
+
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the
 CPU pool; the next run checks it out again. CPU does not expose the executor

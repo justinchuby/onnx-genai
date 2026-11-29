@@ -133,6 +133,20 @@ fn every_profile_and_strided_x_routes_match_previous_accumulation_bits() {
                     "{} mode={mode} int32={int32}",
                     format.name()
                 );
+                let req = requirement(&k, &inputs, &output.view_mut());
+                let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+                let lane = WorkspaceView::new(
+                    DevicePtrMut(backing.as_mut_ptr().cast()),
+                    backing.len() * 16,
+                );
+                k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+                    .unwrap();
+                assert_eq!(
+                    bits(output.to_f32()),
+                    bits(expected.clone()),
+                    "{} mode={mode} preferred",
+                    format.name()
+                );
             }
         }
     }
@@ -340,7 +354,7 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     use std::sync::Arc;
-    let expected = bytes(72, 4);
+    let expected = bytes(8 + 2 * 64, 8);
     let books = Arc::new(RecordingGovernor::new_host(expected as u64));
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
@@ -529,6 +543,20 @@ fn repeated_expert_occurrences_preserve_all_lanes_and_nonfinite_accumulation_bit
                         "{} routes={routes:?} nonfinite={nonfinite} layout={mode}",
                         format.name()
                     );
+                    let req = requirement(&k, &inputs, &output.view_mut());
+                    let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+                    let lane = WorkspaceView::new(
+                        DevicePtrMut(backing.as_mut_ptr().cast()),
+                        req.capacity.preferred() as usize,
+                    );
+                    k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+                        .unwrap();
+                    assert_eq!(
+                        bits(output.to_f32()),
+                        bits(expected.clone()),
+                        "{} preferred nonfinite={nonfinite} layout={mode}",
+                        format.name()
+                    );
                 }
             }
         }
@@ -572,4 +600,312 @@ fn single_occurrence_needs_only_the_normalized_route_slot() {
     k.execute_prepared(&inputs, &mut [output.view_mut()])
         .unwrap();
     assert_eq!(bits(output.to_f32()), bits(reference(&k, &inputs)));
+}
+
+#[test]
+fn snapshot_tiles_keep_minimum_and_bound_preference_across_partial_and_tail_tiles() {
+    for &format in Format::ALL {
+        let width = format.block().0;
+        let k = kernel(format, [3, 2, 2 * width]);
+        let f = fixture(format);
+        let activation = Owned::f32(
+            &[7, 2 * width],
+            &(0..7 * 2 * width)
+                .map(|i| (i as f32 % 17. - 8.) * 0.125)
+                .collect::<Vec<_>>(),
+        );
+        for selections in [1, 2, 3] {
+            let routes = Owned::i64(
+                &[7, selections],
+                &(0..7 * selections)
+                    .map(|i| ((i * 5 + 2) % 3) as i64)
+                    .collect::<Vec<_>>(),
+            );
+            let dense = [activation.view(), f[1].view(), routes.view()];
+            let expected = bits(reference(&k, &dense));
+            for mode in [2, 4] {
+                let snapshots = Repacked::new(&activation, mode);
+                let inputs = [snapshots.view(), f[1].view(), routes.view()];
+                let mut output = Owned::zeros_f32(&[7, selections, 2]);
+                let req = requirement(&k, &inputs, &output.view_mut());
+                assert_eq!(
+                    req.capacity.minimum(),
+                    bytes(14 * selections + 2 * width, 7 * selections) as u64
+                );
+                assert!(req.capacity.preferred() > req.capacity.minimum());
+                assert!(req.capacity.preferred() - req.capacity.minimum() <= 256 * 1024);
+                let l = packed_group_layout(&k.metadata, &inputs, &[output.view_mut()]).unwrap();
+                for capacity in [
+                    req.capacity.minimum(),
+                    tiles::Plan::fit(l, 2 * width, req.capacity.minimum() as usize, usize::MAX)
+                        .unwrap()
+                        .unwrap()
+                        .workspace
+                        .requirement()
+                        .capacity
+                        .minimum(),
+                    tiles::Plan::fit(
+                        l,
+                        2 * width,
+                        req.capacity.minimum() as usize,
+                        bytes(14 * selections + 3 * 2 * width, 10 * selections),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .workspace
+                    .requirement()
+                    .capacity
+                    .minimum(),
+                ] {
+                    let mut backing = vec![0u128; (capacity as usize).div_ceil(16)];
+                    let lane = WorkspaceView::new(
+                        DevicePtrMut(backing.as_mut_ptr().cast()),
+                        capacity as usize,
+                    );
+                    k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+                        .unwrap();
+                    assert_eq!(
+                        bits(output.to_f32()),
+                        expected,
+                        "{} mode={mode} capacity={capacity}",
+                        format.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Kernel-only minimum/preferred A/B, not model throughput or admission timing.
+#[test]
+#[ignore = "release measurement; hold the shared host lock"]
+#[allow(clippy::assertions_on_constants)] // Runtime profile guard for this opt-in benchmark.
+fn snapshot_tiles_cpu_release_ab() {
+    assert!(!cfg!(debug_assertions), "use --release");
+    use std::{hint::black_box, time::Instant};
+    for format in [Format::Q8_0, Format::Q4K] {
+        for (depth, columns) in [(2 * format.block().0, 2), (1024, 512)] {
+            let (tokens, groups, selections) = (7, 16, 2);
+            let k = kernel(format, [groups, columns, depth]);
+            let (width, block_bytes) = format.block();
+            let activation = Owned::f32(
+                &[tokens, depth],
+                &(0..tokens * depth)
+                    .map(|i| (i as f32 % 17. - 8.) * 0.125)
+                    .collect::<Vec<_>>(),
+            );
+            let bank = Owned::u8(
+                &[groups * columns * depth / width * block_bytes],
+                &(0..groups * columns * depth / width * block_bytes)
+                    .map(|i| (i % 61 + 17) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            for repeated in [false, true] {
+                let routes = Owned::i64(
+                    &[tokens, selections],
+                    &(0..tokens * selections)
+                        .map(|i| if repeated { (i % 2) as i64 } else { i as i64 })
+                        .collect::<Vec<_>>(),
+                );
+                for mode in [0, 2, 4] {
+                    let x = Repacked::new(&activation, mode);
+                    let inputs = [x.view(), bank.view(), routes.view()];
+                    let mut output = Owned::zeros_f32(&[tokens, selections, columns]);
+                    let req = requirement(&k, &inputs, &output.view_mut());
+                    let metadata = inputs
+                        .iter()
+                        .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                        .collect::<Vec<_>>();
+                    let output_shape = [tokens, selections, columns];
+                    let facts = [OutputMetadata::tensor(DataType::Float32, &output_shape)];
+                    let caps = [
+                        req.capacity.minimum() as usize,
+                        req.capacity.preferred() as usize,
+                    ];
+                    let mut backing = vec![0u128; caps[1].div_ceil(16)];
+                    let mut expected = None;
+                    for &capacity in &caps {
+                        let lane =
+                            WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), capacity);
+                        k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+                            .unwrap();
+                        let actual = bits(output.to_f32());
+                        if let Some(expected) = &expected {
+                            assert_eq!(&actual, expected);
+                        } else {
+                            expected = Some(actual);
+                        }
+                    }
+                    let mut samples = [Vec::new(), Vec::new()];
+                    for sample in 0..7 {
+                        for arm in if sample % 2 == 0 { [0, 1] } else { [1, 0] } {
+                            let lane = WorkspaceView::new(
+                                DevicePtrMut(backing.as_mut_ptr().cast()),
+                                caps[arm],
+                            );
+                            let start = Instant::now();
+                            for _ in 0..5 {
+                                let views = [output.view_mut()];
+                                black_box(
+                                    k.workspace_requirement_for_execution(
+                                        &inputs, &views, &metadata, &facts, None,
+                                    )
+                                    .unwrap()
+                                    .require_ready()
+                                    .unwrap(),
+                                );
+                                k.execute_with_workspace(
+                                    black_box(&inputs),
+                                    &mut [output.view_mut()],
+                                    Some(lane),
+                                )
+                                .unwrap();
+                            }
+                            samples[arm].push(start.elapsed().as_secs_f64() * 1000. / 5.);
+                        }
+                    }
+                    assert_eq!(bits(output.to_f32()), expected.unwrap());
+                    eprintln!(
+                        "snapshot_tiles format={} depth={depth} columns={columns} repeated={repeated} mode={mode} minimum={} preferred={} min_ms={:?} pref_ms={:?}",
+                        format.name(),
+                        caps[0],
+                        caps[1],
+                        samples[0],
+                        samples[1]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_tiles_publish_after_all_shifted_alias_sources_and_tail_reads() {
+    let depth = 64;
+    let k = kernel(Format::Q4_0, [3, 2, depth]);
+    let f = fixture(Format::Q4_0);
+    let activation = Owned::f32(
+        &[7, depth],
+        &(0..7 * depth)
+            .map(|i| (i as f32 % 11. - 5.) * 0.25)
+            .collect::<Vec<_>>(),
+    );
+    let routes = Owned::i64(&[7, 2], &[2, 0, 2, 2, 1, 2, 0, 1, 2, 1, 0, 0, 2, 0]);
+    let dense = [activation.view(), f[1].view(), routes.view()];
+    let expected = bits(reference(&k, &dense));
+    for step in [1, 2] {
+        for source in 0..3 {
+            for partial in [false, true] {
+                let stride = depth * step + 3;
+                let mut x_storage = vec![0u128; (7 * stride * 4 + 64).div_ceil(16)];
+                let x_ptr = unsafe { x_storage.as_mut_ptr().cast::<u8>().add(33) };
+                for (i, bytes) in activation.bytes.chunks_exact(4).enumerate() {
+                    let offset = (i / depth * stride + i % depth * step) * 4;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), x_ptr.add(offset), 4);
+                    }
+                }
+                let selected = if source == 1 { &f[1] } else { &routes };
+                let mut storage = vec![0u128; (selected.bytes.len() + 192).div_ceil(16)];
+                let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(32) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        selected.bytes.as_ptr(),
+                        ptr,
+                        selected.bytes.len(),
+                    );
+                }
+                let shape = [7, depth];
+                let strides = [stride as i64, step as i64];
+                let x = TensorView::new(
+                    DevicePtr(x_ptr.cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                let mut inputs = [x, f[1].view(), routes.view()];
+                if source != 0 {
+                    inputs[source].data = DevicePtr(ptr.cast());
+                }
+                let destination = if source == 0 {
+                    unsafe { x_ptr.add(3 * stride * 4) }
+                } else {
+                    ptr
+                };
+                let mut out = TensorMut::new(
+                    DevicePtrMut(destination.cast()),
+                    DataType::Float32,
+                    &[7, 2, 2],
+                    &[4, 2, 1],
+                    DeviceId::cpu(),
+                );
+                let req = requirement(&k, &inputs, &out);
+                let layout = packed_group_layout(
+                    &k.metadata,
+                    &inputs,
+                    &[TensorMut::new(
+                        DevicePtrMut(destination.cast()),
+                        DataType::Float32,
+                        &[7, 2, 2],
+                        &[4, 2, 1],
+                        DeviceId::cpu(),
+                    )],
+                )
+                .unwrap();
+                let tile = tiles::Plan::fit(
+                    layout,
+                    depth,
+                    req.capacity.minimum() as usize,
+                    if partial {
+                        bytes(28 + 3 * depth, 14 + 6)
+                    } else {
+                        req.capacity.preferred() as usize
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(tile.rows, if partial { 3 } else { 7 });
+                let capacity = tile.workspace.requirement().capacity.minimum() as usize;
+                let mut backing = vec![0u128; capacity.div_ceil(16)];
+                let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), capacity);
+                k.execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
+                    .unwrap();
+                let actual = (0..28)
+                    .map(|i| unsafe { destination.add(i * 4).cast::<f32>().read_unaligned() })
+                    .collect();
+                assert_eq!(
+                    bits(actual),
+                    expected,
+                    "step={step},source={source},partial={partial}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank() {
+    let k = kernel(Format::Q4_0, [3, 2, 64]);
+    let f = fixture(Format::Q4_0);
+    let activation = Owned::f32(&[7, 64], &[0.; 7 * 64]);
+    let snapshot = Repacked::new(&activation, 2);
+    let routes = Owned::i64(&[7, 2], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3]);
+    let mut inputs = [snapshot.view(), f[1].view(), routes.view()];
+    inputs[0].data = DevicePtr(4usize as *const std::ffi::c_void);
+    inputs[1].data = DevicePtr(8usize as *const std::ffi::c_void);
+    let mut output = Owned::f32(&[7, 2, 2], &[123.; 28]);
+    let req = requirement(&k, &inputs, &output.view_mut());
+    assert!(req.capacity.preferred() > req.capacity.minimum());
+    let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+    let lane = WorkspaceView::new(
+        DevicePtrMut(backing.as_mut_ptr().cast()),
+        req.capacity.preferred() as usize,
+    );
+    let error = k
+        .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("group_indices[13] is 3"), "{error}");
+    assert_eq!(output.to_f32(), [123.; 28]);
 }
