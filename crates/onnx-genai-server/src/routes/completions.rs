@@ -1572,33 +1572,6 @@ fn prepare_audio_generate_request(
         .map_err(|error| {
             ApiError::invalid_request(format!("invalid audio generation controls: {error:#}"))
         })?;
-    crate::reasoning_request::ReasoningRequest::extract(request)
-        .map(|controls| {
-            controls.with_defaults(
-                &config.reasoning_defaults,
-                crate::reasoning_request::DefaultsContext::Chat,
-            )
-        })
-        .and_then(|controls| {
-            controls.apply(
-                &mut options,
-                tokenizer,
-                crate::reasoning_request::BudgetContext::Raw,
-            )
-        })
-        .map_err(|error| {
-            ApiError::invalid_request(format!("invalid audio reasoning controls: {error:#}"))
-        })?;
-    if options.reasoning_budget.is_some() {
-        validate_request_processors(
-            &options,
-            tokenizer,
-            ProcessorValidation::DriverOwnedBeforeSse,
-        )
-        .map_err(|error| {
-            ApiError::invalid_request(format!("invalid audio reasoning protocol: {error:#}"))
-        })?;
-    }
     let contract = handle.multimodal.as_ref().and_then(|specs|specs.audio.as_ref())
         .and_then(|audio|audio.transcription()).ok_or_else(||ApiError::invalid_request("audio-only generation requires transcription_config.json with a declared decoder prompt; author the package contract"))?;
     let conditioning = request
@@ -1632,6 +1605,36 @@ fn prepare_audio_generate_request(
         .map_err(|error| {
             ApiError::invalid_request(format!("prepare audio decoder prompt: {error:#}"))
         })?;
+    crate::reasoning_request::ReasoningRequest::extract(request)
+        .map(|controls| {
+            controls.with_defaults(
+                &config.reasoning_defaults,
+                crate::reasoning_request::DefaultsContext::Chat,
+            )
+        })
+        .and_then(|controls| {
+            controls.apply(
+                &mut options,
+                tokenizer,
+                crate::reasoning_request::BudgetContext::Chat {
+                    template: handle.response_template.as_ref(),
+                    prompt: &rendered.text,
+                },
+            )
+        })
+        .map_err(|error| {
+            ApiError::invalid_request(format!("invalid audio reasoning controls: {error:#}"))
+        })?;
+    if options.reasoning_budget.is_some() {
+        validate_request_processors(
+            &options,
+            tokenizer,
+            ProcessorValidation::DriverOwnedBeforeSse,
+        )
+        .map_err(|error| {
+            ApiError::invalid_request(format!("invalid audio reasoning protocol: {error:#}"))
+        })?;
+    }
     if let Some(template) = &handle.response_template {
         options.response_projection = Some(
             onnx_genai_engine::response_template::ResponseProjection::resolve(
@@ -2431,7 +2434,9 @@ fn prepare_generate_request(
             || options.response_projection.is_some(),
         "reasoning continuation with constrained output requires declared response framing; provide a compatible response_template"
     );
-    if request.input_audio().is_empty() {
+    // Audio without a chat template is replaced by its declared transcription
+    // prompt later. Other requests already have their final rendered prompt.
+    if request.input_audio().is_empty() || context.chat_template.is_some() {
         let controls = crate::reasoning_request::ReasoningRequest::extract(request)?;
         let controls = match context.reasoning_defaults {
             Some(defaults) => {
@@ -3500,6 +3505,183 @@ fn text_completion_id() -> Result<String, ApiError> {
 mod prompt_rendering_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn audio_reasoning_fixture_declares_single_decoder_and_causal_wav_features() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(&root)
+            .unwrap()
+            .expect("fixture must declare its typed workflow");
+        let classification = onnx_genai_metadata::classify_workflow(&directory.spec.workflow);
+        let decoder = classification
+            .contracted_single_decoder()
+            .expect("audio features must not disguise the decoder as an uncontracted composite");
+        let abi = onnx_genai_metadata::decoder_abi(&directory.spec.workflow, decoder).unwrap();
+        assert_eq!(abi.audio_features_input.as_deref(), Some("audio_features"));
+        let setup = crate::multimodal::load(&root)
+            .unwrap()
+            .expect("single-decoder topology must retain declared audio input setup");
+        let spec = setup.multimodal.audio.unwrap();
+        assert_eq!(spec.endpoint, "request.audio_features");
+        assert_eq!(spec.feature_shape(), Some([1, 7, 4]));
+        let limits = onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY
+            .within_host(1024 * 1024)
+            .unwrap();
+        let mut means = Vec::new();
+        for amplitude in [0.0, 0.5] {
+            let samples: Vec<f32> = (0..512)
+                .map(|i| amplitude * (i as f32 * 0.23).sin())
+                .collect();
+            let wav = onnx_genai_preprocess::audio::encode_wav_f32(&samples, 16000, 1).unwrap();
+            let features = crate::audio_input::preprocess_audio(&wav, &spec, limits).unwrap();
+            assert_eq!(features.endpoint, spec.endpoint);
+            assert_eq!(features.shape, [1, 7, 4]);
+            assert_eq!(features.data.len(), 28);
+            assert!(features.data.iter().all(|value| value.is_finite()));
+            means.push(features.data.iter().sum::<f32>() / features.data.len() as f32);
+        }
+        assert!(means[0] < -9.0 && means[1] >= -9.0, "{means:?}");
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn audio_reasoning_single_decoder_handle_keeps_public_media_contract() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let state = crate::AppState::load_with_config(
+            &root,
+            Some("audio-reasoning".into()),
+            ServerConfig {
+                engine_config: onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let handle = state
+            .registry
+            .lookup_loaded("audio-reasoning")
+            .unwrap()
+            .unwrap();
+        assert!(handle.engine.runtime_sampling);
+        let audio = handle
+            .multimodal
+            .as_ref()
+            .and_then(|spec| spec.audio.as_ref())
+            .expect("a Native single decoder must retain its declared public audio feature port");
+        assert_eq!(audio.endpoint, "request.audio_features");
+        assert_eq!(audio.feature_shape(), Some([1, 7, 4]));
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn audio_prompt_reasoning_defaults_use_declared_protocol_after_render() {
+        use base64::Engine as _;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/transcription_projected");
+        let scratch = tempfile::tempdir().unwrap();
+        for name in [
+            "inference_metadata.yaml",
+            "tokenizer.json",
+            "model.onnx.textproto",
+        ] {
+            std::fs::copy(source.join(name), scratch.path().join(name)).unwrap();
+        }
+        let response_template = json!({"start_anchor":"hello","fields":{
+            "reasoning_content":{"open":"tok22","close":"tok23"},"content":{}
+        }});
+        std::fs::write(
+            scratch.path().join("tokenizer_config.json"),
+            json!({"response_template":response_template}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.path().join("transcription_config.json"),
+            json!({"version":1,"prompt_template":"hello tok22","prompt_conditioning":true,
+                "response_template":response_template})
+            .to_string(),
+        )
+        .unwrap();
+        let config = ServerConfig {
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            reasoning_defaults: crate::ReasoningDefaults {
+                budget: crate::ReasoningBudgetTokens::new(1).unwrap(),
+                message: "tok24".into(),
+            },
+            ..Default::default()
+        };
+        let state = crate::AppState::load_with_config(
+            scratch.path(),
+            Some("audio-reasoning".into()),
+            config.clone(),
+        )
+        .unwrap();
+        let handle = state
+            .registry
+            .lookup_loaded("audio-reasoning")
+            .unwrap()
+            .unwrap();
+        assert!(handle.chat_template.is_none());
+        assert!(
+            handle
+                .response_template
+                .as_ref()
+                .unwrap()
+                .has_reasoning_channel()
+        );
+        let wav = onnx_genai_preprocess::audio::encode_wav_f32(&[0.0; 256], 16000, 1).unwrap();
+        let mut body = json!({"messages":[{"role":"user","content":[{"type":"input_audio",
+            "input_audio":{"format":"wav","data":base64::engine::general_purpose::STANDARD.encode(wav)}}]}],"max_tokens":4});
+        for fields in [
+            json!({}),
+            json!({"reasoning_budget_tokens":-1}),
+            json!({"thinking_budget_tokens":-1}),
+            json!({"reasoning_budget_tokens":0}),
+            json!({"thinking_budget_tokens":2}),
+            json!({"reasoning_budget_message":""}),
+        ] {
+            let mut value = body.clone();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let request: ChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let prepared = prepare_audio_generate_request(&request, &handle, &config, 4).unwrap();
+            assert!(
+                prepared.request.options.reasoning_budget.is_some(),
+                "{fields}"
+            );
+            assert_eq!(prepared.response_prefix.as_deref(), Some("hello tok22"));
+            assert!(
+                matches!(prepared.request.prompt, GeneratePrompt::TokenIds(ref ids) if ids == &[4,22])
+            );
+        }
+        let mut unrestricted = config.clone();
+        unrestricted.reasoning_defaults.budget = crate::ReasoningBudgetTokens::new(-1).unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(
+            prepare_audio_generate_request(&request, &handle, &unrestricted, 4)
+                .unwrap()
+                .request
+                .options
+                .reasoning_budget
+                .is_none()
+        );
+        body["generation_prompt"] = json!("tok21");
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let error = prepare_audio_generate_request(&request, &handle, &config, 4)
+            .err()
+            .expect("a conflicting assistant prefix must reject audio chat preparation");
+        assert!(error.to_string().contains("generation_prompt"), "{error}");
+    }
 
     #[test]
     fn declared_template_owns_prompt_special_tokens() {

@@ -57,7 +57,12 @@
         "counts_media",
         "reasoning_defaults_ort_http",
         "reasoning_defaults_native_http",
-        "native_parallel_props_total_slots"
+        "native_parallel_props_total_slots",
+        "audio_input_mapping",
+        "audio_input_mapping_refusal",
+        "audio_wav_features",
+        "audio_handle_media",
+        "audio_prompt_reasoning"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -96,7 +101,14 @@
         "native_parallel_cross_model_refusal",
         "native_parallel_cross_model_delete",
         "native_parallel_cross_model_eviction",
-        "native_parallel_stopped_worker_error"
+        "native_parallel_stopped_worker_error",
+        "audio_static_scope",
+        "audio_static_quota",
+        "audio_static_full_snapshot",
+        "audio_static_recurrent_snapshot",
+        "audio_kv_detector",
+        "audio_native_waveform_http",
+        "audio_native_cancel_http"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -296,7 +308,11 @@
         "native_parallel_backing",
         "native_parallel_authority_initialization",
         "native_parallel_authority_conflict",
-        "native_parallel_nbits_tcp"
+        "native_parallel_nbits_tcp",
+        "audio_prompt_reasoning",
+        "audio_native_budget_http",
+        "audio_native_stream_http",
+        "audio_native_template_stream_http"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
@@ -509,12 +525,32 @@
         "hf_catalog_layers",
         "hf_cached_provenance",
         "hf_cli_file_download",
-        "server_parallel_argv"
+        "server_parallel_argv",
+        "audio_static_scope",
+        "audio_static_refusal",
+        "audio_static_quota",
+        "audio_static_pipeline_owner",
+        "audio_static_defaults",
+        "audio_static_full_snapshot",
+        "audio_static_recurrent_snapshot",
+        "audio_input_mapping",
+        "audio_input_mapping_refusal",
+        "audio_kv_detector",
+        "audio_prompt_reasoning",
+        "audio_wav_features",
+        "audio_handle_media",
+        "audio_native_waveform_http",
+        "audio_native_budget_http",
+        "audio_native_stream_http",
+        "audio_native_template_stream_http",
+        "audio_native_cancel_http",
+        "audio_native_without_ort_http"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
-        "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required."
+        "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
+        "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints."
       ]
     },
     {
@@ -4850,6 +4886,253 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "audio_static_scope": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Frozen actual Native CPU inputs retain one backing across forwards; changed conditioning invalidates real KV and preserves history-dependent outputs.",
+      "source_markers": [
+        "request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv"
+      ]
+    },
+    "audio_static_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_binding_rejects_shadow_shape_dtype_and_foreign_owner_before_execution",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Generated/KV shadowing, wrong dtype/rank/extents and foreign physical owners refuse before execution; valid retries preserve the correct owner.",
+      "source_markers": [
+        "request_static_binding_rejects_shadow_shape_dtype_and_foreign_owner_before_execution"
+      ]
+    },
+    "audio_static_quota": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_binding_admits_before_copy_and_releases_real_host_owner_on_refusal_and_drop",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Real Host quota denial precedes payload copy; partial refusal and last-owner drop release actual charged backing for an identical funded retry. Opaque metadata and total RSS are outside this claim.",
+      "source_markers": [
+        "request_static_binding_admits_before_copy_and_releases_real_host_owner_on_refusal_and_drop"
+      ]
+    },
+    "audio_static_pipeline_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_pipeline_value_owner_is_frozen_once_and_survives_source_drop",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Pipeline Value and Tensor sources produce the same content identity; dropping source values leaves the actual frozen input live and its address stable across forwards.",
+      "source_markers": [
+        "request_static_pipeline_value_owner_is_frozen_once_and_survives_source_drop"
+      ]
+    },
+    "audio_static_defaults": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_optional_defaults_are_resolved_once_and_restore_after_override",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Declared initializer defaults are resolved during loading, work while omitted, and resume after an explicit request override ends.",
+      "source_markers": [
+        "request_static_optional_defaults_are_resolved_once_and_restore_after_override"
+      ]
+    },
+    "audio_static_full_snapshot": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_full_snapshots_restore_context_outside_a_scope_and_refuse_active_mismatch",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Complete snapshots restore their conditioning outside an active scope; incompatible active inputs refuse before writes.",
+      "source_markers": [
+        "request_static_full_snapshots_restore_context_outside_a_scope_and_refuse_active_mismatch"
+      ]
+    },
+    "audio_static_recurrent_snapshot": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "native_decode::tests::request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes",
+      "execution_contract": "Real synthetic Native CPU conditioning/KV fixture; a fresh exact-revision receipt is required",
+      "assertions": "Partial recurrent snapshots require matching dense-KV and active-input conditioning; mismatch preserves actual carry/KV bytes.",
+      "source_markers": [
+        "request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes"
+      ]
+    },
+    "audio_input_mapping": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/workflow_api.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "engine::workflow_api::native_request_mapping_tests::explicit_media_edge_resolves_port_and_application_alias_without_name_guessing",
+      "execution_contract": "Pure declared workflow input-edge resolution; a fresh exact-revision receipt is required",
+      "assertions": "Exact public endpoint and Application alias resolve the declared decoder port after endpoint renaming; guessing the graph port name refuses.",
+      "source_markers": [
+        "explicit_media_edge_resolves_port_and_application_alias_without_name_guessing"
+      ]
+    },
+    "audio_input_mapping_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/workflow_api.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "engine::workflow_api::native_request_mapping_tests::alias_duplicates_refuse_and_computed_media_keeps_workflow_execution",
+      "execution_contract": "Pure declared workflow input-edge resolution; a fresh exact-revision receipt is required",
+      "assertions": "Duplicate aliases cannot overwrite a decoder port; a computed intermediate retains interpreted workflow execution.",
+      "source_markers": [
+        "alias_duplicates_refuse_and_computed_media_keeps_workflow_execution"
+      ]
+    },
+    "audio_kv_detector": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/workflow_api.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "engine::workflow_api::audio_kv_detector_tests::actual_native_audio_fixture_detects_wrong_conditioned_past_and_reset_matches_fresh",
+      "execution_contract": "Actual Native CPU analytical audio head and real KV tensors; a fresh exact-revision receipt is required",
+      "assertions": "Per-step waveform A then B without reset selects detector tok21; resetting B matches an independent freshly loaded Native session and selects hello. State ports and dimensions come from declared metadata.",
+      "source_markers": [
+        "actual_native_audio_fixture_detects_wrong_conditioned_past_and_reset_matches_fresh"
+      ]
+    },
+    "audio_prompt_reasoning": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::completions::prompt_rendering_tests::audio_prompt_reasoning_defaults_use_declared_protocol_after_render",
+      "execution_contract": "Real Native CPU model admission or prompt/WAV preparation; no forward claim from preparation alone; a fresh exact-revision receipt is required",
+      "assertions": "Omitted and -1 budgets inherit the operator protocol only after the actual transcription prompt is rendered; explicit 0/2/empty-message controls prepare, operator unrestricted stays unbudgeted, and conflicting generation_prompt refuses.",
+      "source_markers": [
+        "audio_prompt_reasoning_defaults_use_declared_protocol_after_render"
+      ]
+    },
+    "audio_wav_features": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::completions::prompt_rendering_tests::audio_reasoning_fixture_declares_single_decoder_and_causal_wav_features",
+      "execution_contract": "Real Native CPU model admission or prompt/WAV preparation; no forward claim from preparation alone; a fresh exact-revision receipt is required",
+      "assertions": "The authored fixture classifies as a contracted decoder, retains exact public media endpoint/shape, and real encoded silence/signal WAVs produce finite log-mel features on opposite sides of the analytical decision threshold.",
+      "source_markers": [
+        "audio_reasoning_fixture_declares_single_decoder_and_causal_wav_features"
+      ]
+    },
+    "audio_handle_media": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::completions::prompt_rendering_tests::audio_reasoning_single_decoder_handle_keeps_public_media_contract",
+      "execution_contract": "Real Native CPU model admission or prompt/WAV preparation; no forward claim from preparation alone; a fresh exact-revision receipt is required",
+      "assertions": "An actual Native CPU loaded handle has runtime sampling and retains declared public audio input and preprocessing shape despite its single-decoder topology.",
+      "source_markers": [
+        "audio_reasoning_single_decoder_handle_keeps_public_media_contract"
+      ]
+    },
+    "audio_native_waveform_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_chat_waveform_changes_logits_and_cached_retry",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "Same-slot real WAV silence/signal/silence with identical text yields exact world/hello/world and one selected token each; stale conditioning KV would emit the analytically proven detector token.",
+      "source_markers": [
+        "native_audio_chat_waveform_changes_logits_and_cached_retry"
+      ]
+    },
+    "audio_native_budget_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_chat_operator_reasoning_defaults_and_request_overrides",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "Both normal-chat and transcription prompts execute exact operator/default/-1-alias/0/2/empty-message precedence, canonical-over-alias precedence, projected reasoning/content and token usage on real audio.",
+      "source_markers": [
+        "native_audio_chat_operator_reasoning_defaults_and_request_overrides"
+      ]
+    },
+    "audio_native_stream_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_chat_reasoning_stream_commits_one_terminal_and_exact_usage",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "The transcription-prompt Native committed stream emits exact reasoning/content, one finish event, one DONE and exact four-token usage.",
+      "source_markers": [
+        "native_audio_chat_reasoning_stream_commits_one_terminal_and_exact_usage"
+      ]
+    },
+    "audio_native_template_stream_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_normal_template_reasoning_stream_commits_one_terminal_and_exact_usage",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "The normal-chat-template audio path enforces the same reasoning budget with exact committed SSE channels, one finish/DONE and exact usage.",
+      "source_markers": [
+        "native_audio_normal_template_reasoning_stream_commits_one_terminal_and_exact_usage"
+      ]
+    },
+    "audio_native_cancel_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_stream_disconnect_releases_conditioning_before_changed_waveform_retry",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "A gate after an actual committed Native batch proves the stream is live; dropping its body positively observes cancellation, then different-waveform retry on slot0 gives exact fresh-condition output and usage without a timeout substitute.",
+      "source_markers": [
+        "native_audio_stream_disconnect_releases_conditioning_before_changed_waveform_retry"
+      ]
+    },
+    "audio_native_without_ort_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/audio_reasoning_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:audio_reasoning_http",
+      "test": "native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_process",
+      "execution_contract": "Real encoded WAV through explicit Native CPU in-process HTTP; fixed physical slot0; a fresh exact-revision receipt is required",
+      "assertions": "A fresh exact-test child first proves actual explicit ORT loader failure at the invalid selected library, then executes Native buffered and SSE audio; positive child outcome/marker, exact output and terminal/usage prevent an empty-pass claim.",
+      "source_markers": [
+        "native_audio_http_executes_after_explicit_ort_load_failure_in_fresh_process"
+      ]
     }
   },
   "routes": [
@@ -5553,12 +5836,18 @@
         "probability_context_legacy",
         "reasoning_defaults_ort_http",
         "reasoning_defaults_native_http",
-        "tool_history_content_schema"
+        "tool_history_content_schema",
+        "audio_native_waveform_http",
+        "audio_native_budget_http",
+        "audio_native_stream_http",
+        "audio_native_template_stream_http",
+        "audio_native_cancel_http",
+        "audio_native_without_ort_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Fresh final-source reasoning/default/media cross-product acceptance remains required; source linkage is not a passing receipt or general parity claim."
       ]
     },
     {

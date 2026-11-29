@@ -33,6 +33,11 @@ use hidden::NativeHidden;
 mod kv_commit;
 mod load;
 mod paged_gqa;
+mod request_bindings;
+pub use request_bindings::{
+    NativeConditioningIdentity, NativeRequestBindingScope, NativeRequestBindings,
+    NativeRequestInputValues,
+};
 mod state_file;
 mod stream_cursor;
 pub(crate) use state_file::DecodedState;
@@ -43,9 +48,9 @@ pub use csa::{
     CompressedStateLoadRefusal, CompressedStateTensorPhase, CompressedStateTransitionRefusal,
     compressed_state_map_lookups,
 };
-pub(crate) use tensor::host_tensors_for_session;
 #[cfg(feature = "native-cuda")]
 pub(crate) use tensor::recurrent_state_bytes_from_graph;
+pub(crate) use tensor::{host_tensors_for_session, ir_dtype_from_ort};
 #[cfg(test)]
 mod hidden_tests;
 #[cfg(test)]
@@ -129,6 +134,8 @@ pub struct NativeDecodeSession {
     session: InferenceSession,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
+    request_bindings: Option<NativeRequestBindings>,
+    conditioning_identity: Option<NativeConditioningIdentity>,
     logits: String,
     hidden_output: Option<String>,
     kv_inputs: Vec<String>,
@@ -317,15 +324,23 @@ pub struct CompressedStatePathStats {
 /// Host-native state includes the `past` tensor map and optional in-place CPU
 /// KV bindings. The snapshot retains both, together with hidden conditioning,
 /// so restoring a boundary restores executable state rather than just lengths.
+/// Its input-conditioning identity follows that complete state. An active
+/// request must match it; otherwise a later conditioned forward must bind its
+/// own matching input owners before reuse. The snapshot does not retain those
+/// potentially large input payloads merely to keep an address-based cache key.
 pub(crate) struct NativePastSnapshot {
     past: HashMap<String, Tensor>,
     len: usize,
     bytes: u64,
     last_hidden: Option<NativeHidden>,
     cpu_kv: Option<cpu::CpuKvSnapshot>,
+    conditioning_identity: Option<NativeConditioningIdentity>,
 }
 
 impl NativePastSnapshot {
+    pub(crate) fn conditioning_identity(&self) -> Option<NativeConditioningIdentity> {
+        self.conditioning_identity
+    }
     #[cfg(test)]
     pub(crate) fn host_contents(
         &self,
@@ -365,9 +380,12 @@ impl NativePastSnapshot {
 /// `device_scratch` (owned device bindings staged into scratch) indicates where the
 /// captured state lives, depending on which decode backend produced it.
 /// `len` is the committed length the snapshot was taken at, asserted against the
-/// commit's `base_len`.
+/// commit's `base_len`. Its conditioning must match both the materialized dense
+/// KV and any active input scope: unlike a complete snapshot, partial carries
+/// cannot establish a different conditioning context by themselves.
 pub(crate) struct RecurrentStateSnapshot {
     len: usize,
+    conditioning_identity: Option<NativeConditioningIdentity>,
     host: Option<HashMap<String, Tensor>>,
     /// CUDA fixed-state bindings staged by device→device copies. The snapshot
     /// owns the allocations and their exact providers, so dropping the handle
@@ -509,6 +527,7 @@ enum NativeStepInputSource {
 struct NativeStepInputBinding {
     name: String,
     source: NativeStepInputSource,
+    has_default: bool,
 }
 
 impl NativeDecodeSession {
@@ -934,6 +953,7 @@ impl NativeDecodeSession {
             bytes: 0,
             last_hidden: None,
             cpu_kv,
+            conditioning_identity: self.conditioning_identity,
         })
     }
 
@@ -967,6 +987,7 @@ impl NativeDecodeSession {
             bytes,
             last_hidden: self.last_hidden.clone(),
             cpu_kv,
+            conditioning_identity: self.conditioning_identity,
         })
     }
 
@@ -974,6 +995,7 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: &NativePastSnapshot,
     ) -> anyhow::Result<()> {
+        self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
         if !self.supports_past_snapshots() {
             bail!(
                 "complete native state snapshots require host-owned state; this decoder keeps state on the device"
@@ -990,11 +1012,29 @@ impl NativeDecodeSession {
         self.past = restored;
         self.current_len = snapshot.len;
         self.last_hidden = snapshot.last_hidden.clone();
+        self.conditioning_identity = snapshot.conditioning_identity;
         Ok(())
     }
 
     /// Restore a transaction-owned capture without allocating a second copy.
     pub(crate) fn restore_owned_past_snapshot(
+        &mut self,
+        snapshot: NativePastSnapshot,
+    ) -> anyhow::Result<()> {
+        self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
+        self.restore_owned_past_snapshot_inner(snapshot)
+    }
+
+    pub(crate) fn restore_owned_turn_snapshot(
+        &mut self,
+        snapshot: NativePastSnapshot,
+        authority: &crate::engine::NativeTurnOutputAuthority,
+    ) -> anyhow::Result<()> {
+        authority.ensure_rollback_native(self)?;
+        self.restore_owned_past_snapshot_inner(snapshot)
+    }
+
+    fn restore_owned_past_snapshot_inner(
         &mut self,
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
@@ -1011,6 +1051,7 @@ impl NativeDecodeSession {
         self.past = snapshot.past;
         self.current_len = snapshot.len;
         self.last_hidden = snapshot.last_hidden;
+        self.conditioning_identity = snapshot.conditioning_identity;
         Ok(())
     }
 
@@ -1052,6 +1093,7 @@ impl NativeDecodeSession {
             let device_scratch = cuda.snapshot_fixed_states_device()?;
             return Ok(RecurrentStateSnapshot {
                 len,
+                conditioning_identity: self.conditioning_identity,
                 host: None,
                 device_scratch: Some(device_scratch),
             });
@@ -1078,6 +1120,7 @@ impl NativeDecodeSession {
         }
         Ok(RecurrentStateSnapshot {
             len,
+            conditioning_identity: self.conditioning_identity,
             host: Some(host),
             device_scratch: None,
         })
@@ -1091,6 +1134,7 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: &RecurrentStateSnapshot,
     ) -> anyhow::Result<()> {
+        self.ensure_partial_snapshot_context(snapshot.conditioning_identity)?;
         if let Some(device_scratch) = &snapshot.device_scratch {
             let cuda = self.cuda.as_mut().context(
                 "recurrent snapshot targets the CUDA fixed-state bindings but this session has no CUDA state",
@@ -1216,6 +1260,7 @@ impl NativeDecodeSession {
         snapshot: &RecurrentStateSnapshot,
         target_len: usize,
     ) -> anyhow::Result<()> {
+        self.ensure_partial_snapshot_context(snapshot.conditioning_identity)?;
         if snapshot.len != target_len {
             bail!(
                 "native state snapshot length {} does not match restore target {target_len}",

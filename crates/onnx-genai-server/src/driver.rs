@@ -3423,14 +3423,44 @@ fn run_generation(
             // the package declares — silently, since the generation still
             // succeeds — which is exactly the multimodal multi-turn case
             // sessions were opened up for.
-            (Some(bound), session) => engine.generate_with_pipeline_callbacks(
-                match session {
+            (Some(bound), session) => {
+                let bound = match session {
                     Some(session) => bound.with_session_id(session.to_string()),
                     None => bound,
-                },
-                Some(&mut admitted),
-                Some(&mut callback),
-            ),
+                };
+                #[cfg(feature = "native-backend")]
+                {
+                    if matches!(delivery_mode, GenerationDelivery::Streaming) {
+                        // The bound request retains the cancellation control.
+                        // Drop its other owner before the runtime converts it
+                        // into the exclusive committed-stream authority.
+                        drop(generation_control);
+                        engine.generate_with_pipeline_stream_callbacks(
+                            bound,
+                            Some(&mut admitted),
+                            Some(&mut callback),
+                            &mut NativeBatchSink {
+                                events: events.clone(),
+                                metrics: metrics.clone(),
+                            },
+                        )
+                    } else {
+                        engine.generate_with_pipeline_callbacks(
+                            bound,
+                            Some(&mut admitted),
+                            Some(&mut callback),
+                        )
+                    }
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    engine.generate_with_pipeline_callbacks(
+                        bound,
+                        Some(&mut admitted),
+                        Some(&mut callback),
+                    )
+                }
+            }
             #[cfg(feature = "native-backend")]
             (None, session)
                 if matches!(delivery_mode, GenerationDelivery::Streaming)
@@ -4452,92 +4482,56 @@ mod admission_tests {
         assert_eq!(driver.resource_snapshot().await.unwrap(), snapshot);
     }
 
-    /// The driver must hand the admission callback to the *tensor-bound* arm.
-    ///
-    /// `run_generation`'s success arm never touches the admission sender: only
-    /// its error arm does. So on a request that succeeds, the `Some(&mut
-    /// admitted)` argument at the `(Some(bound), session)` call site is the only
-    /// thing that resolves this oneshot with `Ok`, and the server is holding the
-    /// other end waiting to send its response headers. Pass `None` there and
-    /// every successful tensor-bound request 500s at the awaiting end while the
-    /// generation itself completes perfectly -- the loudest possible failure in
-    /// the quietest possible place.
-    ///
-    /// #1995: the engine's own guards (`a_tensor_bound_request_signals_
-    /// admission_exactly_once` and its refuse-direction sibling) assert that the
-    /// *engine* invokes the callback it is given. Neither can see this defect,
-    /// because this is the *driver* not giving it one. Measured rather than
-    /// argued: replacing `Some(&mut admitted)` with `None` on that arm alone
-    /// left all 296 tests across all four server targets passing, byte-identical
-    /// to baseline, while nulling the whole closure fails four -- all of them on
-    /// the `(None, None)` prompt arm. The gap is this arm specifically.
-    ///
-    /// The generation is *not* required to succeed for this to discriminate,
-    /// which is what makes the test writable at all -- the engine-side test
-    /// records the opposite conclusion, that an end-to-end version needs a
-    /// package the interpreter can finish. It does not, because the admission
-    /// signal precedes the work and the error arm's `take()` is what separates
-    /// the two cases:
-    ///
-    /// - given the callback: it fires at admission, `take()`s the sender, and
-    ///   the error arm finds `None` -- the receiver already holds `Ok(())`;
-    /// - denied the callback: the sender survives to the error arm, which sends
-    ///   `Err(failure)`.
-    ///
-    /// So the received *value* is the observable, and asserting `Ok(())` rather
-    /// than "resolved" is load-bearing: a test that only checked the receiver
-    /// completed would pass under the mutation, since a denied callback still
-    /// resolves it -- with the wrong answer.
+    /// A real declared audio tensor must reach the tensor-bound arm and resolve
+    /// its admission sender with Ok before the server publishes headers. Passing
+    /// None for that arm's callback leaves the sender to the failure/drop path;
+    /// merely checking that the receiver resolves would miss the regression.
     #[tokio::test]
     async fn a_tensor_bound_request_is_told_it_was_admitted() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm");
-        let mut engine = Engine::from_dir(&model_dir, onnx_genai_engine::EngineConfig::default())
-            .expect("load tiny fixture");
-
-        // `encoded: true` is the branch that hands the package its bytes
-        // untouched, so this needs no feature extractor and no mel-shaped
-        // fixture -- it is the shortest route to a genuinely bound tensor.
-        let program=serde_json::from_value(serde_json::json!({"transforms":[{"op":"decode","outputs":["wave"]}],"outputs":[{"name":"wave","source":"wave","content":"waveform","dtype":"float32"}]})).unwrap();
-        let spec =
-            crate::audio_input::AudioInputSpec::from_encoded_input("audio_bytes".into(), &program)
-                .unwrap();
-        let input = MultimodalInput::from_samples(
-            &spec,
-            &[0.0f32; 16],
-            16_000,
-            onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let mut engine = Engine::from_dir(
+            &model_dir,
+            onnx_genai_engine::EngineConfig {
+                decode_backend: if cfg!(feature = "native-backend") {
+                    onnx_genai_engine::EngineDecodeBackend::Native
+                } else {
+                    onnx_genai_engine::EngineDecodeBackend::Ort
+                },
+                #[cfg(feature = "native-backend")]
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
         )
-        .expect("an encoded-audio spec binds the samples it is handed");
-
-        // Assert the precondition rather than trusting the test's name: a
-        // request whose inputs went missing is prompt-only, takes the
-        // `(None, None)` arm, and would then pass for a reason that has nothing
-        // to do with binding tensors -- the exact vacuity the four existing
-        // streaming tests already sit in.
-        let probe = input
+        .expect("load declared audio decoder fixture");
+        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(&model_dir)
+            .unwrap()
+            .unwrap();
+        let spec = crate::multimodal::build(&directory).unwrap().audio.unwrap();
+        let make_input = || {
+            MultimodalInput::from_samples(
+                &spec,
+                &[0.0f32; 512],
+                16_000,
+                onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+            )
+            .expect("preprocess the fixture's explicitly declared audio input")
+        };
+        let probe = make_input()
             .bind(PipelineGenerateRequest::new(GenerateRequest::new(
                 onnx_genai::GeneratePrompt::TokenIds(vec![1]),
             )))
-            .expect("binding an encoded tensor cannot fail");
-        assert!(
-            !probe.inputs.is_empty(),
-            "this test is only about the branch a tensor-carrying request takes"
-        );
-        let input = MultimodalInput::from_samples(
-            &spec,
-            &[0.0f32; 16],
-            16_000,
-            onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
-        )
-        .expect("an encoded-audio spec binds the samples it is handed");
+            .unwrap();
+        assert_eq!(probe.inputs.len(), 1);
+        assert!(probe.inputs.contains_key("request.audio_features"));
+        let input = make_input();
 
         let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![1]));
         request.options.max_new_tokens = 1;
         request.options.stop_on_eos = false;
 
         let (admission, admission_rx) = oneshot::channel();
-        let (events, _events_rx) = driver_event_channel(64);
+        let (events, mut events_rx) = driver_event_channel(64);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
 
         run_generation(
@@ -4567,6 +4561,23 @@ mod admission_tests {
                  resolver on success"
             );
         }
+        let mut finished = 0;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                DriverEvent::Finished(result) => {
+                    assert_eq!(result.token_ids.len(), 1);
+                    finished += 1;
+                }
+                DriverEvent::Error(failure) => {
+                    panic!("declared audio generation failed: {failure:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            finished, 1,
+            "admitted real audio generation must finish once"
+        );
     }
 
     #[cfg(feature = "native-backend")]

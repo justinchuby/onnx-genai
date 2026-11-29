@@ -5266,3 +5266,524 @@ fn cuda_verification_only_marks_compatibility_metrics_unavailable() -> anyhow::R
     );
     Ok(())
 }
+
+fn request_static_decoder() -> NativeDecodeSession {
+    let mut graph = tiny_decoder(false).graph().clone();
+    let logits = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
+        .unwrap();
+    let producer = graph.value(logits).producer.unwrap();
+    let mut node = graph.node(producer).clone();
+    let original = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    *node
+        .outputs
+        .iter_mut()
+        .find(|output| **output == Some(logits))
+        .unwrap() = Some(original);
+    graph.replace_node(producer, node);
+    let conditioning =
+        graph.create_named_value("explicit.conditioning", DataType::Float32, static_shape([]));
+    graph.add_input(conditioning);
+    // Conditioning changes the actual KV payload, and continuation logits
+    // observe that history. This detects stale conditioning via numeric output,
+    // not only via the adapter's cursor metadata.
+    let present_key = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("present.0.key"))
+        .unwrap();
+    let concat = graph.value(present_key).producer.unwrap();
+    let current = graph.node(concat).inputs[1].unwrap();
+    let conditioned_current =
+        graph.create_value(DataType::Float32, graph.value(current).shape.clone());
+    insert_op(
+        &mut graph,
+        "Add",
+        vec![current, conditioning],
+        conditioned_current,
+        &[],
+    );
+    for output in graph.outputs.clone() {
+        if graph
+            .value(output)
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("present.0."))
+        {
+            let producer = graph.value(output).producer.unwrap();
+            let mut node = graph.node(producer).clone();
+            assert_eq!(node.op_type, "Concat");
+            node.inputs[1] = Some(conditioned_current);
+            graph.replace_node(producer, node);
+        }
+    }
+    let past_key = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("past_key_values.0.key"))
+        .unwrap();
+    let history_sum = graph.create_value(DataType::Float32, static_shape([]));
+    insert_op(
+        &mut graph,
+        "ReduceSum",
+        vec![past_key],
+        history_sum,
+        &[("keepdims", Attribute::Int(0))],
+    );
+    let conditioned_logits =
+        graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    insert_op(
+        &mut graph,
+        "Add",
+        vec![original, conditioning],
+        conditioned_logits,
+        &[],
+    );
+    insert_op(
+        &mut graph,
+        "Add",
+        vec![conditioned_logits, history_sum],
+        logits,
+        &[],
+    );
+    NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(graph).unwrap(),
+        &tiny_decoder_io(),
+    )
+    .unwrap()
+}
+fn static_scalar(value: f32) -> NativeRequestInputValues {
+    NativeRequestInputValues::new(vec![(
+        "explicit.conditioning".into(),
+        Tensor::from_f32(&[], &[value]).unwrap(),
+    )])
+}
+
+#[test]
+fn request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv() {
+    let mut native = request_static_decoder();
+    let first = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    let same = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    let different = native.bind_request_inputs(&static_scalar(20.0)).unwrap();
+    assert_eq!(first.identity(), same.identity());
+    assert_ne!(first.identity(), different.identity());
+    let mut scope = native.enter_request_bindings(first).unwrap();
+    let address = scope.request_bindings.as_ref().unwrap().inputs[0]
+        .1
+        .as_bytes()
+        .as_ptr();
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[13.0]);
+    assert_eq!(scope.decode(&[4], 2).unwrap().last().unwrap(), &[39.0]);
+    assert_eq!(
+        address,
+        scope.request_bindings.as_ref().unwrap().inputs[0]
+            .1
+            .as_bytes()
+            .as_ptr()
+    );
+    let snapshot = scope.snapshot_past().unwrap();
+    let retained = scope.finish();
+    assert!(
+        native
+            .decode(&[5], 3)
+            .unwrap_err()
+            .to_string()
+            .contains("scope has ended")
+    );
+    let mut scope = native.enter_request_bindings(retained).unwrap();
+    assert_eq!(scope.current_len(), 3);
+    assert_eq!(scope.decode(&[5], 3).unwrap().last().unwrap(), &[54.0]);
+    drop(scope);
+    let mut scope = native.enter_request_bindings(same).unwrap();
+    assert_eq!(scope.current_len(), 4);
+    scope.restore_past_snapshot(&snapshot).unwrap();
+    assert_eq!(scope.current_len(), 3);
+    drop(scope);
+    let mut scope = native.enter_request_bindings(different).unwrap();
+    assert_eq!(scope.current_len(), 0);
+    assert!(
+        scope
+            .restore_past_snapshot(&snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("conditioning differs")
+    );
+    assert_eq!(scope.current_len(), 0);
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[23.0]);
+    drop(scope);
+    let empty = native
+        .bind_request_inputs(&NativeRequestInputValues::new(vec![]))
+        .unwrap();
+    let scope = native.enter_request_bindings(empty).unwrap();
+    assert_eq!(scope.current_len(), 0);
+    assert_eq!(scope.conditioning_identity(), None);
+}
+
+#[test]
+fn request_static_binding_rejects_shadow_shape_dtype_and_foreign_owner_before_execution() {
+    let mut native = request_static_decoder();
+    let other = request_static_decoder();
+    let foreign = other.bind_request_inputs(&static_scalar(1.0)).unwrap();
+    assert!(
+        native
+            .enter_request_bindings(foreign)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("another decoder owner")
+    );
+    for (values, expected) in [
+        (
+            vec![("input_ids".into(), Tensor::from_f32(&[], &[1.0]).unwrap())],
+            "cannot be overridden",
+        ),
+        (
+            vec![(
+                "explicit.conditioning".into(),
+                Tensor::from_f32(&[1], &[1.0]).unwrap(),
+            )],
+            "rank",
+        ),
+        (
+            vec![(
+                "explicit.conditioning".into(),
+                Tensor::from_i64(&[], &[1]).unwrap(),
+            )],
+            "dtype",
+        ),
+        (
+            vec![
+                (
+                    "explicit.conditioning".into(),
+                    Tensor::from_f32(&[], &[1.0]).unwrap(),
+                ),
+                (
+                    "explicit.conditioning".into(),
+                    Tensor::from_f32(&[], &[2.0]).unwrap(),
+                ),
+            ],
+            "duplicate",
+        ),
+    ] {
+        assert!(
+            native
+                .bind_request_inputs(&NativeRequestInputValues::new(values))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(expected)
+        );
+        assert_eq!(native.current_len(), 0);
+    }
+    let binding = native.bind_request_inputs(&static_scalar(1.0)).unwrap();
+    let mut scope = native.enter_request_bindings(binding).unwrap();
+    let duplicate = vec![(
+        "explicit.conditioning".into(),
+        Tensor::from_f32(&[], &[2.0]).unwrap(),
+    )];
+    assert!(
+        scope
+            .decode_with_step_inputs(&[2], 0, &duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("both request-static and routed per-step")
+    );
+    assert_eq!(scope.current_len(), 0);
+    assert_eq!(scope.decode(&[2], 0).unwrap().last().unwrap(), &[3.0]);
+}
+#[test]
+fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_refusal_and_drop() {
+    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+    let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024 * 1024, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let resources = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone()).unwrap())
+        .unwrap();
+    let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+    let original = request_static_decoder();
+    let graph = original.session.graph().clone();
+    drop(original);
+    let session = InferenceSession::from_graph_with_provider(
+        graph,
+        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Path::new("."),
+        provider,
+        None,
+    )
+    .unwrap();
+    let mut native =
+        NativeDecodeSession::from_session_with_io(session, &tiny_decoder_io()).unwrap();
+    let before = governor.used(Tier::Host);
+    let values = static_scalar(3.0);
+    let pressure = governor
+        .reserve(
+            Tier::Host,
+            governor.available(Tier::Host),
+            MemoryRole::Activation,
+            HolderId::new(987),
+        )
+        .unwrap();
+    let pressured = governor.used(Tier::Host);
+    let error = native.bind_request_inputs(&values).err().unwrap();
+    assert!(
+        format!("{error:#}")
+            .contains("admit immutable request-static Native input 'explicit.conditioning'")
+    );
+    assert_eq!(
+        governor.used(Tier::Host),
+        pressured,
+        "a rejected copy retained no grant/backing"
+    );
+    assert_eq!(native.current_len(), 0);
+    assert_eq!(native.conditioning_identity(), None);
+    drop(pressure);
+    assert_eq!(governor.used(Tier::Host), before);
+    let binding = native.bind_request_inputs(&values).unwrap();
+    assert!(
+        governor.used(Tier::Host) > before,
+        "immutable request copy must retain actual Host funding"
+    );
+    let scope = native.enter_request_bindings(binding).unwrap();
+    drop(scope);
+    assert_eq!(
+        governor.used(Tier::Host),
+        before,
+        "request Drop releases the actual input backing and its grant"
+    );
+    let retry = native.bind_request_inputs(&values).unwrap();
+    assert!(governor.used(Tier::Host) > before);
+    drop(retry);
+    assert_eq!(governor.used(Tier::Host), before);
+}
+
+#[test]
+fn request_static_pipeline_value_owner_is_frozen_once_and_survives_source_drop() {
+    let mut native = request_static_decoder();
+    let values = NativeRequestInputValues::from_pipeline_values(HashMap::from([(
+        "explicit.conditioning".into(),
+        onnx_genai_ort::Value::from_slice_f32(&[10.0], &[]).unwrap(),
+    )]))
+    .unwrap();
+    let binding = native.bind_request_inputs(&values).unwrap();
+    let tensor_binding = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    assert_eq!(
+        binding.identity(),
+        tensor_binding.identity(),
+        "identity comes from actual frozen names/dtype/shape/bytes, not the source owner address or wrapper kind"
+    );
+    drop(values);
+    let mut scope = native.enter_request_bindings(binding).unwrap();
+    let pointer = scope.request_bindings.as_ref().unwrap().inputs[0]
+        .1
+        .as_bytes()
+        .as_ptr();
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[13.0]);
+    assert_eq!(scope.decode(&[4], 2).unwrap().last().unwrap(), &[39.0]);
+    assert_eq!(
+        pointer,
+        scope.request_bindings.as_ref().unwrap().inputs[0]
+            .1
+            .as_bytes()
+            .as_ptr()
+    );
+}
+
+#[test]
+fn request_static_optional_defaults_are_resolved_once_and_restore_after_override() {
+    let original = request_static_decoder();
+    let mut graph = original.session.graph().clone();
+    drop(original);
+    let input = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("explicit.conditioning"))
+        .unwrap();
+    graph.set_initializer(
+        input,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            0_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let mut native = NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(graph).unwrap(),
+        &tiny_decoder_io(),
+    )
+    .unwrap();
+    assert!(
+        native
+            .step_inputs
+            .iter()
+            .find(|input| input.name == "explicit.conditioning")
+            .unwrap()
+            .has_default
+    );
+    assert_eq!(native.decode(&[2, 3], 0).unwrap().last().unwrap(), &[3.0]);
+    let bindings = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    let mut scope = native.enter_request_bindings(bindings).unwrap();
+    assert_eq!(scope.current_len(), 0);
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[13.0]);
+    drop(scope);
+    let empty = native
+        .bind_request_inputs(&NativeRequestInputValues::new(vec![]))
+        .unwrap();
+    let mut scope = native.enter_request_bindings(empty).unwrap();
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[3.0]);
+    assert_eq!(scope.decode(&[4], 2).unwrap().last().unwrap(), &[9.0]);
+}
+
+fn request_static_default_decoder() -> NativeDecodeSession {
+    let original = request_static_decoder();
+    let mut graph = original.session.graph().clone();
+    drop(original);
+    let input = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("explicit.conditioning"))
+        .unwrap();
+    graph.set_initializer(
+        input,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            0_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(graph).unwrap(),
+        &tiny_decoder_io(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn request_static_full_snapshots_restore_context_outside_a_scope_and_refuse_active_mismatch() {
+    let mut native = request_static_default_decoder();
+    assert_eq!(native.decode(&[2, 3], 0).unwrap().last().unwrap(), &[3.0]);
+    let unconditioned = native.snapshot_past().unwrap();
+    let ten = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    let mut scope = native.enter_request_bindings(ten).unwrap();
+    assert_eq!(scope.decode(&[2, 3], 0).unwrap().last().unwrap(), &[13.0]);
+    let conditioned = scope.snapshot_past().unwrap();
+    drop(scope);
+    let twenty = native.bind_request_inputs(&static_scalar(20.0)).unwrap();
+    let mut scope = native.enter_request_bindings(twenty).unwrap();
+    scope.decode(&[4, 5], 0).unwrap();
+    let before = scope.snapshot_past().unwrap().host_contents();
+    assert!(
+        scope
+            .restore_past_snapshot(&conditioned)
+            .unwrap_err()
+            .to_string()
+            .contains("conditioning differs")
+    );
+    assert_eq!(scope.snapshot_past().unwrap().host_contents(), before);
+    drop(scope);
+    // Full state includes all KV and its identity; no currently bound input is
+    // contradicted. Re-entering the matching scope can safely reuse this prefix.
+    native.restore_owned_past_snapshot(conditioned).unwrap();
+    let ten = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
+    let mut scope = native.enter_request_bindings(ten).unwrap();
+    assert_eq!(scope.current_len(), 2);
+    assert_eq!(scope.decode(&[4], 2).unwrap().last().unwrap(), &[39.0]);
+    drop(scope);
+    // This is also the required unconditioned slot/file restore transition.
+    native.restore_owned_past_snapshot(unconditioned).unwrap();
+    assert_eq!(native.conditioning_identity(), None);
+    assert_eq!(native.current_len(), 2);
+    assert_eq!(native.decode(&[4], 2).unwrap().last().unwrap(), &[9.0]);
+}
+
+#[test]
+fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() {
+    let mut graph = mutating_hybrid_decoder().graph().clone();
+    let token = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("input_ids"))
+        .unwrap();
+    let cast_node = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| node.op_type == "Cast" && node.inputs.first() == Some(&Some(token)))
+        .map(|(id, _)| id)
+        .unwrap();
+    let cast = graph.node(cast_node).outputs[0].unwrap();
+    let raw = graph.create_value(DataType::Float32, graph.value(cast).shape.clone());
+    let mut node = graph.node(cast_node).clone();
+    node.outputs[0] = Some(raw);
+    graph.replace_node(cast_node, node);
+    let conditioning =
+        graph.create_named_value("explicit.conditioning", DataType::Float32, static_shape([]));
+    graph.add_input(conditioning);
+    insert_op(&mut graph, "Add", vec![raw, conditioning], cast, &[]);
+    let mut io = tiny_decoder_io();
+    io.kv_inputs = Some(vec![
+        "past_key_values.1.key".into(),
+        "past_key_values.1.value".into(),
+    ]);
+    io.kv_outputs = Some(vec!["present.1.key".into(), "present.1.value".into()]);
+    io.state_pairs = Some(
+        ["conv_state", "recurrent_state"]
+            .into_iter()
+            .map(|state| onnx_genai_metadata::LoopStatePair {
+                input: format!("past_key_values.0.{state}"),
+                output: format!("present.0.{state}"),
+                init: Some("zeros".into()),
+                update: Some("replace".into()),
+            })
+            .collect(),
+    );
+    let mut native = NativeDecodeSession::from_session_with_io(
+        InferenceSession::from_graph(graph).unwrap(),
+        &io,
+    )
+    .unwrap();
+    let first = native.bind_request_inputs(&static_scalar(1.0)).unwrap();
+    let mut scope = native.enter_request_bindings(first).unwrap();
+    scope.decode(&[1, 2], 0).unwrap();
+    let old_state = recurrent_state_bytes(&scope);
+    let snapshot = scope.snapshot_recurrent_state_public().unwrap();
+    drop(scope);
+    let second = native.bind_request_inputs(&static_scalar(2.0)).unwrap();
+    let mut scope = native.enter_request_bindings(second).unwrap();
+    scope.decode(&[4, 5], 0).unwrap();
+    assert_ne!(
+        recurrent_state_bytes(&scope),
+        old_state,
+        "fixture must distinguish the old and new actual carry payloads"
+    );
+    let before = scope.snapshot_past().unwrap().host_contents();
+    for operation in 0..3 {
+        let error = match operation {
+            0 => scope.restore_recurrent_state_public(&snapshot),
+            1 => scope.restore_state_snapshot_at(&snapshot.0, 2),
+            _ => scope.rollback_recurrent_to_accepted(&snapshot, 2, &[6]),
+        }
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("conditioning differs"),
+            "{error:#}"
+        );
+        assert_eq!(scope.current_len(), 2);
+        assert_eq!(
+            scope.snapshot_past().unwrap().host_contents(),
+            before,
+            "rejected partial restore must not alter any recurrent or dense KV bytes"
+        );
+    }
+}

@@ -1060,25 +1060,34 @@ fn build_selected_handle(
         .and_then(|directory| directory.tokenizer_path.parent())
         .unwrap_or(asset_root);
     let prompt_contracts = load_prompt_contracts(&[asset_root, tokenizer_root])?;
-    // Every package declares a workflow, including a single decoder — so
-    // "declares a workflow" no longer distinguishes a composed pipeline. Layer
-    // 1 of the shared classification answers "does this package need multimodal
-    // input specs". The engine's executor choice reads layer 2 of the *same*
-    // classification — layer 1 plus the decode contract — so it can never
-    // route a package this call classifies as composed.
-    if let Some(directory) =
+    // Executor topology and request media are independent declarations: one
+    // decoder can consume public audio features without becoming a composite.
+    let declared_pipeline =
         PipelineModelDirectory::load_if_declared_with_selection(model_dir, &selection)
-            .map_err(|e| anyhow::anyhow!("Failed to discover pipeline directory: {e}"))?
-            .filter(|directory| {
-                !directory
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.pipeline.as_ref())
-                    .is_some_and(|pipeline| {
-                        onnx_genai_metadata::is_single_decoder_workflow(&pipeline.workflow)
-                    })
-            })
-    {
+            .with_context(|| {
+                format!(
+                    "discover workflow and media contracts for model '{}' at {}",
+                    spec.id,
+                    model_dir.display()
+                )
+            })?;
+    let (multimodal, composite) = match declared_pipeline {
+        Some(directory)
+            if directory
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.pipeline.as_ref())
+                .is_some_and(|pipeline| {
+                    onnx_genai_metadata::is_single_decoder_workflow(&pipeline.workflow)
+                }) =>
+        {
+            let inputs = crate::multimodal::build(&directory)?;
+            ((!inputs.is_empty()).then_some(inputs), None)
+        }
+        Some(directory) => (None, Some(directory)),
+        None => (None, None),
+    };
+    if let Some(directory) = composite {
         onnx_genai_engine::validate_pipeline_backend_request(config.engine_config.decode_backend)?;
         // The directory already parsed this package's metadata; re-reading it
         // here could disagree with the pipeline built from it.
@@ -1194,7 +1203,7 @@ fn build_selected_handle(
         model_max_context,
         generation_defaults,
         fim_config,
-        multimodal: None,
+        multimodal,
         speech: None,
         image_pipeline: None,
     }))

@@ -344,6 +344,17 @@ impl NativeTurnOutputAuthority {
         );
         Ok(())
     }
+    pub(crate) fn ensure_rollback_native(
+        &self,
+        native: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::sync::Arc::ptr_eq(&self.physical_origin, native.physical_output_origin())
+                && self.turn.get() == NativeOutputPhase::Aborted,
+            "Native rollback requires the aborted turn authority for this exact physical decoder; preserve its admitted checkpoint owner"
+        );
+        Ok(())
+    }
     pub(crate) fn begin_staging(
         &self,
         native: &crate::native_decode::NativeDecodeSession,
@@ -512,6 +523,7 @@ impl NativeDecoderTurnParticipant {
             // an overwrite. Generation re-evaluates a fully cached final token.
             let preserves_prefix =
                 matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                    && native.request_conditioning_matches_materialized()
                     && engine
                         .native_sessions
                         .get(&session_id)
@@ -603,7 +615,7 @@ impl NativeDecoderTurnParticipant {
                 }
                 NativeTurnBaseline::Complete { snapshot, _lease } => {
                     native.ensure_logical_state(self.identity)?;
-                    native.restore_owned_past_snapshot(snapshot)
+                    native.restore_owned_turn_snapshot(snapshot, &self.output_authority)
                 }
                 NativeTurnBaseline::Empty => native.reset(),
             }
@@ -4629,6 +4641,8 @@ impl DecodeLoopBackend for SessionDecodeLoopBackend<'_> {
 // ─── Native session shims and implementation ────────────────────────────────
 
 #[cfg(feature = "native-backend")]
+mod native_request;
+#[cfg(feature = "native-backend")]
 mod native_stream;
 
 #[cfg(feature = "native-backend")]
@@ -4652,6 +4666,12 @@ impl Engine {
         options: &GenerateOptions,
         control: Option<&crate::pipeline::GenerationControl>,
     ) -> anyhow::Result<NativePreparedSessionPrompt> {
+        self.establish_native_request_conditioning()?;
+        let conditioning = self
+            .native_session
+            .as_ref()
+            .context("Native request conditioning participant is unavailable")?
+            .conditioning_identity();
         let session_id = target.id();
         let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
         let mut pending_semantic_snapshot = None;
@@ -4701,7 +4721,11 @@ impl Engine {
             if let Some((matched, snapshot)) = self
                 .prefix_cache
                 .lookup_snapshot::<NativePrefixSnapshot>(prompt_tokens)
-                .filter(|(matched, _)| *matched >= boundary && *matched < prompt_tokens.len())
+                .filter(|(matched, snapshot)| {
+                    *matched >= boundary
+                        && *matched < prompt_tokens.len()
+                        && snapshot.snapshot.conditioning_identity() == conditioning
+                })
             {
                 let native = self
                     .native_session

@@ -988,10 +988,16 @@ impl NativeDecodeSession {
                 );
             }
         }
+        let default_inputs = session
+            .graph()
+            .overridable_initializer_inputs()
+            .filter_map(|id| session.graph().value(id).name.as_deref())
+            .collect::<HashSet<_>>();
         let step_inputs = input_names
             .iter()
             .filter(|name| !kv_inputs.contains(name))
             .map(|name| NativeStepInputBinding {
+                has_default: default_inputs.contains(name.as_str()),
                 name: name.clone(),
                 source: declared_sources
                     .get(name)
@@ -1228,6 +1234,8 @@ impl NativeDecodeSession {
             cpu_owner_isolation: false,
             session,
             step_inputs,
+            request_bindings: None,
+            conditioning_identity: None,
             logits,
             hidden_output,
             kv_inputs,

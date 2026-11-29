@@ -39,31 +39,7 @@ use onnx_genai_ort::{DataType, Value};
 use onnx_runtime_ir::DataType as IrDataType;
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 
-use crate::native_decode::NativeDecodeDevice;
-
-/// Faithful ORT→IR element-type mapping for a value entering a native graph.
-///
-/// Total over the ORT dtype vocabulary: every `Value` the interpreter can hold
-/// has a native equivalent, so this never fails.
-fn ir_dtype_from_ort(dtype: DataType) -> IrDataType {
-    match dtype {
-        DataType::Float32 => IrDataType::Float32,
-        DataType::Float16 => IrDataType::Float16,
-        DataType::BFloat16 => IrDataType::BFloat16,
-        // ORT's single-precision f8 spellings are the ONNX FN/(non-UZ) variants.
-        DataType::Float8E4M3 => IrDataType::Float8E4M3FN,
-        DataType::Float8E5M2 => IrDataType::Float8E5M2,
-        DataType::Int8 => IrDataType::Int8,
-        DataType::Int16 => IrDataType::Int16,
-        DataType::Int32 => IrDataType::Int32,
-        DataType::Int64 => IrDataType::Int64,
-        DataType::Uint8 => IrDataType::Uint8,
-        DataType::Uint16 => IrDataType::Uint16,
-        DataType::Uint32 => IrDataType::Uint32,
-        DataType::Uint64 => IrDataType::Uint64,
-        DataType::Bool => IrDataType::Bool,
-    }
-}
+use crate::native_decode::{NativeDecodeDevice, ir_dtype_from_ort};
 
 /// Faithful IR→ORT element-type mapping for a native output re-entering the
 /// interpreter's value pool.

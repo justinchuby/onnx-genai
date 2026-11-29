@@ -23,6 +23,110 @@ use crate::pipeline::{
 };
 
 impl Engine {
+    #[cfg(feature = "native-backend")]
+    fn take_native_pipeline_request_inputs(
+        &self,
+        request: &mut PipelineGenerateRequest,
+    ) -> anyhow::Result<Option<crate::native_decode::NativeRequestInputValues>> {
+        if !self.has_native_decode_session()
+            || request.inputs.is_empty()
+            || !request.component_overrides.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(ports) = native_request_input_ports(
+            self.workflow.workflow_spec(),
+            &request
+                .inputs
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut inputs = std::collections::HashMap::new();
+        for (source, destinations) in ports {
+            let value = request.inputs.remove(&source).with_context(|| {
+                format!(
+                    "request tensor '{source}' disappeared while binding declared decoder ports"
+                )
+            })?;
+            if destinations.len() == 1 {
+                inputs.insert(
+                    destinations.into_iter().next().expect("one declared port"),
+                    value,
+                );
+                continue;
+            }
+            // Value's existing no-copy alias API requires Arc ownership. These
+            // aliases stay on this physical owner thread; Arc does not assert
+            // Send/Sync or permit an implicit cross-thread transfer.
+            #[allow(clippy::arc_with_non_send_sync)]
+            let owner = std::sync::Arc::new(value);
+            let shape = owner.shape().to_vec();
+            for port in destinations {
+                let alias = onnx_genai_ort::Value::alias_from_shared_owner(
+                    std::sync::Arc::clone(&owner),
+                    &shape,
+                )
+                .with_context(|| {
+                    format!("retain request tensor '{source}' for decoder port '{port}'")
+                })?;
+                inputs.insert(port, alias);
+            }
+        }
+        anyhow::ensure!(
+            request.inputs.is_empty(),
+            "not all supplied workflow request tensors were resolved to decoder ports; keep all public input edges explicit"
+        );
+        Ok(Some(
+            crate::native_decode::NativeRequestInputValues::from_pipeline_values(inputs)?,
+        ))
+    }
+    /// Resolve tensor-bearing streaming requests through the same declared
+    /// decoder edges as buffered requests. Native output uses the reserved
+    /// batch sink; interpreted workflows retain whole-turn publication.
+    #[cfg(feature = "native-backend")]
+    pub fn generate_with_pipeline_stream_callbacks(
+        &mut self,
+        mut request: PipelineGenerateRequest,
+        on_admitted: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+        sink: &mut dyn crate::TokenBatchSink,
+    ) -> anyhow::Result<GenerateResult> {
+        let values = self.take_native_pipeline_request_inputs(&mut request)?;
+        let native = self.has_native_decode_session()
+            && request.inputs.is_empty()
+            && request.component_overrides.is_empty();
+        if !native {
+            return self.generate_with_pipeline_tool_policy_callbacks(
+                request,
+                on_admitted,
+                callback,
+            );
+        }
+        let authority = request
+            .generation_control
+            .take()
+            .unwrap_or_default()
+            .into_streaming()?;
+        let session = request.session_id.as_deref().and_then(|id| id.parse().ok());
+        let run = |engine: &mut Engine| {
+            engine.generate_committed_batches_with_tool_policy_sink(
+                session,
+                request.request,
+                request.tool_call_policy,
+                authority,
+                on_admitted,
+                sink,
+            )
+        };
+        match values {
+            Some(values) => self.with_native_request_inputs(&values, run),
+            None => run(self),
+        }
+    }
     /// Defense-in-depth for public entries on an already-built runtime.
     ///
     /// Runtime construction is the canonical admission boundary. This reads
@@ -259,6 +363,14 @@ impl Engine {
         // fused executor when this runtime has one. Sending it down the
         // tensor-binding path instead would quietly give up all three for a
         // request that asked for none of it.
+        #[cfg(feature = "native-backend")]
+        let mut request = request;
+        #[cfg(feature = "native-backend")]
+        if let Some(values) = self.take_native_pipeline_request_inputs(&mut request)? {
+            return self.with_native_request_inputs(&values, |engine| {
+                engine.generate_with_pipeline_tool_policy_callbacks(request, on_admitted, callback)
+            });
+        }
         let prompt_only = request.inputs.is_empty() && request.component_overrides.is_empty();
         if prompt_only && self.holds_decode_core() {
             let tool_call_policy = request.tool_call_policy.clone();
@@ -745,5 +857,292 @@ mod tests {
             "DFlash refusal must precede S4 output stream/transaction creation"
         );
         Ok(())
+    }
+}
+
+#[cfg(feature = "native-backend")]
+/// Resolve direct public SSA edges to decoder ports. A workflow requiring
+/// preprocessing keeps its interpreter; no public input is silently dropped.
+fn native_request_input_ports(
+    workflow: &onnx_genai_metadata::WorkflowSpec,
+    supplied: &[&str],
+) -> anyhow::Result<Option<std::collections::BTreeMap<String, Vec<String>>>> {
+    use onnx_genai_metadata::{WorkflowInputSource, WorkflowStep};
+    use std::collections::{BTreeMap, BTreeSet};
+    let classification = onnx_genai_metadata::classify_workflow(workflow);
+    let Some(decoder) = classification.contracted_single_decoder() else {
+        return Ok(None);
+    };
+    fn collect<'a>(
+        steps: &'a [WorkflowStep],
+        decoder: &str,
+        out: &mut Vec<&'a BTreeMap<String, String>>,
+    ) {
+        for step in steps {
+            match step {
+                WorkflowStep::Invoke {
+                    component, inputs, ..
+                } if component == decoder => out.push(inputs),
+                WorkflowStep::Sequence { steps } => collect(steps, decoder, out),
+                WorkflowStep::Loop { setup, steps, .. } => {
+                    collect(setup, decoder, out);
+                    collect(steps, decoder, out);
+                }
+                WorkflowStep::Branch { cases, default, .. } => {
+                    for case in cases.values().chain(default.as_deref()) {
+                        collect(std::slice::from_ref(case), decoder, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn observed_outside_decoder(steps: &[WorkflowStep], decoder: &str, endpoint: &str) -> bool {
+        steps.iter().any(|step| match step {
+            WorkflowStep::Invoke {
+                component, inputs, ..
+            } => component != decoder && inputs.values().any(|source| source == endpoint),
+            WorkflowStep::Sequence { steps } => observed_outside_decoder(steps, decoder, endpoint),
+            WorkflowStep::Loop {
+                setup,
+                steps,
+                continue_when,
+                max_iterations,
+                carried,
+                ..
+            } => {
+                continue_when == endpoint
+                    || max_iterations == endpoint
+                    || carried.iter().any(|carry| {
+                        carry.initial.as_deref() == Some(endpoint) || carry.next == endpoint
+                    })
+                    || observed_outside_decoder(setup, decoder, endpoint)
+                    || observed_outside_decoder(steps, decoder, endpoint)
+            }
+            WorkflowStep::Branch {
+                predicate,
+                cases,
+                default,
+                ..
+            } => {
+                predicate == endpoint
+                    || cases.values().chain(default.as_deref()).any(|case| {
+                        observed_outside_decoder(std::slice::from_ref(case), decoder, endpoint)
+                    })
+            }
+            WorkflowStep::Emit {
+                value,
+                when,
+                valid_length,
+                ..
+            } => {
+                value == endpoint
+                    || when.as_deref() == Some(endpoint)
+                    || valid_length.as_deref() == Some(endpoint)
+            }
+        })
+    }
+    let mut invokes = Vec::new();
+    collect(&workflow.steps, decoder, &mut invokes);
+    anyhow::ensure!(
+        !invokes.is_empty(),
+        "contracted decoder '{decoder}' has no explicit invocation; declare its workflow input edges before binding request tensors"
+    );
+    let mut result = BTreeMap::new();
+    let mut occupied = BTreeSet::new();
+    for &key in supplied {
+        let candidates = workflow.inputs.iter().filter(|(name, input)| {
+            matches!(input.source, WorkflowInputSource::Request | WorkflowInputSource::Application { .. })
+                && (name.as_str() == key || matches!(&input.source, WorkflowInputSource::Application { name } if name == key))
+        }).collect::<Vec<_>>();
+        anyhow::ensure!(
+            candidates.len() == 1,
+            "request tensor '{key}' resolves to {} public workflow inputs for decoder '{decoder}'; use one unambiguous declared request endpoint or application source name",
+            candidates.len()
+        );
+        let (endpoint, _) = candidates[0];
+        if observed_outside_decoder(&workflow.steps, decoder, endpoint) {
+            return Ok(None); // The interpreter still owns other consumers.
+        }
+        let mut expected: Option<Vec<String>> = None;
+        for invoke in &invokes {
+            let ports = invoke
+                .iter()
+                .filter(|(_, source)| *source == endpoint)
+                .map(|(port, _)| port.clone())
+                .collect::<Vec<_>>();
+            if ports.is_empty() {
+                return Ok(None); // A declared intermediate must be computed.
+            }
+            if let Some(previous) = &expected {
+                if previous != &ports {
+                    return Ok(None); // Step-varying bindings require interpretation.
+                }
+            } else {
+                expected = Some(ports);
+            }
+        }
+        let ports = expected.expect("nonempty invocation set checked above");
+        for port in &ports {
+            anyhow::ensure!(
+                occupied.insert(port.clone()),
+                "multiple supplied request tensors bind decoder '{decoder}' port '{port}'; supply exactly one name for its public workflow endpoint"
+            );
+        }
+        result.insert(key.to_owned(), ports);
+    }
+    Ok(Some(result))
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_request_mapping_tests {
+    use super::native_request_input_ports;
+    use onnx_genai_metadata::{WorkflowInputSource, WorkflowSpec, WorkflowStep};
+    fn workflow() -> WorkflowSpec {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        onnx_genai_ort::PipelineModelDirectory::load_if_declared(path)
+            .unwrap()
+            .unwrap()
+            .spec
+            .workflow
+    }
+    fn invoke(workflow: &mut WorkflowSpec) -> &mut std::collections::BTreeMap<String, String> {
+        let WorkflowStep::Loop { steps, .. } = &mut workflow.steps[0] else {
+            panic!("fixture loop")
+        };
+        let step = steps.iter_mut().find(|step| matches!(step, WorkflowStep::Invoke { component, .. } if component == "decoder")).unwrap();
+        let WorkflowStep::Invoke { inputs, .. } = step else {
+            unreachable!()
+        };
+        inputs
+    }
+    #[test]
+    fn explicit_media_edge_resolves_port_and_application_alias_without_name_guessing() {
+        let mut workflow = workflow();
+        let map = native_request_input_ports(&workflow, &["request.audio_features"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(map["request.audio_features"], ["audio_features"]);
+        let input = workflow.inputs.remove("request.audio_features").unwrap();
+        workflow.inputs.insert("declared.endpoint".into(), input);
+        workflow.inputs.get_mut("declared.endpoint").unwrap().source =
+            WorkflowInputSource::Application {
+                name: "external.waveform".into(),
+            };
+        invoke(&mut workflow).insert("audio_features".into(), "declared.endpoint".into());
+        let map = native_request_input_ports(&workflow, &["external.waveform"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(map["external.waveform"], ["audio_features"]);
+        assert!(
+            native_request_input_ports(&workflow, &["audio_features"])
+                .unwrap_err()
+                .to_string()
+                .contains("unambiguous declared request endpoint")
+        );
+    }
+    #[test]
+    fn alias_duplicates_refuse_and_computed_media_keeps_workflow_execution() {
+        let mut workflow = workflow();
+        workflow
+            .inputs
+            .get_mut("request.audio_features")
+            .unwrap()
+            .source = WorkflowInputSource::Application {
+            name: "waveform".into(),
+        };
+        let error = native_request_input_ports(&workflow, &["request.audio_features", "waveform"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("multiple supplied") && error.contains("audio_features"),
+            "{error}"
+        );
+        invoke(&mut workflow).insert("audio_features".into(), "computed.features".into());
+        assert!(
+            native_request_input_ports(&workflow, &["waveform"])
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+#[cfg(all(test, feature = "native-backend"))]
+mod audio_kv_detector_tests {
+    #[test]
+    fn actual_native_audio_fixture_detects_wrong_conditioned_past_and_reset_matches_fresh() {
+        use crate::NativeDecodeDevice;
+        use crate::native_decode::NativeDecodeSession;
+        use onnx_runtime_session::Tensor;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("inference_metadata.yaml")).unwrap())
+                .unwrap();
+        let shape: Vec<usize> = metadata["pipeline"]["workflow"]["inputs"]["request.audio_features"]["contract"]["shape"].as_array().unwrap().iter().map(|v|usize::try_from(v.as_u64().unwrap()).unwrap()).collect();
+        let tokenizer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("tokenizer.json")).unwrap()).unwrap();
+        let id = |word: &str| {
+            u32::try_from(tokenizer["model"]["vocab"][word].as_u64().unwrap()).unwrap()
+        };
+        let prompt = [id("hello"), id("tok22")];
+        let values = |level| {
+            vec![(
+                "audio_features".to_owned(),
+                Tensor::from_f32(&shape, &vec![level; shape.iter().product()]).unwrap(),
+            )]
+        };
+        let choose = |mut logits: crate::logits_batch::LogitsBatch| {
+            let row = logits.row_mut(0).unwrap();
+            u32::try_from(
+                row.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0,
+            )
+            .unwrap()
+        };
+        let mut native = NativeDecodeSession::load_with_resolved_io(
+            root.join("model.onnx.textproto"),
+            NativeDecodeDevice::Cpu,
+        )
+        .unwrap();
+        assert_eq!(
+            choose(
+                native
+                    .decode_with_step_inputs(&prompt, 0, &values(-20.0))
+                    .unwrap()
+            ),
+            id("world")
+        );
+        // Per-step inputs intentionally retain the prior KV, unlike a fresh
+        // request-static scope. This is the detector's actual Native control.
+        assert_eq!(
+            choose(
+                native
+                    .decode_with_step_inputs(&[id("hello")], prompt.len(), &values(0.0))
+                    .unwrap()
+            ),
+            id("tok21")
+        );
+        native.reset().unwrap();
+        let reset = native
+            .decode_with_step_inputs(&prompt, 0, &values(0.0))
+            .unwrap();
+        assert_eq!(choose(reset), id("hello"));
+        let mut fresh = NativeDecodeSession::load_with_resolved_io(
+            root.join("model.onnx.textproto"),
+            NativeDecodeDevice::Cpu,
+        )
+        .unwrap();
+        assert_eq!(
+            choose(
+                fresh
+                    .decode_with_step_inputs(&prompt, 0, &values(0.0))
+                    .unwrap()
+            ),
+            id("hello")
+        );
     }
 }
