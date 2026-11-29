@@ -3468,37 +3468,52 @@ an operator allowlist, and adds no inference-time type inference or resource
 admission. Mixed Float32/Int64/Bool tests pin positional typing; the real ORT
 Unique regression preserves kernel-sized omitted-output behavior.
 
-### Next CPU fusion boundary: bounded routed tiles (design)
+### CPU fused MoE: bounded rank-ordered token tiles
 
-The current packed grouped projection uses the existing operation lane for a
-route permutation, retains one decoded block on the stack, and preserves the
-original per-output accumulation order. It adds one index word per route for
-nonempty multi-route calls whose activation rows can be borrowed; snapshot
-rows retain only their normalized route indices; no expert run obtains its own allocation or grant.
+Packed grouped projection retains one decoded block on the stack and uses an
+operation-lane permutation only for borrowable activation rows. Snapshot rows
+retain only normalized routes. No expert run obtains an allocation or grant.
 
-The complete fused routed-MoE kernel still processes token routes individually.
-A follow-up should use a bounded token tile and execute top-k ranks in order.
-Within one rank wave, group active tokens by expert, reuse projection blocks,
-and finish each down dot before adding `dot * probability` to Y. This preserves
-each token's original rank order. Filter threshold/NaN probabilities before
-reading bank values, and preserve the existing gate/up activation formula.
+The full routed-MoE implementation now has an opportunistic token-tile path for
+packed or mixed banks. It keeps the original single-token workspace minimum.
+The borrowed capacity alone determines tile size B, with expansion capped at
+256 KiB beyond that minimum. Checked layouts and binary search choose the
+largest fitting B>=2; insufficient capacity or oversized candidates retain the
+original path. Pure affine banks retain the existing scalar traversal.
 
-An internal tile plan should retain the existing Y staging and baseline row
-scratch, adding only `B * intermediate` activated values, `B * k` probabilities
-and expert IDs, a `B` permutation and reusable O(B) sums. Snapshot `B * hidden`
-activation values only when row layout requires it. Derive B with checked
-arithmetic from an explicit budget for expansion beyond the B=1 baseline;
-widths exceeding that extra budget select B=1. Avoid token-count-sized
-intermediate banks, a second pool, or quota operations in tile/rank/expert loops.
-A bank-level `dot_many` can accept borrowed tile rows and caller-owned sums;
-packed banks share decoded blocks, while affine banks initially preserve their
-existing dot implementation. This design is not yet implemented or benchmarked.
+A tile executes top-k ranks in their original order. Within each rank wave,
+active tokens group by expert and share decoded first/down projection blocks.
+Every dot retains its original block/element accumulation order; each completed
+down dot is multiplied by probability and added to Y once. Threshold and NaN
+masking happen before projection reads. Routing and activation formulas are
+shared with the original path to keep one definition of their semantics.
 
+The tile borrows the existing Y staging, one router row and selected-logit
+scratch; it adds bounded B*intermediate activated values, B*k probabilities and
+expert IDs, B permutation indices and two B-element sum arrays. Only strided or
+unaligned X rows need a B*hidden snapshot. Workspace binds once for the entire
+operation, so earlier tile outputs are retained. Final publication preserves
+source/output aliases. No tile/rank/expert loop performs resource admission.
 
-The native executor currently lends the complete retained workspace capacity
-(`prepared.buffer.len()`), rather than clipping it to the selected kernel's
-minimum requirement. A routed tile implementation can therefore keep B=1 as
-the admission minimum and grow tiles only within the actual borrowed capacity,
-subject to an explicit expansion cap. The plugin adapter path must be audited
-separately before claiming the same capacity behavior there. No capacity or
-performance change for fused routed tiles has been implemented yet.
+Native execution lends the complete retained backing. The plugin's persistent
+lane now does the same without increasing retained bytes or allocation count.
+CPU kernels currently request step-scoped ORT scratch, whose allocation API
+exposes only the requested window: those calls retain the original path unless
+a caller explicitly lends additional valid capacity. No allocator capacity is
+inferred from an address. A future preferred-capacity admission contract must
+preserve the minimum requirement and the coarse operation-level resource unit.
+
+The opt-in `profile_routed_tile_capacity_ab` release test compares exact-minimum
+and larger valid loans to the same kernel, with output-bit assertions and
+alternating sample order. It measures the strategy when capacity is available;
+it does not establish whole-model speed or a plugin cold-start benefit.
+
+Follow-up admission boundary: express minimum/preferred bytes in a generic
+workspace demand and let the funding authority atomically grant a capacity in
+that range. Preferred expansion must not trigger reclaim or force replacement
+of a minimum-fit owner. An explicit provider capability can serve synchronous
+step-scoped Host loans from the existing pool, with an operation guard returning
+the owner after all helpers settle, including error/unwind paths. Providers
+without that capability retain ORT's exact-minimum scratch. Do not poll available
+quota, retry decreasing sizes, infer devices from provider names, or relabel
+step-scoped storage as persistent. This range-admission API is future work.

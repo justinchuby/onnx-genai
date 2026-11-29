@@ -2085,7 +2085,13 @@ mod tests {
         let mut lane = fixture.lane();
         let first = lane.borrow(128, 16).unwrap();
         for _ in 0..32 {
-            assert_eq!(lane.borrow(32, 8).unwrap().ptr().0, first.ptr().0);
+            let smaller = lane.borrow(32, 8).unwrap();
+            assert_eq!(smaller.ptr().0, first.ptr().0);
+            assert_eq!(
+                smaller.bytes(),
+                128,
+                "lend the complete owned high-water allocation"
+            );
         }
         assert_eq!(fixture.allocations.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.deallocations.load(Ordering::SeqCst), 0);

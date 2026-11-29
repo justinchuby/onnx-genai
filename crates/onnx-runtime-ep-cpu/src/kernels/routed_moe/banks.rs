@@ -77,8 +77,49 @@ impl<'a> Prepared<'a> {
         }
     }
 }
+/// Tile rows are either direct immutable input loans or already admitted dense
+/// snapshots/activations. Occurrence IDs are local to this tile.
+pub(super) enum TileRows<'a, 'input> {
+    Borrowed {
+        rows: &'a super::Rows<'input>,
+        start: usize,
+        width: usize,
+    },
+    Dense {
+        values: &'a [f32],
+        width: usize,
+    },
+}
+impl TileRows<'_, '_> {
+    fn width(&self) -> usize {
+        match self {
+            Self::Borrowed { width, .. } | Self::Dense { width, .. } => *width,
+        }
+    }
+    pub(super) fn get(&self, index: usize) -> Result<&[f32]> {
+        match self {
+            Self::Borrowed { rows, start, .. } => rows.borrowed_row(start + index),
+            Self::Dense { values, width } => Ok(&values[index * width..(index + 1) * width]),
+        }
+    }
+}
 pub(super) trait Dot {
     fn dot(&self, row: usize, x: &[f32], scratch: &mut [f32; 256]) -> f32;
+    fn dot_many(
+        &self,
+        row: usize,
+        rows: &TileRows<'_, '_>,
+        occurrences: &[usize],
+        sums: &mut [f32],
+        scratch: &mut [f32; 256],
+    ) -> Result<()> {
+        // The caller's admitted tile sums cover every active occurrence.
+        let sums = &mut sums[..occurrences.len()];
+        for (&index, sum) in occurrences.iter().zip(sums) {
+            *sum = self.dot(row, rows.get(index)?, scratch);
+        }
+        Ok(())
+    }
 }
 impl Dot for affine_bank::AffineBank<'_> {
     fn dot(&self, row: usize, x: &[f32], _: &mut [f32; 256]) -> f32 {
@@ -88,5 +129,31 @@ impl Dot for affine_bank::AffineBank<'_> {
 impl Dot for packed_bank::Bank<'_> {
     fn dot(&self, row: usize, x: &[f32], scratch: &mut [f32; 256]) -> f32 {
         self.dot(row, x, scratch)
+    }
+    fn dot_many(
+        &self,
+        row: usize,
+        rows: &TileRows<'_, '_>,
+        occurrences: &[usize],
+        sums: &mut [f32],
+        scratch: &mut [f32; 256],
+    ) -> Result<()> {
+        let sums = &mut sums[..occurrences.len()];
+        if occurrences.len() == 1 {
+            sums[0] = self.dot(row, rows.get(occurrences[0])?, scratch);
+            return Ok(());
+        }
+        sums.fill(0.0);
+        let width = self.block_width();
+        for block in 0..rows.width() / width {
+            let weights = self.decode_block(row, block, scratch);
+            let offset = block * width;
+            for (&index, sum) in occurrences.iter().zip(sums.iter_mut()) {
+                for (&a, &weight) in rows.get(index)?[offset..offset + width].iter().zip(weights) {
+                    *sum += a * weight;
+                }
+            }
+        }
+        Ok(())
     }
 }

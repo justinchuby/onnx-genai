@@ -5,6 +5,7 @@ use onnx_runtime_ep_api::{OutputMetadata, Result, TensorMetadata};
 use onnx_runtime_ir::DataType;
 
 pub(super) struct Geometry {
+    pub(super) tokens: usize,
     pub(super) experts: usize,
     pub(super) hidden: usize,
     pub(super) intermediate: usize,
@@ -115,6 +116,7 @@ impl Geometry {
         )
         .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
         Ok(Self {
+            tokens,
             experts,
             hidden,
             intermediate,
