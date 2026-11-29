@@ -133,7 +133,7 @@ fn response_request(mut body: Map<String, Value>) -> Result<ChatCompletionReques
                 match item.get("type").and_then(Value::as_str).unwrap_or("message") {
                 "message" => {
                     let role = string(&item["role"],"input message role")?;
-                    let message = json!({"role":role,"content":response_content(&item["content"])?});
+                    let message = json!({"role":role,"content":response_content(&item["content"], ResponsesContent::Message)?});
                     if role == "assistant" { push_assistant(&mut messages, message); } else { messages.push(message); }
                 }
                 "reasoning" => {
@@ -151,7 +151,7 @@ fn response_request(mut body: Map<String, Value>) -> Result<ChatCompletionReques
                     "id":string(&item["call_id"],"function_call.call_id")?,"type":"function","function":{
                         "name":string(&item["name"],"function_call.name")?,"arguments":string(&item["arguments"],"function_call.arguments")?
                     }}]})),
-                "function_call_output" => messages.push(json!({"role":"tool","tool_call_id":string(&item["call_id"],"function_call_output.call_id")?,"content":string(&item["output"],"function_call_output.output")?})),
+                "function_call_output" => messages.push(json!({"role":"tool","tool_call_id":string(&item["call_id"],"function_call_output.call_id")?,"content":response_content(&item["output"], ResponsesContent::ToolOutput)?})),
                 other => return Err(ApiError::invalid_request(format!("Responses input item type '{other}' is unsupported; use message/reasoning/function_call/function_call_output"))),
             }
             }
@@ -251,20 +251,84 @@ fn push_assistant(messages: &mut Vec<Value>, message: Value) {
         messages.push(message);
     }
 }
-fn response_content(content: &Value) -> Result<Value, ApiError> {
+#[derive(Clone, Copy)]
+enum ResponsesContent {
+    Message,
+    ToolOutput,
+}
+fn response_content(content: &Value, kind: ResponsesContent) -> Result<Value, ApiError> {
+    if content.is_string() {
+        return Ok(content.clone());
+    }
+    let field = match kind {
+        ResponsesContent::Message => "message.content",
+        ResponsesContent::ToolOutput => "function_call_output.output",
+    };
+    let mut parts = Vec::new();
+    for part in array(content.clone(), field)? {
+        parts.push(match part["type"].as_str() {
+            Some("input_text") => json!({"type":"text","text":string(&part["text"],"content.text")?}),
+            Some("input_image") => json!({"type":"image_url","image_url":{"url":string(&part["image_url"],"input_image.image_url")?}}),
+            Some("output_text") if matches!(kind, ResponsesContent::Message) => json!({"type":"text","text":string(&part["text"],"content.text")?}),
+            Some("input_audio") if matches!(kind, ResponsesContent::Message) => json!({"type":"input_audio","input_audio":part["input_audio"]}),
+            _ => return Err(ApiError::invalid_request(match kind {
+                ResponsesContent::Message => "unsupported Responses message content; use input_text, output_text, input_image or input_audio",
+                ResponsesContent::ToolOutput => "unsupported function_call_output.output block; use input_text or input_image, or provide a plain output string",
+            })),
+        });
+    }
+    Ok(json!(parts))
+}
+fn anthropic_image(part: &Value) -> Result<Value, ApiError> {
+    let source = &part["source"];
+    let url = match source["type"].as_str() {
+        Some("base64") => format!(
+            "data:{};base64,{}",
+            source
+                .get("media_type")
+                .map(|value| string(value, "image.source.media_type"))
+                .transpose()?
+                .unwrap_or("image/jpeg"),
+            string(&source["data"], "image.source.data")?
+        ),
+        Some("url") => string(&source["url"], "image.source.url")?.to_owned(),
+        _ => {
+            return Err(ApiError::invalid_request(
+                "image.source.type must be base64 or url; supply a declared image source",
+            ));
+        }
+    };
+    Ok(json!({"type":"image_url","image_url":{"url":url}}))
+}
+fn anthropic_tool_content(content: Option<&Value>) -> Result<Value, ApiError> {
+    let Some(content) = content.filter(|value| !value.is_null()) else {
+        return Ok(json!(""));
+    };
     if content.is_string() {
         return Ok(content.clone());
     }
     let mut parts = Vec::new();
-    for part in array(content.clone(), "message.content")? {
-        parts.push(match part["type"].as_str() {
-            Some("input_text"|"output_text") => json!({"type":"text","text":string(&part["text"],"content.text")?}),
-            Some("input_image") => json!({"type":"image_url","image_url":{"url":string(&part["image_url"],"input_image.image_url")?}}),
-            Some("input_audio") => json!({"type":"input_audio","input_audio":part["input_audio"]}),
-            _ => return Err(ApiError::invalid_request("unsupported Responses content; use input_text, input_image or input_audio")),
-        });
+    let mut text = String::new();
+    let mut has_image = false;
+    for part in array(content.clone(), "tool_result.content")? {
+        match part["type"].as_str() {
+            Some("text") => {
+                let value = string(&part["text"], "tool_result.content.text")?;
+                text.push_str(value);
+                parts.push(json!({"type":"text","text":value}));
+            }
+            Some("image") => {
+                has_image = true;
+                parts.push(anthropic_image(&part)?);
+            }
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "unsupported tool_result.content block; use text or image blocks, or provide a plain content string",
+                ));
+            }
+        }
     }
-    Ok(json!(parts))
+    Ok(if has_image { json!(parts) } else { json!(text) })
 }
 fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionRequest, ApiError> {
     let input = array(required(&mut body, "messages")?, "messages")?;
@@ -281,25 +345,18 @@ fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionReque
         let mut parts = Vec::new();
         let mut calls = Vec::new();
         let mut thinking = String::new();
+        let mut results = Vec::new();
         for part in array(message["content"].clone(), "messages.content")? {
             match part["type"].as_str() {
                 Some("text") => parts.push(json!({"type":"text","text":string(&part["text"],"text block.text")?})),
                 Some("image") => {
-                    let source=&part["source"];
-                    let url=match source["type"].as_str() {
-                        Some("base64") => format!("data:{};base64,{}",string(&source["media_type"],"image.source.media_type")?,string(&source["data"],"image.source.data")?),
-                        Some("url") => string(&source["url"],"image.source.url")?.to_string(),
-                        _ => return Err(ApiError::invalid_request("image.source.type must be base64 or url")),
-                    };
-                    parts.push(json!({"type":"image_url","image_url":{"url":url}}));
+                    parts.push(anthropic_image(&part)?);
                 }
                 Some("tool_use") => calls.push(json!({"id":string(&part["id"],"tool_use.id")?,"type":"function","function":{
                     "name":string(&part["name"],"tool_use.name")?,"arguments":part["input"].to_string()}})),
                 Some("tool_result") => {
-                    let content=part.get("content").cloned().unwrap_or_else(|| json!(""));
-                    let mut text=text_blocks(&content,"tool_result.content")?;
-                    if part["is_error"]==true {text=format!("Tool error: {text}");}
-                    messages.push(json!({"role":"tool","tool_call_id":string(&part["tool_use_id"],"tool_result.tool_use_id")?,"content":text}));
+                    let content = anthropic_tool_content(part.get("content"))?;
+                    results.push(json!({"role":"tool","tool_call_id":string(&part["tool_use_id"],"tool_result.tool_use_id")?,"content":content}));
                 }
                 Some("thinking") => thinking.push_str(string(&part["thinking"],"thinking.thinking")?),
                 _ => return Err(ApiError::invalid_request("unsupported Anthropic content block; use text, image, thinking, tool_use or tool_result")),
@@ -316,6 +373,7 @@ fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionReque
             }
             messages.push(lowered);
         }
+        messages.extend(results);
     }
     body.insert("messages".into(), json!(messages));
     if !body.contains_key("max_tokens") {
@@ -899,6 +957,106 @@ mod transport_tests {
         let request = anthropic_request(json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"system":[{"type":"text","text":"help"}]}).as_object().unwrap().clone()).unwrap();
         assert_eq!(request.messages.len(), 2);
         assert!(anthropic_request(json!({"messages":[],"max_tokens":12,"thinking":{"type":"enabled","budget_tokens":-2}}).as_object().unwrap().clone()).is_err());
+    }
+
+    #[test]
+    fn responses_tool_outputs_preserve_typed_content_and_reject_noninput_blocks() {
+        let output = json!([
+            {"type":"input_text","text":"first"},
+            {"type":"input_image","image_url":"data:image/png;base64,YQ=="},
+            {"type":"input_text","text":"last"}
+        ]);
+        let request = response_request(json!({"input":[{"type":"function_call_output","call_id":"model_call","output":output}]}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(request.messages[0].role, "tool");
+        assert_eq!(
+            request.messages[0].tool_call_id.as_deref(),
+            Some("model_call")
+        );
+        assert_eq!(
+            serde_json::to_value(&request.messages[0].content).unwrap(),
+            json!([
+                {"type":"text","text":"first"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},
+                {"type":"text","text":"last"}
+            ])
+        );
+        assert_eq!(request.image_urls(), ["data:image/png;base64,YQ=="]);
+        for kind in ["output_text", "input_audio", "unknown"] {
+            let error = response_content(&json!([{"type":kind}]), ResponsesContent::ToolOutput)
+                .unwrap_err();
+            assert!(
+                error.message.contains("function_call_output.output"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("input_text or input_image"));
+        }
+        let error = response_content(&json!(3), ResponsesContent::ToolOutput).unwrap_err();
+        assert!(error.message.contains("function_call_output.output"));
+        assert!(
+            response_content(
+                &json!([{"type":"input_image"}]),
+                ResponsesContent::ToolOutput
+            )
+            .unwrap_err()
+            .message
+            .contains("image_url")
+        );
+    }
+
+    #[test]
+    fn anthropic_tool_results_preserve_images_message_order_and_error_text() {
+        let request = anthropic_request(json!({"max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"a","is_error":true,"content":[{"type":"text","text":"not "},{"type":"text","text":"found"}]},
+            {"type":"text","text":"context before results"},
+            {"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"file"},{"type":"image","source":{"type":"base64","data":"YQ=="}},{"type":"image","source":{"type":"url","url":"https://example.invalid/image.png"}}]},
+            {"type":"tool_result","tool_use_id":"c","content":null}
+        ]}]}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(request.messages.len(), 4);
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .map(|message| message.role.as_str())
+                .collect::<Vec<_>>(),
+            ["user", "tool", "tool", "tool"]
+        );
+        assert_eq!(
+            serde_json::to_value(&request.messages[0].content).unwrap(),
+            json!([{"type":"text","text":"context before results"}])
+        );
+        assert_eq!(
+            serde_json::to_value(&request.messages[1].content).unwrap(),
+            "not found"
+        );
+        assert_eq!(request.messages[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(request.messages[2].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(
+            serde_json::to_value(&request.messages[2].content).unwrap(),
+            json!([
+                {"type":"text","text":"file"},
+                {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,YQ=="}},
+                {"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(&request.messages[3].content).unwrap(),
+            ""
+        );
+        assert_eq!(request.image_urls().len(), 2);
+        assert!(
+            anthropic_tool_content(Some(&json!([{"type":"image","source":{"type":"other"}}])))
+                .unwrap_err()
+                .message
+                .contains("image.source.type")
+        );
+        assert!(
+            anthropic_tool_content(Some(&json!([{"type":"unknown"}])))
+                .unwrap_err()
+                .message
+                .contains("tool_result.content")
+        );
     }
 
     async fn wire(events: Vec<Event>) -> String {

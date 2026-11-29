@@ -152,11 +152,17 @@
         "empty_replace_http_tools",
         "empty_replace_http_projection",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "tool_result_response_parts",
+        "tool_result_anthropic_parts",
+        "tool_result_native_images",
+        "tool_result_native_refusal",
+        "tool_result_history_identity"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
+        "External tool-result text/image conversion and Native VLM/text-only retry cases are source-linked definitions, not a fresh execution receipt. Deferred tool_reference typed template content and defer_loading preservation remain open; external harnesses own all tool execution."
       ]
     },
     {
@@ -4310,6 +4316,61 @@
       "source_markers": [
         "probability_text_capability_checks_identity_before_publication_and_clones_without_redecoding"
       ]
+    },
+    "tool_result_response_parts": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::responses_tool_outputs_preserve_typed_content_and_reject_noninput_blocks",
+      "execution_contract": "Typed Responses parser only; source definition requires fresh execution",
+      "assertions": "External function-call output preserves ordered text/images and original call ID; noninput/missing-image blocks reject with field context.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "tool_result_anthropic_parts": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_tool_results_preserve_images_message_order_and_error_text",
+      "execution_contract": "Typed Anthropic parser only; source definition requires fresh execution",
+      "assertions": "Mixed image/text results, text-only collapse, empty results and original error text survive; ordinary message precedes ordered result messages and call IDs remain unchanged.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "tool_result_native_images": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/tool_result_http.rs",
+      "target": "test:tool_result_http",
+      "test": "native_tool_result_images_match_chat_media_usage_and_survive_buffered_sse",
+      "execution_contract": "Real declared Native CPU VLM preprocessing and generation through HTTP; source definition requires fresh execution",
+      "assertions": "Original assistant/result call IDs reach a causal template guard; Chat and alternate protocol image input/output usage and text agree; SSE terminal/usage/text match buffered output; corrupt image refusal permits valid retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "tool_result_native_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/tool_result_http.rs",
+      "target": "test:tool_result_http",
+      "test": "native_text_only_tool_result_images_refuse_before_sse_and_text_retry_keeps_identity",
+      "execution_contract": "Real Native CPU text-only graph HTTP capability rejection; source definition requires fresh execution",
+      "assertions": "Image result refuses as JSON before SSE; same-router buffered/streamed text result retries preserve original call ID and succeed.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "tool_result_history_identity": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tool_protocol.rs",
+      "target": "lib",
+      "test": "tool_protocol::tests::declared_adapters_admit_typed_result_content_without_weakening_call_identity",
+      "execution_contract": "Both declared protocol adapters; source definition requires fresh execution",
+      "assertions": "Typed result parts and empty/null results pass history admission without dropping images; unknown result call IDs, duplicate results and missing call IDs still reject. Model media capability validation stays separate.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [

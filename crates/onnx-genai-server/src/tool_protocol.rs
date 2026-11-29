@@ -455,14 +455,9 @@ fn validate_tool_call_history(
                         "tool request rejected before inference for {identity}@{version}: messages[{index}] is a tool result and requires tool_call_id"
                     )));
                 };
-                if !matches!(
-                    message.content.as_ref(),
-                    Some(crate::types::ChatMessageContent::Text(_))
-                ) {
-                    return Err(ToolProtocolError(format!(
-                        "tool request rejected before inference for {identity}@{version}: messages[{index}].content for tool_call_id '{call_id}' must be a text string"
-                    )));
-                }
+                // Typed content parsing and model media admission own payload
+                // shape/capabilities. Empty/null content is a valid empty result;
+                // this gate owns the call/result relationship instead.
                 let Some(call) = pending.remove(call_id) else {
                     let reason = if let Some(result_index) = received.get(call_id) {
                         format!(
@@ -1236,6 +1231,58 @@ mod tests {
             };
             assert!(grammar.contains("usable"));
             assert!(!grammar.contains("impossible"));
+        }
+    }
+
+    #[test]
+    fn declared_adapters_admit_typed_result_content_without_weakening_call_identity() {
+        use serde_json::{Value, json};
+        let body = json!({"messages":[
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_image","type":"function","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_image","content":[{"type":"text","text":"image"},{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]}
+        ]});
+        for identity in ["tagged-json", "atem-xml"] {
+            let protocol = protocol(identity);
+            let request = serde_json::from_value::<ChatCompletionRequest>(body.clone()).unwrap();
+            validate_request(&request, Some(&protocol), None).unwrap();
+            assert_eq!(request.image_urls(), ["data:image/png;base64,YQ=="]);
+            let mut wrong = body.clone();
+            wrong["messages"][1]["tool_call_id"] = json!("wrong");
+            let request = serde_json::from_value::<ChatCompletionRequest>(wrong).unwrap();
+            assert!(
+                validate_request(&request, Some(&protocol), None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("wrong")
+            );
+            let mut duplicate = body.clone();
+            duplicate["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(body["messages"][1].clone());
+            let request = serde_json::from_value::<ChatCompletionRequest>(duplicate).unwrap();
+            assert!(
+                validate_request(&request, Some(&protocol), None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicates")
+            );
+            let mut missing = body.clone();
+            missing["messages"][1]["content"] = Value::Null;
+            let request = serde_json::from_value::<ChatCompletionRequest>(missing).unwrap();
+            validate_request(&request, Some(&protocol), None).unwrap();
+            let mut no_id = body.clone();
+            no_id["messages"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("tool_call_id");
+            let request = serde_json::from_value::<ChatCompletionRequest>(no_id).unwrap();
+            assert!(
+                validate_request(&request, Some(&protocol), None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires tool_call_id")
+            );
         }
     }
 
