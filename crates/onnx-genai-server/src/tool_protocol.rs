@@ -383,6 +383,19 @@ fn validate_tool_call_history(
                 "tool request rejected before inference for {identity}@{version}: messages[{index}].tool_call_id must contain 1 to {MAX_TOOL_CALL_ID_BYTES} bytes"
             )));
         }
+        if let Some(crate::types::ChatMessageContent::Parts(parts)) = &message.content {
+            for (part_index, part) in parts.iter().enumerate() {
+                if let crate::types::ChatMessageContentPart::ToolReference { name } = part
+                    && (name.is_empty()
+                        || name.len() > MAX_TOOL_NAME_BYTES
+                        || !offered_tool_names.contains(name.as_str()))
+                {
+                    return Err(ToolProtocolError(format!(
+                        "tool request rejected before inference for {identity}@{version}: messages[{index}].content[{part_index}].tool_reference.name {name:?} must name a function declared in request.tools within {MAX_TOOL_NAME_BYTES} UTF-8 bytes; include its deferred function definition"
+                    )));
+                }
+            }
+        }
         if message
             .content
             .as_ref()
@@ -604,7 +617,7 @@ fn render_request(
     tools_marker: &str,
     choice_marker: &str,
 ) -> Result<RenderedToolRequest, ToolProtocolError> {
-    let tools = tools_offered_to_model(request);
+    let tools = tools_for_template(request);
     let tools_json = tools
         .map(serde_json::to_string)
         .transpose()
@@ -687,11 +700,14 @@ fn tool_argument_schema(tool: &ChatTool) -> Result<serde_json::Value, ToolProtoc
     })
 }
 
-fn tools_offered_to_model(request: &ChatCompletionRequest) -> Option<&Vec<ChatTool>> {
+// Historical references still need their definitions when new calls are
+// disabled. request_policy owns generation permission independently.
+fn tools_for_template(request: &ChatCompletionRequest) -> Option<&Vec<ChatTool>> {
     if matches!(
         request.tool_choice,
         Some(ToolChoice::Mode(ToolChoiceMode::None))
-    ) {
+    ) && !request.has_tool_references()
+    {
         None
     } else {
         request.tools.as_ref().filter(|tools| !tools.is_empty())
@@ -1231,6 +1247,57 @@ mod tests {
             };
             assert!(grammar.contains("usable"));
             assert!(!grammar.contains("impossible"));
+        }
+    }
+
+    #[test]
+    fn historical_tool_references_keep_definitions_with_new_calls_disabled() {
+        use serde_json::json;
+        let body = json!({"tool_choice":"none","tools":[{"type":"function","function":{"name":"search"}},{"type":"function","function":{"name":"lookup","defer_loading":true}}],"messages":[
+            {"role":"assistant","content":null,"tool_calls":[{"id":"search_call","type":"function","function":{"name":"search","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"search_call","content":[{"type":"tool_reference","name":"lookup"}]}
+        ]});
+        for identity in ["tagged-json", "atem-xml"] {
+            let protocol = protocol(identity);
+            let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            validate_request(&request, Some(&protocol), None).unwrap();
+            assert_eq!(request_policy(&request), ToolCallPolicy::Disabled);
+            let tools: serde_json::Value = serde_json::from_str(
+                protocol
+                    .render(&request)
+                    .unwrap()
+                    .tools_json
+                    .as_deref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(tools[1]["function"]["name"], "lookup");
+            assert_eq!(tools[1]["function"]["defer_loading"], true);
+            let mut unknown = body.clone();
+            unknown["messages"][1]["content"][0]["name"] = json!("unknown");
+            let request: ChatCompletionRequest = serde_json::from_value(unknown).unwrap();
+            let error = validate_request(&request, Some(&protocol), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("tool_reference.name") && error.contains("request.tools"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_protocols_preserve_deferred_annotations_for_templates() {
+        use serde_json::json;
+        let request: ChatCompletionRequest = serde_json::from_value(json!({"messages":[{"role":"user","content":"lookup"}],"tools":[{"type":"function","defer_loading":true,"function":{"name":"lookup","parameters":{"type":"object"}}}]})).unwrap();
+        for identity in ["tagged-json", "atem-xml"] {
+            let protocol = protocol(identity);
+            validate_request(&request, Some(&protocol), None).unwrap();
+            let rendered = protocol.render(&request).unwrap();
+            let tools: serde_json::Value =
+                serde_json::from_str(rendered.tools_json.as_deref().unwrap()).unwrap();
+            assert_eq!(tools[0]["function"]["defer_loading"], true);
+            assert!(tools[0].get("defer_loading").is_none());
         }
     }
 

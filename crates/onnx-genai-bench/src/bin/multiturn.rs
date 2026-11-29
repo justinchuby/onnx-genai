@@ -425,7 +425,8 @@ fn run_ort_session(
             let new_user = &conversation[conversation.len() - 1]; // current user msg
             format!(
                 "{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                prev_assistant.content, new_user.content
+                prev_assistant.content.plain_text()?,
+                new_user.content.plain_text()?
             )
         };
 

@@ -444,10 +444,17 @@ pub(super) fn build_turn_prompt(
         Some(template) => template
             .render(history, None, true)
             .map_err(|error| anyhow::anyhow!("chat template render failed: {error}")),
-        None => Ok(history
+        None => history
             .last()
-            .map(|message| message.content.clone())
-            .unwrap_or_default()),
+            .map(|message| {
+                message
+                    .content
+                    .plain_text()
+                    .map(|text| text.into_owned())
+                    .map_err(anyhow::Error::from)
+            })
+            .transpose()
+            .map(|text| text.unwrap_or_default()),
     }
 }
 
@@ -622,6 +629,21 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[test]
+    fn raw_prompt_rejects_typed_tool_reference_instead_of_dropping_it() {
+        let message = ChatMessage::new("tool", "").with_content_parts(vec![
+            onnx_genai::ort::TemplateContentPart::ToolReference {
+                name: "lookup".into(),
+            },
+        ]);
+        assert!(
+            build_turn_prompt(None, &[message])
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+    }
 
     #[test]
     fn an_unbound_message_token_traps_every_token_in_the_header_and_empties_the_reply() {

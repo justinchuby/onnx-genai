@@ -2095,7 +2095,7 @@ pub fn build_generate_request(
 ) -> anyhow::Result<GenerateRequest> {
     request.validate_plain_continuation()?;
     Ok(GenerateRequest {
-        prompt: GeneratePrompt::Text(build_prompt(request)),
+        prompt: GeneratePrompt::Text(build_prompt(request)?),
         options: build_generate_options_with_tokenizer(
             request,
             tokenizer,
@@ -2126,7 +2126,7 @@ pub fn build_generate_request_with_protocol(
             request,
             &rendered.fallback_prefix,
             None,
-        )),
+        )?),
         options,
     })
 }
@@ -2277,7 +2277,7 @@ fn positional_image_placeholder(
         message
             .content
             .as_ref()
-            .is_some_and(|content| content.render(None).contains(&placeholder))
+            .is_some_and(|content| content.text().contains(&placeholder))
     });
     (!already_positioned).then_some(placeholder)
 }
@@ -2340,7 +2340,7 @@ fn prepare_generate_request(
         "continue_final_message cannot append a replayed assistant prefix to a persistent inference session; omit the session header and send the full conversation"
     );
     let prompt = if session && !request.has_tool_context() {
-        build_session_prompt(&request.messages, context.image_placeholder)
+        build_session_prompt(&request.messages, context.image_placeholder)?
     } else {
         render_prompt(request, context)?
     };
@@ -2752,12 +2752,16 @@ pub(super) fn build_generate_options_with_tokenizer(
     Ok(options)
 }
 
-fn build_session_prompt(messages: &[ChatMessage], image_placeholder: Option<&str>) -> String {
+fn build_session_prompt(
+    messages: &[ChatMessage],
+    image_placeholder: Option<&str>,
+) -> anyhow::Result<String> {
     messages
         .last()
         .and_then(|message| message.content.as_ref())
         .map(|content| content.render(image_placeholder))
-        .unwrap_or_default()
+        .transpose()
+        .map(|content| content.unwrap_or_default())
 }
 
 /// Translate one OpenAI chat message into the value a chat template renders.
@@ -2769,15 +2773,11 @@ fn template_message(
     message: &ChatMessage,
     image_placeholder: Option<&str>,
 ) -> anyhow::Result<TemplateChatMessage> {
-    let mut template_message = TemplateChatMessage::new(
-        message.role.as_str(),
-        message
-            .content
-            .as_ref()
-            .map(|content| content.render(image_placeholder))
-            .unwrap_or_default(),
-    )
-    .with_tool_result(message.name.clone(), message.tool_call_id.clone());
+    let mut template_message = TemplateChatMessage::new(message.role.as_str(), "")
+        .with_tool_result(message.name.clone(), message.tool_call_id.clone());
+    if let Some(content) = &message.content {
+        template_message.content = content.template_content(image_placeholder)?;
+    }
     template_message.reasoning_content = message.reasoning_content.clone();
     if let Some(tool_calls) = &message.tool_calls {
         template_message = template_message.with_tool_calls(template_tool_calls(tool_calls)?);
@@ -2902,7 +2902,7 @@ fn render_prompt(
         if continuation == crate::types::ChatContinuation::Reasoning {
             final_message.reasoning_content = Some(marker.clone());
         } else {
-            final_message.content = marker.clone();
+            final_message.content = onnx_genai_ort::TemplateContent::Text(marker.clone());
         }
         let probe = render(&probe)?;
         anyhow::ensure!(
@@ -2937,11 +2937,7 @@ fn render_prompt(
         .transpose()
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .map_or_else(String::new, |rendered| rendered.fallback_prefix);
-    Ok(build_prompt_with_tool_prefix(
-        request,
-        &prefix,
-        context.image_placeholder,
-    ))
+    build_prompt_with_tool_prefix(request, &prefix, context.image_placeholder)
 }
 
 /// Remove the template's closing framing after the last assistant content.
@@ -2965,7 +2961,7 @@ fn continue_rendered_prompt(
             last.content
                 .as_ref()
                 .context("continue_final_message requires final assistant content")?
-                .render(image_placeholder)
+                .render(image_placeholder)?
         };
         // Validate the proven boundary against either literal or HF-trimmed
         // content, then restore the original prefix bytes for continuation.
@@ -2987,7 +2983,7 @@ fn continue_rendered_prompt(
 /// Build the Phase 2 chat prompt with a simple role-tagged template:
 /// `<|role|>\n{content}\n` for every message, followed by `<|assistant|>\n`.
 /// Model-specific templates will replace this once tokenizer chat templates are wired.
-pub fn build_prompt(request: &ChatCompletionRequest) -> String {
+pub fn build_prompt(request: &ChatCompletionRequest) -> anyhow::Result<String> {
     build_prompt_with_tool_prefix(request, "", None)
 }
 
@@ -2995,7 +2991,7 @@ fn build_prompt_with_tool_prefix(
     request: &ChatCompletionRequest,
     tool_prefix: &str,
     image_placeholder: Option<&str>,
-) -> String {
+) -> anyhow::Result<String> {
     let mut prompt = String::new();
     prompt.push_str(tool_prefix);
     for (index, message) in request.messages.iter().enumerate() {
@@ -3008,7 +3004,7 @@ fn build_prompt_with_tool_prefix(
             prompt.push('\n');
         }
         if let Some(content) = &message.content {
-            prompt.push_str(&content.render(image_placeholder));
+            prompt.push_str(&content.render(image_placeholder)?);
         }
         if let Some(tool_calls) = &message.tool_calls {
             if message.content.is_some() {
@@ -3024,7 +3020,7 @@ fn build_prompt_with_tool_prefix(
     if request.effective_add_generation_prompt() {
         prompt.push_str("<|assistant|>\n");
     }
-    prompt
+    Ok(prompt)
 }
 
 fn committed_chat_tool_calls(result: &GenerateResult) -> Option<Vec<ChatMessageToolCall>> {
@@ -3506,6 +3502,38 @@ mod prompt_rendering_tests {
 
     // A tool result reaches the template with the identity the caller sent, so
     // a tool-calling template can name the function it answers.
+    #[test]
+    fn typed_tool_references_reach_template_and_reject_plain_or_partial_prompt_paths() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({"messages":[{"role":"tool","tool_call_id":"original_call","content":[{"type":"text","text":"before"},{"type":"tool_reference","name":"lookup"},{"type":"text","text":"after"}]}]})).unwrap();
+        assert!(request.has_tool_context() && request.has_tool_references());
+        let message = template_message(&request.messages[0], None).unwrap();
+        assert_eq!(message.tool_call_id.as_deref(), Some("original_call"));
+        assert_eq!(
+            serde_json::to_value(&message.content).unwrap(),
+            json!([{"type":"text","text":"before"},{"type":"tool_reference","name":"lookup"},{"type":"text","text":"after"}])
+        );
+        assert!(
+            build_prompt(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+        assert!(
+            build_session_prompt(&request.messages, None)
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+        let partial: ChatCompletionRequest = serde_json::from_value(json!({"messages":[{"role":"assistant","content":[{"type":"text","text":"prefix"},{"type":"tool_reference","name":"lookup"}]}],"continue_final_message":true})).unwrap();
+        assert!(
+            partial
+                .validate_continuation()
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+    }
+
     #[test]
     fn tool_result_identity_reaches_the_template() {
         let message: ChatMessage = serde_json::from_value(json!({

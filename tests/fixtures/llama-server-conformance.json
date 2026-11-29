@@ -157,12 +157,21 @@
         "tool_result_anthropic_parts",
         "tool_result_native_images",
         "tool_result_native_refusal",
-        "tool_result_history_identity"
+        "tool_result_history_identity",
+        "deferred_plain_refusal",
+        "deferred_flags",
+        "deferred_invalid_flags",
+        "deferred_transport_metadata",
+        "deferred_anthropic_references",
+        "deferred_template_parts",
+        "deferred_disabled_history",
+        "deferred_native_http",
+        "deferred_native_refusal"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
         "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
-        "External tool-result text/image conversion and Native VLM/text-only retry cases are source-linked definitions, not a fresh execution receipt. Deferred tool_reference typed template content and defer_loading preservation remain open; external harnesses own all tool execution."
+        "External tool-result text/images and deferred definition/reference additions have source-linked unit and Native text/VLM HTTP definitions. Fresh revision-bound execution and broader model/device/reconnect combinations remain required; external harnesses own all tool execution."
       ]
     },
     {
@@ -4368,6 +4377,105 @@
       "test": "tool_protocol::tests::declared_adapters_admit_typed_result_content_without_weakening_call_identity",
       "execution_contract": "Both declared protocol adapters; source definition requires fresh execution",
       "assertions": "Typed result parts and empty/null results pass history admission without dropping images; unknown result call IDs, duplicate results and missing call IDs still reject. Model media capability validation stays separate.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_plain_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/deferred_tools_http.rs",
+      "target": "test:deferred_tools_http",
+      "test": "native_tool_references_refuse_plain_prompts_and_partial_assistant_prefixes_without_poisoning_retry",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Plain prompts and partial assistant references refuse before SSE; ordinary and typed same-router retries succeed.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_flags": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/types.rs",
+      "target": "lib",
+      "test": "types::deferred_tool_tests::deferred_function_flag_wins_and_serializes_one_canonical_boolean",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Selected boolean flag precedence and canonical serialization, including ignored invalid sibling.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_invalid_flags": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/types.rs",
+      "target": "lib",
+      "test": "types::deferred_tool_tests::active_deferred_flag_rejects_non_boolean_with_field_context",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Nonboolean selected flag has actionable field context.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_transport_metadata": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::deferred_tool_flags_survive_responses_and_anthropic_normalization",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Flat alternate tool definitions preserve canonical deferred metadata.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_anthropic_references": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_tool_references_keep_typed_order_and_original_result_id",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Anthropic references normalize tool_name with ordered parts and original result ID.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_template_parts": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::tests::typed_references_and_deferred_definitions_reach_model_template_in_order",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Model-authored template sees ordered reference and definition metadata; raw text rejects references.",
+      "source_markers": [],
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml"
+    },
+    "deferred_disabled_history": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tool_protocol.rs",
+      "target": "lib",
+      "test": "tool_protocol::tests::historical_tool_references_keep_definitions_with_new_calls_disabled",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Both registered protocols retain historical reference definitions while generation remains disabled; undeclared references refuse.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/deferred_tools_http.rs",
+      "target": "test:deferred_tools_http",
+      "test": "native_deferred_definitions_and_typed_references_preserve_media_ids_usage_and_streams",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Real Native text/VLM template guards metadata, ordered references and call IDs; buffered/SSE and alternate text/usage agree.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "deferred_native_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/deferred_tools_http.rs",
+      "target": "test:deferred_tools_http",
+      "test": "native_invalid_deferred_flags_and_unknown_references_refuse_before_sse_then_retry",
+      "execution_contract": "Source definition requires fresh exact-revision execution; no full compatibility claim.",
+      "assertions": "Invalid flags and undeclared references refuse before SSE; same-router valid requests retry.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"

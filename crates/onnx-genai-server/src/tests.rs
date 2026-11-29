@@ -5532,13 +5532,13 @@ fn content_parts_render_images_where_they_were_written() {
     .expect("content parts parse");
 
     assert_eq!(
-        content.render(Some("<image>")),
+        content.render(Some("<image>")).unwrap(),
         "compare <image> with <image>.",
         "each image must be written where it appeared"
     );
     // Without an image contract the parts are dropped, as before; such a
     // request is rejected moments later by the admission check.
-    assert_eq!(content.render(None), "compare  with .");
+    assert_eq!(content.render(None).unwrap(), "compare  with .");
 }
 
 async fn get_body(uri: &str) -> Value {
@@ -7869,7 +7869,7 @@ mod llama_compat {
         let request: ChatCompletionRequest =
             serde_json::from_value(json!({"messages": [{"role": "user", "content": "hello"}]}))
                 .unwrap();
-        let expected = crate::build_prompt(&request);
+        let expected = crate::build_prompt(&request).unwrap();
         assert_eq!(result["prompt"], expected);
         let (status, error) = call(router, "POST", "/apply-template", json!({
             "messages": [{"role": "user", "content": "hello"}], "chat_template_kwargs": {"messages": []}

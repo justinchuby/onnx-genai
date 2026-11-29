@@ -309,7 +309,7 @@ fn anthropic_tool_content(content: Option<&Value>) -> Result<Value, ApiError> {
     }
     let mut parts = Vec::new();
     let mut text = String::new();
-    let mut has_image = false;
+    let mut keep_parts = false;
     for part in array(content.clone(), "tool_result.content")? {
         match part["type"].as_str() {
             Some("text") => {
@@ -318,17 +318,25 @@ fn anthropic_tool_content(content: Option<&Value>) -> Result<Value, ApiError> {
                 parts.push(json!({"type":"text","text":value}));
             }
             Some("image") => {
-                has_image = true;
+                keep_parts = true;
                 parts.push(anthropic_image(&part)?);
+            }
+            Some("tool_reference") => {
+                keep_parts = true;
+                parts.push(json!({"type":"tool_reference","name":string(&part["tool_name"], "tool_result.content.tool_reference.tool_name")?}));
             }
             _ => {
                 return Err(ApiError::invalid_request(
-                    "unsupported tool_result.content block; use text or image blocks, or provide a plain content string",
+                    "unsupported tool_result.content block; use text, image or tool_reference blocks, or provide a plain content string",
                 ));
             }
         }
     }
-    Ok(if has_image { json!(parts) } else { json!(text) })
+    Ok(if keep_parts {
+        json!(parts)
+    } else {
+        json!(text)
+    })
 }
 fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionRequest, ApiError> {
     let input = array(required(&mut body, "messages")?, "messages")?;
@@ -387,8 +395,12 @@ fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionReque
     if let Some(tools) = body.remove("tools") {
         let mut lowered = Vec::new();
         for tool in array(tools, "tools")? {
-            lowered.push(json!({"type":"function","function":{
-            "name":string(&tool["name"],"tools.name")?,"description":tool.get("description"),"parameters":tool["input_schema"]}}));
+            let mut definition = json!({"type":"function","function":{
+            "name":string(&tool["name"],"tools.name")?,"description":tool.get("description"),"parameters":tool["input_schema"]}});
+            if let Some(deferred) = tool.get("defer_loading") {
+                definition["defer_loading"] = deferred.clone();
+            }
+            lowered.push(definition);
         }
         body.insert("tools".into(), json!(lowered));
     }
@@ -957,6 +969,80 @@ mod transport_tests {
         let request = anthropic_request(json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"system":[{"type":"text","text":"help"}]}).as_object().unwrap().clone()).unwrap();
         assert_eq!(request.messages.len(), 2);
         assert!(anthropic_request(json!({"messages":[],"max_tokens":12,"thinking":{"type":"enabled","budget_tokens":-2}}).as_object().unwrap().clone()).is_err());
+    }
+
+    #[test]
+    fn anthropic_tool_references_keep_typed_order_and_original_result_id() {
+        let request = anthropic_request(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"model_call","content":[{"type":"text","text":"before"},{"type":"tool_reference","tool_name":"lookup"},{"type":"image","source":{"type":"url","url":"data:image/png;base64,YQ=="}},{"type":"text","text":"after"}]}]}],"max_tokens":8}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(
+            request.messages[0].tool_call_id.as_deref(),
+            Some("model_call")
+        );
+        assert_eq!(
+            serde_json::to_value(&request.messages[0].content).unwrap(),
+            json!([
+                {"type":"text","text":"before"},{"type":"tool_reference","name":"lookup"},{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},{"type":"text","text":"after"}
+            ])
+        );
+        assert!(request.has_tool_references());
+        assert!(
+            request.messages[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .render(Some("<image>"))
+                .unwrap_err()
+                .to_string()
+                .contains("tool_reference")
+        );
+        assert_eq!(
+            serde_json::to_value(
+                request.messages[0]
+                    .content
+                    .as_ref()
+                    .unwrap()
+                    .template_content(Some("<image>"))
+                    .unwrap()
+            )
+            .unwrap(),
+            json!([
+                {"type":"text","text":"before"},{"type":"tool_reference","name":"lookup"},{"type":"media_marker","text":"<image>"},{"type":"text","text":"after"}
+            ])
+        );
+        assert!(
+            anthropic_tool_content(Some(&json!([{"type":"tool_reference"}])))
+                .unwrap_err()
+                .message
+                .contains("tool_name")
+        );
+    }
+
+    #[test]
+    fn deferred_tool_flags_survive_responses_and_anthropic_normalization() {
+        for deferred in [false, true] {
+            let responses = response_request(json!({"input":"hello","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone()).unwrap();
+            let messages = anthropic_request(json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":8,"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone()).unwrap();
+            for request in [responses, messages] {
+                let tools = request.tools.unwrap();
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0].function.defer_loading, deferred);
+                assert_eq!(tools[0].function.name, "lookup");
+            }
+        }
+        let bad = json!({"messages":[],"max_tokens":8,"tools":[{"name":"lookup","input_schema":{},"defer_loading":"true"}]});
+        assert!(
+            anthropic_request(bad.as_object().unwrap().clone())
+                .unwrap_err()
+                .message
+                .contains("defer_loading")
+        );
+        let bad = json!({"input":"hello","tools":[{"type":"function","name":"lookup","defer_loading":null}]});
+        assert!(
+            response_request(bad.as_object().unwrap().clone())
+                .unwrap_err()
+                .message
+                .contains("defer_loading")
+        );
     }
 
     #[test]
