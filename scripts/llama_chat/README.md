@@ -67,3 +67,18 @@ The conformance inventory links this driver as `browser_separate_official_ui`,
 separately from embedded chat and blank-page CORS tests. A definition or source
 inventory is not a passing browser receipt. A successful final receipt requires
 all assertions plus `staticUiObservation.unknown: 0` and `dropped: 0`.
+
+Audio attachment acceptance uses the actual official file menu and file chooser:
+
+```sh
+node scripts/test_llama_audio_ui.mjs /path/to/playwright/index.mjs \
+  /path/to/onnx-genai /tmp/audio-ui-receipt.json /tmp/audio-ui
+```
+
+The three fresh conversations upload WAV silence, MP3 signal and Ogg signal.
+WAV/MP3 bytes reach the Native server unchanged; the official application uses
+its own AudioContext conversion for Ogg. The driver checks real audio-dependent
+model output, displayed SSE text and actual selected-token metrics. It uses the
+maintained synthetic audio model, unmodified frontend assets and an explicit
+Native CPU worker. History, multiple attachments, live recording, recognition
+quality and other model/device/browser combinations require separate acceptance.
