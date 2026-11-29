@@ -1,0 +1,9 @@
+    Finished `test` profile [unoptimized] target(s) in 0.13s
+     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_cpu-d7c0f567211e4c44)
+
+running 2 tests
+test kernels::softmax::softmax_neon::bounded_tests::bounded_exp_domain_rejects_repairs_and_preserves_general_bits ... ok
+test kernels::softmax::softmax_neon::bounded_tests::bounded_row_candidate_preserves_bits_tails_and_repair_rows ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2445 filtered out; finished in 0.48s
+

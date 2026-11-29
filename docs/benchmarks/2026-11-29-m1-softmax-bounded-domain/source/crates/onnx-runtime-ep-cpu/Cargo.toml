@@ -1,0 +1,179 @@
+[package]
+name = "onnx-runtime-ep-cpu"
+description = "CPU execution provider for the ORT 2.0 runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "cpu", "execution-provider", "inference", "runtime"]
+categories = ["science", "hardware-support"]
+
+[features]
+default = ["full"]
+# Default-on compatibility umbrella. Minimal builds disable defaults and select
+# only the capability groups emitted by the operator-selection manifest.
+full = [
+    "ops-core",
+    "ops-elementwise",
+    "ops-reduction",
+    "ops-transformer",
+    "ops-cnn",
+    "ops-quantized",
+    "ops-sequence",
+]
+ops-core = []
+ops-elementwise = []
+ops-reduction = []
+ops-transformer = []
+# Phase 1 representative fully-gated group.
+ops-cnn = []
+ops-quantized = []
+ops-sequence = []
+# Opt-in vendored MLAS f32/quantized kernels. Kept off by default, and it stays
+# off: the production CPU EP is native. MLAS is a *research reference* we
+# measure our own kernels against and absorb capability from — it is never
+# linked into, activated in, or routed to by a default build. See
+# `docs/performance/CPU_MLAS_MIGRATION.md`, and
+# `crates/onnx-runtime-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`,
+# which falsifies the claim rather than restating it.
+mlas = ["dep:mlas-sys"]
+# Temporary: within-GroupQueryAttention phase timing (widen/present/attn/out),
+# gated further at runtime by ONNX_GENAI_PROFILE_GQA=1. Off by default; adds no
+# code to production builds.
+gqa_phase_profile = []
+# Test-only rendezvous and accounting used to prove same-session Einsum overlap.
+# Shipped builds do not enable this, so the production kernel has no probe load
+# and cannot be armed through the plugin ABI.
+einsum_concurrency_probe = []
+tracing = ["dep:onnx-runtime-tracer", "dep:tracing-crate"]
+
+[dependencies]
+onnx-runtime-memory-api = { workspace = true }
+onnx-runtime-ir = { workspace = true }
+onnx-runtime-ep-api = { workspace = true }
+onnx-runtime-memory-governor = { workspace = true }
+onnx-runtime-optimizer = { workspace = true }
+onnx-runtime-quantization = { workspace = true }
+mlas-sys = { workspace = true, optional = true }
+onnx-runtime-loader = { workspace = true }
+onnx-runtime-tracer = { workspace = true, optional = true }
+tracing-crate = { package = "tracing", version = "0.1", optional = true }
+thiserror = { workspace = true }
+half = { workspace = true }
+rayon = "1"
+num-traits = "0.2"
+smallvec = { workspace = true }
+libc = "0.2"
+# Pure-Rust libm (no FFI, no `cc`): supplies the correctly-rounded `erf` used by
+# the `Erf` op and the fused `Gelu` kernel. A polynomial approximation was ~1e-9
+# off near zero and failed the upstream conformance suite's tight tolerance.
+libm = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+# Linux and Android use the crate-local, syscall-ABI-typed futex wrapper. Other
+# platforms retain atomic-wait's __ulock/WaitOnAddress/_umtx implementations.
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
+atomic-wait = "1"
+
+# Windows NUMA topology discovery (GetLogicalProcessorInformationEx) and
+# per-thread pinning (SetThreadGroupAffinity), with the process's allowed CPU
+# set read via GetThreadGroupAffinity. Already present transitively in the
+# workspace lock; gated to Windows targets so no non-Windows build pulls it in.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Kernel",
+] }
+
+[dev-dependencies]
+onnx-runtime-quantization = { workspace = true, features = ["test-conformance"] }
+criterion = "0.5"
+onnx-runtime-einsum-conformance = { workspace = true }
+onnx-runtime-hostmon = { workspace = true }
+onnx-runtime-operator-selection = { workspace = true }
+
+[[bench]]
+name = "half_prefill_route_ab"
+harness = false
+
+[[bench]]
+name = "half_decode_gemv_ab"
+harness = false
+
+[[bench]]
+name = "int4_prefill_route_ab"
+harness = false
+
+[[bench]]
+name = "int4_decode_loop_ab"
+harness = false
+
+# The gap-aware companion to `int4_decode_loop_ab`: same workload, verbatim,
+# with a configurable inter-token gap. `int4_decode_loop_ab` is its zero-gap
+# row, which is the one workload where parking can never pay off -- so the
+# blocktime window cannot be tuned from it.
+[[bench]]
+name = "decode_gap_park_ab"
+harness = false
+
+[[bench]]
+name = "int4_acc0_attribution"
+harness = false
+
+[[bench]]
+name = "int8_prefill_route_ab"
+harness = false
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[[bench]]
+name = "activation_bench"
+harness = false
+
+[[bench]]
+name = "gqa_decode"
+harness = false
+
+[[bench]]
+name = "einsum"
+harness = false
+
+[[bench]]
+name = "sdpa_simd"
+harness = false
+
+[[bench]]
+name = "matmul_nbits_prefill_ab"
+
+# The absorption gate. Native and the MLAS reference in one binary, interleaved,
+# so a claimed native win is measured against the route it claims to replace.
+# Requires `--features mlas`; with MLAS absent it reports native-only and says
+# so rather than inventing a comparison.
+[[bench]]
+name = "native_vs_mlas"
+harness = false
+
+[[bench]]
+name = "bounded_expert_bench"
+harness = false
+
+[[bench]]
+name = "weight_admission_ab"
+harness = false
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "nbits_input_workspace_ab"
+harness = false
+
+[[bench]]
+name = "nbits_prefill_workspace_ab"
+harness = false

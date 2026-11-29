@@ -1,0 +1,80 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-bounded-0.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "cafcd8ac0682dbd44e7d35c1ac6bdd33f76dd5b4c05e26424b92225992483516"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::softmax::softmax_neon::bounded_tests::bounded_exp_domain_rejects_repairs_and_preserves_general_bits",
+      "--",
+      "--exact",
+      "--list"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-bounded-1.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "cafcd8ac0682dbd44e7d35c1ac6bdd33f76dd5b4c05e26424b92225992483516"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "kernels::softmax::softmax_neon::bounded_tests::bounded_exp_domain_rejects_repairs_and_preserves_general_bits",
+      "--",
+      "--exact",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-bounded-2.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "cafcd8ac0682dbd44e7d35c1ac6bdd33f76dd5b4c05e26424b92225992483516"
+    }
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-cpu",
+      "--lib",
+      "--tests",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "log": "/tmp/nxrt-softmax-bounded-3.log",
+    "source_sha256": {
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs": "71f2820fda6e3113a4bd708a71c110ff229d633d0108be7fca39074e2ae185f9",
+      "crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_bounded_tests.rs": "cafcd8ac0682dbd44e7d35c1ac6bdd33f76dd5b4c05e26424b92225992483516"
+    }
+  }
+]
