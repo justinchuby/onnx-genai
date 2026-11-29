@@ -59,6 +59,50 @@ impl KernelFactory for FusedMatMulBiasFactory {
 }
 
 impl Kernel for FusedMatMulBiasKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+            )
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            super::matmul::wide::workspace(inputs, outputs, true)?,
+        ))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        check_arity("FusedMatMulBias", inputs, outputs, 3, 3, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::matmul(
+                "FusedMatMulBias",
+                inputs,
+                outputs,
+                false,
+                workspace,
+            );
+        }
+        self.execute(inputs, outputs)
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.prepack.set_constant_inputs(constant_inputs);
     }
@@ -75,6 +119,9 @@ impl Kernel for FusedMatMulBiasKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("FusedMatMulBias", inputs, outputs, 3, 3, 1)?;
+        if super::matmul::wide::required(inputs, outputs) {
+            return super::matmul::wide::matmul("FusedMatMulBias", inputs, outputs, false, None);
+        }
 
         // FP16 storage GEMV fast path for FusedMatMulBias:
         // When B is a constant Float16 weight and M=1 (decode), GEMV directly

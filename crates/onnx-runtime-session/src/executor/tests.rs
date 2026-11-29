@@ -16461,114 +16461,151 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
             self.0.available(tier)
         }
     }
-    for nodes in [1usize, 2] {
-        let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
-        let a = graph.create_named_value("a", DataType::Float64, vec![]);
-        graph.mark_value_shape_unknown(a);
-        graph.add_input(a);
-        let b = graph.create_named_value("b", DataType::Float64, static_shape([3, 2]));
-        graph.initializers.insert(
-            b,
-            WeightRef::Inline(
-                onnx_runtime_ir::TensorData::from_raw(
-                    DataType::Float64,
-                    vec![3, 2],
-                    [0.5f64.to_le_bytes(); 6].concat(),
-                )
-                .into(),
-            ),
-        );
-        for index in 0..nodes {
-            let y = graph.create_named_value(format!("y{index}"), DataType::Float64, vec![]);
-            graph.mark_value_shape_unknown(y);
-            graph.add_output(y);
-            graph.insert_node(Node::new(
-                NodeId(index as u32),
-                "MatMul",
-                vec![Some(a), Some(b)],
-                vec![y],
-            ));
-        }
-        let expected = 24 * nodes as u64;
-        assert_eq!(
-            onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(&graph),
-            expected
-        );
-        // Enough for four node/session owners, too small for an optional native
-        // SGEMM panel. No pressure registration can hide duplicate preparation
-        // or let a denied optional pack evict another node's idle dense payload.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let retains_transpose = onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
-            == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate;
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let retains_transpose = false;
-        let books = FixedBooks(LedgerGovernor::new(LeaseLedger::new(
-            0,
-            if retains_transpose { 192 } else { 96 },
-            0,
-        )));
-        let memory =
-            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
-        let resources =
-            onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
-        let cpu: Arc<dyn ExecutionProvider> =
-            Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-        let mut executor = Executor::build(
-            graph.clone(),
-            Arc::new(WeightStore::new()),
-            cpu.clone(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(books.used(Tier::Host), 0);
-        let mut resident_expected = expected;
-        for m in [3, 1, 5, 2, 4, 1] {
-            if retains_transpose && m == 1 {
-                resident_expected = 2 * expected;
+    // Half conversions retain the original exact per-node/peer budgets. F64
+    // must instead execute all shapes under zero narrowed-weight capacity.
+    for weight_dtype in [DataType::BFloat16, DataType::Float64] {
+        let activation_dtype = if weight_dtype == DataType::Float64 {
+            DataType::Float64
+        } else {
+            DataType::Float32
+        };
+        for nodes in [1usize, 2] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 24);
+            let a = graph.create_named_value("a", activation_dtype, vec![]);
+            graph.mark_value_shape_unknown(a);
+            graph.add_input(a);
+            let b = graph.create_named_value("b", weight_dtype, static_shape([3, 2]));
+            graph.initializers.insert(
+                b,
+                WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        weight_dtype,
+                        vec![3, 2],
+                        if weight_dtype == DataType::Float64 {
+                            [0.5f64.to_le_bytes(); 6].concat()
+                        } else {
+                            [half::bf16::from_f32(0.5).to_le_bytes(); 6].concat()
+                        },
+                    )
+                    .into(),
+                ),
+            );
+            for index in 0..nodes {
+                let y = graph.create_named_value(format!("y{index}"), activation_dtype, vec![]);
+                graph.mark_value_shape_unknown(y);
+                graph.add_output(y);
+                graph.insert_node(Node::new(
+                    NodeId(index as u32),
+                    "MatMul",
+                    vec![Some(a), Some(b)],
+                    vec![y],
+                ));
             }
-            let input = Tensor::from_raw(
-                DataType::Float64,
-                vec![m, 3],
-                &vec![0.25f64.to_le_bytes(); m * 3].concat(),
+            let expected = if weight_dtype == DataType::Float64 {
+                0
+            } else {
+                24 * nodes as u64
+            };
+            assert_eq!(
+                onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(&graph),
+                expected
+            );
+            // Enough for four node/session owners, too small for an optional native
+            // SGEMM panel. No pressure registration can hide duplicate preparation
+            // or let a denied optional pack evict another node's idle dense payload.
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let retains_transpose = weight_dtype != DataType::Float64
+                && onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
+                    == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate;
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let retains_transpose = false;
+            let books = FixedBooks(LedgerGovernor::new(LeaseLedger::new(
+                0,
+                if weight_dtype == DataType::Float64 {
+                    0
+                } else if retains_transpose {
+                    192
+                } else {
+                    96
+                },
+                0,
+            )));
+            let memory =
+                onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13))
+                    .unwrap();
+            let resources =
+                onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+            let cpu: Arc<dyn ExecutionProvider> =
+                Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+            let mut executor = Executor::build(
+                graph.clone(),
+                Arc::new(WeightStore::new()),
+                cpu.clone(),
+                None,
             )
             .unwrap();
-            let outputs = executor.run(&[("a", &input)]).unwrap();
-            assert_eq!(outputs.len(), nodes);
-            for output in &outputs {
-                assert_eq!(output.shape, [m, 2]);
+            assert_eq!(books.used(Tier::Host), 0);
+            let mut resident_expected = expected;
+            for m in [3, 1, 5, 2, 4, 1] {
+                if retains_transpose && m == 1 {
+                    resident_expected = 2 * expected;
+                }
+                let input = Tensor::from_raw(
+                    activation_dtype,
+                    vec![m, 3],
+                    &if activation_dtype == DataType::Float64 {
+                        vec![0.25f64.to_le_bytes(); m * 3].concat()
+                    } else {
+                        vec![0.25f32.to_le_bytes(); m * 3].concat()
+                    },
+                )
+                .unwrap();
+                let outputs = executor.run(&[("a", &input)]).unwrap();
+                assert_eq!(outputs.len(), nodes);
+                for output in &outputs {
+                    assert_eq!(output.shape, [m, 2]);
+                    assert_eq!(
+                        output.as_bytes(),
+                        if activation_dtype == DataType::Float64 {
+                            vec![0.375f64.to_le_bytes(); m * 2].concat()
+                        } else {
+                            vec![0.375f32.to_le_bytes(); m * 2].concat()
+                        }
+                    );
+                }
                 assert_eq!(
-                    output.as_bytes(),
-                    vec![0.375f64.to_le_bytes(); m * 2].concat()
+                    books.used(Tier::Host),
+                    resident_expected,
+                    "activation shape changes cannot multiply node-owned weights"
                 );
             }
+            assert!(
+                executor.cache.stats().entries >= 2 * nodes,
+                "the fixture must compile multiple shape variants per node"
+            );
+            let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None).unwrap();
+            let input = Tensor::from_raw(
+                activation_dtype,
+                vec![1, 3],
+                &if activation_dtype == DataType::Float64 {
+                    [0.25f64.to_le_bytes(); 3].concat()
+                } else {
+                    [0.25f32.to_le_bytes(); 3].concat()
+                },
+            )
+            .unwrap();
+            assert_eq!(peer.run(&[("a", &input)]).unwrap().len(), nodes);
             assert_eq!(
                 books.used(Tier::Host),
-                resident_expected,
-                "activation shape changes cannot multiply node-owned weights"
+                resident_expected + expected,
+                "the decode-only peer owns one independent final B representation"
             );
+            drop(executor);
+            assert_eq!(books.used(Tier::Host), expected);
+            drop(peer);
+            assert_eq!(books.used(Tier::Host), 0);
         }
-        assert!(
-            executor.cache.stats().entries >= 2 * nodes,
-            "the fixture must compile multiple shape variants per node"
-        );
-        let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None).unwrap();
-        let input = Tensor::from_raw(
-            DataType::Float64,
-            vec![1, 3],
-            &[0.25f64.to_le_bytes(); 3].concat(),
-        )
-        .unwrap();
-        assert_eq!(peer.run(&[("a", &input)]).unwrap().len(), nodes);
-        assert_eq!(
-            books.used(Tier::Host),
-            resident_expected + expected,
-            "the decode-only peer owns one independent final B representation"
-        );
-        drop(executor);
-        assert_eq!(books.used(Tier::Host), expected);
-        drop(peer);
-        assert_eq!(books.used(Tier::Host), 0);
     }
 }
 

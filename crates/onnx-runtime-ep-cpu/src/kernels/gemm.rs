@@ -300,6 +300,9 @@ impl Kernel for GemmKernel {
         inputs: &[TensorMetadata<'_>],
         _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        if matmul::wide::metadata_required(inputs, _outputs) {
+            return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
+        }
         let plan = self.layout_plan(inputs, None)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
@@ -318,6 +321,11 @@ impl Kernel for GemmKernel {
         _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        if matmul::wide::required(inputs, _output_views) {
+            return Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+                matmul::wide::workspace(inputs, _output_views, self.beta != 0.0)?,
+            ));
+        }
         let plan = self.layout_plan(metadata, Some(inputs))?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
@@ -383,6 +391,23 @@ impl GemmKernel {
         if let Some(c) = bias {
             validate_bias(c.shape, y_shape).map_err(EpError::KernelFailed)?;
         }
+
+        if matmul::wide::required(inputs, outputs) {
+            return matmul::wide::execute(
+                "Gemm",
+                inputs,
+                &mut outputs[0],
+                matmul::wide::Epilogue {
+                    alpha: self.alpha as f64,
+                    beta: self.beta as f64,
+                    relu: false,
+                    transpose_a: geometry.axes.trans_a,
+                    transpose_b: self.trans_b,
+                },
+                workspace,
+            );
+        }
+
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             // Conventional roofline estimate: one multiply and one add per GEMM
             // contraction, plus scale-and-add for each optional bias output.
@@ -885,7 +910,7 @@ mod tests {
             prepack: MatMulPrepack::new(resources),
         };
         kernel.set_constant_inputs(&[true, false]);
-        let a = Owned::f64(&[3, 2], &[0.25; 6]);
+        let a = Owned::bf16(&[3, 2], &[0.25; 6]);
         let b = Owned::f32(&[3, 2], &[0.5; 6]);
         let mut out = Owned::zeros_f32(&[2, 2]);
         kernel
@@ -919,7 +944,7 @@ mod tests {
             nd: false,
             prepack: MatMulPrepack::default(),
         };
-        let mut a = Owned::f64(&[3, 2], &[1., 2., 3., 4., 5., 6.]);
+        let mut a = Owned::bf16(&[3, 2], &[1., 2., 3., 4., 5., 6.]);
         let b = Owned::f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.]);
         let mut out = Owned::zeros_f32(&[2, 4]);
         let metadata = [
@@ -938,9 +963,9 @@ mod tests {
             72,
         );
         for scale in [1., 2.] {
-            a = Owned::f64(
+            a = Owned::bf16(
                 &[3, 2],
-                &(1..=6).map(|v| v as f64 * scale).collect::<Vec<_>>(),
+                &(1..=6).map(|v| v as f32 * scale).collect::<Vec<_>>(),
             );
             kernel
                 .execute_with_workspace(
@@ -951,7 +976,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 out.to_f32(),
-                [1., 3., 5., 9., 2., 4., 6., 12.].map(|v| v * scale as f32)
+                [1., 3., 5., 9., 2., 4., 6., 12.].map(|v| v * scale)
             );
         }
         assert_eq!(
