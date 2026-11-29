@@ -61,6 +61,8 @@ impl Engine {
         input_ids: &[TokenId],
         options: EmbeddingOptions,
     ) -> anyhow::Result<Vec<f32>> {
+        let _phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         if input_ids.is_empty() {
             anyhow::bail!("embedding input must contain at least one token");
         }

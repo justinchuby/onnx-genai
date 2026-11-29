@@ -1074,3 +1074,154 @@ mod tests {
         assert!(output.contains("onnx_genai_kv_paging_applicable 0"));
     }
 }
+
+/// llama.cpp b12843 names, backed by execution observations rather than aliases
+/// of this module's request/result counters. Durations are provider active work.
+#[cfg(feature = "metrics")]
+pub(crate) fn encode_llama_execution(
+    s: &onnx_genai_engine::execution_metrics::ExecutionSnapshot,
+) -> String {
+    fn item(
+        output: &mut String,
+        name: &str,
+        kind: &str,
+        help: &str,
+        value: impl std::fmt::Display,
+    ) {
+        writeln!(
+            output,
+            "# HELP llamacpp:{name} {help}\n# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}"
+        )
+        .expect("String write");
+    }
+    let mut output = String::new();
+    let complete = s.incomplete_observations == 0 && s.unclassified_forwards == 0;
+    gauge(
+        &mut output,
+        "onnx_genai_llama_metrics_complete",
+        "Execution observation coverage is complete for all work observed by this server authority.",
+        u64::from(complete),
+    );
+    counter(
+        &mut output,
+        "onnx_genai_llama_metrics_unclassified_forwards_total",
+        "Real forwards lacking an explicit phase; llama families are unavailable instead of reporting fabricated zeros.",
+        s.unclassified_forwards,
+    );
+    counter(
+        &mut output,
+        "onnx_genai_llama_metrics_incomplete_observations_total",
+        "Missing or foreign execution authority/occupancy observations.",
+        s.incomplete_observations,
+    );
+    if !complete {
+        return output;
+    }
+    for (name, help, value) in [
+        (
+            "prompt_tokens_total",
+            "Number of prompt tokens processed, excluding cached tokens",
+            s.prompt_tokens,
+        ),
+        (
+            "prompt_tokens_cached_total",
+            "Number of prompt tokens reused from the cache",
+            s.cached_tokens,
+        ),
+        (
+            "tokens_predicted_total",
+            "Number of generation tokens selected",
+            s.predicted_tokens,
+        ),
+        (
+            "n_decode_total",
+            "Actual ordinary decoder forwards, excluding speculative verification and multimodal work",
+            s.ordinary_forwards,
+        ),
+        (
+            "n_tokens_max",
+            "Largest observed sequence length (prompt + generation)",
+            s.maximum_context,
+        ),
+        (
+            "spec_decode_num_draft_tokens_total",
+            "Speculative: Total draft tokens actually proposed",
+            s.draft_tokens,
+        ),
+        (
+            "spec_decode_num_accepted_tokens_total",
+            "Speculative: Total draft tokens accepted by the target",
+            s.accepted_tokens,
+        ),
+        (
+            "spec_decode_num_drafts_total",
+            "Speculative: Total completed target verification steps",
+            s.verification_steps,
+        ),
+    ] {
+        item(&mut output, name, "counter", help, value);
+    }
+    item(
+        &mut output,
+        "prompt_seconds_total",
+        "counter",
+        "Total active provider prompt processing seconds",
+        s.prompt_ns as f64 / 1e9,
+    );
+    item(
+        &mut output,
+        "tokens_predicted_seconds_total",
+        "counter",
+        "Total active provider generation processing seconds",
+        s.predicted_ns as f64 / 1e9,
+    );
+    let rate = |tokens: u64, nanos: u64| {
+        if nanos == 0 {
+            0.0
+        } else {
+            tokens as f64 * 1e9 / nanos as f64
+        }
+    };
+    item(
+        &mut output,
+        "prompt_tokens_seconds",
+        "gauge",
+        "Prompt throughput over work since the preceding scrape",
+        rate(s.window_prompt_tokens, s.window_prompt_ns),
+    );
+    item(
+        &mut output,
+        "predicted_tokens_seconds",
+        "gauge",
+        "Generation throughput excluding each request's first token, since the preceding scrape",
+        rate(s.window_generation_steps, s.window_generation_ns),
+    );
+    item(
+        &mut output,
+        "requests_processing",
+        "gauge",
+        "Number of processing inference requests",
+        s.processing,
+    );
+    item(
+        &mut output,
+        "requests_deferred",
+        "gauge",
+        "Number of queued inference requests",
+        s.deferred,
+    );
+    item(
+        &mut output,
+        "n_busy_slots_per_decode",
+        "gauge",
+        "Actual busy requests sampled per ordinary decoder forward",
+        s.busy_slots as f64 / s.ordinary_forwards.max(1) as f64,
+    );
+    if !s.accepted_positions.is_empty() {
+        output.push_str("# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per actual draft position\n# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter\n");
+        for (position, value) in s.accepted_positions.iter().enumerate() {
+            writeln!(output,"llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position=\"{position}\"}} {value}").expect("String write");
+        }
+    }
+    output
+}

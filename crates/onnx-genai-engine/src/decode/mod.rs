@@ -214,6 +214,31 @@ impl DecodeRunner {
     }
 }
 
+// A logical provider step is the narrowest exposed ORT execution boundary.
+// Keep each physical step distinct (static-cache decode may loop), and disclose
+// unknown completed work when this boundary fails during internal binding/readback.
+fn observed_provider_step<T>(
+    tokens: usize,
+    total_len: usize,
+    run: impl FnOnce() -> onnx_genai_ort::Result<T>,
+) -> onnx_genai_ort::Result<T> {
+    let observation = crate::execution_metrics::ForwardObservation::new(
+        crate::execution_metrics::ExecutedTokens(tokens),
+        crate::execution_metrics::SequenceLength(total_len),
+        crate::execution_metrics::ForwardRows(1),
+    );
+    match run() {
+        Ok(value) => {
+            observation.completed();
+            Ok(value)
+        }
+        Err(error) => {
+            crate::execution_metrics::uncovered_operation();
+            Err(error)
+        }
+    }
+}
+
 impl DecodeBackend for DecodeSession<'static> {
     fn decode(&mut self, token_ids: &[TokenId], past_len: usize) -> anyhow::Result<LogitsBatch> {
         let total_len = past_len + token_ids.len();
@@ -225,7 +250,9 @@ impl DecodeBackend for DecodeSession<'static> {
         let position_ids = (past_len..total_len)
             .map(|pos| i64::try_from(pos).context("position id exceeds i64 range"))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let logits = self.step(&input_ids, &attention_mask, &position_ids)?;
+        let logits = observed_provider_step(token_ids.len(), total_len, || {
+            self.step(&input_ids, &attention_mask, &position_ids)
+        })?;
         let _extract = onnx_genai_ort::prof_span!("engine.logits_to_vec");
         extract_logits_value_sequence(&logits).map(LogitsBatch::from_host_rows)
     }
@@ -246,7 +273,9 @@ impl DecodeBackend for DecodeSession<'static> {
             .map(|pos| i64::try_from(pos).context("position id exceeds i64 range"))
             .collect::<anyhow::Result<Vec<_>>>()?;
         drop(prepare_span);
-        let token = self.step_argmax(&input_ids, &attention_mask, &position_ids)?;
+        let token = observed_provider_step(token_ids.len(), total_len, || {
+            self.step_argmax(&input_ids, &attention_mask, &position_ids)
+        })?;
         Ok(Some(token))
     }
 
@@ -269,11 +298,10 @@ impl DecodeBackend for DecodeSession<'static> {
         let position_ids = (past_len..total_len)
             .map(|pos| i64::try_from(pos).context("position id exceeds i64 range"))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Some(self.step_sampled(
-            &input_ids,
-            &attention_mask,
-            &position_ids,
-            params,
+        Ok(Some(observed_provider_step(
+            token_ids.len(),
+            total_len,
+            || self.step_sampled(&input_ids, &attention_mask, &position_ids, params),
         )?))
     }
 
@@ -292,14 +320,19 @@ impl DecodeBackend for StaticCacheDecodeSession<'static> {
             let position_ids = (0..input_ids.len())
                 .map(|pos| i64::try_from(pos).context("position id exceeds i64 range"))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let logits = self.prefill(&input_ids, &position_ids)?;
+            let logits = observed_provider_step(input_ids.len(), input_ids.len(), || {
+                self.prefill(&input_ids, &position_ids)
+            })?;
             extract_logits_value_sequence(&logits).map(LogitsBatch::from_host_rows)
         } else {
             let mut logits = Vec::with_capacity(input_ids.len());
             for &token in &input_ids {
                 let pos =
                     i64::try_from(self.current_len()).context("position id exceeds i64 range")?;
-                let value = self.step(&[token], &[pos])?;
+                let value =
+                    observed_provider_step(1, self.current_len().saturating_add(1), || {
+                        self.step(&[token], &[pos])
+                    })?;
                 logits.push(extract_logits_value_next(&value)?);
             }
             Ok(LogitsBatch::from_host_rows(logits))

@@ -338,6 +338,7 @@ mod tests {
             },
             1,
             8,
+            Arc::new(Default::default()),
         )
         .unwrap()
         .0

@@ -1654,6 +1654,8 @@ impl Engine {
         control: Option<crate::pipeline::GenerationControl>,
         mut admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
+        let _phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         self.require_workflow_execution_admitted()?;
         let unavailable = |reason: String| PackageExecutionError::PrefillUnavailable { reason };
         if !self.holds_decode_core() {
@@ -1788,6 +1790,9 @@ impl Engine {
                                 elapsed: std::time::Duration::ZERO,
                             })?;
                         }
+                        crate::execution_metrics::cached(crate::execution_metrics::ExecutedTokens(
+                            prefix_cache_hit_len,
+                        ));
                         let started = std::time::Instant::now();
                         // This also runs a no-KV decoder: ensure_session_kv_current
                         // alone would skip its entire forward pass.
@@ -1923,6 +1928,7 @@ impl Engine {
                 } else if reused < native.current_len() {
                     native.rewind(reused)?;
                 }
+                crate::execution_metrics::cached(crate::execution_metrics::ExecutedTokens(reused));
                 let pending = &tokens[reused..];
                 if let Some(control) = control {
                     control.report_prompt_progress(crate::pipeline::PromptProgress {
@@ -2942,7 +2948,7 @@ impl Engine {
                     "decoder timing journal does not match the generated token stream; refusing to commit divergent measurements");
             }
             if !exceeded_context_limit(state.tokens.len(), max_context) {
-                self.ensure_session_kv_current(session_id, &mut state)?;
+                self.ensure_generated_kv_current(session_id, &mut state, result.token_ids.len())?;
             }
             result.budget_cap = budget_cap;
             result.retained_cache_tokens = if self.kv_model.is_some() {
@@ -3539,6 +3545,9 @@ impl Engine {
     }
 
     pub(crate) fn validate_adapter_request(&self, options: &GenerateOptions) -> anyhow::Result<()> {
+        if let Some(ticket) = &options.execution_ticket {
+            ticket.start()?;
+        }
         if let Some(selection) = &options.adapter_selection {
             anyhow::ensure!(
                 self.adapter_service().is_some() || selection.rows.iter().all(Vec::is_empty),
@@ -3733,6 +3742,7 @@ impl Engine {
         state: &mut EngineSession,
         prompt_tokens: &[TokenId],
     ) -> anyhow::Result<usize> {
+        let _phase = crate::execution_metrics::prompt_if_unclassified();
         if self.connector.is_active() {
             self.connector.reset_stats();
         }
@@ -4255,7 +4265,11 @@ impl Engine {
             )?;
             active.cursor.finish(&self.workflow)?;
             if !exceeded_context_limit(active.state.tokens.len(), active.max_context) {
-                self.ensure_session_kv_current(active.session_id, &mut active.state)?;
+                self.ensure_generated_kv_current(
+                    active.session_id,
+                    &mut active.state,
+                    active.generated_tokens.len(),
+                )?;
             }
             Ok(())
         })();
@@ -4322,11 +4336,43 @@ impl Engine {
         ort_session_has_recurrent_state(session, io)
     }
 
+    /// Complete the committed sequence's physical KV after generation. This
+    /// consumes already-selected output tokens; it is real generation work,
+    /// not another prompt evaluation or another token selection.
+    fn ensure_generated_kv_current(
+        &mut self,
+        session_id: SessionId,
+        state: &mut EngineSession,
+        generated_tokens: usize,
+    ) -> anyhow::Result<()> {
+        if !state.decode_state.use_kv || state.kv_token_count >= state.tokens.len() {
+            return Ok(());
+        }
+        let prompt_end = state.tokens.len().checked_sub(generated_tokens)
+            .context("generation finalization output count exceeds its committed sequence; preserve the prompt/output boundary when committing decoder tokens")?;
+        let class = if generated_tokens == 0 {
+            crate::execution_metrics::ExecutionClass::Prompt
+        } else if state.kv_token_count >= prompt_end {
+            crate::execution_metrics::ExecutionClass::Generation
+        } else {
+            // A single pending physical step would straddle unknown prompt and
+            // output provenance. Do not silently classify it as all prompt or
+            // all generation while claiming complete metrics.
+            crate::execution_metrics::uncovered_operation();
+            crate::execution_metrics::ExecutionClass::Unclassified
+        };
+        let _phase = crate::execution_metrics::phase(class);
+        let rate = crate::execution_metrics::rate_step();
+        let _binding = rate.enter();
+        self.ensure_session_kv_current(session_id, state)
+    }
+
     fn ensure_session_kv_current(
         &mut self,
         session_id: SessionId,
         state: &mut EngineSession,
     ) -> anyhow::Result<()> {
+        let _phase = crate::execution_metrics::prompt_if_unclassified();
         while state.decode_state.use_kv && state.kv_token_count < state.tokens.len() {
             let _ = next_session_token_logits(
                 self.session

@@ -5225,3 +5225,44 @@ fn growing_an_empty_cpu_kv_cache_carries_nothing() {
     assert_eq!(binding.physical_shape(), [1, heads, 100, head_dim]);
     assert_eq!(binding.logical_shape(), [1, heads, 0, head_dim]);
 }
+
+/// Hardware-only tests never pass by skipping a missing runtime/device.
+#[cfg(feature = "native-cuda")]
+#[test]
+#[ignore = "requires a real native CUDA device; run explicitly on the CUDA host"]
+fn cuda_prefill_only_marks_compatibility_metrics_unavailable() -> anyhow::Result<()> {
+    use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
+    let metrics = std::sync::Arc::new(ExecutionMetrics::default());
+    let _worker = ExecutionObservation::Enabled(metrics.clone()).enter_worker();
+    let owner = metrics.queued();
+    owner.start()?;
+    let mut decoder = capture_safe_cuda_decoder(false, 16)?;
+    decoder.prefill_prefix(&[3, 5])?;
+    assert!(decoder.current_len() > 0);
+    assert!(
+        metrics.snapshot().incomplete_observations > 0,
+        "prefill bypasses NativeLoopAdapter and must still disclose CUDA coverage"
+    );
+    Ok(())
+}
+#[cfg(feature = "native-cuda")]
+#[test]
+#[ignore = "requires a real native CUDA device; run explicitly on the CUDA host"]
+fn cuda_verification_only_marks_compatibility_metrics_unavailable() -> anyhow::Result<()> {
+    // Prepare the physical prefix outside any observer so this assertion proves
+    // the verify-only path itself, rather than inheriting a prefill diagnostic.
+    let mut decoder = capture_safe_cuda_decoder(false, 16)?;
+    decoder.prefill_prefix(&[3, 5])?;
+    use crate::execution_metrics::{ExecutionMetrics, ExecutionObservation};
+    let metrics = std::sync::Arc::new(ExecutionMetrics::default());
+    let _worker = ExecutionObservation::Enabled(metrics.clone()).enter_worker();
+    let owner = metrics.queued();
+    owner.start()?;
+    let rows = decoder.decode_verify(&[7, 9], 2)?;
+    assert!(!rows.is_empty());
+    assert!(
+        metrics.snapshot().incomplete_observations > 0,
+        "verification bypasses NativeLoopAdapter and must still disclose CUDA coverage"
+    );
+    Ok(())
+}

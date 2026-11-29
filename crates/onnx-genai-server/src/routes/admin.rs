@@ -517,7 +517,19 @@ pub(crate) async fn admin_unload_model(
 pub(crate) async fn prometheus_metrics(
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
+    if !state.config.endpoint_metrics {
+        return Err(ApiError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            kind: "not_supported_error",
+            message: "metrics endpoint is disabled; start nxrt serve with --metrics to enable it"
+                .into(),
+            retry_after_secs: None,
+        });
+    }
     let mut output = crate::metrics::encode_prometheus();
+    output.push_str(&crate::metrics::encode_llama_execution(
+        &state.config.execution_metrics.scrape(),
+    ));
     let handle = state.registry.any_loaded().map_err(map_registry_error)?;
 
     // Read the KV mirror before awaiting the governor snapshot. The mirror is a
@@ -547,10 +559,20 @@ pub(crate) async fn prometheus_metrics(
         output.push_str(&crate::metrics::encode_mapped_growth(&metrics));
     }
     Ok((
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8".to_owned(),
+            ),
+            (
+                axum::http::HeaderName::from_static("process-start-time-unix"),
+                state
+                    .config
+                    .execution_metrics
+                    .started_unix_seconds()
+                    .to_string(),
+            ),
+        ],
         output,
     )
         .into_response())
@@ -634,4 +656,11 @@ fn format_resource_limit(limit: ResourceLimit) -> String {
         ResourceLimit::Fraction(fraction) => fraction.to_string(),
         ResourceLimit::Auto => "auto".to_string(),
     }
+}
+
+#[cfg(not(feature = "metrics"))]
+pub(crate) async fn prometheus_metrics(
+    State(_state): State<AppState>,
+) -> Result<Response, ApiError> {
+    Err(ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:"this build does not contain metrics; rebuild nxrt with the metrics feature and enable --metrics".into(),retry_after_secs:None})
 }

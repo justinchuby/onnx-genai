@@ -4332,6 +4332,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
         move || Ok((Engine::from_dir(&model_dir, EngineConfig::default())?, ())),
         2,
         2,
+        Arc::new(Default::default()),
     )
     .unwrap();
     let slow_request: ChatCompletionRequest = serde_json::from_value(json!({
@@ -4411,6 +4412,7 @@ async fn native_driver_sessions_generate_through_server_path() {
         },
         2,
         4,
+        Arc::new(Default::default()),
     )
     .unwrap();
     let session_id = driver.create_session().await.unwrap();
@@ -14586,5 +14588,154 @@ mod ctc_transcription {
             })
             .collect::<String>();
         assert_eq!(final_event["text"], text);
+    }
+}
+
+/// Uses the existing worker gate only to establish actual admission order.
+/// Both HTTP requests and all provider work execute the production route.
+#[cfg(feature = "metrics")]
+mod metrics_batch_contract {
+    use super::*;
+    #[tokio::test]
+    async fn actual_reference_co_batch_reports_real_forwards_and_active_slots() {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-batched");
+        let config = ServerConfig {
+            engine_config: EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+            max_batch: Some(2),
+            ..Default::default()
+        };
+        let metrics = Arc::clone(&config.execution_metrics);
+        let state =
+            AppState::load_with_config(&root, Some("metrics-fixture".into()), config).unwrap();
+        let driver = state
+            .registry
+            .lookup_loaded("")
+            .unwrap()
+            .unwrap()
+            .engine
+            .clone();
+        assert!(
+            driver.batching().supported,
+            "the real model must have a batchable ABI"
+        );
+        assert_eq!(driver.batching().effective_max_batch, 2);
+        let router = app(state);
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+        let sender = driver.workers.primary_sender().unwrap();
+        sender
+            .send(DriverCommand::Block {
+                entered,
+                release: release_rx,
+            })
+            .await
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let empty_queue_capacity = sender.capacity();
+        assert!(empty_queue_capacity >= 2);
+        let body = json!({"model":"metrics-fixture","prompt":[4],"max_tokens":4,"temperature":0,"ignore_eos":true});
+        let submit = |router: axum::Router, body: Value| {
+            tokio::spawn(async move {
+                let response = router
+                    .oneshot(
+                        Request::post("/v1/completions")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "HTTP {status}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            })
+        };
+        let a = submit(router.clone(), body.clone());
+        let b = submit(router.clone(), body);
+        timeout(Duration::from_secs(5), async {
+            while metrics.snapshot().deferred != 2 || sender.capacity() + 2 != empty_queue_capacity
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both real HTTP requests must reach the blocked worker before release");
+        // Queue inspection is over. Retaining this cloned sender while the
+        // final HTTP request consumes the router would prevent channel EOF
+        // when registry teardown joins the worker. On an earlier panic, Rust
+        // also drops this sender and the release sender before the router
+        // (both were declared afterward), so the gate cannot trap shutdown.
+        drop(sender);
+        let queued = metrics.snapshot();
+        assert_eq!(
+            queued.processing, 0,
+            "queued requests are not active scheduler rows"
+        );
+        assert_eq!(queued.ordinary_forwards, 0);
+        assert_eq!(queued.busy_slots, 0);
+        // The worker now has both commands available before beginning its
+        // admission pass; no model speed, sleep, or output length races it.
+        release.send(()).unwrap();
+        let (a, b) = tokio::join!(a, b);
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a["usage"]["completion_tokens"], 4);
+        assert_eq!(b["usage"]["completion_tokens"], 4);
+        timeout(Duration::from_secs(5), async {
+            while metrics.snapshot().processing != 0 || metrics.snapshot().deferred != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = metrics.snapshot();
+        assert_eq!(observed.predicted_tokens, 8);
+        assert_eq!(observed.prompt_tokens, 2);
+        // Two one-token prompts followed by four predictions require four
+        // shared physical forwards. Serial execution would require eight.
+        // Distinguish actual co-computation from merely two admitted owners.
+        assert_eq!(
+            observed.ordinary_forwards, 4,
+            "actual physical batch forward count"
+        );
+        assert_eq!(
+            observed.busy_slots, 8,
+            "two real active rows per physical forward"
+        );
+        assert_eq!(observed.incomplete_observations, 0);
+        assert_eq!(observed.unclassified_forwards, 0);
+        let response = router
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let values: BTreeMap<_, _> = text
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .map(|line| {
+                let (k, v) = line.rsplit_once(' ').unwrap();
+                (k, v.parse::<f64>().unwrap())
+            })
+            .collect();
+        assert_eq!(values["onnx_genai_llama_metrics_complete"], 1.0);
+        assert_eq!(values["llamacpp:n_decode_total"], 4.0);
+        assert_eq!(values["llamacpp:n_busy_slots_per_decode"], 2.0);
+        assert_eq!(values["llamacpp:tokens_predicted_total"], 8.0);
     }
 }

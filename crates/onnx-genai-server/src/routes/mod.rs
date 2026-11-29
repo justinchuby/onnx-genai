@@ -62,7 +62,6 @@ pub(crate) mod slots;
 mod speech;
 pub(crate) mod transports;
 
-#[cfg(feature = "metrics")]
 pub(crate) use admin::prometheus_metrics;
 pub(crate) use admin::{
     admin_list_models, admin_load_model, admin_set_vram_limit, admin_unload_model,

@@ -60,7 +60,7 @@ pub(crate) async fn props(
             "role": "router", "ui": true, "ui_settings": {},
             "nxrt_capabilities": {"tool_protocol_per_model": true, "reasoning_control": true, "resumable_streams": true, "server_tools": false, "model_management": state.model_manager.is_some(), "managed_model_formats": managed_model_formats(&state)},
             "cors_proxy_enabled": false, "endpoint_slots": true,
-            "endpoint_props": state.config.endpoint_props, "endpoint_metrics": cfg!(feature = "metrics"),
+            "endpoint_props": state.config.endpoint_props, "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
             "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION"))
         })));
     }
@@ -106,7 +106,7 @@ pub(crate) async fn props(
         "chat_template": handle.chat_template.as_ref().map_or("", |t| t.source()),
         "chat_template_caps": {},
         "endpoint_slots": handle.engine.native_slot.is_some(), "endpoint_props": state.config.endpoint_props,
-        "endpoint_metrics": cfg!(feature = "metrics"),
+        "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
         "ui": true, "ui_settings": {}, "is_sleeping": false,
         "cors_proxy_enabled": false,
         "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION")),

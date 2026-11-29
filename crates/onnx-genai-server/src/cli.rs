@@ -188,6 +188,13 @@ pub struct ServeArgs {
     #[arg(long, env = "NXRT_PROPS")]
     pub props: bool,
 
+    /// Enable Prometheus metrics (enabled by default in metrics-enabled builds).
+    #[arg(long, env = "LLAMA_ARG_ENDPOINT_METRICS", action = clap::ArgAction::SetTrue, default_value_t = true, overrides_with = "no_metrics")]
+    pub metrics: bool,
+    /// Disable the metrics endpoint; requests receive an explicit 501 refusal.
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "metrics")]
+    pub no_metrics: bool,
+
     /// Idle SSE comment interval in seconds; -1 or 0 disables pings.
     #[arg(long, default_value = "30", allow_hyphen_values = true)]
     pub sse_ping_interval: crate::SsePingInterval,
@@ -336,6 +343,8 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         max_transcription_text_bytes: args.max_transcription_text_bytes,
         realtime: crate::RealtimeLimits::default(),
         endpoint_props: args.props,
+        endpoint_metrics: args.metrics && !args.no_metrics,
+        execution_metrics: std::sync::Arc::new(Default::default()),
         model_cache_dir: args.model_cache_dir.clone(),
         model_cache_max_bytes: args.model_cache_max_bytes,
         model_cache_max_files: args.model_cache_max_files,
@@ -643,6 +652,27 @@ mod tests {
             "--slot-save-max-files",
         ] {
             assert!(TestCli::try_parse_from(["test", "model-dir", flag, "0"]).is_err());
+        }
+    }
+
+    #[test]
+    fn metrics_runtime_switches_are_real_and_last_explicit_switch_wins() {
+        for (flags, expected) in [
+            (vec![], true),
+            (vec!["--no-metrics"], false),
+            (vec!["--no-metrics", "--metrics"], true),
+            (vec!["--metrics", "--no-metrics"], false),
+        ] {
+            let args = std::iter::once("test")
+                .chain(std::iter::once("model-dir"))
+                .chain(flags);
+            let parsed = TestCli::parse_from(args);
+            assert_eq!(
+                server_config_from_args(&parsed.serve)
+                    .unwrap()
+                    .endpoint_metrics,
+                expected
+            );
         }
     }
 

@@ -2887,6 +2887,7 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        crate::execution_metrics::uncovered_operation();
         let rows = token_ids.len();
         let Some(padded) = self.padded_prefill_inputs(token_ids, step_inputs) else {
             return self.decode_cuda_exact(token_ids, past_len, step_inputs);
@@ -2917,6 +2918,7 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        crate::execution_metrics::uncovered_operation();
         let total_len = past_len
             .checked_add(token_ids.len())
             .context("native decode context length overflow")?;
@@ -3136,6 +3138,7 @@ impl NativeDecodeSession {
         total_len: usize,
         supplied: &[(String, Tensor)],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        crate::execution_metrics::uncovered_operation();
         debug_assert_eq!(
             token_ids.len(),
             1,
@@ -3233,6 +3236,7 @@ impl NativeDecodeSession {
         total_len: usize,
         supplied: &[(String, Tensor)],
     ) -> anyhow::Result<TokenId> {
+        crate::execution_metrics::uncovered_operation();
         debug_assert_eq!(
             token_ids.len(),
             1,
@@ -3299,6 +3303,7 @@ impl NativeDecodeSession {
         total_len: usize,
         supplied: &[(String, Tensor)],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        crate::execution_metrics::uncovered_operation();
         let owned =
             self.prepare_cuda_owned_step_inputs(token_ids, past_len, total_len, supplied)?;
 
@@ -3440,6 +3445,7 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
+        crate::execution_metrics::uncovered_operation();
         let _verify_span = self
             .trace
             .span("native_decode_verify", "spec")
@@ -3493,6 +3499,7 @@ impl NativeDecodeSession {
         token_id: TokenId,
         past_len: usize,
     ) -> anyhow::Result<TokenId> {
+        crate::execution_metrics::uncovered_operation();
         let route_inline = self.route_decode_inline(std::slice::from_ref(&token_id));
         let total_len = past_len
             .checked_add(1)
@@ -3594,6 +3601,7 @@ impl NativeDecodeSession {
         past_len: usize,
         k_request: usize,
     ) -> anyhow::Result<Vec<TokenId>> {
+        crate::execution_metrics::uncovered_operation();
         // Keep inline-routing state coherent with the per-token entry point,
         // then decide whether the device loop applies to this step.
         self.maybe_enable_decode_inline(std::slice::from_ref(&seed_token));
@@ -3730,6 +3738,7 @@ impl NativeDecodeSession {
         tokens: &[TokenId],
         past_len: usize,
     ) -> anyhow::Result<Vec<TokenId>> {
+        crate::execution_metrics::uncovered_operation();
         let batch = self
             .cuda
             .as_ref()
@@ -3768,6 +3777,7 @@ impl NativeDecodeSession {
         past_lens: &[usize],
         advances: &[bool],
     ) -> anyhow::Result<Vec<TokenId>> {
+        crate::execution_metrics::uncovered_operation();
         let profile_past = past_lens.iter().copied().max().unwrap_or(0);
         let profile_total = profile_past.saturating_add(1);
         let step_profile = CudaStepProfile::begin(profile_past, profile_total);
@@ -3822,6 +3832,7 @@ impl NativeDecodeSession {
         past_lens: &[usize],
         advances: &[bool],
     ) -> anyhow::Result<RaggedLogitsStep> {
+        crate::execution_metrics::uncovered_operation();
         let valid_lens = self.run_ragged_forward(tokens, past_lens, advances)?;
         let state = self
             .cuda

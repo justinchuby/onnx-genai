@@ -244,8 +244,8 @@ pub use pipeline::{
 pub use sampling::{CategoricalSampler, GreedySampler, Sampler};
 pub use speculative::{
     Eagle3Proposer, LinearEmbedder, LinearLmHead, LmHead, MtpProposer, NgramProposer,
-    SpeculativeAcceptContext, SpeculativeProposal, SpeculativeProposer, SpeculativeProposerContext,
-    SpeculativeStats, TokenEmbedder, argmax,
+    ProposalPrefix, SpeculativeAcceptContext, SpeculativeProposal, SpeculativeProposer,
+    SpeculativeProposerContext, SpeculativeStats, TokenEmbedder, argmax,
 };
 
 /// Test fixtures run Native when compiled in, and explicitly select ORT in the
@@ -268,6 +268,8 @@ mod realtime_mask;
 pub mod constraint_workspace;
 pub use constraint_workspace::PreparedConstraint;
 
+/// Execution-side metrics, independent of HTTP response publication.
+pub mod execution_metrics;
 mod token_batch;
 pub use token_batch::{
     CommittedTokenBatch, CommittedTokenEvents, TokenBatchPermit, TokenBatchSink,

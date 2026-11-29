@@ -101,7 +101,11 @@
         "infill_context_spm",
         "infill_context_cancel",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "metrics_spec_stop",
+        "metrics_spec_cancel",
+        "metrics_spec_partial",
+        "metrics_mtp_seed"
       ],
       "remaining": [
         "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template.",
@@ -235,14 +239,22 @@
         "reasoning_defaults_cli",
         "reasoning_defaults_precedence",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "metrics_spec_cancel",
+        "metrics_spec_stop",
+        "metrics_spec_partial",
+        "metrics_spec_chunks",
+        "metrics_mtp_seed",
+        "metrics_proposal_provenance",
+        "metrics_mtp_real_head"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
         "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Probability/top-K numeric storage, decoder/projection metadata and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
-        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open."
+        "Reasoning-default additions are source definitions only: exact final-revision CLI/unit/Native CPU/ORT runtime acceptance remains unexecuted. Audio-chat inheritance is statically wired, without a new audio fixture receipt; broader model/device/grammar/control cross-products remain open.",
+        "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending."
       ]
     },
     {
@@ -3547,6 +3559,295 @@
       "source_markers": [
         "reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence"
       ]
+    },
+    "metrics_execution": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "native_and_explicit_reference_expose_real_counter_types_and_first_token_window",
+      "execution_contract": "Actual synthetic Native CPU and explicit ORT HTTP generation; no CUDA/browser claim",
+      "assertions": "Real output, 10counter/5gauge types, cache-excluding prompt work, first-token throughput, stable server header, scrape-window reset and retained nxrt namespace.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_prefill": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "prefill_only_counts_actual_work_without_inventing_predictions",
+      "execution_contract": "Actual Native CPU and explicit ORT prefill over HTTP",
+      "assertions": "Completed prompt compute/ordinary forwards increase while prediction count remains zero.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "live_native_cancel_retains_real_compute_and_releases_request_ownership",
+      "execution_contract": "Actual Native CPU stream and live active cancellation over in-process HTTP",
+      "assertions": "Real token and active producer precede cancellation; measured compute survives, no success terminal, worker idle and replay404, valid retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_failure": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "real_post_forward_sampling_failure_retains_work_and_corrected_source_recovers",
+      "execution_contract": "Actual Native CPU ONNX NaN output and corrected saved-source HTTP execution",
+      "assertions": "Successful provider work survives post-forward selection failure without a predicted token; corrected source performs real generation under the same authority.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_delivery": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "dropping_real_stream_after_compute_does_not_erase_execution_counters",
+      "execution_contract": "Actual Native CPU streaming HTTP body drop",
+      "assertions": "Dropping a real consumer after compute preserves monotonic observations and releases execution ownership.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_queue": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "queue_gauge_tracks_actual_waiters_and_dropped_callers_release_on_worker_retirement",
+      "execution_contract": "Actual Native CPU execution and queued request over HTTP",
+      "assertions": "Actual processing/queue ownership remains distinct and releases after dropped callers/worker retirement.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_batch": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "target": "lib",
+      "test": "tests::metrics_batch_contract::actual_reference_co_batch_reports_real_forwards_and_active_slots",
+      "execution_contract": "Actual explicit ORT HTTP requests queued behind the existing worker Block gate before shared physical batch admission",
+      "assertions": "Both actual commands are queued before release; deferred owners are not processing rows. Eight predictions require four shared physical forwards and eight actual busy-row observations, with Prometheus matching those exact counts.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_speculative": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "real_speculative_http_observations_reconcile_proposals_acceptance_and_positions",
+      "execution_contract": "Actual Native CPU period-3 target through HTTP for PromptLookup and NgramSimple; source definition only, final integration runtime pending",
+      "assertions": "Both modes independently propose2/accept2/verify1 with exactly positions0,1. PromptLookup physical width2 emits[a,b,c]; NgramSimple width3 includes seed and emits[a,b,c,a]. Complete coverage, token totals and physical input ledger reconcile; no constant N1 repetition assumption.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_lifetime": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "unload_reload_preserves_server_lifetime_totals_across_two_real_models",
+      "execution_contract": "Actual two-model Native CPU HTTP execution and admin unload/load",
+      "assertions": "Both workers contribute exactly once, cumulative work/high watermark survives retirement and reload.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_cache": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "actual_native_cache_reuse_counts_tokens_not_hit_requests",
+      "execution_contract": "Actual Native CPU named-session repeated HTTP generation",
+      "assertions": "Actual reused-prefix token observations increase separately from work/predictions; no request-hit-counter alias.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_unknown": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "arbitrary_non_decoder_profile_reports_missing_coverage_instead_of_fake_aliases",
+      "execution_contract": "Actual Native CPU non-decoder decision profile over HTTP",
+      "assertions": "Known correct real decision output marks unsupported forward semantics incomplete and omits compatibility families instead of false zero metrics.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_gate": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "runtime_metrics_gate_refuses_with_actionable_501",
+      "execution_contract": "Actual Native CPU server with runtime endpoint disabled",
+      "assertions": "Runtime gate returns actionable501; CLI last-switch behavior and absent build capability have separate definitions.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_windows": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "concurrent_http_scrapes_partition_one_actual_execution_window",
+      "execution_contract": "Actual Native CPU generation and concurrent HTTP scrapes",
+      "assertions": "One real window appears in only one scrape while both retain identical cumulative prediction counts.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_isolation": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "independent_servers_do_not_share_execution_authority_or_scrape_windows",
+      "execution_contract": "Actual two independent Native CPU server authorities",
+      "assertions": "Actual work on one server does not alter the other server counters/windows.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_embeddings": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/metrics_contract.rs",
+      "target": "test:metrics_contract",
+      "test": "real_decoder_hidden_embeddings_count_prompt_work_without_predictions",
+      "execution_contract": "Actual Native CPU and explicit ORT decoder hidden-state embedding requests",
+      "assertions": "Real hidden-state output counts two processed prompt tokens and provider work without inventing predictions.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "metrics_rate_atomic": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_reference_sampler_scrape_between_forward_and_selection_preserves_rate_pair",
+      "execution_contract": "Actual explicit ORT forward and a sampler that scrapes before selecting the next real token",
+      "assertions": "A scrape after the second real forward sees lifetime work but cannot consume half a rate pair; the post-selection window retains both duration and token.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "metrics_verify_failure": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/speculative/mod.rs",
+      "target": "lib",
+      "test": "speculative::tests::actual_reference_verification_survives_post_provider_kv_and_logits_failures",
+      "execution_contract": "Actual reference verification with post-provider missing KV sequence and invalid logits selection",
+      "assertions": "Both failed verification results retain one completed provider verification and its real execution time without a successful prediction.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "metrics_finalization": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_reference_normal_and_prioritized_finalization_preserve_prompt_provenance",
+      "execution_contract": "Actual explicit ORT ordinary and prioritized generation, including committed generated-tail KV materialization",
+      "assertions": "Two input tokens remain exactly two prompt tokens. Two predictions perform exactly three physical forwards with context4; finalization contributes real generation duration and no extra prediction/rate numerator.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "metrics_spec_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_native_speculative_cancel_distinguishes_proposal_verify_and_selection",
+      "execution_contract": "Native CPU period-3 decoder, real proposer/provider and deterministic GenerationControl checkpoints; source definition only, no fresh run",
+      "assertions": "Both PromptLookup and NgramSimple retain proposed2 before AfterProposer cancellation, count completed physical verification only after its provider, and keep accepted/predicted0 before matching/selection; owners retire cleanly.",
+      "source_markers": [
+        "actual_native_speculative_cancel_distinguishes_proposal_verify_and_selection"
+      ]
+    },
+    "metrics_spec_stop": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_native_speculative_eos_stop_and_publication_failure_keep_full_matched_acceptance",
+      "execution_contract": "Native CPU period-3 decoder with actual EOS, token stop and buffered publication failure; source definition only, no fresh run",
+      "assertions": "Both modes retain proposed2/accepted2/positions[1,1]/verification1 despite early stop or failed delivery; physical width is2 versus3, selected-token counts distinguish stop from postcommit delivery failure.",
+      "source_markers": [
+        "actual_native_speculative_eos_stop_and_publication_failure_keep_full_matched_acceptance"
+      ]
+    },
+    "metrics_spec_partial": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_native_speculative_partial_acceptance_offsets_the_seed_position",
+      "execution_contract": "Actual Native CPU period-3 transformer/cache graph with an analytical transition changed for partial rejection; source definition only, no fresh run",
+      "assertions": "Independent target transitions cause exactly one genuine draft acceptance in each mode; guaranteed seed never becomes position0, stats and ledger reconcile, and physical verification inputs remain2 versus3.",
+      "source_markers": [
+        "actual_native_speculative_partial_acceptance_offsets_the_seed_position"
+      ]
+    },
+    "metrics_spec_chunks": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/execution_metrics.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "execution_metrics::tests::actual_native_chunked_verify_counts_full_physical_width_and_retains_completed_chunks",
+      "execution_contract": "Real Native CPU target provider chunked2+1, with an actual invalid Gather token in the last chunk; source definition only, no fresh run",
+      "assertions": "Full physical width3 counts one completed verification; failed trailing chunk leaves verification0 while retaining2 completed input rows and measured compute.",
+      "source_markers": [
+        "actual_native_chunked_verify_counts_full_physical_width_and_retains_completed_chunks"
+      ]
+    },
+    "metrics_mtp_seed": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/mtp_full.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:mtp_full",
+      "test": "actual_mtp_head_seed_metrics_reconcile_generic_and_native_stats",
+      "execution_contract": "Actual tiny-mtp-full target/head execution on explicit ORT and Native CPU; new nonignored fixture, runtime execution pending; source definition only, no fresh run",
+      "assertions": "Ordinary target output is the independent oracle; metrics, per-turn stats and timings reconcile, accepted positions sum correctly, and each MTP verification retains its physical seed beyond actual head-generated proposals.",
+      "source_markers": [
+        "actual_mtp_head_seed_metrics_reconcile_generic_and_native_stats"
+      ]
+    },
+    "metrics_proposal_provenance": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/speculative/mod.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "speculative::tests::proposal_provenance_counts_speculation_without_discarding_physical_seed",
+      "execution_contract": "Typed proposal contract arithmetic only; no inference claim; source definition only, no fresh run",
+      "assertions": "Physical widths2 and3 both represent2 draft candidates; guaranteed-prefix acceptance offset and invalid empty-seeded payload are explicit.",
+      "source_markers": [
+        "proposal_provenance_counts_speculation_without_discarding_physical_seed"
+      ]
+    },
+    "metrics_mtp_real_head": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/speculative/mod.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "speculative::tests::mtp_proposer_uses_real_head_and_returns_guaranteed_plus_k_drafts",
+      "execution_contract": "Actual MTP head with independently known fixture token sequence; source definition only, no fresh run",
+      "assertions": "Guaranteed13 precedes head-generated[27,11,2,27]; proposal provenance excludes exactly one seed from draft/acceptance counts without changing physical payload.",
+      "source_markers": [
+        "mtp_proposer_uses_real_head_and_returns_guaranteed_plus_k_drafts"
+      ]
     }
   },
   "routes": [
@@ -3647,11 +3948,29 @@
       "path": "/metrics",
       "scope": "server",
       "evidence": [
-        "metrics"
+        "metrics",
+        "metrics_execution",
+        "metrics_prefill",
+        "metrics_cancel",
+        "metrics_failure",
+        "metrics_delivery",
+        "metrics_queue",
+        "metrics_batch",
+        "metrics_speculative",
+        "metrics_lifetime",
+        "metrics_cache",
+        "metrics_unknown",
+        "metrics_gate",
+        "metrics_windows",
+        "metrics_isolation",
+        "metrics_embeddings",
+        "metrics_rate_atomic",
+        "metrics_verify_failure",
+        "metrics_finalization"
       ],
-      "assertions": "Real request counters and declared Prometheus families.",
+      "assertions": "Existing nxrt namespace plus separately observed llama.cpp named families when execution coverage is complete; explicit runtime/build gate and server-lifetime scrape windows.",
       "remaining": [
-        "Metrics names remain nxrt-specific; no upstream-name parity claim."
+        "Fresh revision-bound execution of the linked Native CPU and explicit ORT tests; arbitrary profile and CUDA forward telemetry remain explicitly unavailable. Provider-work clocks are not numerical aliases of upstream slot timings."
       ]
     },
     {

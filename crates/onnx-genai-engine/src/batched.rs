@@ -80,6 +80,7 @@ struct ContinuousBatchRow {
     max_context: Option<usize>,
     state: DecodeLoopState,
     pending: Option<RowPending>,
+    pending_rate: Option<crate::execution_metrics::RateStepObservation>,
     turn: ContinuousBatchTurn,
 }
 
@@ -630,6 +631,9 @@ impl<'a> ContinuousBatchManager<'a> {
                 .context("ready continuous row disappeared")?;
             match self.advance_row(&mut row) {
                 Ok((token, true)) => {
+                    if let Some(ticket) = &row.options.execution_ticket {
+                        ticket.finish();
+                    }
                     committed[row_index] = Some(token);
                     finished_rows.push((row_index, row));
                 }
@@ -983,6 +987,9 @@ impl<'a> ContinuousBatchManager<'a> {
         let row = self.rows[row_index]
             .take()
             .with_context(|| format!("continuous row {row_index} disappeared before abort"))?;
+        if let Some(ticket) = &row.options.execution_ticket {
+            ticket.finish();
+        }
         self.abort_detached_row(row_index, row, reason, error)
     }
 
@@ -993,6 +1000,9 @@ impl<'a> ContinuousBatchManager<'a> {
         reason: crate::pipeline::TurnAbortReason,
         error: String,
     ) -> anyhow::Result<()> {
+        if let Some(ticket) = &row.options.execution_ticket {
+            ticket.finish();
+        }
         self.decode
             .restore_row(row_index, &row.turn.backend)
             .map_err(|restore| {
@@ -1052,6 +1062,9 @@ impl<'a> ContinuousBatchManager<'a> {
         self.decode
             .assign_row(row_index)
             .map_err(|e| anyhow::anyhow!("Failed to assign continuous row: {e}"))?;
+        if let Some(ticket) = &pending.options.execution_ticket {
+            ticket.start()?;
+        }
         let rng = SamplingRng::for_row(pending.options.seed, row_index);
         let loop_state = DecodeLoopState::with_rng(
             0,
@@ -1074,6 +1087,7 @@ impl<'a> ContinuousBatchManager<'a> {
             max_context: pending.max_context,
             state: loop_state,
             pending: None,
+            pending_rate: None,
             turn: ContinuousBatchTurn {
                 authority: crate::pipeline::TurnTransaction::admit_runtime_participant(
                     self.runtime.next_turn_transaction_id(),
@@ -1090,6 +1104,8 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     fn advance_row(&mut self, row: &mut ContinuousBatchRow) -> anyhow::Result<(TokenId, bool)> {
+        let rate = row.pending_rate.take();
+        let _binding = rate.as_ref().map(|rate| rate.enter());
         let token_id = match row
             .pending
             .take()
@@ -1259,6 +1275,32 @@ impl<'a> ContinuousBatchManager<'a> {
         );
     }
 
+    fn observe_forward(
+        &self,
+        rows: &[usize],
+        positions: &[i64],
+    ) -> crate::execution_metrics::BatchForwardObservation {
+        let prompt = rows
+            .iter()
+            .filter(|&&index| {
+                self.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| row.state.generated_tokens.is_empty())
+            })
+            .count();
+        let context = positions
+            .iter()
+            .filter_map(|&position| usize::try_from(position).ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        crate::execution_metrics::BatchForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(prompt),
+            crate::execution_metrics::ForwardRows(rows.len() - prompt),
+            crate::execution_metrics::SequenceLength(context),
+            crate::execution_metrics::BusyRequests(self.rows.iter().flatten().count()),
+        )
+    }
     fn decode_next_pending_rows(&mut self) -> anyhow::Result<()> {
         let advancing_rows = self
             .rows
@@ -1272,6 +1314,16 @@ impl<'a> ContinuousBatchManager<'a> {
             .collect::<Vec<_>>();
         if advancing_rows.is_empty() {
             return Ok(());
+        }
+        // One physical batch owns one rate observation. Each pending row keeps
+        // a share across scheduler yields; only the last selection/abort flushes
+        // its duration and all selected rows into a scrape window together.
+        let rate = crate::execution_metrics::rate_step();
+        let _rate_binding = rate.enter();
+        for &index in &advancing_rows {
+            if let Some(row) = &mut self.rows[index] {
+                row.pending_rate = Some(rate.clone());
+            }
         }
         let active_rows = self.decode.active_rows();
         if advancing_rows.len() == active_rows.len() {
@@ -1296,10 +1348,19 @@ impl<'a> ContinuousBatchManager<'a> {
                 position_ids[active_index] = row_len as i64;
                 completes_context[active_index] = row_len + 1 == row.context_tokens.len();
             }
+            let execution = self.observe_forward(&active_rows, &position_ids);
+            let _batch_owner = crate::execution_metrics::phase(
+                crate::execution_metrics::ExecutionClass::NestedBatch,
+            );
             let mut logits = self
                 .decode
                 .step_active(&input_ids, &position_ids)
-                .map_err(|e| anyhow::anyhow!("Continuous active static-cache step failed: {e}"))?;
+                .map_err(|e| {
+                    crate::execution_metrics::uncovered_operation();
+                    anyhow::anyhow!("Continuous active static-cache step failed: {e}")
+                })?;
+            execution.completed();
+            drop(_batch_owner);
             self.account_device_step(&logits);
             for (active_index, logical_row) in active_rows.into_iter().enumerate() {
                 if completes_context[active_index] {
@@ -1336,10 +1397,18 @@ impl<'a> ContinuousBatchManager<'a> {
                 completes_context[row_index] = row_len + 1 == row.context_tokens.len();
             }
         }
+        let execution = self.observe_forward(&advancing_rows, &position_ids);
+        let _batch_owner =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::NestedBatch);
         let mut logits = self
             .decode
             .step_select(&input_ids, &position_ids, &advance_rows)
-            .map_err(|e| anyhow::anyhow!("Continuous static-cache decode step failed: {e}"))?;
+            .map_err(|e| {
+                crate::execution_metrics::uncovered_operation();
+                anyhow::anyhow!("Continuous static-cache decode step failed: {e}")
+            })?;
+        execution.completed();
+        drop(_batch_owner);
         self.account_device_step(&logits);
         let extract_rows = self
             .rows

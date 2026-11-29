@@ -183,6 +183,7 @@ impl Engine {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_pipeline_outputs")?;
         self.reject_dflash_raw_workflow_api("Engine::run_pipeline_outputs")?;
         let request = self.apply_pipeline_request_defaults(request)?;
+        crate::execution_metrics::uncovered_operation();
         self.workflow_runtime_mut().run_pipeline_outputs(request)
     }
 
@@ -205,6 +206,7 @@ impl Engine {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_pipeline_retained")?;
         self.reject_dflash_raw_workflow_api("Engine::run_pipeline_retained")?;
         let request = self.apply_pipeline_request_defaults(request)?;
+        crate::execution_metrics::uncovered_operation();
         self.workflow_runtime_mut().run_pipeline_retained(request)
     }
 
@@ -237,6 +239,9 @@ impl Engine {
         mut on_admitted: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        if !self.holds_decode_core() {
+            crate::execution_metrics::uncovered_operation();
+        }
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.request.options)?;
         anyhow::ensure!(

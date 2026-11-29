@@ -428,6 +428,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Runtime Prometheus endpoint switch, independent of the build feature.
+    pub endpoint_metrics: bool,
+    /// Server-owned measurement authority retained across model unload/reload.
+    pub execution_metrics: Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
     pub sse_ping_interval: crate::SsePingInterval,
     pub api_keys: crate::ApiKeys,
     pub cors: crate::CorsPolicy,
@@ -531,6 +535,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         let decision = onnx_genai_engine::decision::DecisionLimits::default();
         Self {
+            endpoint_metrics: true,
+            execution_metrics: Arc::new(Default::default()),
             sse_ping_interval: crate::SsePingInterval::default(),
             api_keys: crate::ApiKeys::default(),
             cors: crate::CorsPolicy::default(),
@@ -1046,6 +1052,7 @@ pub(crate) fn build_handle_with_authorities(
             },
             requested_max_batch,
             config.max_queue_depth,
+            Arc::clone(&config.execution_metrics),
         )?
     } else {
         EngineDriver::start_ort_workers(
@@ -1067,6 +1074,7 @@ pub(crate) fn build_handle_with_authorities(
             worker_count,
             requested_max_batch,
             config.max_queue_depth,
+            Arc::clone(&config.execution_metrics),
         )?
     };
     if let Some(adapters) = &engine_driver.adapters {
@@ -1165,6 +1173,7 @@ fn build_pipeline_handle(
         },
         requested_max_batch,
         config.max_queue_depth,
+        Arc::clone(&config.execution_metrics),
     )?;
     if let Some(adapters) = &engine_driver.adapters {
         adapters.initialize(config.lora_init_without_apply)?;
