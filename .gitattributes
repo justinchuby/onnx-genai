@@ -62,3 +62,8 @@ vendor/llguidance/tests/test_json_x_guidance.rs whitespace=-blank-at-eol
 crates/onnx-genai-server/vendor/llama-chat/** -text
 # Generated strings contain intentional whitespace inside template literals.
 crates/onnx-genai-server/vendor/llama-chat/assets/** whitespace=-blank-at-eol,-space-before-tab
+
+# Maintained Symphonia readers verify exact upstream/MPL source bytes.
+crates/onnx-genai-symphonia-mkv/** -text
+crates/onnx-genai-symphonia-ogg/** -text
+crates/onnx-genai-symphonia-ogg/LICENSE whitespace=-blank-at-eol

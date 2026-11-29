@@ -77,9 +77,7 @@ fn native_waveform_branches_normalization_padding_and_masks_reach_the_head() {
     }
 }
 
-#[test]
-fn native_opus_presentation_survives_authored_decode_resample_and_head() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+fn opus_waveform_package(root: &std::path::Path) -> tempfile::TempDir {
     let source = root.join("onnx_genai_workflows/audio_waveform");
     let package = tempfile::tempdir().unwrap();
     for name in ["tokenizer.json", "model.onnx.textproto"] {
@@ -115,6 +113,13 @@ fn native_opus_presentation_survives_authored_decode_resample_and_head() {
         serde_json::to_vec_pretty(&metadata).unwrap(),
     )
     .unwrap();
+    package
+}
+
+#[test]
+fn native_opus_presentation_survives_authored_decode_resample_and_head() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let package = opus_waveform_package(&root);
     let mut engine = Engine::from_dir(package.path(), EngineConfig::default()).unwrap();
     for (name, channels) in [
         ("silk-1", 1),
@@ -219,4 +224,85 @@ fn native_opus_presentation_survives_authored_decode_resample_and_head() {
         text.contains("max_decoded_bytes=1024") && text.contains("component 'audio'"),
         "{text}"
     );
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head() {
+    use onnx_genai_engine::{EngineDecodeBackend, NativeDecodeDevice};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let package = opus_waveform_package(&root);
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../onnx-genai-symphonia-ogg/tests/fixtures");
+    let mut engine = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (name, frames) in [
+        ("code3-32", 3840),
+        ("code3-40", 4800),
+        ("code3-48", 5760),
+        ("nonzero-origin", 7083),
+        ("nonzero-single-eos", 1340),
+        ("cropped", 3243),
+    ] {
+        let bytes = std::fs::read(fixtures.join(format!("{name}.ogg"))).unwrap();
+        let reference = std::fs::read(fixtures.join(format!("{name}.reference.f32")))
+            .unwrap()
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(reference.len(), frames);
+        let count = bytes.len() as i64;
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: GenerateOptions {
+                max_new_tokens: 0,
+                ..Default::default()
+            },
+        })
+        .with_input(
+            "encoded",
+            Value::from_raw_bytes(bytes, &[count], DataType::Uint8).unwrap(),
+        );
+        let output = engine
+            .run_pipeline_outputs(request)
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        let raw = output.aggregate("audio.raw").unwrap();
+        assert_eq!(
+            raw.shape(),
+            [1, i64::try_from(frames).unwrap()],
+            "{name}: exact presented sample count"
+        );
+        let raw = raw.to_vec_f32().unwrap();
+        for (actual, expected) in raw.iter().zip(&reference) {
+            assert!(
+                (actual - expected).abs() <= 1.0 / 32768.0,
+                "{name}: independent coded Opus PCM"
+            );
+        }
+        let scaled = output
+            .aggregate("audio.scaled")
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        assert_eq!(
+            scaled,
+            raw.iter().map(|value| 2.0 * value).collect::<Vec<_>>()
+        );
+        let features = output.aggregate("audio.features").unwrap();
+        assert_eq!(features.shape(), [1, 8]);
+        let features = features.to_vec_f32().unwrap();
+        assert!(features.iter().all(|value| value.is_finite()));
+        let score = output.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+        assert!(
+            (score - features.iter().sum::<f32>() / 8.0).abs() < 1e-6,
+            "{name}: actual Native waveform head"
+        );
+    }
 }

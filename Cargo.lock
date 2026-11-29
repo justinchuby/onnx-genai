@@ -2278,6 +2278,7 @@ dependencies = [
  "image",
  "onnx-genai-metadata",
  "onnx-genai-symphonia-mkv",
+ "onnx-genai-symphonia-ogg",
  "rustfft",
  "serde",
  "serde_json",
@@ -2388,6 +2389,16 @@ dependencies = [
  "log",
  "symphonia-common",
  "symphonia-core",
+]
+
+[[package]]
+name = "onnx-genai-symphonia-ogg"
+version = "0.1.0-dev.6"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]

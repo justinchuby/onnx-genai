@@ -11,7 +11,9 @@ fn invalid(message: impl Into<String>) -> AudioPreprocessError {
 pub(super) struct OggOpus {
     remaining_skip: usize,
     cursor: usize,
+    origin: i64,
     end: usize,
+    final_granule: u64,
     // Source Vorbis-order plane -> canonical positioned-channel index.
     canonical: Vec<usize>,
 }
@@ -26,12 +28,6 @@ impl OggOpus {
                 source,
             }
         })?;
-        // This restriction belongs to the upstream Ogg demuxer, not the codec.
-        if info.frame_count() >= 32 {
-            return Err(invalid(
-                "Ogg Opus code 3 packets with 32..=48 frames are not supported by this build's Ogg demuxer timing; re-encode with fewer frames per packet or use WAV/FLAC",
-            ));
-        }
         Ok(info.raw_frames())
     }
 
@@ -47,17 +43,27 @@ impl OggOpus {
                 track.delay
             )));
         }
-        require_clock(track, "Ogg")?;
-        let end=track.num_frames.filter(|frames|track.duration.is_some_and(|duration|duration.get()==*frames)).and_then(|frames|usize::try_from(frames).ok()).ok_or_else(||invalid("Ogg Opus requires an exact bounded final granule from the container track duration/frame count; provide a complete seekable recording"))?;
+        require_sample_clock(track, "Ogg")?;
+        let origin = track.start_ts.get();
+        let origin_frames = u64::try_from(origin).map_err(|_| invalid(
+            "Ogg Opus initial granule implies a negative coded origin; repair the RFC 7845 page clock",
+        ))?;
+        let final_granule = track.num_frames.filter(|frames| track.duration.is_some_and(|duration| duration.get() == *frames))
+            .ok_or_else(|| invalid("Ogg Opus requires an exact bounded final granule from the container track duration/frame count; provide a complete seekable recording"))?;
+        let end = final_granule.checked_sub(origin_frames)
+            .and_then(|frames| usize::try_from(frames).ok())
+            .ok_or_else(|| invalid("Ogg Opus final granule precedes its coded origin or exceeds the host frame range; repair the container clock"))?;
         if end < usize::from(skip) {
             return Err(invalid(
-                "Ogg Opus final granule precedes its pre-skip; repair the container duration",
+                "Ogg Opus final granule precedes its pre-skip relative to the coded origin; repair the container duration",
             ));
         }
         Ok(Self {
             remaining_skip: usize::from(skip),
             cursor: 0,
+            origin,
             end,
+            final_granule,
             canonical: info.canonical_order().to_vec(),
         })
     }
@@ -77,13 +83,13 @@ impl OggOpus {
         packet: &symphonia::core::packet::Packet,
         raw: usize,
     ) -> Result<(), AudioPreprocessError> {
-        let cursor = i64::try_from(self.cursor).map_err(|_| {
-            invalid("Ogg Opus raw presentation cursor exceeds the signed timestamp range")
-        })?;
+        let cursor = i64::try_from(self.cursor)
+            .ok().and_then(|cursor| self.origin.checked_add(cursor))
+            .ok_or_else(|| invalid("Ogg Opus raw presentation cursor plus coded origin exceeds the signed timestamp range"))?;
         if packet.pts.get() != cursor || packet.trim_start.get() != 0 {
             return Err(invalid(format!(
-                "Ogg Opus packet clock {:?} disagrees with raw TOC cursor {}; discontinuous/cropped streams or duplicated start trimming are unsupported",
-                packet.pts, self.cursor
+                "Ogg Opus packet clock {:?} disagrees with origin {} plus raw TOC cursor {}; discontinuous streams or duplicated start trimming are unsupported",
+                packet.pts, self.origin, self.cursor
             )));
         }
         let declared = packet
@@ -108,8 +114,8 @@ impl OggOpus {
                 .ok_or_else(|| invalid("Ogg Opus packet end timestamp overflows"))?;
             if valid_end > self.end {
                 return Err(invalid(format!(
-                    "Ogg Opus final granule {} precedes a container-declared valid packet end {valid_end}; granule positions must not move backwards, so repair the recording",
-                    self.end
+                    "Ogg Opus final granule {} precedes a container-declared valid packet end at raw offset {valid_end} from origin {}; granule positions must not move backwards, so repair the recording",
+                    self.final_granule, self.origin
                 )));
             }
         }
@@ -120,7 +126,7 @@ impl OggOpus {
         if self.remaining_skip != 0 || self.cursor < self.end {
             return Err(invalid(format!(
                 "Ogg Opus ends with {} unconsumed pre-skip frames and {} decoded raw frames before final granule {}; supply a complete recording",
-                self.remaining_skip, self.cursor, self.end
+                self.remaining_skip, self.cursor, self.final_granule
             )));
         }
         Ok(())
@@ -148,16 +154,16 @@ fn header(
     }
     Ok(info)
 }
-fn require_clock(
+fn require_sample_clock(
     track: &symphonia::core::formats::Track,
     container: &str,
 ) -> Result<(), AudioPreprocessError> {
     let clock = track
         .time_base
         .ok_or_else(|| invalid(format!("{container} Opus track has no presentation clock")))?;
-    if clock.numer.get() != 1 || clock.denom.get() != 48000 || track.start_ts.get() != 0 {
+    if clock.numer.get() != 1 || clock.denom.get() != 48000 {
         return Err(invalid(format!(
-            "{container} Opus requires a zero-origin 1/48000 presentation clock; cropped/nonzero-origin streams are unsupported, so normalize to WAV/FLAC"
+            "{container} Opus requires its canonical 1/48000 presentation clock; normalize inconsistent clock metadata to WAV/FLAC"
         )));
     }
     Ok(())
@@ -188,7 +194,12 @@ impl Presentation {
             "ogg" => Ok(Self::Ogg(OggOpus::new(params, track)?)),
             "matroska" => {
                 let info = header(params, "Matroska")?;
-                require_clock(track, "Matroska")?;
+                require_sample_clock(track, "Matroska")?;
+                if track.start_ts.get() != 0 {
+                    return Err(invalid(
+                        "Matroska Opus requires a zero-origin normalized presentation clock; use the maintained packet-trim reader",
+                    ));
+                }
                 if track.delay != Some(u32::from(info.pre_skip)) {
                     return Err(invalid(
                         "Matroska Opus track has no validated matching CodecDelay; use the maintained default-audio packet-concatenation profile",
@@ -375,7 +386,7 @@ mod tests {
             units::{Duration, Timestamp},
         };
         // CELT 2.5 ms, code 3. No decoder invocation is needed to prove the
-        // exact metadata boundary that the published Ogg mapper mishandles.
+        // RFC boundary that the maintained Ogg mapper now preserves.
         for count in [0_u8, 31, 32, 48, 49, 63] {
             let packet = Packet::new(
                 0,
@@ -384,12 +395,9 @@ mod tests {
                 vec![0x83, count].into_boxed_slice(),
             );
             match count {
-                31 => assert_eq!(OggOpus::packet_frames(&packet).unwrap(), 31 * 120),
-                32 | 48 => assert!(
-                    OggOpus::packet_frames(&packet)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("not supported by this build's Ogg demuxer timing")
+                31 | 32 | 48 => assert_eq!(
+                    OggOpus::packet_frames(&packet).unwrap(),
+                    usize::from(count) * 120
                 ),
                 _ => assert!(OggOpus::packet_frames(&packet).is_err()),
             }

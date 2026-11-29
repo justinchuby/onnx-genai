@@ -1,0 +1,18 @@
+[package]
+name = "onnx-genai-symphonia-ogg"
+version.workspace = true
+edition.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+description = "Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks"
+readme = "README.md"
+include = ["src/**", "tests/**", "LICENSE", "README.md", "UPSTREAM.json", "CHANGES.md", "upstream/**", "verify_upstream.py", "build.rs", "NOTICE.md", "verify_distribution.py"]
+
+[dependencies]
+log = "0.4"
+symphonia-core = "=0.6.1"
+symphonia-common = "=0.6.1"
+symphonia-metadata = { version = "=0.6.1", default-features = false, features = ["vorbis"] }
+
+[lints]
+workspace = true

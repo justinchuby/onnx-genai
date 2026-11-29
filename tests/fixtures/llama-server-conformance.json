@@ -225,6 +225,10 @@
         "cli_native_transcription_prompt",
         "cli_native_audio_pcm_policy",
         "native_opus_workflow",
+        "audio_ogg_code3",
+        "audio_ogg_origin",
+        "audio_ogg_budget",
+        "native_ogg_origin_workflow",
         "literal_ws_empty_priority",
         "literal_ws_transfer",
         "native_primitive_process_owner",
@@ -886,6 +890,54 @@
         "independent source PCM reference",
         "native head value",
         "max_decoded_bytes=1024"
+      ]
+    },
+    "audio_ogg_code3": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-preprocess/tests/audio_ogg_presentation.rs",
+      "package": "onnx-genai-preprocess",
+      "target": "test:audio_ogg_presentation",
+      "test": "actual_coded_code3_32_through_48_frames_decode_to_independent_pcm",
+      "execution_contract": "Actual checked-in libopus1.6.1 coded CELT Ogg packets (32/40/48 frames); synthetic codec fixture, not HTTP/model/browser or all-codec acceptance",
+      "assertions": "Each legal long packet decodes every declared frame at48000Hz and matches independent libopus PCM within1/32768; non-silent coded tone cannot be silently dropped.",
+      "source_markers": [],
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml"
+    },
+    "audio_ogg_origin": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-preprocess/tests/audio_ogg_presentation.rs",
+      "package": "onnx-genai-preprocess",
+      "target": "test:audio_ogg_presentation",
+      "test": "nonzero_and_cropped_ogg_origins_skip_and_trim_pcm_once_without_silence",
+      "execution_contract": "Actual positive-origin, single-EOS and cropped multi-page Ogg/Opus with independent PCM; no A/V timeline or gap synthesis claim",
+      "assertions": "Positive48000/51840 coded origins add no silence;2500-frame pre-skip crosses the cropped first packet; exact tail17 trim and final sample counts agree with independent libopus PCM.",
+      "source_markers": [],
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml"
+    },
+    "audio_ogg_budget": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-preprocess/tests/audio_ogg_presentation.rs",
+      "package": "onnx-genai-preprocess",
+      "target": "test:audio_ogg_presentation",
+      "test": "long_code3_packets_still_admit_the_real_maximum_codec_pcm_buffer_before_decode",
+      "execution_contract": "Actual 48-frame packet and caller-owned finite decoded PCM budget; this is not an atomic process-memory lease",
+      "assertions": "One byte below the real5760-frame codec output buffer is rejected before decoder allocation with required/budget byte context; admitted retry decodes complete independent PCM.",
+      "source_markers": [],
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml"
+    },
+    "native_ogg_origin_workflow": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_waveform.rs",
+      "target": "test:audio_waveform",
+      "test": "native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head",
+      "execution_contract": "Six real libopus-coded long-packet/nonzero/cropped Ogg fixtures through authored audio decode/resample/scaling/window and an explicitly selected Native CPU ONNX head; requires native-backend",
+      "assertions": "32/40/48-frame packets and nonzero/single-EOS/cropped streams preserve exact presented sample counts and independent PCM, unchanged scaling and finite eight-value features reaching the analytical Native head. No generic model/device/HTTP/browser claim.",
+      "source_markers": [
+        "independent coded Opus PCM",
+        "actual Native waveform head",
+        "EngineDecodeBackend::Native"
       ]
     },
     "peft_native_scale": {
