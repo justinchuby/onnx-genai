@@ -89,9 +89,9 @@ impl Executor {
         }
     }
 
-    pub(super) fn run_scoped_mode(
+    pub(super) fn run_scoped_mode<I: RunInput>(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings,
         mode: RunMode,
@@ -114,9 +114,9 @@ impl Executor {
         result
     }
 
-    fn run_scoped_mode_inner(
+    fn run_scoped_mode_inner<I: RunInput>(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings,
         mode: RunMode,
@@ -173,7 +173,7 @@ impl Executor {
             for (name, tensor) in inputs {
                 let value = self.input_index[*name];
                 if self.value_shapes[&value].is_none() {
-                    resolved.insert(value, tensor.shape.clone());
+                    resolved.insert(value, tensor.shape().to_vec());
                 }
             }
             for (&value, binding) in &external.inputs {
@@ -476,9 +476,9 @@ impl Executor {
         Ok(())
     }
 
-    pub(super) fn validate_required_inputs(
+    pub(super) fn validate_required_inputs<I>(
         &self,
-        inputs: &[(&str, &Tensor)],
+        inputs: &[(&str, I)],
         external: &ExternalBindings,
     ) -> Result<()> {
         for (name, _) in inputs {
@@ -708,7 +708,11 @@ impl Executor {
     /// Complete every fallible input upload/clone before publishing any handle
     /// borrowing the caller's tensor. A later upload error or panic must not
     /// leave an earlier borrowed input installed past the caller's lifetime.
-    fn bind_run_inputs(&mut self, inputs: &[(&str, &Tensor)], borrow_ok: bool) -> Result<()> {
+    fn bind_run_inputs<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        borrow_ok: bool,
+    ) -> Result<()> {
         // --- Bind input bytes into their (now correctly sized) buffers ------
         // Every graph input reaches its kernel one of two ways. When the EP's
         // device is host-accessible and the value is provably read-only for the
@@ -729,11 +733,11 @@ impl Executor {
         let mut borrowed_inputs: SmallVec<[(ValueId, &[u8]); 8]> = SmallVec::new();
         for (name, tensor) in inputs {
             let vid = self.input_index[*name];
-            if tensor.dtype == DataType::String {
-                self.string_values.insert(vid, tensor.try_clone()?);
+            if let Some(strings) = tensor.strings() {
+                self.string_values.insert(vid, strings.try_clone()?);
                 continue;
             }
-            let bytes = tensor.as_bytes();
+            let bytes = tensor.raw_bytes();
             let buf = self
                 .buffers
                 .get_mut(&vid)
@@ -764,7 +768,7 @@ impl Executor {
             self.ep.copy_from_host(bytes, buf).map_err(|cause| {
                 SessionError::Internal(format!(
                     "upload host input '{name}' {:?} {:?} ({} bytes) to {:?} failed: {cause}; verify the input storage and provider upload capacity before retrying",
-                    tensor.dtype, tensor.shape, bytes.len(), buf.device()
+                    tensor.dtype(), tensor.shape(), bytes.len(), buf.device()
                 ))
             })?;
         }
@@ -775,7 +779,7 @@ impl Executor {
                 .buffers
                 .get_mut(&vid)
                 .expect("sized input backing remains installed");
-            // SAFETY: the caller's Tensor outlives this run; classification above
+            // SAFETY: the input's backing outlives this run; classification above
             // proved alignment, range and read-only use. RunInputScope restores
             // owned backing on return or unwind before `inputs` can be released.
             let borrowed = unsafe {
