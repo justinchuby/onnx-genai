@@ -138,7 +138,7 @@ class PublishOrderTests(unittest.TestCase):
             problems,
         )
 
-    def test_dev_dependency_must_be_in_publish_order(self):
+    def test_unpublished_dev_dependency_is_not_part_of_release_order(self):
         packages = [
             package(
                 "nested-sys",
@@ -153,13 +153,10 @@ class PublishOrderTests(unittest.TestCase):
             ["nested-sys"], graph, frozenset()
         )
 
-        self.assertEqual(edges, 1)
-        self.assertTrue(
-            any("test-helper, which is omitted" in problem for problem in problems),
-            problems,
-        )
+        self.assertEqual(problems, [])
+        self.assertEqual(edges, 0)
 
-    def test_dev_dependency_must_be_published_first(self):
+    def test_versioned_dev_dependency_must_be_published_first(self):
         packages = [
             package(
                 "consumer",
@@ -168,6 +165,7 @@ class PublishOrderTests(unittest.TestCase):
             ),
             package("test-helper", "/repo/test-helper/Cargo.toml"),
         ]
+        packages[0]["dependencies"][0]["req"] = "=0.1.0"
         graph = metadata(packages)
 
         problems, edges = check_publish_order.validate_publish_order(
