@@ -27,6 +27,7 @@ pub(crate) const DEFAULT_STREAM_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 /// `try_clone` admits and forks prepared literal workspace for isolated decoding.
 #[derive(Default)]
 pub struct TokenTextDecoder {
+    probability_budget: crate::canonical_decode_bound::TokenPrefixBudget,
     special_tokens: SpecialTokenHandling,
     preserved_tokens: Arc<BTreeSet<u32>>,
     ids: Vec<u32>,
@@ -58,6 +59,16 @@ impl LiteralTextState {
     }
 }
 impl TokenTextDecoder {
+    pub(crate) fn probability_budget(&self) -> crate::canonical_decode_bound::TokenPrefixBudget {
+        self.probability_budget.clone()
+    }
+    pub(crate) fn commit_probability_budget(
+        &mut self,
+        budget: crate::canonical_decode_bound::TokenPrefixBudget,
+    ) {
+        self.probability_budget = budget;
+    }
+
     /// A prepared literal snapshot owns a separate admitted mutable workspace;
     /// sharing the catalogue never makes a deep state copy allocation-free.
     /// Canonical legacy state remains a separately tracked ownership boundary.
@@ -74,6 +85,7 @@ impl TokenTextDecoder {
         prefix.try_reserve_exact(self.prefix.len()).context("allocate incremental decoder snapshot UTF-8 prefix; release retained snapshots or increase Host headroom")?;
         prefix.push_str(&self.prefix);
         Ok(Self {
+            probability_budget: self.probability_budget.clone(),
             special_tokens: self.special_tokens,
             preserved_tokens: self.preserved_tokens.clone(),
             ids,

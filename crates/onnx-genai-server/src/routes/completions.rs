@@ -384,7 +384,7 @@ async fn run_completion(
         .clone()
         .map(StopInput::into_texts)
         .unwrap_or_default();
-    let logprobs = completion_logprobs(&result, &handle.tokenizer, request.logprobs)
+    let logprobs = completion_logprobs(&result, request.logprobs)
         .map_err(|error| ApiError::internal(format!("logprobs conversion failed: {error:#}")))?;
     Ok(CompletionResponse {
         timings: result.timings.map(crate::timings::render),
@@ -415,7 +415,6 @@ async fn deliver_completion(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str, usize),
     mut started: StartedCompletion,
-    tokenizer: &Tokenizer,
     logprobs: Option<usize>,
     stops: &[String],
     is_batch: bool,
@@ -482,7 +481,7 @@ async fn deliver_completion(
         }
     };
     if let Some(logprobs) = logprobs {
-        send_completion_logprob_chunks(tx, response, &result, tokenizer, logprobs, stops).await?;
+        send_completion_logprob_chunks(tx, response, &result, logprobs, stops).await?;
     } else if !emitted {
         let text = text_before_stop(&result.text, stops).to_owned();
         if !text.is_empty() {
@@ -576,7 +575,6 @@ async fn stream_completions(
                 &tx,
                 (&id, created, &model, index),
                 current,
-                &handle.tokenizer,
                 logprobs,
                 &stops,
                 is_batch,
@@ -776,7 +774,6 @@ async fn run_chat_completion(
     let requested_top_logprobs = request
         .logprobs
         .then_some(request.top_logprobs.unwrap_or(0));
-    let tokenizer = handle.tokenizer.clone();
     let output_budget = request.output_budget(state.config.max_output_tokens);
     let PreparedChatInput {
         prepared,
@@ -876,7 +873,7 @@ async fn run_chat_completion(
     };
     let finish_reason = finish_reason_label(&result.finish_reason);
     let completion_tokens = result.token_ids.len();
-    let logprobs = chat_logprobs(&result, &tokenizer, requested_top_logprobs)
+    let logprobs = chat_logprobs(&result, requested_top_logprobs)
         .map_err(|error| ApiError::internal(format!("logprobs conversion failed: {error}")))?;
     let output = projection
         .buffered(&result)
@@ -933,7 +930,6 @@ async fn stream_chat_completion(
     let requested_top_logprobs = request
         .logprobs
         .then_some(request.top_logprobs.unwrap_or(0));
-    let tokenizer = handle.tokenizer.clone();
     let user_stop_sequences = request
         .stop
         .clone()
@@ -1011,7 +1007,6 @@ async fn stream_chat_completion(
             return stream_declared_tool_chat_completion(
                 &tx,
                 (&id, created, &model),
-                &tokenizer,
                 &projection,
                 initial_gate,
                 requested_top_logprobs,
@@ -1107,7 +1102,6 @@ async fn stream_chat_completion(
                         &tx,
                         (&id, created, &model),
                         &result,
-                        &tokenizer,
                         requested_top_logprobs,
                         &projection,
                     )
@@ -1205,7 +1199,6 @@ async fn stream_chat_completion(
 async fn stream_declared_tool_chat_completion(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str),
-    tokenizer: &Tokenizer,
     projection: &ChatProjection,
     mut channel_gate: ChannelGate,
     requested_top_logprobs: Option<usize>,
@@ -1288,7 +1281,6 @@ async fn stream_declared_tool_chat_completion(
                     tx,
                     response,
                     &result,
-                    tokenizer,
                     requested_top_logprobs,
                     projection,
                 )
@@ -3164,7 +3156,6 @@ impl ChannelGate {
 
 fn chat_logprobs(
     result: &GenerateResult,
-    tokenizer: &Tokenizer,
     requested_top_logprobs: Option<usize>,
 ) -> anyhow::Result<Option<ChatLogprobs>> {
     let Some(requested_top_logprobs) = requested_top_logprobs else {
@@ -3183,23 +3174,31 @@ fn chat_logprobs(
     }
     let content = logprobs
         .iter()
-        .map(|entry| chat_token_logprob(tokenizer, entry, requested_top_logprobs))
+        .enumerate()
+        .map(|(index, entry)| {
+            let text = logprobs.text_fragments().get(index).context("scored token lost its precommitted text owner; preserve the engine probability capability")?;
+            chat_token_logprob(entry, text.as_str(), requested_top_logprobs)
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(Some(ChatLogprobs { content }))
 }
 
 fn chat_token_logprob(
-    tokenizer: &Tokenizer,
     entry: &TokenLogprob,
+    selected_text: &str,
     requested_top_logprobs: usize,
 ) -> anyhow::Result<ChatTokenLogprob> {
-    let token = decode_logprob_token(tokenizer, entry.token_id)?;
+    let token = selected_text.to_owned();
     let top_logprobs = entry
         .top
         .iter()
         .take(requested_top_logprobs)
-        .map(|&(token_id, logprob)| {
-            let token = decode_logprob_token(tokenizer, token_id)?;
+        .enumerate()
+        .map(|(index, &(_, logprob))| {
+            let token = entry
+                .alternative_text(index)?
+                .map_or(selected_text, |text| text.as_str())
+                .to_owned();
             Ok(ChatTopLogprob {
                 bytes: token.as_bytes().to_vec(),
                 token,
@@ -3217,7 +3216,6 @@ fn chat_token_logprob(
 
 fn completion_logprobs(
     result: &GenerateResult,
-    tokenizer: &Tokenizer,
     requested_top_logprobs: Option<usize>,
 ) -> anyhow::Result<Option<CompletionLogprobs>> {
     let Some(requested_top_logprobs) = requested_top_logprobs else {
@@ -3240,22 +3238,34 @@ fn completion_logprobs(
     let mut top_logprobs = Vec::with_capacity(logprobs.len());
     let mut text_offset = Vec::with_capacity(logprobs.len());
     let mut offset = 0;
-    for entry in logprobs.iter() {
-        let token = decode_logprob_token(tokenizer, entry.token_id)?;
+    for (index, entry) in logprobs.iter().enumerate() {
+        let token = logprobs.text_fragments().get(index).context("completion score lost its precommitted token text; preserve the engine probability capability")?.as_str().to_owned();
         text_offset.push(offset);
         offset += token.len();
         tokens.push(token);
         token_logprobs.push(entry.logprob);
-        top_logprobs.push(
-            entry
-                .top
-                .iter()
-                .take(requested_top_logprobs)
-                .map(|&(token_id, logprob)| {
-                    Ok((decode_logprob_token(tokenizer, token_id)?, logprob))
+        let selected_text = tokens.last().map(String::as_str).unwrap_or_default();
+        let mut alternatives = std::collections::BTreeMap::<String, f32>::new();
+        for (index, &(_, score)) in entry.top.iter().take(requested_top_logprobs).enumerate() {
+            let text = entry
+                .alternative_text(index)?
+                .map_or(selected_text, |text| text.as_str());
+            alternatives
+                .entry(text.to_owned())
+                .and_modify(|previous| {
+                    if score.total_cmp(previous).is_gt() {
+                        *previous = score;
+                    }
                 })
-                .collect::<anyhow::Result<_>>()?,
-        );
+                .or_insert(score);
+        }
+        // Legacy JSON keys cannot distinguish IDs with the same visible delta.
+        // Keep the selected score for its key, even if a pending-byte candidate
+        // collides with it. Other collisions retain the highest score.
+        if let Some(score) = alternatives.get_mut(selected_text) {
+            *score = entry.logprob;
+        }
+        top_logprobs.push(alternatives);
     }
     Ok(Some(CompletionLogprobs {
         tokens,
@@ -3265,29 +3275,15 @@ fn completion_logprobs(
     }))
 }
 
-fn decode_logprob_token(tokenizer: &Tokenizer, token_id: u32) -> anyhow::Result<String> {
-    let decoded = tokenizer
-        .decode(&[token_id])
-        .with_context(|| format!("failed to decode token id {token_id}"))?;
-    if !decoded.is_empty() {
-        return Ok(decoded);
-    }
-    tokenizer
-        .inner()
-        .id_to_token(token_id)
-        .with_context(|| format!("token id {token_id} is not in the tokenizer vocabulary"))
-}
-
 async fn send_completion_logprob_chunks(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str, usize),
     result: &GenerateResult,
-    tokenizer: &Tokenizer,
     requested_top_logprobs: usize,
     stop_sequences: &[String],
 ) -> anyhow::Result<()> {
     let (id, created, model, choice_index) = response;
-    let logprobs = completion_logprobs(result, tokenizer, Some(requested_top_logprobs))?
+    let logprobs = completion_logprobs(result, Some(requested_top_logprobs))?
         .context("requested completion logprobs were not built")?;
     let prepared = result
         .logprobs
@@ -3296,9 +3292,6 @@ async fn send_completion_logprob_chunks(
     let visible_text =
         truncate_tokens_at_stop(prepared.text_fragments().as_slice(), stop_sequences);
     for (index, text) in visible_text.into_iter().enumerate() {
-        if text.is_empty() {
-            continue;
-        }
         send_completion_stream_chunk(
             tx,
             completion_chunk(
@@ -3324,12 +3317,11 @@ async fn send_chat_logprob_chunks(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str),
     result: &GenerateResult,
-    tokenizer: &Tokenizer,
     requested_top_logprobs: usize,
     projection: &ChatProjection,
 ) -> anyhow::Result<bool> {
     let (id, created, model) = response;
-    let logprobs = chat_logprobs(result, tokenizer, Some(requested_top_logprobs))?
+    let logprobs = chat_logprobs(result, Some(requested_top_logprobs))?
         .context("requested chat logprobs were not built")?;
     // Logprobs are per token, so the visible text is gated per token too: a
     // token inside a private channel contributes an empty string and keeps its
@@ -3366,9 +3358,6 @@ async fn send_chat_logprob_chunks(
     }
     let visible_text = stream_text;
     for (index, content) in visible_text.into_iter().enumerate() {
-        if content.is_empty() {
-            continue;
-        }
         send_stream_chunk(
             tx,
             content_chunk(
@@ -3399,6 +3388,10 @@ fn truncate_tokens_at_stop(
     let mut visible = Vec::new();
     for token in tokens {
         if cursor >= cutoff {
+            if token.is_empty() && cutoff == text.len() {
+                visible.push(String::new());
+                continue;
+            }
             break;
         }
         let mut end = (cutoff - cursor).min(token.len());
@@ -4306,16 +4299,8 @@ async fn send_usage(
 #[cfg(test)]
 mod completion_delivery_tests {
     use super::*;
-    fn tokenizer() -> Tokenizer {
-        Tokenizer::from_file(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
-        )
-        .unwrap()
-    }
     #[tokio::test]
     async fn failed_or_truncated_completion_delivery_never_claims_finished_usage() {
-        let tokenizer = tokenizer();
         let controls = crate::completion_control::CompletionControls::new(1);
         for explicit_error in [false, true] {
             let (source, events) = mpsc::channel(2);
@@ -4345,7 +4330,6 @@ mod completion_delivery_tests {
                     events,
                     prompt_tokens: 3,
                 },
-                &tokenizer,
                 None,
                 &[],
                 false,
@@ -4375,7 +4359,6 @@ mod completion_delivery_tests {
     }
     #[tokio::test]
     async fn disconnected_completion_delivery_releases_its_source_without_finishing() {
-        let tokenizer = tokenizer();
         let controls = crate::completion_control::CompletionControls::new(1);
         let (source, events) = mpsc::channel(2);
         let (tx, rx) = mpsc::channel(2);
@@ -4396,7 +4379,6 @@ mod completion_delivery_tests {
                 events,
                 prompt_tokens: 3,
             },
-            &tokenizer,
             None,
             &[],
             false,

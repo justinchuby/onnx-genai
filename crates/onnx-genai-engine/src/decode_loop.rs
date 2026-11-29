@@ -487,6 +487,33 @@ pub(crate) fn commit_selected_token(
                 .bind_literal_decoder(contract.clone(), options.max_constraint_bytes);
         }
     }
+    let probability_budget = state.text_decoder.probability_budget();
+    let probability_prefix = if let Some(record) =
+        state.logprobs.as_ref().and_then(|records| records.last())
+    {
+        probability_budget.require_tokens(state.generated_tokens.len())?;
+        let accepted = probability_budget.extended(tokenizer, token_id, &state.allocation_scope)?;
+        let snapshot = if record.top.iter().any(|(id, _)| *id != token_id) {
+            // Own the candidate boundary before advancing the actual decoder.
+            let admission = accepted.admit_fork(
+                tokenizer,
+                &state.allocation_scope,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            Some((
+                state
+                    .text_decoder
+                    .try_clone()
+                    .context("snapshot live decoder for precommit probability alternatives")?,
+                admission,
+            ))
+        } else {
+            None
+        };
+        Some((snapshot, accepted))
+    } else {
+        None
+    };
     state.generated_tokens.push(token_id);
     // Which token this step produced. Without it a timeline shows that a step
     // happened but not what came out of it, so a stall cannot be tied to the
@@ -496,15 +523,20 @@ pub(crate) fn commit_selected_token(
     let mut commit_span = onnx_genai_ort::prof_span!("loop.commit_selected_token");
     commit_span.set_arg("token_id", token_id);
     let decode_text = callback.is_some()
+        || state.logprobs.is_some()
         || !chain.is_empty()
         || state.custom_sampler.is_some()
         || chain.publication_decoder().is_some();
     let publication_admission = if decode_text {
-        Some(crate::canonical_decode_bound::publication_admission(
-            tokenizer,
-            &state.generated_tokens,
-            &state.allocation_scope,
-        )?)
+        Some(if let Some((_, accepted)) = &probability_prefix {
+            accepted.admit_publication(tokenizer, &state.allocation_scope)?
+        } else {
+            crate::canonical_decode_bound::publication_admission(
+                tokenizer,
+                &state.generated_tokens,
+                &state.allocation_scope,
+            )?
+        })
     } else {
         None
     };
@@ -542,6 +574,24 @@ pub(crate) fn commit_selected_token(
             };
             finish_reason = finish_reason_after_token(token_id, options, chain, &context);
         }
+    }
+    if let Some((snapshot, accepted)) = probability_prefix {
+        let prefix = snapshot
+            .as_ref()
+            .map_or(&state.text_decoder, |(decoder, _admission)| decoder);
+        let record = state.logprobs.as_mut().and_then(|records| records.last_mut()).context("selected token has no scored probability record; prepare scores before publication")?;
+        anyhow::ensure!(
+            record.token_id == token_id,
+            "probability record belongs to another selected token; retain the score at its decoder boundary"
+        );
+        record.prepared_top = Some(crate::TokenTextFragments::prepare_alternatives(
+            tokenizer,
+            record,
+            prefix,
+            &probability_budget,
+            &state.allocation_scope,
+        )?);
+        state.text_decoder.commit_probability_budget(accepted);
     }
     if let Some(finalize) = before_publish {
         finalize(finish_reason.as_ref()).with_context(|| {
@@ -644,11 +694,7 @@ impl ProbabilitySnapshot {
 
     pub(crate) fn for_token(&self, processed: &[f32], token: TokenId, top: usize) -> TokenLogprob {
         if self.greedy {
-            return TokenLogprob {
-                token_id: token,
-                logprob: 0.0,
-                top: vec![(token, 0.0)],
-            };
+            return TokenLogprob::new(token, 0.0, vec![(token, 0.0)]);
         }
         logprob_for_token(self.model.as_deref().unwrap_or(processed), token, top)
     }
@@ -701,11 +747,7 @@ pub(crate) fn logprob_for_token(
         top.sort_unstable_by(|left, right| right.1.total_cmp(&left.1));
     }
 
-    TokenLogprob {
-        token_id,
-        logprob,
-        top,
-    }
+    TokenLogprob::new(token_id, logprob, top)
 }
 
 pub(crate) fn reached_context_limit(
@@ -1143,6 +1185,54 @@ mod tests {
                     assert_eq!(result.text, text);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_score_only_publication_bound_inspects_each_selected_spelling_once()
+    -> anyhow::Result<()> {
+        let tokenizer = tokenizer()?;
+        let options = GenerateOptions {
+            max_new_tokens: 128,
+            ..Default::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let chain = build_processor_chain(&options, Some(&tokenizer), false, None, scope.clone())?;
+        let mut state = DecodeLoopState::new(0, None, Some(1), scope);
+        let before = crate::canonical_decode_bound::bound_lookup_count();
+        for _ in 0..128 {
+            state
+                .logprobs
+                .as_mut()
+                .unwrap()
+                .push(TokenLogprob::new(22, 0.0, vec![(22, 0.0)]));
+            commit_selected_token(
+                &mut state,
+                &[],
+                22,
+                &options,
+                &chain,
+                &tokenizer,
+                None,
+                None,
+            )?;
+        }
+        assert_eq!(state.generated_tokens.len(), 128);
+        assert_eq!(
+            state.generated_text,
+            tokenizer.decode(&state.generated_tokens)?
+        );
+        assert_eq!(
+            crate::canonical_decode_bound::bound_lookup_count() - before,
+            128,
+            "score-only bound preparation must be linear; a prefix scan adds 128*129/2 lookups"
+        );
+        for record in state.logprobs.as_ref().unwrap() {
+            assert!(
+                record.alternative_text(0)?.is_none(),
+                "selected row retains its prepared decoder proof"
+            );
         }
         Ok(())
     }

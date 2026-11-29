@@ -66,6 +66,7 @@ enum StreamTransformSpec {
     Fallback,
     Utf8,
     Replace(Arc<LiteralReplacement>),
+    EmptyInsertion(Arc<EmptyInsertion>),
     Initial {
         character: char,
         count: NonZeroUsize,
@@ -547,6 +548,53 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A zero-width literal replacement on a proven fused Unicode stream.
+/// Unlike the nonempty KMP matcher this owns no prefix table or match offset.
+struct EmptyInsertion {
+    content: Vec<u8>,
+    path: String,
+}
+impl PartialEq for EmptyInsertion {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for EmptyInsertion {}
+impl std::hash::Hash for EmptyInsertion {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self, state);
+    }
+}
+impl EmptyInsertion {
+    fn resolve(
+        replace: &tokenizers::normalizers::replace::Replace,
+        path: &str,
+        remaining: usize,
+    ) -> anyhow::Result<Self> {
+        let info = replacement_info(replace)?;
+        ensure!(
+            info.kind == ReplacePatternKind::Empty,
+            "{path} zero-width insertion requires an empty String pattern; retain the resolved decoder kind"
+        );
+        let bytes = literal_spec_bytes(&info, path.len())?;
+        ensure!(
+            bytes <= remaining,
+            "{path} empty Replace specification needs {bytes} bytes with {remaining} bytes remaining in its 4 MiB contract; shorten replacement content"
+        );
+        let mut content = Vec::new();
+        content
+            .try_reserve_exact(replace.content.len())
+            .with_context(|| {
+                format!("allocate admitted {path} empty Replace content; free Host headroom")
+            })?;
+        content.extend_from_slice(replace.content.as_bytes());
+        Ok(Self {
+            content,
+            path: path.to_owned(),
+        })
+    }
+}
+
 /// A literal, nonrecursive leftmost replacement resolved from decoder metadata.
 struct LiteralReplacement {
     pattern: Vec<u8>,
@@ -670,6 +718,10 @@ enum StreamTransformState {
     Replace {
         spec: Arc<LiteralReplacement>,
         matched: usize,
+    },
+    EmptyInsertion {
+        spec: Arc<EmptyInsertion>,
+        started: bool,
     },
     Initial(StripState),
     Trailing {
@@ -884,17 +936,14 @@ impl ByteStreamContract {
                     if proven_fused || (strip.start == 0 && strip.stop == 0) => {}
                 DecoderWrapper::Replace(replace) if proven_fused => {
                     match replacement_kind(replace)? {
-                        ReplacePatternKind::Literal => {}
-                        ReplacePatternKind::Empty => anyhow::bail!(
-                            "{path} empty literal Replace requires separately resolved streaming support; use a nonempty String pattern"
-                        ),
+                        ReplacePatternKind::Literal | ReplacePatternKind::Empty => {}
                         ReplacePatternKind::Regex => anyhow::bail!(
                             "{path} regex Replace requires separately resolved streaming support; use a nonempty String pattern"
                         ),
                     }
                 }
                 _ => anyhow::bail!(
-                    "{path} needs a contextual byte-stream contract: streaming support requires only Fuse, fused Strip and nonempty literal Replace after one byte stage"
+                    "{path} needs a contextual byte-stream contract: streaming support requires only Fuse, fused Strip and literal String Replace after one byte stage"
                 ),
             }
         }
@@ -940,6 +989,12 @@ impl ByteStreamContract {
                 DecoderWrapper::Replace(replace) if fused => {
                     let info = replacement_info(replace)?;
                     let bytes = literal_spec_bytes(&info, path.len())?;
+                    if info.kind == ReplacePatternKind::Empty {
+                        let spec = EmptyInsertion::resolve(replace, path, remaining_spec)?;
+                        remaining_spec -= bytes;
+                        transforms.push(StreamTransformSpec::EmptyInsertion(Arc::new(spec)));
+                        continue;
+                    }
                     let spec = LiteralReplacement::resolve(replace, path, remaining_spec)?;
                     remaining_spec -= bytes;
                     retention = retention
@@ -956,10 +1011,12 @@ impl ByteStreamContract {
                 ),
             }
         }
-        if transforms
-            .iter()
-            .any(|s| matches!(s, StreamTransformSpec::Replace(_)))
-        {
+        if transforms.iter().any(|s| {
+            matches!(
+                s,
+                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
+            )
+        }) {
             transforms.insert(
                 0,
                 if byte_level {
@@ -969,10 +1026,12 @@ impl ByteStreamContract {
                 },
             );
         }
-        let catalog_limit = if transforms
-            .iter()
-            .any(|s| matches!(s, StreamTransformSpec::Replace(_)))
-        {
+        let catalog_limit = if transforms.iter().any(|s| {
+            matches!(
+                s,
+                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
+            )
+        }) {
             Some(literal_catalog_limit(tokenizer)?)
         } else {
             None
@@ -1099,9 +1158,12 @@ impl ByteStreamContract {
     }
 
     pub(crate) fn has_literal_replace(&self) -> bool {
-        self.transforms
-            .iter()
-            .any(|stage| matches!(stage, StreamTransformSpec::Replace(_)))
+        self.transforms.iter().any(|stage| {
+            matches!(
+                stage,
+                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
+            )
+        })
     }
     /// Publication needs delayed literal-prefix handling only for the resolved
     /// fused literal subset; other canonical decoders keep their existing path.
@@ -1130,7 +1192,10 @@ impl ByteStreamContract {
                 DecoderWrapper::Strip(strip)
                     if state.byte && (state.fused || (strip.start == 0 && strip.stop == 0)) => {}
                 DecoderWrapper::Replace(replace) if state.byte && state.fused => {
-                    if replacement_kind(replace)? == ReplacePatternKind::Literal {
+                    if matches!(
+                        replacement_kind(replace)?,
+                        ReplacePatternKind::Literal | ReplacePatternKind::Empty
+                    ) {
                         state.literal = true;
                     } else {
                         state.supported = false;
@@ -1198,6 +1263,12 @@ impl ByteStreamContract {
                         spec: spec.clone(),
                         matched: 0,
                     },
+                    StreamTransformSpec::EmptyInsertion(spec) => {
+                        StreamTransformState::EmptyInsertion {
+                            spec: spec.clone(),
+                            started: false,
+                        }
+                    }
                     StreamTransformSpec::Initial { character, count } => {
                         StreamTransformState::Initial(StripState::Matching {
                             character: *character,
@@ -1239,9 +1310,12 @@ impl ByteStreamState {
             .all(|strip| matches!(strip, StreamTransformState::Initial(StripState::Done)))
     }
     pub(crate) fn has_literal_replace(&self) -> bool {
-        self.transforms
-            .iter()
-            .any(|stage| matches!(stage, StreamTransformState::Replace { .. }))
+        self.transforms.iter().any(|stage| {
+            matches!(
+                stage,
+                StreamTransformState::Replace { .. } | StreamTransformState::EmptyInsertion { .. }
+            )
+        })
     }
     pub(crate) fn retained_bytes(&self) -> usize {
         self.transforms
@@ -1620,6 +1694,43 @@ impl StreamTransformState {
             }
             return Ok(output);
         }
+        if let Self::EmptyInsertion { spec, started } = self {
+            // The canonical decoder special-cases an empty string: it has no
+            // zero-width matches. Wait for the first actual scalar, then emit
+            // each boundary once, independent of model token/chunk boundaries.
+            let text = std::str::from_utf8(bytes).with_context(|| format!("{} empty Replace requires complete canonical Unicode scalars from the resolved fused decoder; repair the preceding decoder contract", spec.path))?;
+            let scalars = text.chars().count();
+            let boundaries = scalars
+                .checked_add(usize::from(!*started && scalars > 0))
+                .context("empty Replace boundary count overflow")?;
+            let length = boundaries
+                .checked_mul(spec.content.len())
+                .and_then(|n| n.checked_add(bytes.len()))
+                .context("empty Replace output length overflow; shorten replacement content")?;
+            if length > limit {
+                return Err(ByteStreamBufferExceeded {
+                    retained: length,
+                    limit,
+                }
+                .into());
+            }
+            work.copies(bytes.len(), 2, &spec.path)?;
+            work.copies(length, 2, &spec.path)?;
+            let mut output = Vec::new();
+            output.try_reserve_exact(length).with_context(|| format!("allocate admitted {} empty Replace output; reduce content or free Host headroom", spec.path))?;
+            if scalars > 0 {
+                if !*started {
+                    output.extend_from_slice(&spec.content);
+                }
+                for scalar in text.chars() {
+                    let mut encoded = [0; 4];
+                    output.extend_from_slice(scalar.encode_utf8(&mut encoded).as_bytes());
+                    output.extend_from_slice(&spec.content);
+                }
+                *started = true;
+            }
+            return Ok(output);
+        }
         if let Self::Replace { spec, matched } = self {
             // Count on a private scalar state before allocating or mutating live state.
             work.copies(
@@ -1685,7 +1796,10 @@ impl StreamTransformState {
     }
     fn apply_strip(&mut self, bytes: &[u8]) -> Vec<u8> {
         match self {
-            Self::Fallback { .. } | Self::Utf8 { .. } | Self::Replace { .. } => {
+            Self::Fallback { .. }
+            | Self::Utf8 { .. }
+            | Self::Replace { .. }
+            | Self::EmptyInsertion { .. } => {
                 unreachable!("Replace handled by bounded transform")
             }
             Self::Initial(strip) => strip.apply(bytes),
@@ -1736,6 +1850,7 @@ impl StreamTransformState {
                 *matched = 0;
                 tail
             }
+            Self::EmptyInsertion { .. } => Vec::new(),
             Self::Initial(strip) => {
                 if terminal {
                     strip.finish()
@@ -2391,6 +2506,418 @@ mod tests {
         let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let tokenizer = self::tokenizer(
             json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":"a"},"content":"b"}]}),
+            &[],
+        );
+        let options = crate::GenerateOptions {
+            max_constraint_bytes: 32,
+            ..Default::default()
+        };
+        let blocker =
+            scope.allocate::<u8>(16 * 1024 * 1024, crate::ProcessorAllocationRole::Scratch)?;
+        let before = books.used(Tier::Host);
+        let capacity = manager.process_used(Tier::Host);
+        let error = reserve_workspace(&tokenizer, &options, &scope)
+            .err()
+            .context(
+                "workspace should be denied by process capacity despite remaining authority budget",
+            )?;
+        assert!(
+            format!("{error:#}").contains("bounded contextual literal decoder"),
+            "{error:#}"
+        );
+        assert_eq!(
+            books.used(Tier::Host),
+            before,
+            "denied process admission must roll back authority grant"
+        );
+        assert_eq!(manager.process_used(Tier::Host), capacity);
+        drop(blocker);
+        let workspace = reserve_workspace(&tokenizer, &options, &scope)?
+            .context("literal fixture must reserve its actual workspace")?;
+        let bytes = workspace.bytes();
+        assert!(bytes > 24 * 1024 * 1024);
+        assert_eq!(books.used(Tier::Host), bytes);
+        assert_eq!(manager.process_used(Tier::Host), bytes);
+        drop(workspace);
+        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer, &options, &scope,
+        )?
+        .context("literal fixture needs its admitted publication preparation")?;
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        decoder.bind_preparation(preparation);
+        let retained = decoder.try_clone()?;
+        drop(decoder);
+        drop(scope);
+        drop(tokenizer);
+        assert!(
+            manager.process_used(Tier::Host) > bytes,
+            "publisher fork retains the old catalogue envelope plus a genuinely distinct admitted mutable workspace"
+        );
+        drop(retained);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+    #[test]
+    fn fused_empty_replace_matches_canonical_unicode_boundaries_at_every_split() {
+        for content in ["", "|", "é😀", "$1"] {
+            for text in ["", "a", "é😀", "aé😀z", "xxx"] {
+                let tokenizer = self::tokenizer(
+                    json!({"type":"Sequence","decoders":[
+                        {"type":"ByteFallback"},{"type":"Fuse"},
+                        {"type":"Replace","pattern":{"String":""},"content":content}
+                    ]}),
+                    &[],
+                );
+                assert!(ByteStreamContract::requests_literal_stream(&tokenizer).unwrap());
+                let contract = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+                    .unwrap()
+                    .unwrap();
+                let expected = tokenizer
+                    .inner()
+                    .get_decoder()
+                    .unwrap()
+                    .decode(vec![text.into()])
+                    .unwrap();
+                for split in 0..=text.len() {
+                    let mut state = contract.new_state();
+                    let mut output = Vec::new();
+                    for chunk in [&text.as_bytes()[..split], &text.as_bytes()[split..]] {
+                        output.extend_from_slice(
+                            &state
+                                .step(chunk, BytePieceKind::FallbackBytes, 4096)
+                                .unwrap(),
+                        );
+                        assert!(expected.as_bytes().starts_with(&output));
+                    }
+                    output.extend(state.finish(4096).unwrap());
+                    assert_eq!(
+                        output,
+                        expected.as_bytes(),
+                        "text={text:?} content={content:?} split={split}"
+                    );
+                    assert!(
+                        state.finish(4096).unwrap().is_empty(),
+                        "EOF cannot insert another zero-width boundary"
+                    );
+                }
+                if !text.is_empty() && content == "|" {
+                    let explicit = format!(
+                        "|{}",
+                        text.chars().map(|c| format!("{c}|")).collect::<String>()
+                    );
+                    assert_eq!(
+                        expected, explicit,
+                        "oracle must distinguish scalars from UTF8 bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_replace_preserves_canonical_fallback_special_and_empty_token_groups() {
+        for byte_level in [false, true] {
+            let byte = if byte_level {
+                json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})
+            } else {
+                json!({"type":"ByteFallback"})
+            };
+            let overrides = if byte_level {
+                [(4, "Ã"), (5, "©"), (6, "ÿ"), (22, "")]
+            } else {
+                [(4, "<0xC3>"), (5, "<0xA9>"), (6, "<0xFF>"), (22, "")]
+            };
+            let tokenizer = self::tokenizer(
+                json!({"type":"Sequence","decoders":[byte,{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"|"}]}),
+                &overrides,
+            );
+            for policy in [SpecialTokenHandling::Skip, SpecialTokenHandling::Preserve] {
+                for ids in [
+                    vec![],
+                    vec![22],
+                    vec![3],
+                    vec![4],
+                    vec![4, 5],
+                    vec![4, 5, 6],
+                    vec![4, 3, 5],
+                    vec![22, 4, 22, 5],
+                ] {
+                    let actual = matches_decoding(&tokenizer, policy, &ids);
+                    let expected = match policy {
+                        SpecialTokenHandling::Skip => tokenizer.decode(&ids),
+                        SpecialTokenHandling::Preserve => {
+                            tokenizer.decode_with_special_tokens(&ids)
+                        }
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        actual,
+                        expected.as_bytes(),
+                        "bytelevel={byte_level} ids={ids:?} policy={policy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_replace_composition_obeys_scalar_order_and_strip_empty_streams() {
+        let all = &["", "xx", "xéx", "abé😀", "ééx"][..];
+        // tokenizers 0.23.2 Strip indexes backwards without checking the input
+        // length, then slices start_cut..stop_cut. Its canonical oracle is
+        // defined here only when stop <= scalar length and the cuts do not
+        // overlap. Initial-only Strip is defined even for empty/fully cut input.
+        for (stages, texts) in [
+            (
+                json!([{"type":"Replace","pattern":{"String":""},"content":"|"},{"type":"Replace","pattern":{"String":""},"content":"!"}]),
+                all,
+            ),
+            (
+                json!([{"type":"Replace","pattern":{"String":""},"content":"|"},{"type":"Replace","pattern":{"String":"|é|"},"content":"X"}]),
+                all,
+            ),
+            (
+                json!([{"type":"Replace","pattern":{"String":"ab"},"content":"é"},{"type":"Replace","pattern":{"String":""},"content":"|"}]),
+                all,
+            ),
+            (
+                json!([{"type":"Strip","content":"x","start":2,"stop":0},{"type":"Replace","pattern":{"String":""},"content":"|"}]),
+                all,
+            ),
+            (
+                json!([{"type":"Strip","content":"x","start":0,"stop":1},{"type":"Replace","pattern":{"String":""},"content":"|"}]),
+                &["x", "ax", "axx", "éx", "abé😀x"][..],
+            ),
+            (
+                json!([{"type":"Strip","content":"x","start":1,"stop":1},{"type":"Replace","pattern":{"String":""},"content":"|"}]),
+                &["xx", "xéx", "xabx", "x😀x", "axa"][..],
+            ),
+            (
+                json!([{"type":"Replace","pattern":{"String":""},"content":"é"},{"type":"Strip","content":"é","start":1,"stop":1}]),
+                &["x", "xx", "xéx", "abé😀", "ééx"][..],
+            ),
+        ] {
+            let mut decoders = vec![json!({"type":"ByteFallback"}), json!({"type":"Fuse"})];
+            decoders.extend(stages.as_array().unwrap().iter().cloned());
+            let tokenizer = self::tokenizer(json!({"type":"Sequence","decoders":decoders}), &[]);
+            let contract = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+                .unwrap()
+                .unwrap();
+            for &text in texts {
+                let expected = tokenizer
+                    .inner()
+                    .get_decoder()
+                    .unwrap()
+                    .decode(vec![text.into()])
+                    .unwrap();
+                // Ordinary complete-scalar deltas exercise the live insertion
+                // state, rather than delaying every input until fallback EOF.
+                let mut state = contract.new_state();
+                let mut output = Vec::new();
+                for scalar in text.chars() {
+                    let mut encoded = [0; 4];
+                    output.extend_from_slice(
+                        &state
+                            .step(
+                                scalar.encode_utf8(&mut encoded).as_bytes(),
+                                BytePieceKind::Text,
+                                4096,
+                            )
+                            .unwrap(),
+                    );
+                    assert!(
+                        expected.as_bytes().starts_with(&output),
+                        "{stages} {text:?}"
+                    );
+                }
+                output.extend(state.finish(4096).unwrap());
+                assert_eq!(output, expected.as_bytes(), "{stages} {text:?}");
+            }
+        }
+        // Empty/overlapping two-sided Strip has no canonical oracle in this
+        // tokenizers revision: it can panic on subtraction or reversed slices.
+        // Keep independent nxrt safety/semantic expectations instead of calling
+        // that oracle, catching its panic and skipping genuine mismatches.
+        for (stages, cases) in [
+            (
+                json!([{"type":"Strip","content":"x","start":2,"stop":2},{"type":"Replace","pattern":{"String":""},"content":"|"}]),
+                &[
+                    ("", ""),
+                    ("x", ""),
+                    ("xx", ""),
+                    ("xxx", ""),
+                    ("xxxx", ""),
+                    ("xxxxx", "|x|"),
+                    ("xéx", "|é|"),
+                    ("xxéxx", "|é|"),
+                    ("xxéxxx", "|é|x|"),
+                ][..],
+            ),
+            (
+                json!([{"type":"Replace","pattern":{"String":""},"content":"é"},{"type":"Strip","content":"é","start":1,"stop":1}]),
+                &[("", ""), ("x", "x"), ("é", "é"), ("😀", "😀")][..],
+            ),
+        ] {
+            let mut decoders = vec![json!({"type":"ByteFallback"}), json!({"type":"Fuse"})];
+            decoders.extend(stages.as_array().unwrap().iter().cloned());
+            let tokenizer = self::tokenizer(json!({"type":"Sequence","decoders":decoders}), &[]);
+            let contract = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+                .unwrap()
+                .unwrap();
+            for &(text, expected) in cases {
+                for fallback in [false, true] {
+                    let mut state = contract.new_state();
+                    let mut output = Vec::new();
+                    if fallback {
+                        for byte in text.as_bytes() {
+                            output.extend_from_slice(
+                                &state
+                                    .step(&[*byte], BytePieceKind::FallbackBytes, 4096)
+                                    .unwrap(),
+                            );
+                            assert!(
+                                expected.as_bytes().starts_with(&output),
+                                "bounded nxrt contract {stages} {text:?}"
+                            );
+                        }
+                    } else {
+                        for scalar in text.chars() {
+                            let mut encoded = [0; 4];
+                            output.extend_from_slice(
+                                &state
+                                    .step(
+                                        scalar.encode_utf8(&mut encoded).as_bytes(),
+                                        BytePieceKind::Text,
+                                        4096,
+                                    )
+                                    .unwrap(),
+                            );
+                            assert!(
+                                expected.as_bytes().starts_with(&output),
+                                "bounded nxrt contract {stages} {text:?}"
+                            );
+                        }
+                    }
+                    output.extend(state.finish(4096).unwrap());
+                    assert_eq!(
+                        output,
+                        expected.as_bytes(),
+                        "independent nxrt contract {stages} {text:?} fallback={fallback}"
+                    );
+                    assert!(state.finish(4096).unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_replace_rejection_preserves_initial_boundary_and_charges_intermediate_expansion() {
+        let tokenizer = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"xx"},{"type":"Replace","pattern":{"String":"x"},"content":""}]}),
+            &[],
+        );
+        let contract = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+            .unwrap()
+            .unwrap();
+        let mut state = contract.new_state();
+        let before = state.clone();
+        let error = state.step(b"a", BytePieceKind::Text, 4).unwrap_err();
+        assert!(error.is::<ByteStreamBufferExceeded>(), "{error:#}");
+        assert!(
+            state == before,
+            "failed expansion must not consume the initial boundary"
+        );
+        assert_eq!(&*state.step(b"a", BytePieceKind::Text, 5).unwrap(), b"a");
+        let mut fresh = contract.new_state();
+        let mut work = StreamWork::new(0);
+        assert!(
+            fresh
+                .step_with_work(b"a", BytePieceKind::Text, 4096, &mut work)
+                .unwrap_err()
+                .is::<StreamWorkExceeded>()
+        );
+        assert!(fresh == before);
+        let started = state.clone();
+        assert!(
+            started != before,
+            "zero-width boundary state must participate in viability equality"
+        );
+        assert_eq!(&*fresh.step(b"a", BytePieceKind::Text, 5).unwrap(), b"a");
+        assert!(fresh == started);
+        let tokenizer = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"x".repeat(2048)},{"type":"Replace","pattern":{"String":"x"},"content":""}]}),
+            &[],
+        );
+        let contract = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+            .unwrap()
+            .unwrap();
+        let mut state = contract.new_state();
+        let before = state.clone();
+        let error = state
+            .step_with_work(
+                b"a",
+                BytePieceKind::Text,
+                8192,
+                &mut StreamWork::new(10_000),
+            )
+            .unwrap_err();
+        assert!(error.is::<StreamWorkExceeded>(), "{error:#}");
+        assert!(
+            state == before,
+            "intermediate expansion cannot be hidden by later deletion or consume the initial boundary"
+        );
+        assert_eq!(&*state.step(b"a", BytePieceKind::Text, 8192).unwrap(), b"a");
+    }
+
+    #[test]
+    fn empty_replace_specification_limit_and_unresolved_regex_remain_explicit() {
+        for pattern in [json!({"String":""}), json!({"Regex":"a+"})] {
+            let tokenizer = self::tokenizer(
+                json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":pattern,"content":"x".repeat(4*1024*1024)}]}),
+                &[],
+            );
+            let error = ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip)
+                .err()
+                .expect("oversized or unproved stage must fail before allocating a plan");
+            let text = format!("{error:#}");
+            assert!(text.contains("tokenizer.decoder"), "{text}");
+            assert!(
+                text.contains("4 MiB") || text.contains("regex Replace"),
+                "{text}"
+            );
+        }
+        let tokenizer = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Replace","pattern":{"String":""},"content":"x"}]}),
+            &[],
+        );
+        assert!(
+            ByteStreamContract::resolve(&tokenizer, SpecialTokenHandling::Skip).is_err(),
+            "empty insertion must not guess token-local scope without Fuse"
+        );
+    }
+    #[test]
+    fn empty_replace_workspace_enforces_process_quota_and_publisher_clone_lifetime()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
+            ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 32 * 1024 * 1024,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            128 * 1024 * 1024,
+            0,
+        )));
+        let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
+        let tokenizer = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"b"}]}),
             &[],
         );
         let options = crate::GenerateOptions {

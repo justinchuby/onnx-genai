@@ -300,7 +300,13 @@ before generation/SSE admission. Supported combinations currently use literal
 boundaries or regex boundaries with a resolved byte DFA, plus
 ByteLevel/ByteFallback or canonical non-byte decoders. Byte decoder sequences
 also support token-local Replace/Strip before one byte stage, Fuse, and finite
-initial/trailing Strip after fusion. These capabilities follow decoder metadata and preserve
+initial/trailing Strip and literal String Replace after fusion. An empty String
+pattern inserts its literal content at Unicode scalar boundaries: `é😀` with
+content `|` becomes `|é|😀|`. Empty input stays empty; model-token/chunk boundaries
+and repeated EOF do not create extra insertions. Ordered replacement and Strip
+composition follows the canonical tokenizer, with actual intermediate expansion
+charged even if a later stage removes it. Nonfused contextual replacement and
+Regex Replace still require separate resolved capabilities. These capabilities follow decoder metadata and preserve
 generated-stream boundaries, including split Unicode and special-token policy. Pending Unicode bytes,
 regex priority, greedy/lazy continuations and EOF assertions share the publication
 parser's boundary rules. Regexes requiring unsupported DFA look assertions
@@ -594,6 +600,24 @@ before the output budget. Committed callback batches verify their full decoded
 text before publishing; a decoder that revises a prior prefix defers that batch's
 text to its last token. Live callbacks cannot retract published bytes and report
 an explicit error if a decoder changes them.
+OpenAI chat and legacy completion probability records use the same precommitted
+selected text fragments, including empty fragments for pending Unicode; score-only
+SSE events keep one record per selected ID. Selected top alternatives use those
+same committed bytes. Unchosen alternatives are prepared before physical commit
+by forking the actual incremental decoder at that candidate boundary, without
+inventing EOF for a token that was not selected. Their text may remain empty
+while bytes are incomplete. Forks retain the actual preservation policy and
+admitted catalogue/workspace; a branch that revises published bytes or exceeds
+capacity rejects before publication. Rendering never decodes isolated IDs or
+replays a whole prefix after commit. Legacy text offsets count committed UTF-8
+bytes, so pending fragments can share an offset. Legacy top-probability maps
+merge candidates with identical text: the selected text key retains the selected
+score, and other text keys retain the highest candidate score. Chat arrays retain
+each candidate separately. Scored publication bounds use the accepted cumulative
+raw-spelling/count proof rather than scanning the selected token prefix again;
+actual published String capacity still settles its admitted output owner.
+Native probability byte-piece
+reporting retains its separate raw-vocabulary contract.
 `n_predict=0` (or native `max_tokens=0`) evaluates the prompt without producing
 an output token. It uses ordinary driver capacity, prompt-only scheduler budget
 and atomic cancellation. Buffered and SSE results contain empty content, zero
@@ -831,6 +855,12 @@ spaces even when the tokenizer publishes `hello`. This matches the pinned
 and [grammar sampler](https://github.com/ggml-org/llama.cpp/blob/8d60873dfb8619f2b5ed31adfbab07cccb40db5c/src/llama-grammar.cpp).
 Non-byte and unresolved contextual decoders still return an actionable capability
 error before SSE; ordinary content constraints continue to inspect published content.
+Literal String replacements, including empty-pattern insertion, affect published
+text after fusion; raw GBNF/Lark continues to constrain original vocabulary bytes.
+The canonical conformance inventory links scalar/byte/EOF differential cases,
+finite-language candidate masks and synthetic Native CPU HTTP publication cases;
+these are source definitions and do not claim an unexecuted test run or general
+contextual-regex/model/device acceptance.
 
 Both raw grammar forms conflict with JSON `response_format`, forced `tool_choice`, and
 `ignore_eos=true`. Raw GBNF accepts `grammar_lazy=true` with nonempty
