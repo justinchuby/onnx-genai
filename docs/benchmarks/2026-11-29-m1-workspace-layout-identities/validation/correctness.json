@@ -1,0 +1,45 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "output": ""
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-api",
+      "--lib",
+      "workspace::tests::",
+      "--",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "output": "   Compiling onnx-runtime-memory-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-api)\n   Compiling onnx-runtime-ir v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ir)\n   Compiling onnx-runtime-tracer v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-tracer)\n   Compiling onnx-genai-ort-sys v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-genai-ort/ort-sys)\n   Compiling onnx-runtime-memory-governor v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-governor)\n   Compiling onnx-runtime-shape-inference v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-shape-inference)\n   Compiling onnx-runtime-optimizer v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-optimizer)\n   Compiling onnx-runtime-loader v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-loader)\n   Compiling onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)\n    Finished `test` profile [unoptimized] target(s) in 5.30s\n     Running unittests src/lib.rs (/tmp/nxrt-ci-triage-target/debug/deps/onnx_runtime_ep_api-0828125e51b6a335)\n\nrunning 6 tests\ntest workspace::tests::constant_empty_regions_bind_without_backing_or_alignment ... ok\ntest workspace::tests::empty_regions_need_no_backing_and_overflow_is_checked ... ok\ntest workspace::tests::identity_paths_match_standard_extend_for_empty_padding_and_alignment ... ok\ntest workspace::tests::identity_paths_preserve_capacity_boundary_and_first_overflow_region ... ok\ntest workspace::tests::partitions_mixed_alignment_without_overlap ... ok\ntest workspace::tests::rejects_missing_short_misaligned_or_wrapping_backing ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 137 filtered out; finished in 0.00s\n\n"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--locked",
+      "--offline",
+      "-p",
+      "onnx-runtime-ep-api",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "output": "    Checking onnx-runtime-ir v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ir)\n    Checking onnx-runtime-tracer v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-tracer)\n    Checking onnx-runtime-memory-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-api)\n    Checking onnx-genai-runtime-config v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-genai-runtime-config)\n    Checking onnx-genai-ort-sys v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-genai-ort/ort-sys)\n    Checking onnx-runtime-memory-governor v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-memory-governor)\n    Checking onnx-runtime-shape-inference v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-shape-inference)\n    Checking onnx-runtime-optimizer v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-optimizer)\n    Checking onnx-runtime-loader v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-loader)\n    Checking onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-api)\n    Finished `dev` profile [unoptimized] target(s) in 3.48s\n"
+  }
+]

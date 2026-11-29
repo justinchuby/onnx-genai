@@ -1,0 +1,224 @@
+diff --git a/crates/onnx-runtime-ep-api/src/workspace.rs b/crates/onnx-runtime-ep-api/src/workspace.rs
+index 261b8585a..65dace0ae 100644
+--- a/crates/onnx-runtime-ep-api/src/workspace.rs
++++ b/crates/onnx-runtime-ep-api/src/workspace.rs
+@@ -65,12 +65,24 @@ impl<const N: usize> WorkspaceLayout<N> {
+         let mut layout = Layout::new::<()>();
+         let mut offsets = [0; N];
+         for (index, region) in regions.iter().enumerate() {
+-            let (next, offset) = layout.extend(*region).map_err(|_| {
+-                EpError::KernelFailed(format!(
+-                    "workspace region {index} ({} bytes, alignment {}) exceeds addressable layout capacity; reduce the prepared shape",
+-                    region.size(), region.align()
+-                ))
+-            })?;
++            let (next, offset) = if layout.size() == 0 && layout.align() <= region.align() {
++                // The new region carries every constraint of the empty prefix.
++                (*region, 0)
++            } else if region.size() == 0
++                && layout.align() >= region.align()
++                && layout.size() & (region.align() - 1) == 0
++            {
++                // Alignments are powers of two. An empty region is an identity
++                // only when it adds neither alignment nor trailing padding.
++                (layout, layout.size())
++            } else {
++                layout.extend(*region).map_err(|_| {
++                    EpError::KernelFailed(format!(
++                        "workspace region {index} ({} bytes, alignment {}) exceeds addressable layout capacity; reduce the prepared shape",
++                        region.size(), region.align()
++                    ))
++                })?
++            };
+             layout = next;
+             offsets[index] = offset;
+         }
+@@ -126,6 +138,72 @@ impl<const N: usize> WorkspaceLayout<N> {
+ mod tests {
+     use super::*;
+ 
++    fn agrees_with_standard_extend<const N: usize>(regions: [Layout; N]) {
++        let mut expected = Layout::new::<()>();
++        let mut offsets = [0; N];
++        for (index, region) in regions.iter().enumerate() {
++            match expected.extend(*region) {
++                Ok((next, offset)) => {
++                    expected = next;
++                    offsets[index] = offset;
++                }
++                Err(_) => {
++                    let error = WorkspaceLayout::new(regions).unwrap_err().to_string();
++                    assert!(error.contains(&format!("region {index} (")), "{error}");
++                    return;
++                }
++            }
++        }
++        let actual = WorkspaceLayout::new(regions).unwrap();
++        assert_eq!(actual.offsets, offsets, "{regions:?}");
++        assert_eq!(actual.regions, regions);
++        assert_eq!(actual.layout, expected, "{regions:?}");
++    }
++
++    #[test]
++    fn identity_paths_match_standard_extend_for_empty_padding_and_alignment() {
++        agrees_with_standard_extend([]);
++        let candidates = [1, 2, 8, 64]
++            .map(|align| {
++                [0, 1, 3, 8, 15, 64].map(|size| Layout::from_size_align(size, align).unwrap())
++            })
++            .concat();
++        for &a in &candidates {
++            agrees_with_standard_extend([a]);
++            for &b in &candidates {
++                for &c in &candidates {
++                    agrees_with_standard_extend([a, b, c]);
++                }
++            }
++        }
++        // Eight-region callers may have their only payload anywhere in the bank.
++        for payload in 0..8 {
++            for empty_align in [1, 4, 64] {
++                let mut regions = [Layout::from_size_align(0, empty_align).unwrap(); 8];
++                regions[payload] = Layout::from_size_align(3, 8).unwrap();
++                agrees_with_standard_extend(regions);
++            }
++        }
++    }
++
++    #[test]
++    fn identity_paths_preserve_capacity_boundary_and_first_overflow_region() {
++        let max = isize::MAX as usize;
++        let empty = Layout::new::<()>();
++        let high_empty = Layout::from_size_align(0, 64).unwrap();
++        for align in [1, 2, 8, 64] {
++            let largest = max & !(align - 1);
++            for size in [largest, largest - 1, largest - 64] {
++                let big = Layout::from_size_align(size, align).unwrap();
++                agrees_with_standard_extend([empty, big, empty]);
++                agrees_with_standard_extend([high_empty, big, empty]);
++                agrees_with_standard_extend([big, high_empty, empty]);
++                agrees_with_standard_extend([big, empty, Layout::new::<u64>()]);
++                agrees_with_standard_extend([big, big, empty]);
++            }
++        }
++    }
++
+     #[test]
+     fn partitions_mixed_alignment_without_overlap() {
+         let layout = WorkspaceLayout::new([
+diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md
+index b663e3022..bce8d0f72 100644
+--- a/crates/onnx-runtime-session/benches/README.md
++++ b/crates/onnx-runtime-session/benches/README.md
+@@ -62,3 +62,29 @@ all process contrasts have the same sign and its median magnitude exceeds the
+ largest process median absolute A/A or B/B repeat difference. Keep the raw arm
+ ranges alongside paired results. Source/identity/counter and host-activity checks
+ remain mandatory, with no selection of favourable processes.
++
++`--layout-only` is a separate constructor mechanism probe: sparse, all-nonempty,
++and mixed-alignment eight-region banks. It checks size/alignment against the
++standard `Layout::extend` fold, warms each case, then times two repetitions per
++sample with scalar controls before/after. It includes black-boxed input/output
++copies and is not provider or Session latency. `--smoke --layout-only` checks
++all three cases without supplying performance evidence.
++
++For a two-build layout candidate study, freeze identical harness sources and
++runtime base; vary only the constructor candidate. Hold the shared host lock
++across both builds, smoke and the entire cohort. Run eight cohort positions in the
++predeclared order baseline/candidate/candidate/baseline/candidate/baseline/
++baseline/candidate, with rotations 0/0/1/1/0/0/1/1 so rotation is balanced
++within each build and matched within each adjacent pair. Each position launches
++one fresh default-protocol process and one fresh layout-only process (16 actual
++processes total, four per build for each protocol).
++Retain every sample and before/after host CPU snapshot. Require scalar control
++medians within 10% before/after and across processes; each repeated arm's process
++median ratio must be within 5%. Compare per-process medians for each named
++interval, pairing adjacent baseline/candidate processes. Attribute a change only
++if all four paired contrasts agree in sign and the median effect exceeds both
++builds' own full process-median spreads. Report failing controls as unqualified
++and smaller effects as unresolved. A local constructor win alone does not justify
++adopting a production change; inspect the real provider/Session results and the
++all-nonempty counterexample as well. No quota, retention, worker width or cache
++configuration changes belong in this comparison.
+diff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs
+index 3a51dee40..4019fb825 100644
+--- a/crates/onnx-runtime-session/benches/workspace_loan.rs
++++ b/crates/onnx-runtime-session/benches/workspace_loan.rs
+@@ -639,12 +639,77 @@ fn session_case(k: usize, n: usize, samples: usize, smoke: bool, policy_rotation
+     assert_eq!(books.used(Tier::Host), 0);
+     assert_eq!(manager.process_used(Tier::Host), 0);
+ }
++// Constructor mechanism probe, kept separate from real provider/Session windows.
++fn layout_cases(samples: usize, smoke: bool) {
++    use onnx_runtime_ep_api::WorkspaceLayout;
++    use std::alloc::Layout;
++    let empty = Layout::from_size_align(0, 4).unwrap();
++    let mut sparse = [empty; 8];
++    sparse[7] = Layout::from_size_align(80, 16).unwrap();
++    let nonempty =
++        [1, 3, 7, 15, 31, 63, 127, 255].map(|size| Layout::from_size_align(size, 8).unwrap());
++    let mixed = [
++        (0, 64),
++        (3, 8),
++        (0, 8),
++        (5, 4),
++        (0, 64),
++        (1, 1),
++        (0, 4),
++        (7, 8),
++    ]
++    .map(|(size, align)| Layout::from_size_align(size, align).unwrap());
++    for (case, (label, regions)) in [
++        ("layout_sparse", sparse),
++        ("layout_all_nonempty", nonempty),
++        ("layout_mixed_alignment", mixed),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let expected = regions.iter().fold(Layout::new::<()>(), |prefix, region| {
++            prefix.extend(*region).unwrap().0
++        });
++        let actual = WorkspaceLayout::new(regions).unwrap();
++        assert_eq!(
++            (actual.bytes(), actual.alignment()),
++            (expected.size(), expected.align())
++        );
++        let warm = Instant::now();
++        while warm.elapsed() < std::time::Duration::from_millis(if smoke { 1 } else { 200 }) {
++            black_box(WorkspaceLayout::new(black_box(regions)).unwrap());
++        }
++        for sample in 0..samples {
++            scalar("layout_scalar_control", case, 8, sample, smoke);
++            for _ in 0..2 {
++                timed(
++                    label,
++                    case,
++                    8,
++                    sample,
++                    if smoke { 4 } else { 20000 },
++                    smoke,
++                    || {
++                        black_box(WorkspaceLayout::new(black_box(regions)).unwrap());
++                    },
++                );
++            }
++            scalar("layout_scalar_control", case, 8, sample, smoke);
++        }
++    }
++}
++
+ fn main() {
+     if std::env::args().any(|a| a == "--test") {
+         return;
+     }
+     let smoke = std::env::args().any(|a| a == "--smoke");
+     let samples = if smoke { 1 } else { 5 };
++    if std::env::args().any(|arg| arg == "--layout-only") {
++        println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
++        layout_cases(samples, smoke);
++        return;
++    }
+     let rotation = std::env::args()
+         .find_map(|arg| {
+             arg.strip_prefix("--rotation=").map(|value| {

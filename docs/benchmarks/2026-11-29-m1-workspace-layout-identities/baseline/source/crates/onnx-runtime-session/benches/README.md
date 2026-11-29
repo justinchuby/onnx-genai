@@ -1,0 +1,90 @@
+# Governed Session workspace measurements
+
+Hold the shared host lock across compilation, warmup and measurement:
+
+```bash
+scripts/hostlock.sh run --owner session-workspace-loan --reason "same-owner workspace checkout and Session run measurement" -- \
+  cargo bench -p onnx-runtime-session --bench workspace_loan
+```
+
+The harness compares live refinement plus compute with an owner checked out
+before timing against live refinement, checkout, compute and successful return
+inside timing. Both use the same kernel, governor, physical owner, tensor origins
+and constant proofs. Control owners are returned before loan windows begin.
+A third interval measures checkout/return alone. Complete numerical checks,
+owner identity, exact charges and issuer counters are checked outside timing.
+Declined weights may still attempt admission; their counters are separate from
+workspace claims. All owners and charges must settle to zero at teardown.
+
+Separate single-node Session cases time `run` and output destruction. They
+include graph binding, output allocation and executor work. Their difference
+from the provider probe must not be attributed entirely to borrowing. The CPU
+currently returns Step backing through the provider each run; its Host pool
+retains the original physical owner and funded charge between runs.
+
+Use one Rayon/decode/BLAS thread for the initial probe. The harness sets the
+decode budget to one; the invoking runner must also constrain Rayon and BLAS.
+Formal cases prewarm for at least 200 ms. Timed windows run batches until at
+least 20 ms, with one clock check per batch. Independent scalar controls bracket
+each case's windows. `--rotation=0` and `--rotation=1` alternate ABBA/BAAB windows. `--smoke` uses tiny
+iteration counts for checking invariants and supplies no performance evidence.
+Unix builds report process CPU and wall time; other platforms report CPU time
+as unavailable. Formal evidence must retain every sample, controls and host
+activity snapshots and distinguish within-arm spread from a measured effect.
+
+For the first formal study, use eight processes with rotations
+0/1/1/0/1/0/0/1. Preserve all processes and samples. Percentage attribution for a
+case requires every process's scalar before/after medians within 10%, the full
+range of scalar process medians within 10%, and each process's two preborrow
+repetition medians within 5%. Compare the observed effect with both arms' own
+spread as well; a smaller effect remains unresolved. A failing control marks the
+whole case unqualified rather than selecting favourable processes. Record host
+process CPU snapshots outside each process and reject an isolation claim if
+foreign benchmark/build activity is observed. Report CPU and wall separately;
+this protocol does not turn provider-loop differences into Session overhead.
+
+`--session-policy` runs a second diagnostic protocol using the same owned-input
+Session for both policies. Pinned is the retained-lane control; returned is the
+ordinary CPU release policy. The setter and one successful settling run are
+outside timing. Both arms include `run` and output drop, with exact owner,
+charge, output and warm-issuer checks. Unpin and run once before final teardown.
+No scoped `run_host_inputs` path is used. This comparison includes all related
+release-boundary bookkeeping; it is not a pure Mutex or quota-callback timer.
+Pinned backing is unavailable to idle pressure reclamation, so this experiment
+is not a recommendation to pin workspaces by default.
+
+Predeclared policy-study rules: use eight processes with the same rotation
+sequence and five ABBA/BAAB samples per case. Preserve all samples. Apply the
+same 10% scalar gates and 5% repeat-median gates to both policy arms. Compute each
+sample's returned-minus-pinned mean, then each process's median paired contrast.
+Report the full process-contrast range; attribute a policy difference only when
+all process contrasts have the same sign and its median magnitude exceeds the
+largest process median absolute A/A or B/B repeat difference. Keep the raw arm
+ranges alongside paired results. Source/identity/counter and host-activity checks
+remain mandatory, with no selection of favourable processes.
+
+`--layout-only` is a separate constructor mechanism probe: sparse, all-nonempty,
+and mixed-alignment eight-region banks. It checks size/alignment against the
+standard `Layout::extend` fold, warms each case, then times two repetitions per
+sample with scalar controls before/after. It includes black-boxed input/output
+copies and is not provider or Session latency. `--smoke --layout-only` checks
+all three cases without supplying performance evidence.
+
+For a two-build layout candidate study, freeze identical harness sources and
+runtime base; vary only the constructor candidate. Hold the shared host lock
+across both builds, smoke and the entire cohort. Run eight cohort positions in the
+predeclared order baseline/candidate/candidate/baseline/candidate/baseline/
+baseline/candidate, with rotations 0/0/1/1/0/0/1/1 so rotation is balanced
+within each build and matched within each adjacent pair. Each position launches
+one fresh default-protocol process and one fresh layout-only process (16 actual
+processes total, four per build for each protocol).
+Retain every sample and before/after host CPU snapshot. Require scalar control
+medians within 10% before/after and across processes; each repeated arm's process
+median ratio must be within 5%. Compare per-process medians for each named
+interval, pairing adjacent baseline/candidate processes. Attribute a change only
+if all four paired contrasts agree in sign and the median effect exceeds both
+builds' own full process-median spreads. Report failing controls as unqualified
+and smaller effects as unresolved. A local constructor win alone does not justify
+adopting a production change; inspect the real provider/Session results and the
+all-nonempty counterexample as well. No quota, retention, worker width or cache
+configuration changes belong in this comparison.

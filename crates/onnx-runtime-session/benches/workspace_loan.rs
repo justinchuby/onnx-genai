@@ -639,12 +639,77 @@ fn session_case(k: usize, n: usize, samples: usize, smoke: bool, policy_rotation
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+// Constructor mechanism probe, kept separate from real provider/Session windows.
+fn layout_cases(samples: usize, smoke: bool) {
+    use onnx_runtime_ep_api::WorkspaceLayout;
+    use std::alloc::Layout;
+    let empty = Layout::from_size_align(0, 4).unwrap();
+    let mut sparse = [empty; 8];
+    sparse[7] = Layout::from_size_align(80, 16).unwrap();
+    let nonempty =
+        [1, 3, 7, 15, 31, 63, 127, 255].map(|size| Layout::from_size_align(size, 8).unwrap());
+    let mixed = [
+        (0, 64),
+        (3, 8),
+        (0, 8),
+        (5, 4),
+        (0, 64),
+        (1, 1),
+        (0, 4),
+        (7, 8),
+    ]
+    .map(|(size, align)| Layout::from_size_align(size, align).unwrap());
+    for (case, (label, regions)) in [
+        ("layout_sparse", sparse),
+        ("layout_all_nonempty", nonempty),
+        ("layout_mixed_alignment", mixed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = regions.iter().fold(Layout::new::<()>(), |prefix, region| {
+            prefix.extend(*region).unwrap().0
+        });
+        let actual = WorkspaceLayout::new(regions).unwrap();
+        assert_eq!(
+            (actual.bytes(), actual.alignment()),
+            (expected.size(), expected.align())
+        );
+        let warm = Instant::now();
+        while warm.elapsed() < std::time::Duration::from_millis(if smoke { 1 } else { 200 }) {
+            black_box(WorkspaceLayout::new(black_box(regions)).unwrap());
+        }
+        for sample in 0..samples {
+            scalar("layout_scalar_control", case, 8, sample, smoke);
+            for _ in 0..2 {
+                timed(
+                    label,
+                    case,
+                    8,
+                    sample,
+                    if smoke { 4 } else { 20000 },
+                    smoke,
+                    || {
+                        black_box(WorkspaceLayout::new(black_box(regions)).unwrap());
+                    },
+                );
+            }
+            scalar("layout_scalar_control", case, 8, sample, smoke);
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--test") {
         return;
     }
     let smoke = std::env::args().any(|a| a == "--smoke");
     let samples = if smoke { 1 } else { 5 };
+    if std::env::args().any(|arg| arg == "--layout-only") {
+        println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
+        layout_cases(samples, smoke);
+        return;
+    }
     let rotation = std::env::args()
         .find_map(|arg| {
             arg.strip_prefix("--rotation=").map(|value| {

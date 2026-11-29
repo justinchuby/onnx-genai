@@ -126,6 +126,72 @@ impl<const N: usize> WorkspaceLayout<N> {
 mod tests {
     use super::*;
 
+    fn agrees_with_standard_extend<const N: usize>(regions: [Layout; N]) {
+        let mut expected = Layout::new::<()>();
+        let mut offsets = [0; N];
+        for (index, region) in regions.iter().enumerate() {
+            match expected.extend(*region) {
+                Ok((next, offset)) => {
+                    expected = next;
+                    offsets[index] = offset;
+                }
+                Err(_) => {
+                    let error = WorkspaceLayout::new(regions).unwrap_err().to_string();
+                    assert!(error.contains(&format!("region {index} (")), "{error}");
+                    return;
+                }
+            }
+        }
+        let actual = WorkspaceLayout::new(regions).unwrap();
+        assert_eq!(actual.offsets, offsets, "{regions:?}");
+        assert_eq!(actual.regions, regions);
+        assert_eq!(actual.layout, expected, "{regions:?}");
+    }
+
+    #[test]
+    fn constructor_matches_standard_extend_for_empty_padding_and_alignment() {
+        agrees_with_standard_extend([]);
+        let candidates = [1, 2, 8, 64]
+            .map(|align| {
+                [0, 1, 3, 8, 15, 64].map(|size| Layout::from_size_align(size, align).unwrap())
+            })
+            .concat();
+        for &a in &candidates {
+            agrees_with_standard_extend([a]);
+            for &b in &candidates {
+                for &c in &candidates {
+                    agrees_with_standard_extend([a, b, c]);
+                }
+            }
+        }
+        // Eight-region callers may have their only payload anywhere in the bank.
+        for payload in 0..8 {
+            for empty_align in [1, 4, 64] {
+                let mut regions = [Layout::from_size_align(0, empty_align).unwrap(); 8];
+                regions[payload] = Layout::from_size_align(3, 8).unwrap();
+                agrees_with_standard_extend(regions);
+            }
+        }
+    }
+
+    #[test]
+    fn constructor_preserves_capacity_boundary_and_first_overflow_region() {
+        let max = isize::MAX as usize;
+        let empty = Layout::new::<()>();
+        let high_empty = Layout::from_size_align(0, 64).unwrap();
+        for align in [1, 2, 8, 64] {
+            let largest = max & !(align - 1);
+            for size in [largest, largest - 1, largest - 64] {
+                let big = Layout::from_size_align(size, align).unwrap();
+                agrees_with_standard_extend([empty, big, empty]);
+                agrees_with_standard_extend([high_empty, big, empty]);
+                agrees_with_standard_extend([big, high_empty, empty]);
+                agrees_with_standard_extend([big, empty, Layout::new::<u64>()]);
+                agrees_with_standard_extend([big, big, empty]);
+            }
+        }
+    }
+
     #[test]
     fn partitions_mixed_alignment_without_overlap() {
         let layout = WorkspaceLayout::new([

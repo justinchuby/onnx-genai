@@ -1,0 +1,236 @@
+{
+  "base": "b15e4a907321186b9f73342b71c339b786268f68",
+  "protocol": "Historical runtime base b15e4a907321186b9f73342b71c339b786268f68. Identical bench source in both worktrees. Candidate differs only WorkspaceLayout::new two identity fast paths plus cfg(test) differential coverage. Build baseline then candidate, coherently invalidate selected release workspace library fingerprints under stable shared host flock. Copy executables preserving mode. Smoke default 27 sample rows, layout-only 12 each. Eight cohort positions B C C B C B B C; rotations 0 0 1 1 0 0 1 1. Every position launches one fresh default process (135 samples,85 issuer checks) then one fresh layout-only process (60 samples), 16 actual processes total. Paired contrast C-B for adjacent pairs. Controls per case scalar pre/post and across all process medians <=10%, within-window duplicate mode process medians <=5% when available. Retain every observation. Effects attributable only if all four paired process contrasts agree sign and median contrast magnitude exceeds both arms own full process median spread. Local layout evidence cannot justify adoption without real provider/Session gain and all-nonempty counterexample assessment. All nonzero windows>=20ms, prewarm200ms, one thread env; measure CPU and wall separately; all issuer, owner, numeric, teardown guards unchanged. Observe process CPU before/after every actual process; do not assert isolated host, and flag foreign known build/model activity. No policy/cache/quota/worker changes.\n",
+  "sources": {
+    "baseline": {
+      "patch": "diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md\nindex b663e3022..bce8d0f72 100644\n--- a/crates/onnx-runtime-session/benches/README.md\n+++ b/crates/onnx-runtime-session/benches/README.md\n@@ -62,3 +62,29 @@ all process contrasts have the same sign and its median magnitude exceeds the\n largest process median absolute A/A or B/B repeat difference. Keep the raw arm\n ranges alongside paired results. Source/identity/counter and host-activity checks\n remain mandatory, with no selection of favourable processes.\n+\n+`--layout-only` is a separate constructor mechanism probe: sparse, all-nonempty,\n+and mixed-alignment eight-region banks. It checks size/alignment against the\n+standard `Layout::extend` fold, warms each case, then times two repetitions per\n+sample with scalar controls before/after. It includes black-boxed input/output\n+copies and is not provider or Session latency. `--smoke --layout-only` checks\n+all three cases without supplying performance evidence.\n+\n+For a two-build layout candidate study, freeze identical harness sources and\n+runtime base; vary only the constructor candidate. Hold the shared host lock\n+across both builds, smoke and the entire cohort. Run eight cohort positions in the\n+predeclared order baseline/candidate/candidate/baseline/candidate/baseline/\n+baseline/candidate, with rotations 0/0/1/1/0/0/1/1 so rotation is balanced\n+within each build and matched within each adjacent pair. Each position launches\n+one fresh default-protocol process and one fresh layout-only process (16 actual\n+processes total, four per build for each protocol).\n+Retain every sample and before/after host CPU snapshot. Require scalar control\n+medians within 10% before/after and across processes; each repeated arm's process\n+median ratio must be within 5%. Compare per-process medians for each named\n+interval, pairing adjacent baseline/candidate processes. Attribute a change only\n+if all four paired contrasts agree in sign and the median effect exceeds both\n+builds' own full process-median spreads. Report failing controls as unqualified\n+and smaller effects as unresolved. A local constructor win alone does not justify\n+adopting a production change; inspect the real provider/Session results and the\n+all-nonempty counterexample as well. No quota, retention, worker width or cache\n+configuration changes belong in this comparison.\ndiff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs\nindex 3a51dee40..4019fb825 100644\n--- a/crates/onnx-runtime-session/benches/workspace_loan.rs\n+++ b/crates/onnx-runtime-session/benches/workspace_loan.rs\n@@ -639,12 +639,77 @@ fn session_case(k: usize, n: usize, samples: usize, smoke: bool, policy_rotation\n     assert_eq!(books.used(Tier::Host), 0);\n     assert_eq!(manager.process_used(Tier::Host), 0);\n }\n+// Constructor mechanism probe, kept separate from real provider/Session windows.\n+fn layout_cases(samples: usize, smoke: bool) {\n+    use onnx_runtime_ep_api::WorkspaceLayout;\n+    use std::alloc::Layout;\n+    let empty = Layout::from_size_align(0, 4).unwrap();\n+    let mut sparse = [empty; 8];\n+    sparse[7] = Layout::from_size_align(80, 16).unwrap();\n+    let nonempty =\n+        [1, 3, 7, 15, 31, 63, 127, 255].map(|size| Layout::from_size_align(size, 8).unwrap());\n+    let mixed = [\n+        (0, 64),\n+        (3, 8),\n+        (0, 8),\n+        (5, 4),\n+        (0, 64),\n+        (1, 1),\n+        (0, 4),\n+        (7, 8),\n+    ]\n+    .map(|(size, align)| Layout::from_size_align(size, align).unwrap());\n+    for (case, (label, regions)) in [\n+        (\"layout_sparse\", sparse),\n+        (\"layout_all_nonempty\", nonempty),\n+        (\"layout_mixed_alignment\", mixed),\n+    ]\n+    .into_iter()\n+    .enumerate()\n+    {\n+        let expected = regions.iter().fold(Layout::new::<()>(), |prefix, region| {\n+            prefix.extend(*region).unwrap().0\n+        });\n+        let actual = WorkspaceLayout::new(regions).unwrap();\n+        assert_eq!(\n+            (actual.bytes(), actual.alignment()),\n+            (expected.size(), expected.align())\n+        );\n+        let warm = Instant::now();\n+        while warm.elapsed() < std::time::Duration::from_millis(if smoke { 1 } else { 200 }) {\n+            black_box(WorkspaceLayout::new(black_box(regions)).unwrap());\n+        }\n+        for sample in 0..samples {\n+            scalar(\"layout_scalar_control\", case, 8, sample, smoke);\n+            for _ in 0..2 {\n+                timed(\n+                    label,\n+                    case,\n+                    8,\n+                    sample,\n+                    if smoke { 4 } else { 20000 },\n+                    smoke,\n+                    || {\n+                        black_box(WorkspaceLayout::new(black_box(regions)).unwrap());\n+                    },\n+                );\n+            }\n+            scalar(\"layout_scalar_control\", case, 8, sample, smoke);\n+        }\n+    }\n+}\n+\n fn main() {\n     if std::env::args().any(|a| a == \"--test\") {\n         return;\n     }\n     let smoke = std::env::args().any(|a| a == \"--smoke\");\n     let samples = if smoke { 1 } else { 5 };\n+    if std::env::args().any(|arg| arg == \"--layout-only\") {\n+        println!(\"kind\\tcase\\tk\\tn\\tsample\\tcalls\\twall_ns\\tcpu_ns\");\n+        layout_cases(samples, smoke);\n+        return;\n+    }\n     let rotation = std::env::args()\n         .find_map(|arg| {\n             arg.strip_prefix(\"--rotation=\").map(|value| {\n",
+      "source_sha256": {
+        "crates/onnx-runtime-ep-api/src/workspace.rs": "e774d45f2e3a8b764579b16a74db9c4d25aa968d371052a30024c84547eea3d6",
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "5774aa2514d25fb8cc1d1939334c9fa4a2dd4316db7057b65399dd90140757b2",
+        "crates/onnx-runtime-session/benches/README.md": "bd47a17d603f0d463fa7d77c450e95022ae8de4dbce7c411c6928311432d2897",
+        "Cargo.lock": "54e2ebc12dce6f4c87d4b59029f6491da096713cfa52818f3b53f6244937b488"
+      }
+    },
+    "candidate": {
+      "patch": "diff --git a/crates/onnx-runtime-ep-api/src/workspace.rs b/crates/onnx-runtime-ep-api/src/workspace.rs\nindex 261b8585a..65dace0ae 100644\n--- a/crates/onnx-runtime-ep-api/src/workspace.rs\n+++ b/crates/onnx-runtime-ep-api/src/workspace.rs\n@@ -65,12 +65,24 @@ impl<const N: usize> WorkspaceLayout<N> {\n         let mut layout = Layout::new::<()>();\n         let mut offsets = [0; N];\n         for (index, region) in regions.iter().enumerate() {\n-            let (next, offset) = layout.extend(*region).map_err(|_| {\n-                EpError::KernelFailed(format!(\n-                    \"workspace region {index} ({} bytes, alignment {}) exceeds addressable layout capacity; reduce the prepared shape\",\n-                    region.size(), region.align()\n-                ))\n-            })?;\n+            let (next, offset) = if layout.size() == 0 && layout.align() <= region.align() {\n+                // The new region carries every constraint of the empty prefix.\n+                (*region, 0)\n+            } else if region.size() == 0\n+                && layout.align() >= region.align()\n+                && layout.size() & (region.align() - 1) == 0\n+            {\n+                // Alignments are powers of two. An empty region is an identity\n+                // only when it adds neither alignment nor trailing padding.\n+                (layout, layout.size())\n+            } else {\n+                layout.extend(*region).map_err(|_| {\n+                    EpError::KernelFailed(format!(\n+                        \"workspace region {index} ({} bytes, alignment {}) exceeds addressable layout capacity; reduce the prepared shape\",\n+                        region.size(), region.align()\n+                    ))\n+                })?\n+            };\n             layout = next;\n             offsets[index] = offset;\n         }\n@@ -126,6 +138,72 @@ impl<const N: usize> WorkspaceLayout<N> {\n mod tests {\n     use super::*;\n \n+    fn agrees_with_standard_extend<const N: usize>(regions: [Layout; N]) {\n+        let mut expected = Layout::new::<()>();\n+        let mut offsets = [0; N];\n+        for (index, region) in regions.iter().enumerate() {\n+            match expected.extend(*region) {\n+                Ok((next, offset)) => {\n+                    expected = next;\n+                    offsets[index] = offset;\n+                }\n+                Err(_) => {\n+                    let error = WorkspaceLayout::new(regions).unwrap_err().to_string();\n+                    assert!(error.contains(&format!(\"region {index} (\")), \"{error}\");\n+                    return;\n+                }\n+            }\n+        }\n+        let actual = WorkspaceLayout::new(regions).unwrap();\n+        assert_eq!(actual.offsets, offsets, \"{regions:?}\");\n+        assert_eq!(actual.regions, regions);\n+        assert_eq!(actual.layout, expected, \"{regions:?}\");\n+    }\n+\n+    #[test]\n+    fn identity_paths_match_standard_extend_for_empty_padding_and_alignment() {\n+        agrees_with_standard_extend([]);\n+        let candidates = [1, 2, 8, 64]\n+            .map(|align| {\n+                [0, 1, 3, 8, 15, 64].map(|size| Layout::from_size_align(size, align).unwrap())\n+            })\n+            .concat();\n+        for &a in &candidates {\n+            agrees_with_standard_extend([a]);\n+            for &b in &candidates {\n+                for &c in &candidates {\n+                    agrees_with_standard_extend([a, b, c]);\n+                }\n+            }\n+        }\n+        // Eight-region callers may have their only payload anywhere in the bank.\n+        for payload in 0..8 {\n+            for empty_align in [1, 4, 64] {\n+                let mut regions = [Layout::from_size_align(0, empty_align).unwrap(); 8];\n+                regions[payload] = Layout::from_size_align(3, 8).unwrap();\n+                agrees_with_standard_extend(regions);\n+            }\n+        }\n+    }\n+\n+    #[test]\n+    fn identity_paths_preserve_capacity_boundary_and_first_overflow_region() {\n+        let max = isize::MAX as usize;\n+        let empty = Layout::new::<()>();\n+        let high_empty = Layout::from_size_align(0, 64).unwrap();\n+        for align in [1, 2, 8, 64] {\n+            let largest = max & !(align - 1);\n+            for size in [largest, largest - 1, largest - 64] {\n+                let big = Layout::from_size_align(size, align).unwrap();\n+                agrees_with_standard_extend([empty, big, empty]);\n+                agrees_with_standard_extend([high_empty, big, empty]);\n+                agrees_with_standard_extend([big, high_empty, empty]);\n+                agrees_with_standard_extend([big, empty, Layout::new::<u64>()]);\n+                agrees_with_standard_extend([big, big, empty]);\n+            }\n+        }\n+    }\n+\n     #[test]\n     fn partitions_mixed_alignment_without_overlap() {\n         let layout = WorkspaceLayout::new([\ndiff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md\nindex b663e3022..bce8d0f72 100644\n--- a/crates/onnx-runtime-session/benches/README.md\n+++ b/crates/onnx-runtime-session/benches/README.md\n@@ -62,3 +62,29 @@ all process contrasts have the same sign and its median magnitude exceeds the\n largest process median absolute A/A or B/B repeat difference. Keep the raw arm\n ranges alongside paired results. Source/identity/counter and host-activity checks\n remain mandatory, with no selection of favourable processes.\n+\n+`--layout-only` is a separate constructor mechanism probe: sparse, all-nonempty,\n+and mixed-alignment eight-region banks. It checks size/alignment against the\n+standard `Layout::extend` fold, warms each case, then times two repetitions per\n+sample with scalar controls before/after. It includes black-boxed input/output\n+copies and is not provider or Session latency. `--smoke --layout-only` checks\n+all three cases without supplying performance evidence.\n+\n+For a two-build layout candidate study, freeze identical harness sources and\n+runtime base; vary only the constructor candidate. Hold the shared host lock\n+across both builds, smoke and the entire cohort. Run eight cohort positions in the\n+predeclared order baseline/candidate/candidate/baseline/candidate/baseline/\n+baseline/candidate, with rotations 0/0/1/1/0/0/1/1 so rotation is balanced\n+within each build and matched within each adjacent pair. Each position launches\n+one fresh default-protocol process and one fresh layout-only process (16 actual\n+processes total, four per build for each protocol).\n+Retain every sample and before/after host CPU snapshot. Require scalar control\n+medians within 10% before/after and across processes; each repeated arm's process\n+median ratio must be within 5%. Compare per-process medians for each named\n+interval, pairing adjacent baseline/candidate processes. Attribute a change only\n+if all four paired contrasts agree in sign and the median effect exceeds both\n+builds' own full process-median spreads. Report failing controls as unqualified\n+and smaller effects as unresolved. A local constructor win alone does not justify\n+adopting a production change; inspect the real provider/Session results and the\n+all-nonempty counterexample as well. No quota, retention, worker width or cache\n+configuration changes belong in this comparison.\ndiff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs\nindex 3a51dee40..4019fb825 100644\n--- a/crates/onnx-runtime-session/benches/workspace_loan.rs\n+++ b/crates/onnx-runtime-session/benches/workspace_loan.rs\n@@ -639,12 +639,77 @@ fn session_case(k: usize, n: usize, samples: usize, smoke: bool, policy_rotation\n     assert_eq!(books.used(Tier::Host), 0);\n     assert_eq!(manager.process_used(Tier::Host), 0);\n }\n+// Constructor mechanism probe, kept separate from real provider/Session windows.\n+fn layout_cases(samples: usize, smoke: bool) {\n+    use onnx_runtime_ep_api::WorkspaceLayout;\n+    use std::alloc::Layout;\n+    let empty = Layout::from_size_align(0, 4).unwrap();\n+    let mut sparse = [empty; 8];\n+    sparse[7] = Layout::from_size_align(80, 16).unwrap();\n+    let nonempty =\n+        [1, 3, 7, 15, 31, 63, 127, 255].map(|size| Layout::from_size_align(size, 8).unwrap());\n+    let mixed = [\n+        (0, 64),\n+        (3, 8),\n+        (0, 8),\n+        (5, 4),\n+        (0, 64),\n+        (1, 1),\n+        (0, 4),\n+        (7, 8),\n+    ]\n+    .map(|(size, align)| Layout::from_size_align(size, align).unwrap());\n+    for (case, (label, regions)) in [\n+        (\"layout_sparse\", sparse),\n+        (\"layout_all_nonempty\", nonempty),\n+        (\"layout_mixed_alignment\", mixed),\n+    ]\n+    .into_iter()\n+    .enumerate()\n+    {\n+        let expected = regions.iter().fold(Layout::new::<()>(), |prefix, region| {\n+            prefix.extend(*region).unwrap().0\n+        });\n+        let actual = WorkspaceLayout::new(regions).unwrap();\n+        assert_eq!(\n+            (actual.bytes(), actual.alignment()),\n+            (expected.size(), expected.align())\n+        );\n+        let warm = Instant::now();\n+        while warm.elapsed() < std::time::Duration::from_millis(if smoke { 1 } else { 200 }) {\n+            black_box(WorkspaceLayout::new(black_box(regions)).unwrap());\n+        }\n+        for sample in 0..samples {\n+            scalar(\"layout_scalar_control\", case, 8, sample, smoke);\n+            for _ in 0..2 {\n+                timed(\n+                    label,\n+                    case,\n+                    8,\n+                    sample,\n+                    if smoke { 4 } else { 20000 },\n+                    smoke,\n+                    || {\n+                        black_box(WorkspaceLayout::new(black_box(regions)).unwrap());\n+                    },\n+                );\n+            }\n+            scalar(\"layout_scalar_control\", case, 8, sample, smoke);\n+        }\n+    }\n+}\n+\n fn main() {\n     if std::env::args().any(|a| a == \"--test\") {\n         return;\n     }\n     let smoke = std::env::args().any(|a| a == \"--smoke\");\n     let samples = if smoke { 1 } else { 5 };\n+    if std::env::args().any(|arg| arg == \"--layout-only\") {\n+        println!(\"kind\\tcase\\tk\\tn\\tsample\\tcalls\\twall_ns\\tcpu_ns\");\n+        layout_cases(samples, smoke);\n+        return;\n+    }\n     let rotation = std::env::args()\n         .find_map(|arg| {\n             arg.strip_prefix(\"--rotation=\").map(|value| {\n",
+      "source_sha256": {
+        "crates/onnx-runtime-ep-api/src/workspace.rs": "86eadb97c429bc7ae9b5b03b381afd37169823a5776c20923aea5f3b64f89cae",
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "5774aa2514d25fb8cc1d1939334c9fa4a2dd4316db7057b65399dd90140757b2",
+        "crates/onnx-runtime-session/benches/README.md": "bd47a17d603f0d463fa7d77c450e95022ae8de4dbce7c411c6928311432d2897",
+        "Cargo.lock": "54e2ebc12dce6f4c87d4b59029f6491da096713cfa52818f3b53f6244937b488"
+      }
+    }
+  },
+  "builds": {
+    "baseline": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit"
+      ],
+      "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4",
+      "smoke_default_exit_code": 0,
+      "smoke_layout_exit_code": 0
+    },
+    "candidate": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit"
+      ],
+      "binary_sha256": "97b9b1362c2d05a5fe80789bc0b3723352093f79f65fd762dea4ecef723fa6b4",
+      "smoke_default_exit_code": 0,
+      "smoke_layout_exit_code": 0
+    }
+  },
+  "runs": [
+    {
+      "index": 0,
+      "arm": "baseline",
+      "rotation": 0,
+      "mode": "default",
+      "stem": "0-baseline-default",
+      "exit_code": 0
+    },
+    {
+      "index": 0,
+      "arm": "baseline",
+      "rotation": 0,
+      "mode": "layout",
+      "stem": "0-baseline-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "rotation": 0,
+      "mode": "default",
+      "stem": "1-candidate-default",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "rotation": 0,
+      "mode": "layout",
+      "stem": "1-candidate-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "rotation": 1,
+      "mode": "default",
+      "stem": "2-candidate-default",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "rotation": 1,
+      "mode": "layout",
+      "stem": "2-candidate-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "rotation": 1,
+      "mode": "default",
+      "stem": "3-baseline-default",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "rotation": 1,
+      "mode": "layout",
+      "stem": "3-baseline-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "rotation": 0,
+      "mode": "default",
+      "stem": "4-candidate-default",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "rotation": 0,
+      "mode": "layout",
+      "stem": "4-candidate-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "rotation": 0,
+      "mode": "default",
+      "stem": "5-baseline-default",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "rotation": 0,
+      "mode": "layout",
+      "stem": "5-baseline-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "rotation": 1,
+      "mode": "default",
+      "stem": "6-baseline-default",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "rotation": 1,
+      "mode": "layout",
+      "stem": "6-baseline-layout",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "rotation": 1,
+      "mode": "default",
+      "stem": "7-candidate-default",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "rotation": 1,
+      "mode": "layout",
+      "stem": "7-candidate-layout",
+      "exit_code": 0
+    }
+  ],
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+  "host": "Darwin JustindeMacBook-Pro.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000 arm64\n",
+  "sdk_sha256": "97f264b3b9894f1d2a8d06380b247af3ec4d7d5682e93b9efc64fc68572f3b75",
+  "completed": true
+}
