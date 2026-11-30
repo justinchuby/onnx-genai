@@ -98,7 +98,20 @@ impl MatrixLayout {
 
 trait HalfElement: Send + Sync {
     fn to_f32(bits: u16) -> f32;
-    fn pack_contiguous(source: &[u16], destination: &mut [f32], path: ExecutionPath);
+    fn pack_uninit(source: &[u16], destination: &mut [MaybeUninit<f32>], path: ExecutionPath);
+
+    fn pack_initialized(source: &[u16], destination: &mut [f32], path: ExecutionPath) {
+        // SAFETY: the private writer overwrites every destination value and
+        // never uninitializes one. The initialized view is not used until it
+        // returns; this bridge cannot expose uninitialized state to its caller.
+        let storage = unsafe {
+            std::slice::from_raw_parts_mut(
+                destination.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                destination.len(),
+            )
+        };
+        Self::pack_uninit(source, storage, path);
+    }
 }
 
 struct F16;
@@ -110,8 +123,12 @@ impl HalfElement for F16 {
     }
 
     #[inline]
-    fn pack_contiguous(source: &[u16], destination: &mut [f32], path: ExecutionPath) {
-        debug_assert_eq!(source.len(), destination.len());
+    fn pack_uninit(source: &[u16], destination: &mut [MaybeUninit<f32>], path: ExecutionPath) {
+        assert_eq!(
+            source.len(),
+            destination.len(),
+            "half widening requires equal source and destination lengths"
+        );
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if is_x86_avx2(path) && std::arch::is_x86_feature_detected!("f16c") {
@@ -142,8 +159,12 @@ impl HalfElement for Bf16 {
     }
 
     #[inline]
-    fn pack_contiguous(source: &[u16], destination: &mut [f32], path: ExecutionPath) {
-        debug_assert_eq!(source.len(), destination.len());
+    fn pack_uninit(source: &[u16], destination: &mut [MaybeUninit<f32>], path: ExecutionPath) {
+        assert_eq!(
+            source.len(),
+            destination.len(),
+            "half widening requires equal source and destination lengths"
+        );
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if is_x86_avx2(path) {
@@ -166,15 +187,15 @@ impl HalfElement for Bf16 {
 }
 
 #[inline]
-fn widen_scalar<T: HalfElement>(source: &[u16], destination: &mut [f32]) {
+fn widen_scalar<T: HalfElement>(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     for (output, &bits) in destination.iter_mut().zip(source) {
-        *output = T::to_f32(bits);
+        output.write(T::to_f32(bits));
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,f16c")]
-unsafe fn widen_f16_x86(source: &[u16], destination: &mut [f32]) {
+unsafe fn widen_f16_x86(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -188,7 +209,7 @@ unsafe fn widen_f16_x86(source: &[u16], destination: &mut [f32]) {
         while index < vectorized_length {
             let packed = _mm_loadu_si128(source.as_ptr().add(index).cast());
             let wide = _mm256_cvtph_ps(packed);
-            _mm256_storeu_ps(destination.as_mut_ptr().add(index), wide);
+            _mm256_storeu_ps(destination.as_mut_ptr().add(index).cast(), wide);
             index += 8;
         }
     }
@@ -197,7 +218,7 @@ unsafe fn widen_f16_x86(source: &[u16], destination: &mut [f32]) {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn widen_bf16_x86(source: &[u16], destination: &mut [f32]) {
+unsafe fn widen_bf16_x86(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -212,7 +233,7 @@ unsafe fn widen_bf16_x86(source: &[u16], destination: &mut [f32]) {
             let packed = _mm_loadu_si128(source.as_ptr().add(index).cast());
             let wide = _mm256_slli_epi32(_mm256_cvtepu16_epi32(packed), 16);
             _mm256_storeu_ps(
-                destination.as_mut_ptr().add(index),
+                destination.as_mut_ptr().add(index).cast(),
                 _mm256_castsi256_ps(wide),
             );
             index += 8;
@@ -223,7 +244,7 @@ unsafe fn widen_bf16_x86(source: &[u16], destination: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,fp16")]
-unsafe fn widen_f16_neon(source: &[u16], destination: &mut [f32]) {
+unsafe fn widen_f16_neon(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     use std::arch::aarch64::*;
 
     let vectorized_length = source.len() / 4 * 4;
@@ -234,7 +255,7 @@ unsafe fn widen_f16_neon(source: &[u16], destination: &mut [f32]) {
         while index < vectorized_length {
             let packed = vld1_u16(source.as_ptr().add(index));
             let wide = vcvt_f32_f16(vreinterpret_f16_u16(packed));
-            vst1q_f32(destination.as_mut_ptr().add(index), wide);
+            vst1q_f32(destination.as_mut_ptr().add(index).cast(), wide);
             index += 4;
         }
     }
@@ -243,7 +264,7 @@ unsafe fn widen_f16_neon(source: &[u16], destination: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn widen_bf16_neon(source: &[u16], destination: &mut [f32]) {
+unsafe fn widen_bf16_neon(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     use std::arch::aarch64::*;
 
     let vectorized_length = source.len() / 4 * 4;
@@ -255,7 +276,7 @@ unsafe fn widen_bf16_neon(source: &[u16], destination: &mut [f32]) {
             let packed = vld1_u16(source.as_ptr().add(index));
             let wide_bits = vshlq_n_u32::<16>(vmovl_u16(packed));
             vst1q_f32(
-                destination.as_mut_ptr().add(index),
+                destination.as_mut_ptr().add(index).cast(),
                 vreinterpretq_f32_u32(wide_bits),
             );
             index += 4;
@@ -270,12 +291,16 @@ unsafe fn widen_bf16_neon(source: &[u16], destination: &mut [f32]) {
 /// Exposed so sibling kernels that pack their own panels (the x86 fused
 /// widen-pack prefill GEBP) convert exactly as this module does, keeping the
 /// two paths numerically identical.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn widen_contiguous(format: HalfFormat, source: &[u16], destination: &mut [f32]) {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+pub(crate) fn widen_contiguous(
+    format: HalfFormat,
+    source: &[u16],
+    destination: &mut [MaybeUninit<f32>],
+) {
     let path = selected_execution_path();
     match format {
-        HalfFormat::F16 => F16::pack_contiguous(source, destination, path),
-        HalfFormat::Bf16 => Bf16::pack_contiguous(source, destination, path),
+        HalfFormat::F16 => F16::pack_uninit(source, destination, path),
+        HalfFormat::Bf16 => Bf16::pack_uninit(source, destination, path),
     }
 }
 
@@ -870,7 +895,7 @@ fn pack_a<T: HalfElement>(
         let destination = &mut packed[row * panel_depth..(row + 1) * panel_depth];
         if layout.column_stride == 1 {
             let source_start = (first_row + row) * layout.row_stride + depth_start;
-            T::pack_contiguous(
+            T::pack_initialized(
                 &source[source_start..source_start + panel_depth],
                 destination,
                 path,
@@ -923,7 +948,7 @@ fn pack_b<T: HalfElement>(
         let destination = &mut packed[depth * panel_columns..(depth + 1) * panel_columns];
         if layout.column_stride == 1 {
             let source_start = (depth_start + depth) * layout.row_stride + column_start;
-            T::pack_contiguous(
+            T::pack_initialized(
                 &source[source_start..source_start + panel_columns],
                 destination,
                 path,
@@ -976,7 +1001,7 @@ const TRANSPOSED_PACK_GROUP: usize = 4;
 /// This is the `transB = 1` layout: `source[(column) * column_stride + depth]`.
 /// Walking `column` in the inner loop (what the generic path does) strides by
 /// `column_stride`; walking `depth` in the inner loop is contiguous, so each
-/// column's slice can go through `T::pack_contiguous` and get the same F16C /
+/// column's slice can go through `T::pack_initialized` and get the same F16C /
 /// NEON widening the row-major path gets. Columns are processed
 /// `TRANSPOSED_PACK_GROUP` at a time so the transposing stores are contiguous
 /// too.
@@ -1005,7 +1030,7 @@ fn pack_b_transposed<T: HalfElement>(
 
     // Sized by the `panel_depth <= KC` invariant above: the only caller passes
     // `KC.min(k - depth_start)`. The zeroing is dead -- every lane written to
-    // `widened` is fully overwritten by `pack_contiguous` before it is read --
+    // `widened` is fully overwritten by `pack_initialized` before it is read --
     // but it is 2 KiB of stack per call and avoiding it would mean
     // `MaybeUninit`, which is not worth the `unsafe` here.
     let mut widened = [0.0f32; TRANSPOSED_PACK_GROUP * KC];
@@ -1013,7 +1038,7 @@ fn pack_b_transposed<T: HalfElement>(
         let group = TRANSPOSED_PACK_GROUP.min(panel_columns - group_start);
         for lane in 0..group {
             let source_start = (column_start + group_start + lane) * column_stride + depth_start;
-            T::pack_contiguous(
+            T::pack_initialized(
                 &source[source_start..source_start + panel_depth],
                 &mut widened[lane * panel_depth..(lane + 1) * panel_depth],
                 path,

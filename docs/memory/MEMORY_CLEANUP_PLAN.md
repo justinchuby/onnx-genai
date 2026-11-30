@@ -4249,3 +4249,39 @@ without MLAS and the test executable linked; AVX-512 execution remains
 unverified locally. These implementation checks precede rebasing the independently
 validated #2939 test/benchmark caller repairs and do not replace combined-head
 validation of those callers.
+
+### GEBP reuses one phase region across A widening and B panels
+
+The half GEBP route now borrows two checked regions from the operation lane:
+`ceil(M/6) * K * 6` packed-A floats, and a phase region with
+`max(M*K, slots*panel_width)` floats. The original strip formula determines
+`panel_width = 256 * panels_per_strip * 16`; `slots` is bounded by the smaller
+of strip count and execution-pool width. Width one uses slot zero, sparse task
+grids use task indices and larger grids use non-reentrant worker indices.
+The original parallel strip iterator, KC traversal, packed-A panel order and
+microkernel accumulation remain unchanged. No task or batch requests quota.
+
+A widening completely writes its borrowed `MaybeUninit<f32>` prefix, using the
+same scalar/SIMD conversion as blocked half GEMM. A packing writes every real
+and padded MR row before exposing a readable packed-A slice. Its private
+prepared value ends the widened-A borrow before lending the same phase bytes
+to panel workers. B packing writes exactly the consumed `kc*NR` prefix and
+padded columns of each fixed-KC panel; unused depth gaps remain uninitialized
+and are never presented as a readable float slice. This avoids adding a full
+caller-thread clear to initialize dirty borrowed storage.
+
+The f32 SGEMM callers retain their original pre-zeroed padding through the same
+A traversal with a compile-time initialized-output policy; the new borrowed
+half path writes padding explicitly. The shared half converter retains a narrow
+initialized-output bridge for existing blocked-half panels and a full-overwrite
+uninitialized-output entry for phase scratch. There is one conversion recipe,
+not a second numerical implementation or an owning compatibility interface.
+
+Pool, geometry, source and output checks precede payload writes. Empty work
+avoids pool creation, and callbacks join before backing can be reused. The
+operation region is a capacity bound, not an allocation-traffic or RSS result.
+Phase reuse can change first-touch/NUMA locality relative to old per-strip heap
+buffers; preserving arithmetic and task order does not establish equal latency.
+Actual AVX2/FMA execution, NUMA behavior and performance need their own evidence.
+Other f32/quantized SGEMM payloads, output vectors and rank metadata remain
+separate work; optional MLAS references are not removed by this change.

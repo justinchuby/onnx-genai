@@ -8476,6 +8476,9 @@ mod tests {
     #[ignore = "microbench: run explicitly with --ignored --nocapture"]
     fn bench_half_prefill_gebp_crossover() {
         use std::time::Instant;
+        if !crate::backend::require_simd_x86("bench_half_prefill_gebp_crossover") {
+            return;
+        }
 
         fn median5(mut f: impl FnMut()) -> f64 {
             let mut v: Vec<f64> = (0..5)
@@ -8523,8 +8526,20 @@ mod tests {
                     };
                     blocked();
                     let mut gebp_c = vec![0.0f32; m * n];
-                    let mut gebp =
-                        || x86_sgemm::half_prefill_gebp(format, &a, &b, &mut gebp_c, m, k, n);
+                    let mut gebp = || {
+                        // Include fixture-owned operation storage and retirement
+                        // inside the original diagnostic's timed recipe.
+                        let plan = x86_sgemm::HalfPlan::new(format, m, k, n).unwrap();
+                        let bytes = plan.allocation_layout().size();
+                        let mut storage = vec![std::mem::MaybeUninit::<f32>::uninit(); bytes / 4];
+                        let lane = onnx_runtime_ep_api::WorkspaceView::new(
+                            onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
+                            bytes,
+                        );
+                        // SAFETY: this ignored diagnostic's caller requires SIMD;
+                        // complete fixture backing is live/exclusive and disjoint.
+                        unsafe { plan.bind(Some(lane)).unwrap().run(&a, &b, &mut gebp_c) }.unwrap();
+                    };
                     gebp();
 
                     let blocked_ms = median5(&mut blocked);
