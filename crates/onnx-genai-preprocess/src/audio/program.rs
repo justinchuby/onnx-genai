@@ -245,9 +245,9 @@ impl AudioProgram {
                     }
                     "log_mel" => {
                         let input_rate = wave_rate()?;
-                        if t.window.as_deref().is_some_and(|v| v != "hann") {
-                            return Err(invalid("unsupported analysis window; use window: hann"));
-                        }
+                        let window = AnalysisWindow::from_declared(Some(
+                            t.window.as_deref().unwrap_or("hann"),
+                        ))?;
                         if t.mel_scale.as_deref().is_some_and(|v| v != "slaney") {
                             return Err(invalid("unsupported mel scale; use mel_scale: slaney"));
                         }
@@ -259,6 +259,7 @@ impl AudioProgram {
                         }
                         let fft = t.n_fft.unwrap_or(WHISPER_N_FFT);
                         let config = LogMelConfig {
+                            window,
                             n_mels: positive(t.num_mel_bins, "num_mel_bins")?,
                             sample_rate: rate,
                             n_fft: fft,

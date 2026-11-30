@@ -2,7 +2,7 @@
 #![cfg(feature = "native-backend")]
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
-    PipelineGenerateRequest,
+    NativeDecodeDevice, PipelineGenerateRequest,
 };
 use onnx_genai_ort::{DataType, Value};
 use serde_json::json;
@@ -78,13 +78,21 @@ fn spectrum_package(mode: &str, window: &str) -> tempfile::TempDir {
 
 #[test]
 fn native_spectrogram_features_validity_and_waveform_energy_reach_the_head() {
+    native_window_golden(&["hann", "hamming", "rectangular"]);
+}
+#[test]
+fn native_symmetric_windows_features_masks_and_analytical_head_are_distinct() {
+    native_window_golden(&["hann_symmetric", "hamming_symmetric"]);
+}
+fn native_window_golden(windows: &[&str]) {
     for mode in ["power", "magnitude"] {
-        for window in ["hann", "hamming", "rectangular"] {
+        for &window in windows {
             let package = spectrum_package(mode, window);
             let mut engine = Engine::from_dir(
                 package.path(),
                 EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
                     ..EngineConfig::default()
                 },
             )
@@ -112,10 +120,12 @@ fn native_spectrogram_features_validity_and_waveform_energy_reach_the_head() {
                 let spectrum = outputs.aggregate("audio.spectrum").unwrap();
                 assert_eq!(spectrum.shape(), [1, 3, samples as i64]);
                 // Analytical DFT magnitudes for a constant A under each explicit
-                // periodic window, independent of reflection and frame index.
+                // chosen analysis window, independent of reflection and frame index.
                 let coefficients = match window {
                     "hann" => [2.0, 1.0, 0.0],
                     "hamming" => [2.16, 0.92, 0.0],
+                    "hann_symmetric" => [1.5, 1.125_f32.sqrt(), 0.0],
+                    "hamming_symmetric" => [1.7, 2.0_f32.sqrt() * 0.69, 0.0],
                     "rectangular" => [4.0, 0.0, 0.0],
                     _ => unreachable!("test windows are explicit"),
                 };
@@ -165,5 +175,179 @@ fn native_spectrogram_features_validity_and_waveform_energy_reach_the_head() {
                 );
             }
         }
+    }
+}
+
+fn audio_request(samples: &[f32], rate: u32) -> PipelineGenerateRequest {
+    let bytes = onnx_genai_preprocess::audio::encode_wav_pcm16(samples, rate, 1).unwrap();
+    let length = bytes.len() as i64;
+    PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: GenerateOptions {
+            max_new_tokens: 0,
+            ..Default::default()
+        },
+    })
+    .with_input(
+        "encoded",
+        Value::from_raw_bytes(bytes, &[length], DataType::Uint8).unwrap(),
+    )
+}
+#[test]
+fn native_symmetric_window_pcm_limit_and_rate_refusal_preserve_same_engine_retry() {
+    let package = spectrum_package("power", "hann_symmetric");
+    let mut engine = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            audio_decode_limits: onnx_genai_preprocess::audio::AudioDecodeLimits {
+                max_decoded_bytes: std::num::NonZeroUsize::new(8192).unwrap(),
+                ..onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = engine.native_component_run_count().unwrap();
+    let error = engine
+        .run_pipeline_outputs(audio_request(&[0.25; 4096], 16000))
+        .err()
+        .expect("4096 decoded F32 samples exceed the explicit 8192-byte PCM policy");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("max_decoded_bytes=8192") && text.contains("component 'audio'"),
+        "{text}"
+    );
+    assert_eq!(engine.native_component_run_count().unwrap(), before);
+    let error = engine
+        .run_pipeline_outputs(audio_request(&[0.25; 3], 8000))
+        .err()
+        .expect("a sibling resample does not change the spectrogram's explicitly bound raw source");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("16000")
+            && text.contains("8000")
+            && text.contains("spectrogram analysis rate")
+            && text.contains("declare resample"),
+        "{text}"
+    );
+    assert_eq!(engine.native_component_run_count().unwrap(), before);
+    let outputs = engine
+        .run_pipeline_outputs(audio_request(&[0.25; 3], 16000))
+        .unwrap();
+    assert_eq!(engine.native_component_run_count().unwrap(), before + 1);
+    let expected = (2.25 + 1.125) * 0.25_f32.powi(2) / 3.0;
+    assert!((outputs.aggregate("score").unwrap().to_vec_f32().unwrap()[0] - expected).abs() < 1e-6);
+    assert_eq!(
+        outputs
+            .aggregate("audio.power_frames")
+            .unwrap()
+            .to_vec_i64()
+            .unwrap(),
+        [3]
+    );
+    assert_eq!(
+        outputs
+            .aggregate("audio.power_mask")
+            .unwrap()
+            .to_vec_i64()
+            .unwrap(),
+        [1, 1, 1]
+    );
+}
+
+#[test]
+fn native_symmetric_hann_log_mel_reaches_the_authored_head_without_implicit_normalization() {
+    let package = spectrum_package("power", "hann_symmetric");
+    let path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let transform = metadata["preprocessing"]["audio"]["transforms"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["op"] == "spectrogram")
+        .unwrap();
+    transform["op"] = json!("log_mel");
+    transform["num_mel_bins"] = json!(3);
+    transform.as_object_mut().unwrap().remove("mode");
+    std::fs::write(path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
+    let mut engine = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Independent Slaney inverse scale / triangular filters. With a constant
+    // waveform and symmetric Hann[4]=[0,.75,.75,0], powers are [2.25,1.125,0]*A².
+    let mel_max = 15.0_f64 + (8000.0_f64 / 1000.0).ln() / (6.4_f64.ln() / 27.0);
+    let edges: Vec<f64> = (0..5)
+        .map(|i| {
+            let mel = mel_max * i as f64 / 4.0;
+            if mel < 15.0 {
+                mel * (200.0 / 3.0)
+            } else {
+                1000.0 * ((mel - 15.0) * (6.4_f64.ln() / 27.0)).exp()
+            }
+        })
+        .collect();
+    for amplitude in [0.25_f32, 0.5] {
+        let output = engine
+            .run_pipeline_outputs(audio_request(&[amplitude; 5], 16000))
+            .unwrap();
+        let features = output.aggregate("audio.spectrum").unwrap();
+        assert_eq!(features.shape(), [1, 3, 5]);
+        let mut expected = Vec::new();
+        for band in 0..3 {
+            let mut sum = 0.0_f64;
+            for (bin, power) in [2.25, 1.125, 0.0].into_iter().enumerate() {
+                let frequency = bin as f64 * 4000.0;
+                let triangle = ((frequency - edges[band]) / (edges[band + 1] - edges[band]))
+                    .min((edges[band + 2] - frequency) / (edges[band + 2] - edges[band + 1]))
+                    .max(0.0);
+                sum += power * f64::from(amplitude).powi(2) * triangle * 2.0
+                    / (edges[band + 2] - edges[band]);
+            }
+            expected.push(sum.max(1e-10).log10());
+        }
+        for (actual, expected) in features
+            .to_vec_f32()
+            .unwrap()
+            .chunks_exact(5)
+            .zip(&expected)
+        {
+            assert!(
+                actual
+                    .iter()
+                    .all(|v| (f64::from(*v) - expected).abs() < 2e-5),
+                "{actual:?} != {expected}"
+            );
+        }
+        assert!(
+            (f64::from(output.aggregate("score").unwrap().to_vec_f32().unwrap()[0])
+                - expected.iter().sum::<f64>() / 3.0)
+                .abs()
+                < 2e-5
+        );
+        assert_eq!(
+            output
+                .aggregate("audio.power_frames")
+                .unwrap()
+                .to_vec_i64()
+                .unwrap(),
+            [5]
+        );
+        assert_eq!(
+            output
+                .aggregate("audio.power_mask")
+                .unwrap()
+                .to_vec_i64()
+                .unwrap(),
+            [1, 1, 1, 1, 1]
+        );
     }
 }
