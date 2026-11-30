@@ -1,20 +1,34 @@
 //! Explicit HF PEFT saved linear LoRA factors; graph targets remain manifest-owned.
 use super::{JsonTarget, MemoryGovernor, MemoryLease, factor_storage::FactorStorage};
 use anyhow::{Context, ensure};
-use onnx_genai_metadata::{AdapterArtifact, AdapterServiceContract, AdapterWeightArtifact};
+use onnx_genai_metadata::{AdapterArtifact, AdapterWeightArtifact};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
     path::Path,
 };
+#[cfg(any(test, feature = "native-backend"))]
+pub(super) mod inventory;
 mod patterns;
+
+/// Parsed callers borrow the bytes while this owner retains their parsing grant.
+/// Field order releases the real byte backing before its opaque reservation.
+pub(super) struct OwnedPeftConfiguration {
+    bytes: Vec<u8>,
+    _lease: MemoryLease,
+}
+impl OwnedPeftConfiguration {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 pub(super) fn configuration(
     root: &Path,
     weight: &AdapterWeightArtifact,
     authority: &dyn MemoryGovernor,
-) -> anyhow::Result<(Vec<u8>, MemoryLease)> {
+) -> anyhow::Result<OwnedPeftConfiguration> {
     let location = weight
         .config_location
         .as_ref()
@@ -71,38 +85,25 @@ pub(super) fn configuration(
         "PEFT config {} changed size while loading; replace artifacts atomically",
         path.display()
     );
-    Ok((bytes, lease))
+    Ok(OwnedPeftConfiguration {
+        bytes,
+        _lease: lease,
+    })
 }
 
-pub(super) fn load(
-    root: &Path,
-    weight: &AdapterWeightArtifact,
-    artifact: &AdapterArtifact,
-    service: &AdapterServiceContract,
-    bytes: &[u8],
+/// One validator for saved configuration, shared by metadata discovery and
+/// factor materialization. Discovery never weakens the loader's format contract.
+struct Options<'a> {
+    rank: usize,
+    alpha: f64,
+    modules: &'a [Value],
+    rank_patterns: patterns::Patterns<'a, usize>,
+    alpha_patterns: patterns::Patterns<'a, f64>,
+}
+fn options<'a>(
+    config: &'a serde_json::Map<String, Value>,
     authority: &dyn MemoryGovernor,
-) -> anyhow::Result<(HashMap<String, JsonTarget>, [u8; 32])> {
-    ensure!(
-        matches!(
-            weight.scale_encoding,
-            onnx_genai_metadata::AdapterScaleEncoding::AlphaOverRank
-        ),
-        "HF PEFT ordinary saved factors require scale_encoding alpha_over_rank; baked scales are a different artifact format and cannot be inferred"
-    );
-    let storage = FactorStorage::declared(artifact)?;
-    let (config_bytes, _config_lease) = configuration(root, weight, authority)?;
-    let config: Value = serde_json::from_slice(&config_bytes).with_context(|| {
-        format!(
-            "parse HF PEFT config {:?} for adapter {}@{}; provide valid JSON",
-            weight.config_location, artifact.identity, artifact.version
-        )
-    })?;
-    let config = config.as_object().with_context(|| {
-        format!(
-            "HF PEFT config {:?} for adapter {}@{} must be a JSON object",
-            weight.config_location, artifact.identity, artifact.version
-        )
-    })?;
+) -> anyhow::Result<Options<'a>> {
     ensure!(
         config.get("peft_type").and_then(Value::as_str) == Some("LORA"),
         "PEFT peft_type must be LORA; other adapter algorithms require an explicit implementation"
@@ -143,12 +144,9 @@ pub(super) fn load(
             "peft_type" | "r" | "lora_alpha" | "target_modules" | "rank_pattern"
             | "alpha_pattern" => true,
             "bias" => value.as_str() == Some("none"),
-            "fan_in_fan_out"
-            | "use_dora"
-            | "use_rslora"
-            | "lora_bias"
-            | "use_qalora"
-            | "ensure_weight_tying" => value == false,
+            "use_dora" | "use_rslora" | "lora_bias" | "use_qalora" | "ensure_weight_tying" => {
+                value == false
+            }
             "modules_to_save"
             | "layers_to_transform"
             | "layers_pattern"
@@ -171,7 +169,10 @@ pub(super) fn load(
             | "monteclora_config" => value.is_null(),
             "use_bdlora" => value.is_null() || value == false,
             "qalora_group_size" => value.as_u64().is_some_and(|size| size > 0),
-            "inference_mode" => value.is_boolean(),
+            // Saved A/B always name logical input/output axes. Physical
+            // ONNX storage orientation is separately proved by the target
+            // contract; this source flag must never select a graph layout.
+            "fan_in_fan_out" | "inference_mode" => value.is_boolean(),
             "init_lora_weights" => value.is_boolean() || value.as_str() == Some("gaussian"),
             "base_model_name_or_path" | "revision" | "task_type" | "peft_version" => {
                 value.is_null() || value.is_string()
@@ -198,12 +199,59 @@ pub(super) fn load(
             "PEFT configuration field {key:?}={value} is unsupported by ordinary floating-point linear LoRA; DoRA/RSLoRA, quantized/variant adapters, nonstandard bias and discovery require explicit support"
         );
     }
+    Ok(Options {
+        rank,
+        alpha,
+        modules,
+        rank_patterns,
+        alpha_patterns,
+    })
+}
+
+pub(super) fn load(
+    root: &Path,
+    weight: &AdapterWeightArtifact,
+    artifact: &AdapterArtifact,
+    bindings: super::binding_view::AdapterBindings<'_>,
+    geometry: &super::GeometryIndex<'_>,
+    bytes: &[u8],
+    authority: &dyn MemoryGovernor,
+) -> anyhow::Result<(HashMap<String, JsonTarget>, [u8; 32])> {
+    ensure!(
+        matches!(
+            weight.scale_encoding,
+            onnx_genai_metadata::AdapterScaleEncoding::AlphaOverRank
+        ),
+        "HF PEFT ordinary saved factors require scale_encoding alpha_over_rank; baked scales are a different artifact format and cannot be inferred"
+    );
+    let storage = FactorStorage::declared(artifact)?;
+    let configuration = configuration(root, weight, authority)?;
+    let config_bytes = configuration.bytes();
+    let config: Value = serde_json::from_slice(config_bytes).with_context(|| {
+        format!(
+            "parse HF PEFT config {:?} for adapter {}@{}; provide valid JSON",
+            weight.config_location, artifact.identity, artifact.version
+        )
+    })?;
+    let config = config.as_object().with_context(|| {
+        format!(
+            "HF PEFT config {:?} for adapter {}@{} must be a JSON object",
+            weight.config_location, artifact.identity, artifact.version
+        )
+    })?;
+    let Options {
+        rank,
+        alpha,
+        modules,
+        rank_patterns,
+        alpha_patterns,
+    } = options(config, authority)?;
     let views = onnx_runtime_loader::safetensors_views(bytes)
         .context("parse HF PEFT safetensors factors")?;
     let mut used = HashSet::new();
     let mut targets = HashMap::new();
-    for binding in &artifact.bindings {
-        let prefix = &binding.weight_key;
+    for binding in bindings.iter() {
+        let prefix = binding.weight_key;
         // PEFT checkpoint keys prepend this format-defined wrapper to the
         // original module name passed to get_pattern_key during injection.
         // No model/architecture prefix is inferred or stripped.
@@ -226,11 +274,8 @@ pub(super) fn load(
                 && binding.alpha.unwrap_or(artifact.alpha) == alpha,
             "PEFT module {prefix:?} r={rank}/lora_alpha={alpha} disagrees with authoritative artifact/binding rank and alpha; update the manifest instead of guessing scales"
         );
-        let target = service
-            .target_manifest
-            .targets
-            .iter()
-            .find(|target| target.id == binding.target)
+        let target = geometry
+            .get(binding.target)
             .context("PEFT binding references an undeclared target")?;
         let width = target
             .output_slice
@@ -274,11 +319,11 @@ pub(super) fn load(
         }
         let b = factors.pop().unwrap();
         let a = factors.pop().unwrap();
-        targets.insert(prefix.clone(), JsonTarget { a, b });
+        targets.insert(prefix.to_owned(), JsonTarget { a, b });
     }
     ensure!(
         views.keys().all(|name| used.contains(name)),
         "PEFT safetensors contains tensors without exact manifest bindings; map every saved linear module and reject modules_to_save/embedding/unknown tensor semantics"
     );
-    Ok((targets, super::content_digest(&config_bytes)))
+    Ok((targets, super::content_digest(config_bytes)))
 }

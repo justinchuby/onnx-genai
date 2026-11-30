@@ -2358,6 +2358,7 @@ dependencies = [
  "cudarc",
  "futures-util",
  "getrandom 0.3.4",
+ "half",
  "hyper",
  "hyper-util",
  "image",

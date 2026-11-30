@@ -77,6 +77,8 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 }
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
+    pub(crate) parameter_overlay_sources:
+        &'a [onnx_runtime_ir::parameter_overlay::ParameterSource],
     pub(crate) external_mapping_admission:
         Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     pub(crate) keyed_weight_files: &'a [onnx_runtime_session::KeyedWeightFile],
@@ -257,6 +259,10 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            options.parameter_overlay_sources.is_empty() || device == NativeDecodeDevice::Cpu,
+            "ordinary Native parameter overlays require the Native CPU request-owned factor capability; select Native CPU or omit adapter discovery, rather than implicitly falling back across providers"
+        );
         csa::refuse_compressed_records_on_cuda(
             options
                 .io
@@ -337,12 +343,20 @@ impl NativeDecodeSession {
             .context("initialize native plugin execution provider")?;
             builder = builder.execution_provider(Arc::new(ep));
         }
-        let session = builder.build().context("load native decoder model")?;
+        let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
+            (
+                builder.build().context("load native decoder model")?,
+                Vec::new(),
+            )
+        } else {
+            builder.build_with_parameter_overlays(options.parameter_overlay_sources)
+                .context("resolve and lower ordinary Native decoder parameter overlays before optimizer/provider compilation")?
+        };
         Self::validate_key_sequence_lengths_contract(
             &session,
             options.key_sequence_lengths_policy,
         )?;
-        Self::from_session_with_cuda_options_and_io(
+        let mut native = Self::from_session_with_cuda_options_and_io(
             session,
             NativeDecodeCudaOptions {
                 kv_max_len: None,
@@ -373,11 +387,10 @@ impl NativeDecodeSession {
                 decode_batch: options.decode_batch,
             },
             options.io,
-        )
-        .map(|mut session| {
-            session.cpu_owner_isolation = cpu_owner_isolation;
-            session
-        })
+        )?;
+        native.parameter_inputs = parameter_inputs;
+        native.cpu_owner_isolation = cpu_owner_isolation;
+        Ok(native)
     }
 
     fn validate_key_sequence_lengths_contract(
@@ -1235,6 +1248,7 @@ impl NativeDecodeSession {
             session,
             step_inputs,
             request_bindings: None,
+            parameter_inputs: Vec::new(),
             conditioning_identity: None,
             logits,
             hidden_output,

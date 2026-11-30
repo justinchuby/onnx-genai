@@ -5787,3 +5787,1159 @@ fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() 
         );
     }
 }
+
+fn automatic_parameter_decoder(
+    stored_axes: &str,
+    dtype: DataType,
+    base: [f32; 4],
+    provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+) -> NativeDecodeSession {
+    use onnx_runtime_ir::parameter_overlay::plan_parameter_overlays;
+    let original = request_static_decoder();
+    let mut graph = original.session.graph().clone();
+    drop(original);
+    let logits = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
+        .unwrap();
+    let producer = graph.value(logits).producer.unwrap();
+    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    let mut node = graph.node(producer).clone();
+    *node
+        .outputs
+        .iter_mut()
+        .find(|output| **output == Some(logits))
+        .unwrap() = Some(scalar);
+    graph.replace_node(producer, node);
+    let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
+    graph.set_initializer(
+        two,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            2f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape.clone());
+    insert_op(&mut graph, "Mul", vec![scalar, two], second, &[]);
+    let mut shape = graph.value(logits).shape.clone();
+    *shape.last_mut().unwrap() = Dim::Static(2);
+    graph.value_mut(logits).shape = shape.clone();
+    let activation = graph.create_value(DataType::Float32, shape);
+    insert_op(
+        &mut graph,
+        "Concat",
+        vec![scalar, second],
+        activation,
+        &[("axis", Attribute::Int(2))],
+    );
+    let weight = graph.create_named_value("opaque.saved.matrix", dtype, static_shape([2, 2]));
+    let values: [f32; 4] = if stored_axes == "out_in" {
+        [base[0], base[2], base[1], base[3]]
+    } else {
+        base
+    };
+    graph.set_initializer(
+        weight,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            dtype,
+            vec![2, 2],
+            if dtype == DataType::Float64 {
+                values
+                    .iter()
+                    .flat_map(|v| f64::from(*v).to_le_bytes())
+                    .collect()
+            } else {
+                tensor::f32_slice_to_dtype_bytes(dtype, &values).unwrap()
+            },
+        ))),
+    );
+    graph.value_mut(weight).initializer_metadata_props.push(
+        onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "explicit.source.axes".into(),
+            value: stored_axes.into(),
+        },
+    );
+    graph.value_mut(weight).initializer_metadata_props.push(
+        onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "export.original.parameter".into(),
+            value: "模块.投影.weight".into(),
+        },
+    );
+    let projection_weight = if stored_axes == "out_in" {
+        let transposed = graph.create_value(dtype, static_shape([2, 2]));
+        insert_op(
+            &mut graph,
+            "Transpose",
+            vec![weight],
+            transposed,
+            &[("perm", Attribute::Ints(vec![1, 0]))],
+        );
+        transposed
+    } else {
+        weight
+    };
+    let activation = if dtype == DataType::Float32 {
+        activation
+    } else {
+        let cast = graph.create_value(dtype, graph.value(activation).shape.clone());
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![activation],
+            cast,
+            &[("to", Attribute::Int(dtype as i64))],
+        );
+        cast
+    };
+    let projected = if dtype == DataType::Float32 {
+        logits
+    } else {
+        graph.create_value(dtype, graph.value(logits).shape.clone())
+    };
+    insert_op(
+        &mut graph,
+        "MatMul",
+        vec![activation, projection_weight],
+        projected,
+        &[],
+    );
+    if projected != logits {
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![projected],
+            logits,
+            &[("to", Attribute::Int(DataType::Float32 as i64))],
+        );
+    }
+
+    let (graph, ports) = plan_parameter_overlays(graph, &["opaque.saved.matrix".into()])
+        .unwrap()
+        .lower()
+        .unwrap()
+        .into_parts();
+    let session = if let Some(provider) = provider {
+        InferenceSession::from_graph_with_provider(
+            graph,
+            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Path::new("."),
+            provider,
+            None,
+        )
+        .unwrap()
+    } else {
+        InferenceSession::from_graph(graph).unwrap()
+    };
+    let mut native =
+        NativeDecodeSession::from_session_with_io(session, &tiny_decoder_io()).unwrap();
+    native.parameter_inputs = ports;
+    native
+}
+
+#[test]
+fn automatic_parameter_factors_execute_both_square_storage_axes_and_restore_media_frame() {
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    for (axes, dtype) in ["in_out", "out_in"].into_iter().flat_map(|axes| {
+        [
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float64,
+        ]
+        .into_iter()
+        .map(move |dtype| (axes, dtype))
+    }) {
+        let mut native = automatic_parameter_decoder(axes, dtype, [2., 7., 13., 17.], None);
+        let media = native.bind_request_inputs(&static_scalar(1.)).unwrap();
+        let media_identity = media.identity();
+        let mut scope = native.enter_request_bindings(media).unwrap();
+        let original_backing = scope.request_bindings.as_ref().unwrap().inputs[0]
+            .1
+            .as_bytes()
+            .as_ptr();
+        let target = scope
+            .resolve_parameter_target(
+                "opaque.saved.matrix",
+                &AdapterSourceParameterStorage::MetadataProperty {
+                    metadata_property: "explicit.source.axes".into(),
+                },
+                2,
+                2,
+            )
+            .unwrap();
+        let a = [3., 4.];
+        let b = [5., 11.];
+        let factors = scope
+            .bind_parameter_factors(&[(
+                target.clone(),
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &a,
+                    b: &b,
+                    scale: 1.,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        let combined_identity = factors.identity();
+        let checkpoint = scope.push_parameter_bindings(factors).unwrap();
+        assert_eq!(
+            scope
+                .request_bindings
+                .as_ref()
+                .unwrap()
+                .inputs
+                .iter()
+                .find(|(name, _)| name == "explicit.conditioning")
+                .unwrap()
+                .1
+                .as_bytes()
+                .as_ptr(),
+            original_backing,
+            "composing factors must retain the admitted media backing"
+        );
+        scope.prepare_request_conditioning().unwrap();
+        let combined = scope.conditioning_identity();
+        assert_ne!(combined, media_identity);
+        assert_ne!(
+            combined, combined_identity,
+            "conditioning includes both media and private factor bytes"
+        );
+        assert_eq!(
+            scope.decode(&[3], 0).unwrap().last().unwrap(),
+            &[332., 648.],
+            "axes={axes}"
+        );
+        scope.pop_parameter_bindings(checkpoint);
+        assert_eq!(
+            scope.request_bindings.as_ref().unwrap().identity(),
+            media_identity
+        );
+        scope.prepare_request_conditioning().unwrap();
+        assert_eq!(
+            scope.decode(&[3], 0).unwrap().last().unwrap(),
+            &[112., 164.],
+            "axes={axes}"
+        );
+        let factors = scope
+            .bind_parameter_factors(&[(
+                target,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &a,
+                    b: &b,
+                    scale: -0.5,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        let checkpoint = scope.push_parameter_bindings(factors).unwrap();
+        scope.prepare_request_conditioning().unwrap();
+        assert_eq!(
+            scope.decode(&[3], 0).unwrap().last().unwrap(),
+            &[2., -78.],
+            "axes={axes},dtype={dtype:?}"
+        );
+        scope.pop_parameter_bindings(checkpoint);
+    }
+}
+
+#[test]
+fn automatic_parameter_factors_refuse_foreign_owner_and_public_shadowing_and_skip_disabled() {
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    let native = automatic_parameter_decoder("in_out", DataType::Float32, [2., 7., 13., 17.], None);
+    let other = automatic_parameter_decoder("in_out", DataType::Float32, [2., 7., 13., 17.], None);
+    let target = native
+        .resolve_parameter_target(
+            "opaque.saved.matrix",
+            &AdapterSourceParameterStorage::InOut,
+            2,
+            2,
+        )
+        .unwrap();
+    let a = [3., 4.];
+    let b = [5., 11.];
+    let error = other
+        .bind_parameter_factors(&[(
+            target.clone(),
+            vec![NativeLowRankFactors {
+                rank: 1,
+                a: &a,
+                b: &b,
+                scale: 1.,
+            }],
+        )])
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("another Native decoder owner"));
+    assert!(
+        native
+            .bind_parameter_factors(&[(
+                target,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &a,
+                    b: &b,
+                    scale: 0.
+                }]
+            )])
+            .unwrap()
+            .is_none()
+    );
+    let private = native.parameter_inputs[0].active();
+    let values = NativeRequestInputValues::new(vec![(
+        private.to_owned(),
+        Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap(),
+    )]);
+    let error = native.bind_request_inputs(&values).err().unwrap();
+    assert!(
+        error.to_string().contains("private parameter-overlay port"),
+        "{error:#}"
+    );
+    let error = native
+        .resolve_parameter_target(
+            "opaque.saved.matrix",
+            &AdapterSourceParameterStorage::MetadataProperty {
+                metadata_property: "missing.axes".into(),
+            },
+            2,
+            2,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("explicit out_in/in_out"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1024 * 1024,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let resources = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone()).unwrap())
+        .unwrap();
+    let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+    let native = automatic_parameter_decoder(
+        "in_out",
+        DataType::Float32,
+        [2., 7., 13., 17.],
+        Some(provider),
+    );
+    let target = native
+        .resolve_parameter_target(
+            "opaque.saved.matrix",
+            &AdapterSourceParameterStorage::InOut,
+            2,
+            2,
+        )
+        .unwrap();
+    let a = [3., 4.];
+    let b = [5., 11.];
+    let before = governor.used(Tier::Host);
+    let pressure = governor
+        .reserve(
+            Tier::Host,
+            governor.available(Tier::Host),
+            MemoryRole::Activation,
+            HolderId::new(989),
+        )
+        .unwrap();
+    let pressured = governor.used(Tier::Host);
+    let error = native
+        .bind_parameter_factors(&[(
+            target.clone(),
+            vec![NativeLowRankFactors {
+                rank: 1,
+                a: &a,
+                b: &b,
+                scale: 1.,
+            }],
+        )])
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("admit/pack Native low-rank U"),
+        "{error:#}"
+    );
+    assert_eq!(governor.used(Tier::Host), pressured);
+    assert_eq!(native.current_len(), 0);
+    drop(pressure);
+    assert_eq!(governor.used(Tier::Host), before);
+    let error = native
+        .bind_parameter_factors(&[(
+            target.clone(),
+            vec![NativeLowRankFactors {
+                rank: 1,
+                a: &a,
+                b: &b,
+                scale: f64::from(f32::MAX),
+            }],
+        )])
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("exceeds finite F32"),
+        "{error:#}"
+    );
+    assert_eq!(
+        governor.used(Tier::Host),
+        before,
+        "partial packing must release actual U/V backing and funding"
+    );
+    let binding = native
+        .bind_parameter_factors(&[(
+            target,
+            vec![NativeLowRankFactors {
+                rank: 1,
+                a: &a,
+                b: &b,
+                scale: -1.,
+            }],
+        )])
+        .unwrap()
+        .unwrap();
+    assert!(governor.used(Tier::Host) > before);
+    drop(binding);
+    assert_eq!(governor.used(Tier::Host), before);
+}
+
+#[test]
+fn automatic_parameter_half_base_preserves_small_f32_adapter_factors() {
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut native = automatic_parameter_decoder("in_out", dtype, [0.; 4], None);
+        let target = native
+            .resolve_parameter_target(
+                "opaque.saved.matrix",
+                &AdapterSourceParameterStorage::InOut,
+                2,
+                2,
+            )
+            .unwrap();
+        assert_eq!(native.parameter_inputs[0].factor_dtype(), DataType::Float32);
+        let media = native.bind_request_inputs(&static_scalar(1.)).unwrap();
+        let mut scope = native.enter_request_bindings(media).unwrap();
+        let a = [1e-8f32, 1e-8];
+        let b = [1e4f32, -1e4];
+        let factors = scope
+            .bind_parameter_factors(&[(
+                target,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &a,
+                    b: &b,
+                    scale: 1.,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(
+            factors
+                .inputs
+                .iter()
+                .filter(|(name, _)| name != scope.parameter_inputs[0].active())
+                .all(|(_, tensor)| tensor.dtype == DataType::Float32)
+        );
+        let checkpoint = scope.push_parameter_bindings(factors).unwrap();
+        scope.prepare_request_conditioning().unwrap();
+        let output = scope.decode(&[3], 0).unwrap();
+        let row = output.last().unwrap();
+        // A would underflow to zero if it were narrowed to an F16 base before
+        // the two factor products. The unmerged F32 contribution must survive.
+        assert!(row[0] > 0.0005 && row[1] < -0.0005, "{dtype:?}: {row:?}");
+        for (&actual, expected) in row.iter().zip([0.0012f32, -0.0012]) {
+            assert!((actual - expected).abs() < 0.00001, "{dtype:?}: {row:?}");
+        }
+        scope.pop_parameter_bindings(checkpoint);
+    }
+}
+
+#[test]
+fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_changed_header_before_retry()
+-> anyhow::Result<()> {
+    use crate::pipeline::{
+        AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
+    };
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let header = serde_json::to_vec(&json!({
+        "base_model.model.模块.投影.lora_A.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]},
+        "base_model.model.模块.投影.lora_B.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[8,16]}
+    }))?;
+    let container = |header: &[u8]| {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        for v in [3f32, 4., 5., 11.] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    };
+    let original = container(&header);
+    std::fs::write(root.path().join("adapter.safetensors"), &original)?;
+    std::fs::write(
+        root.path().join("adapter_config.json"),
+        serde_json::to_vec(
+            &json!({"peft_type":"LORA","r":1,"lora_alpha":1.0,"target_modules":["投影"]}),
+        )?,
+    )?;
+    let service = Arc::new(serde_json::from_value(json!({
+        "targets":{"kind":"discover","component":"model","source_identity":{"kind":"original_parameter_names","metadata_property":"export.original.parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"explicit.source.axes"}},
+        "selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1",
+        "artifacts":{"saved":{"index":0,"identity":"saved","version":"1","rank":1,"alpha":1.0,"dtype":"float32","weights":[{"location":"adapter.safetensors","config_location":"adapter_config.json","loader_capability":"onnx-genai.adapters.hf-peft@1","scale_encoding":"alpha_over_rank","format":"hf_peft"}]}}
+    }))?);
+    let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        onnx_runtime_memory_api::DeviceKey::HOST,
+        0,
+        1024 * 1024,
+        0,
+    )));
+    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref())?;
+    assert_eq!(plan.sources().len(), 1);
+    assert!(
+        matches!(&plan.sources()[0], onnx_runtime_ir::parameter_overlay::ParameterSource::OriginalName { name, .. } if name == "模块.投影.weight")
+    );
+    let mut native =
+        automatic_parameter_decoder("in_out", DataType::Float32, [2., 7., 13., 17.], None);
+    let catalogue = plan.resolve(&native, authority.as_ref())?;
+    let monitor = std::rc::Rc::clone(&authority);
+    let mut runtime = NativeAdapterRuntime::new(catalogue, authority);
+    let selection = AdapterSelection::default().with_row([AdapterActivation::new("saved", -0.5)]);
+    let mut changed = header.clone();
+    changed.push(b' ');
+    std::fs::write(root.path().join("adapter.safetensors"), container(&changed))?;
+    let error = match runtime.bind(&selection, &native) {
+        Ok(_) => panic!("changed discovery header was accepted"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("header changed after graph discovery"),
+        "{error:#}"
+    );
+    assert!(native.request_bindings.is_none());
+    std::fs::write(root.path().join("adapter.safetensors"), original)?;
+    let media = native.bind_request_inputs(&static_scalar(1.))?;
+    let mut media = native.enter_request_bindings(media)?;
+    let frame = runtime
+        .bind(&selection, &media)?
+        .expect("nonzero saved factors");
+    let checkpoint = media.push_parameter_bindings(frame)?;
+    media.prepare_request_conditioning()?;
+    assert_eq!(media.decode(&[3], 0)?.last().unwrap(), &[2., -78.]);
+    media.pop_parameter_bindings(checkpoint);
+    media.prepare_request_conditioning()?;
+    assert_eq!(media.decode(&[3], 0)?.last().unwrap(), &[112., 164.]);
+    let error = match runtime.bind(
+        &AdapterSelection::default().with_row([]).with_row([]),
+        &media,
+    ) {
+        Ok(_) => panic!("unproved row-batched factors were accepted"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("exactly one physical request row")
+    );
+    // The consumer owns its admitted packed factors independently of the
+    // source catalogue/cache. Releasing that cache cannot dangle a live frame.
+    let frame = runtime
+        .bind(&selection, &media)?
+        .expect("selected source factors");
+    let checkpoint = media.push_parameter_bindings(frame)?;
+    media.prepare_request_conditioning()?;
+    drop(runtime);
+    assert_eq!(media.decode(&[3], 0)?.last().unwrap(), &[2., -78.]);
+    media.pop_parameter_bindings(checkpoint);
+    drop(media);
+    assert_eq!(
+        monitor.used(onnx_runtime_memory_api::Tier::Host),
+        0,
+        "last source/cache/frame reader must release all actual catalogue/factor credit"
+    );
+    Ok(())
+}
+#[test]
+fn automatic_parameter_double_base_preserves_large_and_small_scaled_products() -> anyhow::Result<()>
+{
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    for axes in ["in_out", "out_in"] {
+        for (a_value, b_value, scale) in
+            [(1e-20f32, 1e20f32, 1e20f64), (1e30f32, 1e-30f32, 1e-20f64)]
+        {
+            let mut native = automatic_parameter_decoder(axes, DataType::Float64, [0.; 4], None);
+            let media = native.bind_request_inputs(&static_scalar(1.))?;
+            let mut native = native.enter_request_bindings(media)?;
+            let target = native.resolve_parameter_target(
+                "opaque.saved.matrix",
+                &AdapterSourceParameterStorage::MetadataProperty {
+                    metadata_property: "explicit.source.axes".into(),
+                },
+                2,
+                2,
+            )?;
+            let a = [a_value, a_value];
+            let b = [b_value, -b_value];
+            let frame = native
+                .bind_parameter_factors(&[(
+                    target,
+                    vec![NativeLowRankFactors {
+                        rank: 1,
+                        a: &a,
+                        b: &b,
+                        scale,
+                    }],
+                )])?
+                .unwrap();
+            let checkpoint = native.push_parameter_bindings(frame)?;
+            native.prepare_request_conditioning()?;
+            let output = native.decode(&[3], 0)?;
+            let actual = output.last().unwrap();
+            let expected = (12.0 * f64::from(a_value) * f64::from(b_value) * scale) as f32;
+            for (actual, expected) in actual.iter().zip([expected, -expected]) {
+                assert!(
+                    (actual - expected).abs() <= expected.abs() * 1e-6,
+                    "axes={axes}: {actual} != {expected}"
+                );
+            }
+            native.pop_parameter_bindings(checkpoint);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn automatic_parameter_f32_refuses_scaled_underflow_before_publishing_and_retries()
+-> anyhow::Result<()> {
+    use onnx_genai_metadata::AdapterSourceParameterStorage;
+    let native = automatic_parameter_decoder("in_out", DataType::Float32, [0.; 4], None);
+    let target = native.resolve_parameter_target(
+        "opaque.saved.matrix",
+        &AdapterSourceParameterStorage::InOut,
+        2,
+        2,
+    )?;
+    let a = [1e30f32, 1e30];
+    let b = [1e-30f32, -1e-30];
+    let error = match native.bind_parameter_factors(&[(
+        target.clone(),
+        vec![NativeLowRankFactors {
+            rank: 1,
+            a: &a,
+            b: &b,
+            scale: 1e-20,
+        }],
+    )]) {
+        Ok(_) => panic!("F32 scaled underflow was silently accepted"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("underflows F32"), "{error:#}");
+    assert!(native.request_bindings.is_none());
+    assert!(
+        native
+            .bind_parameter_factors(&[(
+                target,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &a,
+                    b: &b,
+                    scale: 1.0
+                }]
+            )])?
+            .is_some()
+    );
+    Ok(())
+}
+
+fn automatic_two_parameter_decoder(
+    second_identity: &str,
+    stored_axes: &str,
+    dtype: DataType,
+    base: [f32; 4],
+    provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+) -> NativeDecodeSession {
+    use onnx_runtime_ir::parameter_overlay::plan_parameter_overlays;
+    let original = request_static_decoder();
+    let mut graph = original.session.graph().clone();
+    drop(original);
+    let logits = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
+        .unwrap();
+    let producer = graph.value(logits).producer.unwrap();
+    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    let mut node = graph.node(producer).clone();
+    *node
+        .outputs
+        .iter_mut()
+        .find(|output| **output == Some(logits))
+        .unwrap() = Some(scalar);
+    graph.replace_node(producer, node);
+    let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
+    graph.set_initializer(
+        two,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            2f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape.clone());
+    insert_op(&mut graph, "Mul", vec![scalar, two], second, &[]);
+    let mut shape = graph.value(logits).shape.clone();
+    *shape.last_mut().unwrap() = Dim::Static(2);
+    graph.value_mut(logits).shape = shape.clone();
+    let activation = graph.create_value(DataType::Float32, shape);
+    insert_op(
+        &mut graph,
+        "Concat",
+        vec![scalar, second],
+        activation,
+        &[("axis", Attribute::Int(2))],
+    );
+    let weight = graph.create_named_value("opaque.saved.matrix", dtype, static_shape([2, 2]));
+    let values: [f32; 4] = if stored_axes == "out_in" {
+        [base[0], base[2], base[1], base[3]]
+    } else {
+        base
+    };
+    graph.set_initializer(
+        weight,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            dtype,
+            vec![2, 2],
+            if dtype == DataType::Float64 {
+                values
+                    .iter()
+                    .flat_map(|v| f64::from(*v).to_le_bytes())
+                    .collect()
+            } else {
+                tensor::f32_slice_to_dtype_bytes(dtype, &values).unwrap()
+            },
+        ))),
+    );
+    graph.value_mut(weight).initializer_metadata_props.push(
+        onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "explicit.source.axes".into(),
+            value: stored_axes.into(),
+        },
+    );
+    graph.value_mut(weight).initializer_metadata_props.push(
+        onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "export.original.parameter".into(),
+            value: "模块.投影.weight".into(),
+        },
+    );
+    let projection_weight = if stored_axes == "out_in" {
+        let transposed = graph.create_value(dtype, static_shape([2, 2]));
+        insert_op(
+            &mut graph,
+            "Transpose",
+            vec![weight],
+            transposed,
+            &[("perm", Attribute::Ints(vec![1, 0]))],
+        );
+        transposed
+    } else {
+        weight
+    };
+    let activation = if dtype == DataType::Float32 {
+        activation
+    } else {
+        let cast = graph.create_value(dtype, graph.value(activation).shape.clone());
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![activation],
+            cast,
+            &[("to", Attribute::Int(dtype as i64))],
+        );
+        cast
+    };
+    let projected = if dtype == DataType::Float32 {
+        logits
+    } else {
+        graph.create_value(dtype, graph.value(logits).shape.clone())
+    };
+    insert_op(
+        &mut graph,
+        "MatMul",
+        vec![activation, projection_weight],
+        projected,
+        &[],
+    );
+    if projected != logits {
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![projected],
+            logits,
+            &[("to", Attribute::Int(DataType::Float32 as i64))],
+        );
+    }
+
+    // The second physical target is an ordinary identity projection with its
+    // own retained source provenance. Both targets execute in the same graph.
+    let first_output = graph.create_value(dtype, graph.value(projected).shape.clone());
+    let producer = graph.value(projected).producer.unwrap();
+    let mut node = graph.node(producer).clone();
+    *node
+        .outputs
+        .iter_mut()
+        .find(|output| **output == Some(projected))
+        .unwrap() = Some(first_output);
+    graph.replace_node(producer, node);
+    let second_weight =
+        graph.create_named_value("second.opaque.matrix", dtype, static_shape([2, 2]));
+    graph.set_initializer(
+        second_weight,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+            dtype,
+            vec![2, 2],
+            tensor::f32_slice_to_dtype_bytes(dtype, &[1., 0., 0., 1.]).unwrap(),
+        ))),
+    );
+    graph
+        .value_mut(second_weight)
+        .initializer_metadata_props
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "export.original.parameter".into(),
+            value: second_identity.into(),
+        });
+    graph
+        .value_mut(second_weight)
+        .initializer_metadata_props
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "explicit.source.axes".into(),
+            value: "in_out".into(),
+        });
+    insert_op(
+        &mut graph,
+        "MatMul",
+        vec![first_output, second_weight],
+        projected,
+        &[],
+    );
+    let (graph, ports) = plan_parameter_overlays(
+        graph,
+        &["opaque.saved.matrix".into(), "second.opaque.matrix".into()],
+    )
+    .unwrap()
+    .lower()
+    .unwrap()
+    .into_parts();
+    let session = if let Some(provider) = provider {
+        InferenceSession::from_graph_with_provider(
+            graph,
+            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Path::new("."),
+            provider,
+            None,
+        )
+        .unwrap()
+    } else {
+        InferenceSession::from_graph(graph).unwrap()
+    };
+    let mut native =
+        NativeDecodeSession::from_session_with_io(session, &tiny_decoder_io()).unwrap();
+    native.parameter_inputs = ports;
+    native
+}
+
+#[test]
+fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas() {
+    use onnx_genai_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
+    use onnx_runtime_ir::parameter_overlay::ParameterSource;
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    let mut native = automatic_two_parameter_decoder(
+        "second.source.weight",
+        "in_out",
+        DataType::Float32,
+        [2., 7., 13., 17.],
+        None,
+    );
+    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let policy = AdapterSourceParameterIdentity::OriginalParameterNames {
+        metadata_property: "export.original.parameter".into(),
+    };
+    let resolver = native.parameter_resolver(&policy, &authority).unwrap();
+    let source = |name: &str| ParameterSource::OriginalName {
+        property: "export.original.parameter".into(),
+        name: name.into(),
+    };
+    let (name, first) = resolver
+        .resolve(
+            &source("模块.投影.weight"),
+            &AdapterSourceParameterStorage::InOut,
+            2,
+            2,
+        )
+        .unwrap();
+    assert_eq!(name, "opaque.saved.matrix");
+    let (name, second) = resolver
+        .resolve(
+            &source("second.source.weight"),
+            &AdapterSourceParameterStorage::InOut,
+            2,
+            2,
+        )
+        .unwrap();
+    assert_eq!(name, "second.opaque.matrix");
+    assert!(
+        format!(
+            "{:#}",
+            resolver
+                .resolve(
+                    &source("missing.weight"),
+                    &AdapterSourceParameterStorage::InOut,
+                    2,
+                    2
+                )
+                .err()
+                .unwrap()
+        )
+        .contains("absent")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            resolver
+                .resolve(
+                    &ParameterSource::InitializerName("opaque.saved.matrix".into()),
+                    &AdapterSourceParameterStorage::InOut,
+                    2,
+                    2
+                )
+                .err()
+                .unwrap()
+        )
+        .contains("identity policy")
+    );
+    drop(resolver);
+    let factors = native
+        .bind_parameter_factors(&[
+            (
+                first,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &[1., 0.],
+                    b: &[1., 0.],
+                    scale: 1.,
+                }],
+            ),
+            (
+                second,
+                vec![NativeLowRankFactors {
+                    rank: 1,
+                    a: &[0., 1.],
+                    b: &[0., 1.],
+                    scale: 1.,
+                }],
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+    let media = native.bind_request_inputs(&static_scalar(1.)).unwrap();
+    let mut scope = native.enter_request_bindings(media).unwrap();
+    let checkpoint = scope.push_parameter_bindings(factors).unwrap();
+    scope.prepare_request_conditioning().unwrap();
+    assert_eq!(
+        scope.decode(&[3], 0).unwrap().last().unwrap(),
+        &[116., 328.]
+    );
+    scope.pop_parameter_bindings(checkpoint);
+    scope.prepare_request_conditioning().unwrap();
+    assert_eq!(
+        scope.decode(&[3], 0).unwrap().last().unwrap(),
+        &[112., 164.]
+    );
+}
+
+#[test]
+fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_and_retries() {
+    use onnx_genai_metadata::AdapterSourceParameterIdentity;
+    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    let native = automatic_two_parameter_decoder(
+        "second.source.weight",
+        "in_out",
+        DataType::Float32,
+        [2., 7., 13., 17.],
+        None,
+    );
+    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let policy = AdapterSourceParameterIdentity::ExactInitializerNames;
+    let pressure = authority
+        .reserve(Tier::Host, 1024, MemoryRole::Activation, HolderId::new(989))
+        .unwrap();
+    assert!(
+        format!(
+            "{:#}",
+            native
+                .parameter_resolver(&policy, &authority)
+                .err()
+                .unwrap()
+        )
+        .contains("admit borrowed Native parameter index")
+    );
+    assert_eq!(authority.used(Tier::Host), 1024);
+    assert_eq!(native.current_len(), 0);
+    drop(pressure);
+    let resolver = native.parameter_resolver(&policy, &authority).unwrap();
+    assert_eq!(
+        authority.used(Tier::Host),
+        2 * std::mem::size_of::<(&str, usize)>() as u64
+    );
+    drop(resolver);
+    assert_eq!(authority.used(Tier::Host), 0);
+}
+
+#[test]
+fn automatic_parameter_index_refuses_queried_ambiguous_provenance() {
+    use onnx_genai_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
+    use onnx_runtime_ir::parameter_overlay::ParameterSource;
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    let native = automatic_two_parameter_decoder(
+        "模块.投影.weight",
+        "in_out",
+        DataType::Float32,
+        [2., 7., 13., 17.],
+        None,
+    );
+    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let policy = AdapterSourceParameterIdentity::OriginalParameterNames {
+        metadata_property: "export.original.parameter".into(),
+    };
+    let resolver = native.parameter_resolver(&policy, &authority).unwrap();
+    let source = ParameterSource::OriginalName {
+        property: "export.original.parameter".into(),
+        name: "模块.投影.weight".into(),
+    };
+    let error = resolver
+        .resolve(&source, &AdapterSourceParameterStorage::InOut, 2, 2)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("multiple factory parameters"));
+    assert_eq!(native.current_len(), 0);
+}
+
+#[test]
+fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_host_credit()
+-> anyhow::Result<()> {
+    use crate::pipeline::{
+        AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
+    };
+    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    for (alias, module, a, b) in [
+        ("red", "模块.投影", [1f32, 0.], [1f32, 0.]),
+        ("blue", "second.source", [0f32, 1.], [0f32, 1.]),
+    ] {
+        let mut targets = serde_json::Map::new();
+        targets.insert(format!("{module}.weight"), json!({"a":a,"b":b}));
+        std::fs::write(
+            root.path().join(format!("{alias}.json")),
+            serde_json::to_vec(&json!({"targets":targets}))?,
+        )?;
+    }
+    let mut artifacts = serde_json::Map::new();
+    for (index, alias) in ["red", "blue"].into_iter().enumerate() {
+        artifacts.insert(alias.into(), json!({"index":index,"identity":alias,"version":"1","rank":1,"alpha":1.0,"dtype":"float32","weights":[{"location":format!("{alias}.json"),"loader_capability":"onnx-genai.adapters.json@1","scale_encoding":"alpha_over_rank","format":"json"}]}));
+    }
+    let service = Arc::new(serde_json::from_value(json!({
+        "targets":{"kind":"discover","component":"model","source_identity":{"kind":"original_parameter_names","metadata_property":"export.original.parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"explicit.source.axes"}},
+        "selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1",
+        "artifacts":artifacts,"cache":{"max_entries":2}
+    }))?);
+    let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1024 * 1024,
+        0,
+    )));
+    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref())?;
+    let mut native = automatic_two_parameter_decoder(
+        "second.source.weight",
+        "in_out",
+        DataType::Float32,
+        [2., 7., 13., 17.],
+        None,
+    );
+    let catalogue = plan.resolve(&native, authority.as_ref())?;
+    let mut runtime = NativeAdapterRuntime::new(catalogue, authority.clone());
+    let selection = AdapterSelection::default().with_row([
+        AdapterActivation::new("red", 1.),
+        AdapterActivation::new("blue", 1.),
+    ]);
+    // Warm retained JSON sources, whose cache verification needs no config staging.
+    // This isolates actual reference credit from unrelated source parser peaks.
+    // Each artifact supplies one of two
+    // targets, so this composition needs two references, not 2 targets × 2 IDs.
+    drop(
+        runtime
+            .bind(&selection, &native)?
+            .expect("real sparse source factors"),
+    );
+    let references = 2 * std::mem::size_of::<NativeLowRankFactors<'_>>()
+        + 2 * std::mem::size_of::<(NativeParameterTarget, Vec<NativeLowRankFactors<'_>>)>();
+    let pressure = authority.reserve(
+        Tier::Host,
+        authority
+            .available(Tier::Host)
+            .checked_sub(references as u64)
+            .unwrap(),
+        MemoryRole::Activation,
+        HolderId::new(991),
+    )?;
+    let one_byte = authority.reserve(Tier::Host, 1, MemoryRole::Activation, HolderId::new(992))?;
+    let before = authority.used(Tier::Host);
+    let error = runtime
+        .bind(&selection, &native)
+        .err()
+        .expect("one byte short must refuse before packing");
+    assert!(
+        format!("{error:#}").contains("admit temporary Native adapter references"),
+        "{error:#}"
+    );
+    assert_eq!(authority.used(Tier::Host), before);
+    assert!(native.request_bindings.is_none());
+    assert_eq!(native.current_len(), 0);
+    drop(one_byte);
+    let frame = runtime
+        .bind(&selection, &native)?
+        .expect("exact reference credit retries");
+    let media = native.bind_request_inputs(&static_scalar(1.))?;
+    let mut scope = native.enter_request_bindings(media)?;
+    let checkpoint = scope.push_parameter_bindings(frame)?;
+    scope.prepare_request_conditioning()?;
+    assert_eq!(scope.decode(&[3], 0)?.last().unwrap(), &[116., 328.]);
+    scope.pop_parameter_bindings(checkpoint);
+    scope.prepare_request_conditioning()?;
+    assert_eq!(scope.decode(&[3], 0)?.last().unwrap(), &[112., 164.]);
+    drop(scope);
+    drop(pressure);
+    drop(runtime);
+    assert_eq!(authority.used(Tier::Host), 0);
+    Ok(())
+}

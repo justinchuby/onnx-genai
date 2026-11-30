@@ -81,6 +81,8 @@ pub struct Engine {
     /// by the server's fallback driver in this first milestone.
     #[cfg(feature = "native-backend")]
     pub(crate) native_session: Option<crate::native_decode::NativeDecodeSession>,
+    #[cfg(feature = "native-backend")]
+    pub(crate) native_adapters: Option<crate::pipeline::NativeAdapterRuntime>,
     /// Load-time static device/host placement plan for pageable weight layers.
     #[cfg(feature = "native-backend")]
     pub(crate) weight_placement: Option<WeightPlacementReport>,
@@ -200,6 +202,8 @@ impl Engine {
             session: None,
             #[cfg(feature = "native-backend")]
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            native_adapters: None,
             #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan,

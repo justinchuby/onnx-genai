@@ -1,5 +1,17 @@
 use super::*;
 
+fn scoped_native_host_inputs<'input>(
+    inputs: &[(&'input str, &'input Tensor)],
+) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
+    inputs.iter().map(|&(name,tensor)| {
+        anyhow::ensure!(tensor.device().is_host_accessible() && tensor.layout.is_contiguous(&tensor.shape),
+            "Native scoped input '{name}' must have contiguous Host backing; gather/transfer explicitly before selecting the Native parameter capability");
+        let input=onnx_runtime_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())
+            .with_context(||format!("borrow Native input '{name}' {:?} {:?} for this synchronous forward",tensor.dtype,tensor.shape))?;
+        Ok((name,input))
+    }).collect()
+}
+
 pub(crate) enum NativeCpuDecodeResult {
     Logits(LogitsBatch),
     Token(TokenId),
@@ -681,7 +693,7 @@ impl NativeDecodeSession {
                 frame
                     .inputs
                     .iter()
-                    .map(|(name, tensor)| (name.as_str(), tensor)),
+                    .map(|(name, tensor)| (name.as_str(), tensor.as_ref())),
             );
         }
         let execution = crate::execution_metrics::ForwardObservation::new(
@@ -689,10 +701,14 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(token_ids.len()),
             crate::execution_metrics::ForwardRows(1),
         );
-        let outputs = self
-            .session
-            .run(&bindings)
-            .with_context(|| format!("native embedding forward pass for output '{name}'"))?;
+        let scoped = self.has_request_static_inputs();
+        let outputs = if scoped {
+            let inputs = scoped_native_host_inputs(&bindings)?;
+            self.session.run_host_inputs(&inputs)
+        } else {
+            self.session.run(&bindings)
+        }
+        .with_context(|| format!("native embedding forward pass for output '{name}'"))?;
         execution.completed();
         let hidden = outputs
             .get(index)
@@ -732,7 +748,7 @@ impl NativeDecodeSession {
                 frame
                     .inputs
                     .iter()
-                    .map(|(name, tensor)| (name.as_str(), tensor)),
+                    .map(|(name, tensor)| (name.as_str(), tensor.as_ref())),
             );
         }
         bindings.reserve(self.past.len());
@@ -748,15 +764,24 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(total_len),
             crate::execution_metrics::ForwardRows(1),
         );
+        let scoped_inputs = self
+            .has_request_static_inputs()
+            .then(|| scoped_native_host_inputs(&bindings))
+            .transpose()?;
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
+            let mut run = || match &scoped_inputs {
+                Some(inputs) => self
+                    .session
+                    .run_host_inputs(inputs)
+                    .map_err(anyhow::Error::from),
+                None => self.session.run(&bindings).map_err(anyhow::Error::from),
+            };
             if token_ids.len() == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
-                onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
-                    self.session.run(&bindings).map_err(anyhow::Error::from)
-                })
+                onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, &mut run)
             } else {
-                self.session.run(&bindings).map_err(anyhow::Error::from)
+                run()
             }
         };
         let outputs = match run_result {
@@ -953,7 +978,7 @@ impl NativeDecodeSession {
                 frame
                     .inputs
                     .iter()
-                    .map(|(name, tensor)| (name.as_str(), tensor)),
+                    .map(|(name, tensor)| (name.as_str(), tensor.as_ref())),
             );
         }
         drop(prepare_span);
@@ -962,6 +987,10 @@ impl NativeDecodeSession {
         // Inc-1b PR-2: decide decode-inline routing before borrowing `cpu_kv`
         // mutably (the decision reads `self.session`/`self.decode_inline`).
         let route_inline = self.route_decode_inline(token_ids);
+        let scoped_inputs = self
+            .has_request_static_inputs()
+            .then(|| scoped_native_host_inputs(&bindings))
+            .transpose()?;
         let state = self
             .cpu_kv
             .as_mut()
@@ -979,20 +1008,41 @@ impl NativeDecodeSession {
                 // persistent KV/state buffers so recurrent-state continuity is
                 // preserved across the prefill→decode boundary (design §3).
                 onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
-                    self.session
-                        .run_decode_inline_with_device_bindings(&bindings, &mut state.bindings)
-                        .map_err(anyhow::Error::from)
+                    match &scoped_inputs {
+                        Some(inputs) => self
+                            .session
+                            .run_decode_inline_host_inputs_with_device_bindings(
+                                inputs,
+                                &mut state.bindings,
+                            ),
+                        None => self
+                            .session
+                            .run_decode_inline_with_device_bindings(&bindings, &mut state.bindings),
+                    }
+                    .map_err(anyhow::Error::from)
                 })
             } else if token_ids.len() == 1 && !self.has_plugin_fused {
                 onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
-                    self.session
-                        .run_with_device_bindings(&bindings, &mut state.bindings)
-                        .map_err(anyhow::Error::from)
+                    match &scoped_inputs {
+                        Some(inputs) => self
+                            .session
+                            .run_host_inputs_with_device_bindings(inputs, &mut state.bindings),
+                        None => self
+                            .session
+                            .run_with_device_bindings(&bindings, &mut state.bindings),
+                    }
+                    .map_err(anyhow::Error::from)
                 })
             } else {
-                self.session
-                    .run_with_device_bindings(&bindings, &mut state.bindings)
-                    .map_err(anyhow::Error::from)
+                match &scoped_inputs {
+                    Some(inputs) => self
+                        .session
+                        .run_host_inputs_with_device_bindings(inputs, &mut state.bindings),
+                    None => self
+                        .session
+                        .run_with_device_bindings(&bindings, &mut state.bindings),
+                }
+                .map_err(anyhow::Error::from)
             }
         };
         let outputs = match run_result {

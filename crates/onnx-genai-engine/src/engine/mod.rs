@@ -243,6 +243,8 @@ mod tests {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            native_adapters: None,
+            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
             #[cfg(feature = "native-backend")]

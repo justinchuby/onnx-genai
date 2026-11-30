@@ -349,7 +349,7 @@ impl Engine {
         anyhow::ensure!(
             request.session_id.is_none()
                 || self.adapter_service().is_none()
-                || self.workflow.supports_adapter_sessions(),
+                || self.supports_adapter_sessions(),
             "adapter requests cannot reuse session-scoped tensors beyond replayed token history; send the full conversation as a stateless request"
         );
         // Fail closed on the exact declared protocol before scheduler
