@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FloatDType, Tensor, float_values, make_kernel};
+use common::{FloatDType, PreparedKernel, Tensor, float_values, make_kernel};
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use onnx_runtime_ep_api::{ExecutionProvider, Kernel};
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
@@ -194,7 +194,26 @@ fn bench_matmul(c: &mut Criterion) {
                     let a = Tensor::floats(dtype, &[m, k], &float_values(m * k));
                     let b = Tensor::floats(dtype, &[k, n], &float_values(k * n));
                     let mut output = Tensor::zeros(dtype, &[m, n]);
-                    let mut kernel = make_kernel("MatMul", [], &[vec![m, k], vec![k, n]], 13);
+                    let provider = CpuExecutionProvider::new();
+                    let kernel = provider
+                        .get_kernel(
+                            &Node::new(NodeId(0), "MatMul", vec![], vec![]),
+                            &[vec![m, k], vec![k, n]],
+                            13,
+                        )
+                        .expect("CPU EP must register benchmark MatMul");
+                    // Match the exact execution pool/backend for admission;
+                    // scratch setup is outside Criterion's timed iterations.
+                    let mut kernel = pool.install(|| {
+                        with_gemm_backend(backend, || {
+                            PreparedKernel::new(
+                                &provider,
+                                kernel,
+                                &[a.view(), b.view()],
+                                &[output.view_mut()],
+                            )
+                        })
+                    });
                     group.bench_function(
                         BenchmarkId::new(
                             format!("{size}/{backend}/{}/threads={threads}", dtype.name()),

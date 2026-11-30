@@ -341,3 +341,42 @@ fn benchmark_adapter_scopes_cached_preparation_to_the_provider_pool_context() {
         assert_eq!(output.f32s(), [127.; 6]);
     }
 }
+
+#[test]
+fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
+    for width in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(width)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let cpu = CpuExecutionProvider::new();
+            let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
+            let kernel = cpu
+                .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 13)
+                .unwrap();
+            let a = Tensor::floats(FloatDType::F16, &[8, 9], &[1.; 72]);
+            let b = Tensor::floats(FloatDType::F16, &[9, 7], &[1.; 63]);
+            let mut output = Tensor::zeros(FloatDType::F16, &[8, 7]);
+            let metadata = [
+                TensorMetadata::new(DataType::Float16, &[8, 9], true),
+                TensorMetadata::new(DataType::Float16, &[9, 7], true),
+            ];
+            assert_eq!(
+                kernel.workspace_requirement(&metadata, &[]).unwrap(),
+                WorkspacePreparation::Deferred
+            );
+            let mut prepared =
+                PreparedKernel::new(&cpu, kernel, &[a.view(), b.view()], &[output.view_mut()]);
+            // M>1 and tiny K*N retain a blocked fallback on every ISA. Fresh
+            // origins with the same facts must be refined, never memoized.
+            for value in [1., 2., 1.] {
+                let a = Tensor::floats(FloatDType::F16, &[8, 9], &[value; 72]);
+                prepared
+                    .execute(&[a.view(), b.view()], &mut [output.view_mut()])
+                    .unwrap();
+                assert_eq!(output.to_f32(), vec![9. * value; 56]);
+            }
+        });
+    }
+}

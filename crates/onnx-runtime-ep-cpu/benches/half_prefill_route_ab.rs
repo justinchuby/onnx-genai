@@ -1,10 +1,11 @@
 //! Production-path A/B harness for the contiguous `f16`/`bf16` **prefill**
 //! MatMul routes.
 //!
-//! Drives the real CPU EP kernel through `ExecutionProvider::get_kernel` +
-//! `Kernel::execute`, so what is timed is the path production takes — the
-//! dispatch decision and the narrowing of the output included — rather than a
-//! kernel function called directly.
+//! Creates the real CPU EP kernel through `ExecutionProvider::get_kernel` and
+//! prepares benchmark-owned workspace outside timing. Timed calls go through
+//! `common::PreparedKernel` live refinement + `Kernel::execute_with_workspace`,
+//! including dispatch and output narrowing. This is a kernel adapter interval,
+//! not governed admission or a complete Session run.
 //!
 //! Two arms, selected by environment so one build measures both (no
 //! cross-build comparison, no rebuild between arms):
@@ -23,10 +24,10 @@
 //! can move it, so it is the check that a difference between the two half arms
 //! is the half route and not the machine.
 //!
-//! Both a cold phase (fresh kernel per rep — what time-to-first-token pays) and
-//! a steady phase (warmed kernel) are reported, because a route that caches
-//! moves cost between them; neither route here caches, so the two columns
-//! should track.
+//! The cold column measures a fresh kernel's first prepared execution; kernel
+//! construction and workspace setup are outside the timer. The steady column
+//! measures prepared execution after warmup. Neither is complete time to first
+//! token or a measurement of governed workspace admission.
 //!
 //! Conformance is reported per row as `max_rel`: the largest relative
 //! deviation from the same GEMM run in `f32` on the *same* (already narrowed)
@@ -43,11 +44,15 @@
 //! `PROBE_SHAPE=small|big` picks one shape; `PROBE_MS=prefill|cross` picks a
 //! row sweep.
 
+// Fixed scratch preparation is outside each timer. Measured calls use
+// common::PreparedKernel: live refinement plus execute_with_workspace, with
+// benchmark-owned (not governed) storage. Earlier raw-execute timings omit that
+// adapter work and are not automatically comparable to this repaired harness.
 mod common;
 
 use std::time::Instant;
 
-use common::{FloatDType, Tensor};
+use common::{FloatDType, PreparedKernel, Tensor};
 use onnx_runtime_ep_api::{ExecutionProvider, Kernel};
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{Node, NodeId};
@@ -81,7 +86,7 @@ fn reference(a: &Tensor, b: &Tensor, m: usize, k: usize, n: usize) -> Vec<f32> {
     let a32 = Tensor::floats(FloatDType::F32, &[m, k], &a.to_f32());
     let b32 = Tensor::floats(FloatDType::F32, &[k, n], &b.to_f32());
     let mut out = Tensor::zeros(FloatDType::F32, &[m, n]);
-    build_kernel(FloatDType::F32, m, k, n)
+    build_kernel(&CpuExecutionProvider::new(), FloatDType::F32, m, k, n)
         .execute(&[a32.view(), b32.view()], &mut [out.view_mut()])
         .expect("reference execute");
     out.to_f32()
@@ -94,9 +99,15 @@ fn max_relative_deviation(got: &[f32], want: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-fn build_kernel(dtype: FloatDType, m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
+fn build_kernel(
+    provider: &CpuExecutionProvider,
+    dtype: FloatDType,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Box<dyn Kernel> {
     let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![k, n]], 1)
         .expect("CPU EP must register MatMul");
     kernel.set_constant_inputs(&[false, true]);
@@ -141,7 +152,11 @@ fn main() {
                 let cold = median(
                     (0..3)
                         .map(|_| {
-                            let kernel = build_kernel(dtype, m, k, n);
+                            let provider = CpuExecutionProvider::new();
+                            let kernel = build_kernel(&provider, dtype, m, k, n);
+                            // Prepare fixed scratch outside timing; execute below still live-refines.
+                            let mut kernel =
+                                PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                             let start = Instant::now();
                             kernel
                                 .execute(&ins, &mut [out.view_mut()])
@@ -151,7 +166,10 @@ fn main() {
                         .collect(),
                 );
 
-                let kernel = build_kernel(dtype, m, k, n);
+                let provider = CpuExecutionProvider::new();
+                let kernel = build_kernel(&provider, dtype, m, k, n);
+                // Prepare fixed scratch outside timing; execute below still live-refines.
+                let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                 for _ in 0..2 {
                     kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
                 }
