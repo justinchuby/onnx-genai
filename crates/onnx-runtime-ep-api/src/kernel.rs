@@ -844,12 +844,68 @@ impl HostAdmissionRequirement {
 #[derive(Clone, Copy, Debug)]
 pub enum WorkspaceTightFloor {
     Known(WorkspaceRequirement),
+    /// Known demand still participates in Fit, but incomplete scope knowledge
+    /// or a borrowed/pinned owner prevents retirement by this execution.
+    Retained(WorkspaceRequirement),
     Unresolved,
 }
 impl WorkspaceTightFloor {
+    /// Restrict permission while preserving every known enclosing requirement.
+    /// Unknown demand never becomes known through this operation.
+    pub fn without_retirement(self) -> Self {
+        match self {
+            Self::Known(bound) | Self::Retained(bound) => Self::Retained(bound),
+            Self::Unresolved => Self::Unresolved,
+        }
+    }
+
+    /// Combine local and enclosing lower bounds for a borrowed lane. A child
+    /// can retain additional known demand but can never create retirement
+    /// permission, including when the enclosing future demand is unknown.
+    pub fn within_borrowed_scope(self, enclosing: Self) -> Result<Self> {
+        let mut combined: Option<WorkspaceRequirement> = None;
+        for source in [self, enclosing] {
+            let bound = match source {
+                Self::Known(bound) | Self::Retained(bound) => bound,
+                Self::Unresolved => continue,
+            };
+            if usize::try_from(bound.capacity.minimum())
+                .ok()
+                .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, bound.alignment).ok())
+                .is_none()
+            {
+                return Err(crate::EpError::KernelFailed(format!(
+                    "borrowed workspace floor {bound:?} has an unaddressable mandatory layout; preserve addressable minima and power-of-two alignment"
+                )));
+            }
+            if let Some(previous) = combined {
+                if previous.lifetime != bound.lifetime {
+                    return Err(crate::EpError::KernelFailed(format!(
+                        "cannot combine borrowed workspace floors {:?} and {:?}; keep persistent and step lanes separate",
+                        previous.lifetime, bound.lifetime
+                    )));
+                }
+                combined = Some(WorkspaceRequirement {
+                    capacity: crate::CapacityRange::exact(
+                        previous.capacity.minimum().max(bound.capacity.minimum()),
+                    ),
+                    alignment: previous.alignment.max(bound.alignment),
+                    ..previous
+                });
+            } else {
+                combined = Some(WorkspaceRequirement {
+                    capacity: crate::CapacityRange::exact(bound.capacity.minimum()),
+                    ..bound
+                });
+            }
+        }
+        Ok(combined.map_or(Self::Unresolved, Self::Retained))
+    }
+
     fn target(self, minimum: HostAdmissionRequirement) -> Result<Option<HostAdmissionRequirement>> {
-        let Self::Known(floor) = self else {
-            return Ok(None);
+        let floor = match self {
+            Self::Known(bound) | Self::Retained(bound) => bound,
+            Self::Unresolved => return Ok(None),
         };
         let requirement = minimum.requirement;
         if floor.lifetime != requirement.lifetime || !floor.alignment.is_power_of_two() {
@@ -1038,8 +1094,13 @@ impl WorkspaceExecutionPreparation {
                 return Err(crate::EpError::KernelFailed(format!("Host resource admission input {index} is on {:?}; bind Host inputs explicitly before reading resource identities", input.device)).into());
             }
         }
-        let target = floor.target(minimum)?;
-        let required = target.unwrap_or(minimum);
+        let scope_floor = floor.target(minimum)?;
+        let required = scope_floor.unwrap_or(minimum);
+        let target = if matches!(floor, WorkspaceTightFloor::Known(_)) {
+            scope_floor
+        } else {
+            None
+        };
         resolved.requirement = required.requirement;
         resolved.view = prepare(WorkspaceAdmissionRequest::Fit(required.requirement))?;
         let offer = required.offer(resolved.view, target)?;
@@ -2643,6 +2704,104 @@ mod host_admission_tests {
             bytes,
         ))
     }
+    #[test]
+    fn borrowed_floor_combination_preserves_bounds_and_never_promotes_unknown_parent() {
+        let local = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(8, 512).unwrap(),
+            ..demand().requirement()
+        });
+        let parent = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(64, 1024).unwrap(),
+            alignment: 32,
+            ..demand().requirement()
+        });
+        for enclosing in [parent, parent.without_retirement()] {
+            let inherited = local.within_borrowed_scope(enclosing).unwrap();
+            let WorkspaceTightFloor::Retained(bound) = inherited else {
+                panic!("a borrowed floor never authorizes retirement")
+            };
+            assert_eq!(bound.capacity, crate::CapacityRange::exact(64));
+            assert_eq!(bound.alignment, 32);
+            let nested = local.within_borrowed_scope(inherited).unwrap();
+            assert!(
+                matches!(nested,WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==64)
+            );
+        }
+        assert!(
+            matches!(local.within_borrowed_scope(WorkspaceTightFloor::Unresolved).unwrap(),WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==8)
+        );
+        assert!(
+            matches!(WorkspaceTightFloor::Unresolved.within_borrowed_scope(parent).unwrap(),WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==64)
+        );
+        assert!(matches!(
+            WorkspaceTightFloor::Unresolved
+                .within_borrowed_scope(WorkspaceTightFloor::Unresolved)
+                .unwrap(),
+            WorkspaceTightFloor::Unresolved
+        ));
+        let wrong = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            lifetime: WorkspaceLifetime::SessionPersistent,
+            ..demand().requirement()
+        });
+        assert!(
+            local
+                .within_borrowed_scope(wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("lanes separate")
+        );
+        let invalid = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            alignment: 3,
+            ..demand().requirement()
+        });
+        assert!(local.within_borrowed_scope(invalid).is_err());
+    }
+
+    #[test]
+    fn retained_enclosing_floor_raises_fit_without_authorizing_retirement() {
+        #[repr(align(64))]
+        struct Aligned([u128; 8]);
+        let mut backing = Aligned([0; 8]);
+        let kernel = Probe {
+            retry: true,
+            respect_floor: true,
+            ..Default::default()
+        };
+        let floor = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(64, 1024).unwrap(),
+            alignment: 32,
+            ..demand().requirement()
+        })
+        .without_retirement();
+        let mut calls = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(&kernel, &[], proof(), floor, |request| {
+                let WorkspaceAdmissionRequest::Fit(requirement) = request else {
+                    panic!("borrowed or pinned owner cannot authorize physical replacement")
+                };
+                assert_eq!(requirement.capacity, crate::CapacityRange::exact(64));
+                assert_eq!(requirement.alignment, 32);
+                calls += 1;
+                Ok(view(&mut backing.0, 128))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            resolved.requirement().capacity,
+            crate::CapacityRange::exact(64)
+        );
+        assert_eq!(
+            *kernel.attempts.borrow(),
+            [(HostAdmissionAttempt::CurrentOwner, 128)]
+        );
+        assert!(matches!(
+            WorkspaceTightFloor::Unresolved.without_retirement(),
+            WorkspaceTightFloor::Unresolved
+        ));
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+
     #[test]
     fn optional_upgrade_runs_after_admission_and_preserves_minimum_on_refusal() {
         for upgraded in [false, true] {

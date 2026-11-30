@@ -948,7 +948,10 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
     if let Some(old) = executor.workspaces.active_mut().step.take() {
         ep.deallocate_workspace(old.buffer).unwrap();
     }
-    executor.parent_workspace_policy = Some(WorkspaceReplacement::CapturePinned);
+    executor.parent_workspace_policy = Some(ParentWorkspacePolicy {
+        replacement: WorkspaceReplacement::CapturePinned,
+        floors: Default::default(),
+    });
     let mut backing = [0u128; 8];
     let address = backing.as_mut_ptr() as usize;
     for (ptr, bytes, message) in [

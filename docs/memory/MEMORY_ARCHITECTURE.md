@@ -462,8 +462,19 @@ and retry. That target combines the kernel minimum with the caller's proven
 shared-lane floor; preferred bytes and historical retained peaks are excluded.
 Unknown downstream requirements never authorize retirement. Eager can certify
 its single-kernel scope. Native Session currently uses a validated existing
-metadata collection; automatic profile refresh and inherited child-scope floors
-remain unfinished. The ORT bridge currently supplies an unresolved floor.
+metadata collection. A partial collection preserves its known minima as a
+`Retained` floor: these bytes participate in Fit but cannot authorize retirement.
+Control-flow loans carry separate persistent and step floors alongside their
+replacement policy. Nested executors combine known minima and alignment while
+always withholding retirement permission; an unknown enclosing scope cannot be
+certified by a child's local collection. This passes two small values through
+existing scope entry without graph traversal or allocation on dispatch.
+
+A real If test removes the prepared physical owner, then verifies that the child
+restores the enclosing 64-byte minimum before requesting its 160-byte weight
+payload, although its own minimum is only 8 bytes. Automatic dependency-aware
+profile refresh remains unfinished; Run does not add a whole-graph prepass.
+The ORT bridge currently supplies an unresolved floor.
 
 The Block execution plan owns the reader/ticket/refusal. Execution consumes it
 instead of admitting weights again, and builds payloads only after complete

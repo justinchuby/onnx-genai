@@ -391,7 +391,7 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
         collected
             .retirement
             .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
-        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+        onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
     ));
     let pending = collected.pending.into_iter().next().unwrap();
     assert_eq!(pending.site.node, NodeId(1));
@@ -448,7 +448,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
         collected
             .retirement
             .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
-        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+        onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
     ));
     let root = collected
         .pending
@@ -593,10 +593,16 @@ fn retirement_floor_uses_minima_and_never_discharge_unknown_children() {
     );
     assert_eq!(floor.alignment, 32);
     plan.record(&[(NodeId(1), "body".into())], NodeId(1), None);
-    assert!(matches!(
-        plan.floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped),
-        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
-    ));
+    let onnx_runtime_ep_api::WorkspaceTightFloor::Retained(floor) =
+        plan.floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped)
+    else {
+        panic!("unknown child prevents retirement without erasing the known minimum")
+    };
+    assert_eq!(
+        floor.capacity,
+        onnx_runtime_ep_api::CapacityRange::exact(64)
+    );
+    assert_eq!(floor.alignment, 32);
 }
 
 #[test]
@@ -636,7 +642,7 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
         collected
             .retirement
             .floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped),
-        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+        onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
     ));
     assert!(matches!(
         collected

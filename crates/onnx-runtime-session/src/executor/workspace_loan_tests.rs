@@ -260,6 +260,7 @@ fn child_workspace_scope_returns_owners_on_planner_kernel_error_and_unwind() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let owners = parent.workspaces.active_mut();
             let workspace = ParentWorkspaces {
+                floors: Default::default(),
                 persistent: &mut owners.persistent,
                 step: &mut owners.step,
                 completion: &mut parent.workspace_completion,
@@ -317,6 +318,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
     let callbacks = books.callbacks();
     let owners = parent.workspaces.active_mut();
     let workspace = ParentWorkspaces {
+        floors: Default::default(),
         persistent: &mut owners.persistent,
         step: &mut owners.step,
         completion: &mut parent.workspace_completion,
@@ -340,6 +342,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
     .unwrap();
     let owners = other.workspaces.active_mut();
     let workspace = ParentWorkspaces {
+        floors: Default::default(),
         persistent: &mut owners.persistent,
         step: &mut owners.step,
         completion: &mut other.workspace_completion,

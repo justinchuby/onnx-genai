@@ -40,7 +40,10 @@ impl<'a> ChildWorkspaceLoan<'a> {
             ));
         }
         *parent.completion = WorkspaceCompletion::Pending;
-        executor.parent_workspace_policy = Some(parent.replacement);
+        executor.parent_workspace_policy = Some(ParentWorkspacePolicy {
+            replacement: parent.replacement,
+            floors: parent.floors,
+        });
         *executor.workspaces.active_mut() = WorkspacePair {
             persistent: parent.persistent.take(),
             step: parent.step.take(),
@@ -978,8 +981,10 @@ impl Executor {
     ) -> Result<Vec<Tensor>> {
         self.restore_completed_workspaces();
         let replacement = self.workspace_replacement();
+        let floors = self.workspace_floors_for_children()?;
         let owners = self.workspaces.active_mut();
         let workspace = ParentWorkspaces {
+            floors,
             persistent: &mut owners.persistent,
             step: &mut owners.step,
             completion: &mut self.workspace_completion,

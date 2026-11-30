@@ -19017,7 +19017,10 @@ fn workspace_capture_default_cannot_silently_discard_real_pins() {
 #[test]
 fn workspace_capture_cannot_claim_a_loaned_parent_owner() {
     let (mut executor, _ep, _books, _manager) = completed_workspace_fixture(true);
-    executor.parent_workspace_policy = Some(WorkspaceReplacement::Allowed);
+    executor.parent_workspace_policy = Some(ParentWorkspacePolicy {
+        replacement: WorkspaceReplacement::Allowed,
+        floors: Default::default(),
+    });
     let error = executor.workspace_capture_resources().err().unwrap();
     assert!(error.to_string().contains("parent executor"));
     executor.parent_workspace_policy = None;

@@ -782,7 +782,7 @@ pub(crate) struct Executor {
     pub(super) pin_workspace_lane: bool,
     /// Present only during a scoped loan of the enclosing executor's actual
     /// workspace owners. This carries growth/capture policy, never raw addresses.
-    pub(super) parent_workspace_policy: Option<WorkspaceReplacement>,
+    pub(super) parent_workspace_policy: Option<ParentWorkspacePolicy>,
     pub(super) workspace_collection_memo: Option<WorkspaceCollectionMemo>,
     pub(super) workspace_collection_valid_for_run: bool,
     pub(super) workspace_node_locations: Vec<String>,
@@ -907,17 +907,28 @@ impl WorkspaceRetirementPlan {
         node: NodeId,
         lifetime: WorkspaceLifetime,
     ) -> onnx_runtime_ep_api::WorkspaceTightFloor {
-        match self.uncertainty {
-            RetirementUncertainty::AllKnown => {}
-            RetirementUncertainty::OnlyRoot(current) if current == node => {}
-            _ => return onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
-        }
+        self.floor(Some(node), lifetime)
+    }
+
+    pub(super) fn floor(
+        &self,
+        current: Option<NodeId>,
+        lifetime: WorkspaceLifetime,
+    ) -> onnx_runtime_ep_api::WorkspaceTightFloor {
         let mut floor = match lifetime {
             WorkspaceLifetime::SessionPersistent => self.persistent,
             WorkspaceLifetime::StepScoped => self.step,
         };
         floor.lifetime = lifetime;
-        onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor)
+        match self.uncertainty {
+            RetirementUncertainty::AllKnown => {
+                onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor)
+            }
+            RetirementUncertainty::OnlyRoot(node) if current == Some(node) => {
+                onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor)
+            }
+            _ => onnx_runtime_ep_api::WorkspaceTightFloor::Retained(floor),
+        }
     }
 }
 
@@ -1009,6 +1020,61 @@ impl WorkspaceOutputBindings {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WorkspaceScopeFloors {
+    persistent: onnx_runtime_ep_api::WorkspaceTightFloor,
+    step: onnx_runtime_ep_api::WorkspaceTightFloor,
+}
+impl Default for WorkspaceScopeFloors {
+    fn default() -> Self {
+        Self {
+            persistent: onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            step: onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        }
+    }
+}
+impl WorkspaceScopeFloors {
+    pub(super) fn for_lifetime(
+        self,
+        lifetime: WorkspaceLifetime,
+    ) -> onnx_runtime_ep_api::WorkspaceTightFloor {
+        match lifetime {
+            WorkspaceLifetime::SessionPersistent => self.persistent,
+            WorkspaceLifetime::StepScoped => self.step,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct ParentWorkspacePolicy {
+    pub(super) replacement: WorkspaceReplacement,
+    pub(super) floors: WorkspaceScopeFloors,
+}
+impl Executor {
+    pub(super) fn workspace_floors_for_children(&self) -> Result<WorkspaceScopeFloors> {
+        let local = |lifetime| {
+            self.workspace_collection_memo
+                .as_ref()
+                .filter(|_| self.workspace_collection_valid_for_run)
+                .map_or(
+                    onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+                    |memo| memo.collected.retirement.floor(None, lifetime),
+                )
+        };
+        let inherit = |lifetime| -> Result<_> {
+            let local = local(lifetime);
+            Ok(if let Some(parent) = self.parent_workspace_policy {
+                local.within_borrowed_scope(parent.floors.for_lifetime(lifetime))?
+            } else {
+                local.without_retirement()
+            })
+        };
+        Ok(WorkspaceScopeFloors {
+            persistent: inherit(WorkspaceLifetime::SessionPersistent)?,
+            step: inherit(WorkspaceLifetime::StepScoped)?,
+        })
+    }
+}
+
 /// An exclusive, run-scoped loan of the enclosing executor's actual lanes.
 /// The enclosing execution is paused until both final owners are returned.
 pub(crate) struct ParentWorkspaces<'a> {
@@ -1016,6 +1082,7 @@ pub(crate) struct ParentWorkspaces<'a> {
     pub(super) step: &'a mut Option<PreparedWorkspace>,
     pub(super) completion: &'a mut WorkspaceCompletion,
     pub(super) replacement: WorkspaceReplacement,
+    pub(super) floors: WorkspaceScopeFloors,
     pub(super) provider: &'a Arc<dyn ExecutionProvider>,
 }
 

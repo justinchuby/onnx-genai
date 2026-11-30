@@ -182,9 +182,8 @@ impl Executor {
         let bindings = self.bind_symbols(inputs, external)?;
         self.validate_required_inputs(inputs, external)?;
         // Validate once per root Run, never scan the graph on the dispatch path.
-        // Child executors share a parent lane and cannot certify its outer floor.
-        self.workspace_collection_valid_for_run = self.parent_workspace_policy.is_none()
-            && self.workspace_collection_memo.is_some()
+        // Child metadata can add a lower bound; inherited permission remains retained.
+        self.workspace_collection_valid_for_run = self.workspace_collection_memo.is_some()
             && self.workspace_collection_matches(
                 &bindings,
                 external,

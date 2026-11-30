@@ -1369,6 +1369,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
                 let mut loan = ChildWorkspaceLoan::new(
                     &mut executor,
                     ParentWorkspaces {
+                        floors: Default::default(),
                         persistent: &mut persistent,
                         step: &mut parent_step,
                         completion: &mut completion,
@@ -1490,4 +1491,125 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
+}
+
+#[test]
+fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            256,
+            0,
+        )),
+        claims: AtomicUsize::new(0),
+        returns: AtomicUsize::new(0),
+    })));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+            .unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let state = Arc::new(HostAdmissionProbeState {
+        unknown_later: false,
+        preference: None,
+        upgrade_calls: Default::default(),
+        executed_bytes: Default::default(),
+        books: books.clone(),
+        pending: Default::default(),
+        cached: Default::default(),
+        offers: Default::default(),
+    });
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: Some(state.clone()),
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        metadata_queries: Default::default(),
+        workspace_calls: Default::default(),
+    });
+    let mut body = Graph::new();
+    body.opset_imports.insert(String::new(), 17);
+    let capture = body.create_named_value("input", DataType::Float32, static_shape([4]));
+    let output = body.create_named_value("body_output", DataType::Float32, static_shape([4]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(capture)],
+        vec![output],
+    ));
+    body.add_output(output);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let middle = graph.create_named_value("middle", DataType::Float32, static_shape([4]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![middle],
+    ));
+    graph
+        .subgraphs
+        .insert((NodeId(0), "then_branch".into()), body.clone());
+    graph
+        .subgraphs
+        .insert((NodeId(0), "else_branch".into()), body);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(middle)],
+        vec![output],
+    ));
+    graph.add_output(output);
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let inputs = [("input", &input), ("condition", &condition)];
+    let report = executor
+        .prepare_with_device_bindings(&inputs, &mut [])
+        .unwrap();
+    assert!(matches!(
+        report,
+        WorkspacePreparationReport::Deferred { .. }
+    ));
+    assert_eq!(report.known().step().capacity.minimum(), 64);
+    // Metadata survives genuine physical retirement; no owner remains to hide
+    // an omitted enclosing lower bound when the child first fits its lane.
+    executor.release_workspaces().unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let output = executor.run(&inputs).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [3f32, 4., 5., 6.]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    drop(output);
+    assert_eq!(
+        *state.offers.lock().unwrap(),
+        [(64, None)],
+        "the child minimum is 8, but its enclosing known 64 must be physically restored before weights are funded"
+    );
+    assert_eq!(*state.executed_bytes.lock().unwrap(), [64, 64]);
+    assert_eq!(books.used(Tier::Host), 224);
+    assert_deferred_collection(&executor);
+    drop(executor);
+    drop(state);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }

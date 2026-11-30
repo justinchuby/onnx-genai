@@ -662,6 +662,7 @@ impl Executor {
             step_workspace: &mut workspace_owners.step,
             workspace_replacement,
             owns_workspace_lane,
+            inherited_floors: self.parent_workspace_policy.map(|policy| policy.floors),
             persistent_workspace_upgrades: &mut self.persistent_workspace_upgrades,
             step_workspace_upgrades: &mut self.step_workspace_upgrades,
         };
@@ -1815,6 +1816,7 @@ struct KernelDispatchContext<'a> {
     step_workspace: &'a mut Option<PreparedWorkspace>,
     workspace_replacement: WorkspaceReplacement,
     owns_workspace_lane: bool,
+    inherited_floors: Option<WorkspaceScopeFloors>,
     persistent_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
     step_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
 }
@@ -2074,6 +2076,25 @@ impl KernelDispatchContext<'_> {
                 .map(|plan| plan.floor_for_root(node.id, minimum.requirement().lifetime))
                 .unwrap_or(onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved),
             _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        };
+        let floor = if let (
+            Some(parent),
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum),
+        ) = (self.inherited_floors, preparation)
+        {
+            floor.within_borrowed_scope(parent.for_lifetime(minimum.requirement().lifetime))?
+        } else {
+            floor
+        };
+        let floor = if !self.owns_workspace_lane
+            || self.capturing
+            || matches!(
+                self.workspace_replacement,
+                WorkspaceReplacement::CapturePinned
+            ) {
+            floor.without_retirement()
+        } else {
+            floor
         };
         // A shared graph floor must come from the complete preparation scope;
         // the current kernel minimum alone cannot authorize retirement.
