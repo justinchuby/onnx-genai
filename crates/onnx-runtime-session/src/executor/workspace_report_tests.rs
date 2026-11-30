@@ -367,3 +367,96 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing() {
+    let (mut executor, _ep, books, pool, manager) = mixed_report_fixture();
+    let external = ExternalBindings::default();
+    let context = executor.ep.workspace_preparation_context().read();
+    let before = books.callbacks();
+    let collected = executor
+        .collect_workspace_requirements(&HashMap::new(), &external, context)
+        .unwrap();
+    assert_eq!(collected.step.capacity.minimum(), 24);
+    assert_eq!(collected.persistent.capacity.minimum(), 0);
+    assert_eq!(collected.pending.len(), 1);
+    let pending = collected.pending.into_iter().next().unwrap();
+    assert_eq!(pending.site.node, NodeId(1));
+    assert!(pending.site.scope.is_empty());
+    assert!(
+        pending
+            .into_reason()
+            .contains("node #1 ('::OutputWorkspaceProbe') requires live tensor bindings")
+    );
+    assert_eq!(
+        books.callbacks(),
+        before,
+        "collecting this metadata-only fixture must not reserve its known workspace"
+    );
+    assert_eq!(books.used(Tier::Host), 0);
+    assert!(manager.snapshot().unwrap().allocations.is_empty());
+    assert!(executor.workspace_preparation_memo.is_none());
+    let report = executor.prepare_with_device_bindings(&[], &mut []).unwrap();
+    assert_eq!(report.known().step().capacity.minimum(), 24);
+    assert_eq!(books.used(Tier::Host), 24);
+    drop(executor);
+    pool.trim_idle(256).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
+    let (_base, ep, books, pool, manager) = mixed_report_fixture();
+    let graph = || {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([8]));
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "OutputWorkspaceProbe",
+            vec![],
+            vec![output],
+        ));
+        graph
+    };
+    let mut root = graph();
+    root.subgraphs.insert((NodeId(0), "nested".into()), graph());
+    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let context = executor.ep.workspace_preparation_context().read();
+    let collected = executor
+        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .unwrap();
+    assert_eq!(collected.pending.len(), 2);
+    let root = collected
+        .pending
+        .iter()
+        .find(|p| p.site.scope.is_empty())
+        .unwrap();
+    let nested = collected
+        .pending
+        .iter()
+        .find(|p| !p.site.scope.is_empty())
+        .unwrap();
+    assert_eq!(root.site.node, nested.site.node);
+    assert_ne!(root.site, nested.site);
+    assert_eq!(
+        nested.site.scope,
+        [(NodeId(0), onnx_runtime_ir::GraphAttribute::from("nested"))]
+    );
+    let reasons = collected
+        .pending
+        .into_iter()
+        .map(PendingWorkspaceSite::into_reason)
+        .collect::<Vec<_>>();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("node#0/nested/node #0"))
+    );
+    assert_eq!(books.used(Tier::Host), 0);
+    assert!(manager.snapshot().unwrap().allocations.is_empty());
+    drop(executor);
+    drop(_base);
+    pool.trim_idle(256).unwrap();
+}

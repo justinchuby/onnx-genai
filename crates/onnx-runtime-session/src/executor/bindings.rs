@@ -674,6 +674,47 @@ impl Executor {
                 WorkspaceBounds::from_requirements([persistent, step]),
             ));
         }
+        let CollectedWorkspaceRequirements {
+            persistent: peak_persistent,
+            step: peak_step,
+            pending,
+        } = self.collect_workspace_requirements(&symbols, &external, workspace_context)?;
+
+        // Publish only a fully successful plan and reservation. A failed
+        // attempt leaves the previous signature intact and cannot become a hit.
+        self.reserve_prepared_workspaces(peak_persistent, peak_step)?;
+        let known = WorkspaceBounds::from_requirements([peak_persistent, peak_step]);
+        if !pending.is_empty() {
+            self.workspace_preparation_memo = None;
+            return Ok(WorkspacePreparationReport::Deferred {
+                known,
+                pending: pending
+                    .into_iter()
+                    .map(PendingWorkspaceSite::into_reason)
+                    .collect(),
+            });
+        }
+        let stats = self.cache.stats();
+        self.workspace_preparation_memo = Some(WorkspacePreparationMemo {
+            context: workspace_context,
+            output_bindings: WorkspaceOutputBindings::from_external(&external),
+            symbols,
+            growing_symbols: self.capture_growing_symbols.clone(),
+            artifacts: self.artifact_config,
+            kernel_misses: stats.misses,
+            kernel_evictions: stats.evictions,
+            persistent: peak_persistent,
+            step: peak_step,
+        });
+        Ok(WorkspacePreparationReport::Complete(known))
+    }
+
+    pub(super) fn collect_workspace_requirements(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> Result<CollectedWorkspaceRequirements> {
         // Track one peak per lifetime class: session-persistent and step-scoped
         // scratch live in separate executor slots, so a single peak cannot stand
         // in for both when a graph mixes governed ops (e.g. QMoE + Attention).
@@ -694,7 +735,7 @@ impl Executor {
                 .map(|(index, input)| match input {
                     None => Ok(PlannedInputShape::Exact(Vec::new())),
                     Some(value) => self.resolve_planned_workspace_input_shape(
-                        *value, &symbols, node_id, node, index,
+                        *value, symbols, node_id, node, index,
                     ),
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -717,7 +758,7 @@ impl Executor {
                         input_shapes.push(dims)
                     }
                     PlannedInputShape::Deferred(reason) => {
-                        pending.push(reason);
+                        pending.push(PendingWorkspaceSite::input_shape(&[], node_id, reason));
                         deferred_shape = true;
                     }
                 }
@@ -812,7 +853,7 @@ impl Executor {
             let output_metadata = if kernel.has_kernel_sized_outputs() {
                 super::dispatch::unresolved_output_metadata(node, &self.graph)
             } else {
-                workspace_output_metadata(&self.graph, node, &symbols, Some(&external))
+                workspace_output_metadata(&self.graph, node, symbols, Some(external))
             };
             let requirement = match compiled.workspace_preparation(
                 workspace_context,
@@ -821,9 +862,13 @@ impl Executor {
             )? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(format!(
-                        "node #{} ('{}::{}') requires live tensor bindings or runtime values",
-                        node.id.0, node.domain, node.op_type
+                    pending.push(PendingWorkspaceSite::node(
+                        &[],
+                        node.id,
+                        format!(
+                            "('{}::{}') requires live tensor bindings or runtime values",
+                            node.domain, node.op_type
+                        ),
                     ));
                     continue;
                 }
@@ -847,12 +892,12 @@ impl Executor {
                     .iter()
                     .any(|node| node.node_id == *owner && node.graph_kernel)
             })
-            .map(|((owner, attribute), child)| (format!("node#{}/{attribute}/", owner.0), child))
+            .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
         for (scope, child) in child_graphs {
             self.collect_nested_workspace_requirement(
                 child,
-                &symbols,
+                symbols,
                 &scope,
                 &mut peak_persistent,
                 &mut peak_step,
@@ -860,27 +905,11 @@ impl Executor {
             )?;
         }
 
-        // Publish only a fully successful plan and reservation. A failed
-        // attempt leaves the previous signature intact and cannot become a hit.
-        self.reserve_prepared_workspaces(peak_persistent, peak_step)?;
-        let known = WorkspaceBounds::from_requirements([peak_persistent, peak_step]);
-        if !pending.is_empty() {
-            self.workspace_preparation_memo = None;
-            return Ok(WorkspacePreparationReport::Deferred { known, pending });
-        }
-        let stats = self.cache.stats();
-        self.workspace_preparation_memo = Some(WorkspacePreparationMemo {
-            context: workspace_context,
-            output_bindings: WorkspaceOutputBindings::from_external(&external),
-            symbols,
-            growing_symbols: self.capture_growing_symbols.clone(),
-            artifacts: self.artifact_config,
-            kernel_misses: stats.misses,
-            kernel_evictions: stats.evictions,
+        Ok(CollectedWorkspaceRequirements {
             persistent: peak_persistent,
             step: peak_step,
-        });
-        Ok(WorkspacePreparationReport::Complete(known))
+            pending,
+        })
     }
 
     fn reserve_prepared_workspaces(
@@ -981,10 +1010,10 @@ impl Executor {
         &self,
         graph: &Graph,
         symbols: &HashMap<SymbolId, usize>,
-        scope: &str,
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
         peak_persistent: &mut WorkspaceRequirement,
         peak_step: &mut WorkspaceRequirement,
-        pending: &mut Vec<String>,
+        pending: &mut Vec<PendingWorkspaceSite>,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -1011,7 +1040,7 @@ impl Executor {
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
-                pending.push(format!("{scope}node #{} ('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node_id.0, node.domain, node.op_type));
+                pending.push(PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type)));
                 continue;
             };
             let mut kernel = if graph_kernel {
@@ -1069,7 +1098,14 @@ impl Executor {
             let requirement = match kernel.workspace_requirement(&metadata, &output_metadata)? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(format!("{scope}node #{} ('{}::{}') requires live tensor bindings or runtime values", node.id.0, node.domain, node.op_type));
+                    pending.push(PendingWorkspaceSite::node(
+                        scope,
+                        node.id,
+                        format!(
+                            "('{}::{}') requires live tensor bindings or runtime values",
+                            node.domain, node.op_type
+                        ),
+                    ));
                     continue;
                 }
             };
@@ -1086,10 +1122,12 @@ impl Executor {
             if claims.contains(*node_id) {
                 continue;
             }
+            let mut child_scope = scope.to_vec();
+            child_scope.push((*node_id, attribute.clone()));
             self.collect_nested_workspace_requirement(
                 child,
                 symbols,
-                &format!("{scope}node#{}/{attribute}/", node_id.0),
+                &child_scope,
                 peak_persistent,
                 peak_step,
                 pending,

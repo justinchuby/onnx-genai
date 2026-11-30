@@ -785,6 +785,74 @@ pub(crate) struct Executor {
     pub(super) workspace_node_locations: Vec<String>,
 }
 
+/// Structural identity is independent of diagnostic wording and distinguishes
+/// repeated node IDs in nested graphs. This is cold metadata, not storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkspaceSite {
+    pub(super) scope: Vec<(NodeId, onnx_runtime_ir::GraphAttribute)>,
+    pub(super) node: NodeId,
+}
+
+pub(super) enum WorkspacePendingReason {
+    InputShape(String),
+    Node(String),
+}
+pub(super) struct PendingWorkspaceSite {
+    pub(super) site: WorkspaceSite,
+    pub(super) reason: WorkspacePendingReason,
+}
+impl PendingWorkspaceSite {
+    pub(super) fn input_shape(
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+        reason: String,
+    ) -> Self {
+        Self {
+            site: WorkspaceSite {
+                scope: scope.to_vec(),
+                node,
+            },
+            reason: WorkspacePendingReason::InputShape(reason),
+        }
+    }
+    pub(super) fn node(
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+        reason: String,
+    ) -> Self {
+        Self {
+            site: WorkspaceSite {
+                scope: scope.to_vec(),
+                node,
+            },
+            reason: WorkspacePendingReason::Node(reason),
+        }
+    }
+    pub(super) fn into_reason(self) -> String {
+        let scope = self
+            .site
+            .scope
+            .iter()
+            .map(|(owner, attribute)| format!("node#{}/{attribute}/", owner.0))
+            .collect::<String>();
+        match self.reason {
+            WorkspacePendingReason::InputShape(reason) if scope.is_empty() => reason,
+            WorkspacePendingReason::InputShape(reason) => format!("{scope}{reason}"),
+            WorkspacePendingReason::Node(reason) => {
+                format!("{scope}node #{} {reason}", self.site.node.0)
+            }
+        }
+    }
+}
+
+/// One canonical metadata collection shared by reservation/reporting and, next,
+/// execution-scope admission. Collecting does not publish a memo or own backing.
+pub(super) struct CollectedWorkspaceRequirements {
+    pub(super) persistent: WorkspaceRequirement,
+    pub(super) step: WorkspaceRequirement,
+    pub(super) pending: Vec<PendingWorkspaceSite>,
+}
+
 /// One successful metadata-only plan, scoped to this immutable executor graph.
 /// Bounds also depend on the provider execution context. Shapes are derived
 /// from graph/weight metadata and these symbols;
