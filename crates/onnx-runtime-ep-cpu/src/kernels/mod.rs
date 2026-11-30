@@ -2888,42 +2888,173 @@ pub(crate) mod testutil {
             &self,
             inputs: &[onnx_runtime_ep_api::TensorView],
             outputs: &mut [onnx_runtime_ep_api::TensorMut],
-        ) -> onnx_runtime_ep_api::Result<()> {
-            let metadata = inputs
-                .iter()
-                .map(|input| {
-                    onnx_runtime_ep_api::TensorMetadata::new(
-                        input.dtype,
-                        input.shape,
-                        !input.is_absent(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let output_metadata = outputs
-                .iter()
-                .map(onnx_runtime_ep_api::OutputMetadata::from_view)
-                .collect::<Vec<_>>();
-            let requirement = self
-                .workspace_requirement_for_execution(
-                    inputs,
-                    outputs,
-                    &metadata,
-                    &output_metadata,
-                    None,
-                )?
-                .require_ready()?;
-            assert!(requirement.alignment <= std::mem::align_of::<u128>());
-            let mut backing = vec![0u128; (requirement.capacity.preferred() as usize).div_ceil(16)];
-            let workspace = (!backing.is_empty()).then(|| {
-                onnx_runtime_ep_api::WorkspaceView::new(
-                    onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                    backing.len() * 16,
+        ) -> onnx_runtime_ep_api::Result<()>;
+    }
+    fn execute_test_kernel(
+        kernel: &dyn onnx_runtime_ep_api::Kernel,
+        inputs: &[onnx_runtime_ep_api::TensorView],
+        outputs: &mut [onnx_runtime_ep_api::TensorMut],
+    ) -> onnx_runtime_ep_api::Result<()> {
+        use onnx_runtime_ep_api::{
+            ExecutionProvider, WorkspaceAdmissionRequest, WorkspaceTightFloor,
+        };
+        let metadata = inputs
+            .iter()
+            .map(|input| {
+                onnx_runtime_ep_api::TensorMetadata::new(
+                    input.dtype,
+                    input.shape,
+                    !input.is_absent(),
                 )
-            });
-            self.execute_with_workspace(inputs, outputs, workspace)
+            })
+            .collect::<Vec<_>>();
+        let output_metadata = outputs
+            .iter()
+            .map(onnx_runtime_ep_api::OutputMetadata::from_view)
+            .collect::<Vec<_>>();
+        let preparation = kernel.workspace_requirement_for_execution(
+            inputs,
+            outputs,
+            &metadata,
+            &output_metadata,
+            None,
+        )?;
+        let provider = matches!(
+            preparation,
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+        )
+        .then(crate::CpuExecutionProvider::new);
+        let host = provider
+            .as_ref()
+            .and_then(|provider| provider.synchronous_host_workspace())
+            .map(|service| service.execution_proof());
+        let mut backing = Vec::<u128>::new();
+        let resolved = preparation.resolve_execution(kernel, inputs, host, WorkspaceTightFloor::Unresolved, |request| {
+            let WorkspaceAdmissionRequest::Fit(requirement) = request else {
+                return Err(onnx_runtime_ep_api::EpError::KernelFailed("test Vec workspace has no governed tight-replacement service; use a real CPU pool fixture to test retirement".into()));
+            };
+            assert!(requirement.alignment <= std::mem::align_of::<u128>());
+            backing.resize((requirement.capacity.preferred() as usize).div_ceil(16), 0);
+            Ok((!backing.is_empty()).then(|| onnx_runtime_ep_api::WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()), backing.len() * 16)))
+        })?;
+        kernel.execute_with_workspace(inputs, outputs, resolved.view())
+    }
+    impl<T: onnx_runtime_ep_api::Kernel> PreparedTestKernel for T {
+        fn execute_prepared(
+            &self,
+            inputs: &[onnx_runtime_ep_api::TensorView],
+            outputs: &mut [onnx_runtime_ep_api::TensorMut],
+        ) -> onnx_runtime_ep_api::Result<()> {
+            execute_test_kernel(self, inputs, outputs)
         }
     }
-    impl<T: onnx_runtime_ep_api::Kernel + ?Sized> PreparedTestKernel for T {}
+    impl PreparedTestKernel for dyn onnx_runtime_ep_api::Kernel + '_ {
+        fn execute_prepared(
+            &self,
+            inputs: &[onnx_runtime_ep_api::TensorView],
+            outputs: &mut [onnx_runtime_ep_api::TensorMut],
+        ) -> onnx_runtime_ep_api::Result<()> {
+            execute_test_kernel(self, inputs, outputs)
+        }
+    }
+
+    #[test]
+    fn prepared_test_adapter_keeps_host_admission_guard_through_success_error_and_unwind() {
+        use onnx_runtime_ep_api::{
+            HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement,
+            HostWorkspaceOffer, Kernel, TensorMetadata, WorkspaceExecutionPreparation,
+            WorkspaceRequirement, WorkspaceView,
+        };
+        struct Probe {
+            pending: std::cell::Cell<bool>,
+            discarded: std::cell::Cell<usize>,
+            exit: u8,
+        }
+        impl Kernel for Probe {
+            fn workspace_requirement_for_execution(
+                &self,
+                _: &[TensorView],
+                _: &[TensorMut],
+                _: &[TensorMetadata<'_>],
+                _: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+                _: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+            ) -> onnx_runtime_ep_api::Result<WorkspaceExecutionPreparation> {
+                Ok(WorkspaceExecutionPreparation::HostAdmission(
+                    HostAdmissionRequirement::new(WorkspaceRequirement {
+                        capacity: onnx_runtime_ep_api::CapacityRange::exact(16),
+                        alignment: 16,
+                        ..WorkspaceRequirement::NONE
+                    })?,
+                ))
+            }
+            fn prepare_host_workspace_admission(
+                &self,
+                _: &[TensorView],
+                offer: HostWorkspaceOffer,
+                _: HostAdmissionAttempt,
+            ) -> onnx_runtime_ep_api::Result<HostAdmissionDecision> {
+                assert_eq!(offer.bytes(), 16);
+                assert!(offer.tight_target().is_none());
+                assert!(!self.pending.replace(true));
+                Ok(HostAdmissionDecision::Ready)
+            }
+            fn discard_host_workspace_admission(&self) {
+                assert!(self.pending.replace(false));
+                self.discarded.set(self.discarded.get() + 1);
+            }
+            fn execute(
+                &self,
+                _: &[TensorView],
+                _: &mut [TensorMut],
+            ) -> onnx_runtime_ep_api::Result<()> {
+                panic!("test adapter bypassed its workspace execution route")
+            }
+            fn execute_with_workspace(
+                &self,
+                _: &[TensorView],
+                _: &mut [TensorMut],
+                workspace: Option<WorkspaceView>,
+            ) -> onnx_runtime_ep_api::Result<()> {
+                assert!(
+                    self.pending.get(),
+                    "cleanup guard must remain live through execution"
+                );
+                assert_eq!(workspace.unwrap().bytes(), 16);
+                match self.exit {
+                    0 => Ok(()),
+                    1 => Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                        "injected test adapter execution refusal".into(),
+                    )),
+                    _ => panic!("injected test adapter execution unwind"),
+                }
+            }
+        }
+        for exit in 0..3 {
+            let probe = Probe {
+                pending: std::cell::Cell::new(false),
+                discarded: std::cell::Cell::new(0),
+                exit,
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let kernel: &dyn Kernel = &probe;
+                kernel.execute_prepared(&[], &mut [])
+            }));
+            match exit {
+                0 => result.unwrap().unwrap(),
+                1 => assert!(
+                    result
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("execution refusal")
+                ),
+                _ => assert!(result.is_err()),
+            }
+            assert!(!probe.pending.get());
+            assert_eq!(probe.discarded.get(), 1);
+        }
+    }
 
     /// Observe real issuer callbacks, including zero-byte requests, while
     /// keeping the ledger's pressure/retry protocol intact.

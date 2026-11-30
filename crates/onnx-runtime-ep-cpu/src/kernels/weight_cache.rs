@@ -212,6 +212,8 @@ struct OwnedWeightSpec<K> {
 
 /// Cold admission owns the grant and fill authority. Dropping an unused ticket
 /// returns its credit and wakes another fill; it never publishes partial data.
+/// Cold tickets are not reentrant: consume or drop one before preparing another
+/// miss on the same cache. Warm ownership-only hits bypass the fill gate.
 pub(super) struct WeightBuildTicket<K, P> {
     values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>,
     specs: SmallVec<[OwnedWeightSpec<K>; 3]>,
@@ -500,11 +502,13 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
     pub(super) fn load_group_owned(
         &self,
         specs: &[WeightSpec<'_, K>],
-        build: impl FnMut(usize) -> Result<P>,
+        mut build: impl FnMut(usize) -> Result<P>,
     ) -> Result<WeightLoad<P>> {
         match self.prepare_group(specs)? {
             WeightPreparation::Ready(loaded) => Ok(WeightLoad::Ready(loaded)),
-            WeightPreparation::Build(ticket) => ticket.build(build).map(WeightLoad::Ready),
+            WeightPreparation::Build(ticket) => ticket
+                .build(|index, _bytes| build(index))
+                .map(WeightLoad::Ready),
             WeightPreparation::Declined(reason) => Ok(WeightLoad::Declined(reason)),
         }
     }
@@ -569,7 +573,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
 impl<K: WeightCacheKey, P: WeightPayload> WeightBuildTicket<K, P> {
     pub(super) fn build(
         mut self,
-        mut build: impl FnMut(usize) -> Result<P>,
+        mut build: impl FnMut(usize, usize) -> Result<P>,
     ) -> Result<LoadedWeights<P>> {
         let mut statuses = smallvec![WeightCacheStatus::Hit; self.specs.len()];
         for (index, spec) in self.specs.iter().enumerate() {
@@ -577,7 +581,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightBuildTicket<K, P> {
                 continue;
             }
             let child = self.grant.split_off(spec.bytes)?;
-            let payload = build(index)?;
+            let payload = build(index, spec.bytes)?;
             if payload.payload_bytes() != Some(spec.bytes)
                 || payload.allocation_bytes() != Some(spec.bytes)
             {
@@ -707,24 +711,42 @@ fn remove_entry<K: WeightCacheKey, P>(inner: &mut CacheState<K, P>, key: &K) -> 
     entry
 }
 
+impl<K: WeightCacheKey, T: Copy + Default + Send + Sync + 'static> WeightPreparation<K, Vec<T>> {
+    /// Consume the same admitted specs for both staged and immediate callers.
+    /// Ready hits never allocate a payload or invoke the builder. The ticket's
+    /// canonical build path validates exact storage and publishes atomically.
+    pub(super) fn build_slices(
+        self,
+        mut build: impl FnMut(usize, &mut [T]) -> Result<()>,
+    ) -> Result<WeightLoad<Vec<T>>> {
+        match self {
+            Self::Ready(loaded) => Ok(WeightLoad::Ready(loaded)),
+            Self::Declined(reason) => Ok(WeightLoad::Declined(reason)),
+            Self::Build(ticket) => {
+                ticket.build(|index, bytes| {
+                    let elements = bytes / std::mem::size_of::<T>();
+                    let mut payload = Vec::new();
+                    payload.try_reserve_exact(elements).map_err(|error| EpError::KernelFailed(format!(
+                        "dense weight payload allocation of {bytes} bytes failed: {error}; reduce derived weight dimensions or memory pressure"
+                    )))?;
+                    payload.resize(elements, T::default());
+                    build(index, &mut payload)?;
+                    Ok(payload)
+                }).map(WeightLoad::Ready)
+            }
+        }
+    }
+}
+
 impl<K: WeightCacheKey, T: Copy + Default + Send + Sync + 'static> WeightCache<K, Vec<T>> {
     /// Preflight every missing projection together, including nonconstant
     /// weights (key=None). A refusal does not invoke any builder.
     pub(super) fn load_group(
         &self,
         specs: &[WeightSpec<'_, K>],
-        mut build: impl FnMut(usize, &mut [T]) -> Result<()>,
+        build: impl FnMut(usize, &mut [T]) -> Result<()>,
     ) -> Result<WeightLoad<Vec<T>>> {
-        self.load_group_owned(specs, |index| {
-            let elements = specs[index].bytes / std::mem::size_of::<T>();
-            let mut payload = Vec::new();
-            payload.try_reserve_exact(elements).map_err(|error| EpError::KernelFailed(format!(
-                "dense weight payload allocation of {} bytes failed: {error}; reduce derived weight dimensions or memory pressure", specs[index].bytes
-            )))?;
-            payload.resize(elements, T::default());
-            build(index, &mut payload)?;
-            Ok(payload)
-        })
+        self.prepare_group(specs)?.build_slices(build)
     }
 }
 
@@ -772,6 +794,45 @@ mod tests {
     }
 
     #[test]
+    fn staged_slice_ticket_uses_owned_specs_and_skips_payload_build_on_hits() {
+        let (governor, source) = memory(16);
+        let cache = WeightCache::<DenseWeightCacheKey>::new(source, 16);
+        let packed = Owned::u8(&[4], &[1; 4]);
+        let key = key(&packed);
+        let preparation = {
+            let specs = [cached(&key)];
+            cache.prepare_group(&specs).unwrap()
+        };
+        assert_eq!(governor.used(Tier::Host), 16);
+        assert_eq!(cache.stats(), (0, 0));
+        let loaded = ready(
+            preparation
+                .build_slices(|index, values| {
+                    assert_eq!(index, 0);
+                    assert_eq!(values.len(), 4);
+                    values.fill(7.);
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        assert_eq!(loaded.weights[0].as_slice(), &[7.; 4]);
+        let hit = ready(
+            cache
+                .prepare_group(&[cached(&key)])
+                .unwrap()
+                .build_slices(|_, _| {
+                    panic!("warm staged hit must not allocate or decode another payload")
+                })
+                .unwrap(),
+        );
+        assert!(Arc::ptr_eq(&loaded.weights[0], &hit.weights[0]));
+        drop(hit);
+        drop(loaded);
+        drop(cache);
+        assert_eq!(governor.used(Tier::Host), 0);
+    }
+
+    #[test]
     fn staged_ticket_owns_credit_and_abandonment_reopens_cold_fill() {
         let (governor, source) = memory(16);
         let cache = WeightCache::<DenseWeightCacheKey>::new(source, 16);
@@ -789,7 +850,12 @@ mod tests {
             WeightPreparation::Build(ticket) => ticket,
             _ => panic!("abandonment must not publish or negatively cache the miss"),
         };
-        let loaded = ticket.build(|_| Ok(vec![3.0; 4])).unwrap();
+        let loaded = ticket
+            .build(|_, bytes| {
+                assert_eq!(bytes, 16);
+                Ok(vec![3.0; 4])
+            })
+            .unwrap();
         assert_eq!(loaded.weights[0].as_slice(), &[3.0; 4]);
         assert_eq!(cache.stats(), (1, 16));
         // Hold the cold gate deliberately: a real hit must bypass it, rather
@@ -818,7 +884,7 @@ mod tests {
             panic!("cold miss must be admitted")
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = ticket.build(|_| -> Result<Vec<f32>> { panic!("test builder unwind") });
+            let _ = ticket.build(|_, _| -> Result<Vec<f32>> { panic!("test builder unwind") });
         }));
         assert!(result.is_err());
         assert_eq!(governor.used(Tier::Host), 0);
