@@ -80,6 +80,12 @@ impl<'a> PreparedKernel<'a> {
             _provider: provider,
         }
     }
+    /// Retain the warmed kernel while rebuilding benchmark-owned scratch in a
+    /// different execution context, outside every timing/warmup window.
+    pub fn into_kernel(self) -> Box<dyn Kernel> {
+        self.kernel
+    }
+
     pub fn execute(
         &mut self,
         inputs: &[TensorView],

@@ -23,19 +23,19 @@ fn checked_grid_retains_strips_and_charges_phase_max_not_sum() {
             let strips = n.div_ceil(strip_cols);
             let slots = width.min(strips);
             assert_eq!(
-                (p.strip_cols, p.strip_count, p.slots),
+                (p.packing.strip_cols, p.packing.strip_count, p.packing.slots),
                 (strip_cols, strips, slots)
             );
-            assert_eq!(p.m_panels, m.div_ceil(MR));
-            assert_eq!(p.panel_width, KC * panels * NR);
-            assert_eq!(p.panel_elements, slots * KC * panels * NR);
+            assert_eq!(p.packing.m_panels, m.div_ceil(MR));
+            assert_eq!(p.packing.panel_width, KC * panels * NR);
+            assert_eq!(p.packing.panel_elements, slots * KC * panels * NR);
             assert_eq!(
-                p.layout.bytes(),
-                4 * (m.div_ceil(MR) * k * MR + (m * k).max(p.panel_elements))
+                p.packing.layout.bytes(),
+                4 * (m.div_ceil(MR) * k * MR + (m * k).max(p.packing.panel_elements))
             );
-            assert_eq!(p.layout.alignment(), 4);
+            assert_eq!(p.packing.layout.alignment(), 4);
             assert_eq!(
-                p.indexing,
+                p.packing.indexing,
                 if width == 1 {
                     SlotIndexing::Serial
                 } else if strips < width {
@@ -68,10 +68,14 @@ fn zero_work_needs_no_worker_or_payload_and_binds_none() {
     ] {
         let p = Plan::new(HalfFormat::F16, m, k, n).unwrap();
         assert_eq!(
-            (p.workers, p.slots, p.allocation_layout().size()),
+            (
+                p.packing.workers,
+                p.packing.slots,
+                p.allocation_layout().size()
+            ),
             (0, 0, 0)
         );
-        p.validate_pool().unwrap();
+        p.packing.validate_pool().unwrap();
         p.validate_slices(&[], &[], &vec![19.; m * n]).unwrap();
         // SAFETY: zero-sized plan borrows no backing and performs no packing.
         let mut b = unsafe { p.bind(None) }.unwrap();
@@ -87,7 +91,7 @@ fn short_misaligned_and_changed_pool_refuse_before_storage_writes() {
         .build()
         .unwrap();
     let p = pool.install(|| Plan::new(HalfFormat::F16, 7, 257, 17).unwrap());
-    let bytes = p.layout.bytes();
+    let bytes = p.packing.layout.bytes();
     let mut storage = vec![MaybeUninit::new(73.0f32); bytes / 4 + 8];
     pool.install(|| {
         let ptr = storage.as_mut_ptr().cast::<u8>();
@@ -130,14 +134,15 @@ fn source_and_output_preflight_does_not_publish_or_initialize() {
         .unwrap();
     pool.install(|| {
         let p = Plan::new(HalfFormat::F16, 7, 3, 5).unwrap();
-        let mut storage = vec![MaybeUninit::new(73.0f32); p.layout.bytes() / 4];
+        let mut storage = vec![MaybeUninit::new(73.0f32); p.packing.layout.bytes() / 4];
         assert!(p.validate_slices(&[0; 20], &[0; 15], &[91.; 35]).is_err());
         assert!(p.validate_slices(&[0; 21], &[0; 14], &[91.; 35]).is_err());
         assert!(p.validate_slices(&[0; 21], &[0; 15], &[91.; 36]).is_err());
         {
             // SAFETY: complete exclusive backing; preparation must reject the
             // incomplete source before either phase or packed output is touched.
-            let mut b = unsafe { p.bind(Some(lane(&mut storage, p.layout.bytes()))) }.unwrap();
+            let mut b =
+                unsafe { p.bind(Some(lane(&mut storage, p.packing.layout.bytes()))) }.unwrap();
             assert!(b.prepare_a(&[0; 20]).is_err());
         }
         assert!(storage.iter().all(|v| unsafe { v.assume_init() } == 73.));
@@ -160,16 +165,17 @@ fn a_phase_writes_padding_then_reuses_the_same_bytes_for_panels() {
                 (65, 257, 1),
             ] {
                 let p = Plan::new(format, m, k, n).unwrap();
-                let len = p.layout.bytes() / 4;
+                let len = p.packing.layout.bytes() / 4;
                 let mut storage = vec![MaybeUninit::new(f32::from_bits(0x7fc1_1234)); len + 7];
                 let phase_base = storage
                     .as_ptr()
-                    .wrapping_add(p.m_panels * k * MR)
+                    .wrapping_add(p.packing.m_panels * k * MR)
                     .cast::<f32>();
                 {
                     // SAFETY: exact exclusive loan, with a separately owned input.
                     let mut b =
-                        unsafe { p.bind(Some(lane(&mut storage, p.layout.bytes()))) }.unwrap();
+                        unsafe { p.bind(Some(lane(&mut storage, p.packing.layout.bytes()))) }
+                            .unwrap();
                     for batch in 0..3 {
                         let values = (0..m * k)
                             .map(|i| ((i + batch * 7) % 31) as f32 / 8.0 - 1.0)
@@ -183,8 +189,8 @@ fn a_phase_writes_padding_then_reuses_the_same_bytes_for_panels() {
                             .collect::<Vec<_>>();
                         let PreparedA { packed, panels } = b.prepare_a(&a).unwrap();
                         assert_eq!(panels.as_ptr().cast::<f32>(), phase_base);
-                        assert_eq!(panels.len(), p.panel_elements);
-                        let expected = (0..p.m_panels)
+                        assert_eq!(panels.len(), p.packing.panel_elements);
+                        let expected = (0..p.packing.m_panels)
                             .flat_map(|ip| {
                                 (0..k).flat_map(move |depth| (0..MR).map(move |r| (ip, depth, r)))
                             })
@@ -238,9 +244,10 @@ fn borrowed_half_gebp_matches_the_original_pack_and_compute_recipe() {
             (13, 513, 513),
         ] {
             let p = Plan::new(format, m, k, n).unwrap();
-            let mut storage = vec![MaybeUninit::uninit(); p.layout.bytes() / 4];
+            let mut storage = vec![MaybeUninit::uninit(); p.packing.layout.bytes() / 4];
             // SAFETY: exact disjoint Host backing, runtime ISA check above.
-            let mut bound = unsafe { p.bind(Some(lane(&mut storage, p.layout.bytes()))) }.unwrap();
+            let mut bound =
+                unsafe { p.bind(Some(lane(&mut storage, p.packing.layout.bytes()))) }.unwrap();
             for batch in 0..2 {
                 let a = (0..m * k)
                     .map(|i| encode(format, ((i + batch) % 17) as f32 / 8.0 - 1.0))

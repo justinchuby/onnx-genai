@@ -680,6 +680,7 @@ fn main() {
                        decode: bool,
                        barrier: &std::sync::Barrier|
      -> (Vec<f64>, f64, u64) {
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
         let mut kernels: Vec<Box<dyn Kernel>> = Vec::new();
         let mut activations: Vec<Tensor> = Vec::new();
         let mut outputs: Vec<Tensor> = Vec::new();
@@ -687,7 +688,7 @@ fn main() {
             for _ in 0..layers {
                 for weight in &weights {
                     kernels.push(build_kernel(
-                        weight.k, weight.n, block_size, accuracy, asymmetric,
+                        &provider, weight.k, weight.n, block_size, accuracy, asymmetric,
                     ));
                     activations.push(Tensor::floats(
                         common::FloatDType::F32,
@@ -698,15 +699,37 @@ fn main() {
                 }
             }
         }
+        // Prepare fixed scratch in the same context as gap warmup and timed
+        // tokens. Null cells still do not install or dispatch a decode pool.
+        let kernels = if decode {
+            with_decode_pool_scope(spmd, || {
+                kernels
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kernel)| {
+                        let ins = weights[index % weights.len()].inputs(&activations[index]);
+                        common::PreparedKernel::new(
+                            &provider,
+                            kernel,
+                            &ins,
+                            &[outputs[index].view_mut()],
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
         // Same move-in/move-out shape as `int4_decode_loop_ab`: `dyn Kernel` is
         // not `Sync` and `with_decode_pool_scope` may run the closure on another
         // thread.
         let mut state = (kernels, outputs);
-        let step = |(kernels, mut outputs): (Vec<Box<dyn Kernel>>, Vec<Tensor>),
-                    activations: &[Tensor],
-                    weights: &[Weight]|
-         -> (Vec<Box<dyn Kernel>>, Vec<Tensor>) {
-            for (index, kernel) in kernels.iter().enumerate() {
+        fn step<'a>(
+            (mut kernels, mut outputs): (Vec<common::PreparedKernel<'a>>, Vec<Tensor>),
+            activations: &[Tensor],
+            weights: &[Weight],
+        ) -> (Vec<common::PreparedKernel<'a>>, Vec<Tensor>) {
+            for (index, kernel) in kernels.iter_mut().enumerate() {
                 let weight = &weights[index % weights.len()];
                 let ins = weight.inputs(&activations[index]);
                 kernel
@@ -714,7 +737,7 @@ fn main() {
                     .expect("execute");
             }
             (kernels, outputs)
-        };
+        }
 
         let mut rng = Rng::new(seed);
         // Warm up **through the gap**, not just through pool construction. The

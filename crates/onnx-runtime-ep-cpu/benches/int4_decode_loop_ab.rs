@@ -2,7 +2,7 @@
 //!
 //! `int4_prefill_route_ab` times one op in isolation. That is the wrong shape
 //! of measurement for a decode question, and #1563 said so rather than acting
-//! on its `m = 1` numbers: `quant_prefill_gebp` returns *before*
+//! on its `m = 1` numbers: `QuantPlan` returns *before*
 //! `with_decode_pool` is installed and drives the **global** pool, so at decode
 //! it would fork the whole machine once per op per token. A single-op bench
 //! with one session never pays for that -- there is nothing to contend with and
@@ -34,7 +34,7 @@
 //!   `int4_prefill_gebp_min_rows` returns
 //!   `INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED == 1` for any block size that is
 //!   not a multiple of 32, so at `m = 1` the GEBP gate is already satisfied
-//!   and block 16 runs the *fused prefill* kernel `quant_prefill_gebp`.
+//!   and block 16 runs the *fused prefill* kernel `QuantPlan`.
 //!   Falsifier: `ONNX_GENAI_CPU_MM_INT4_GEBP=0` changes the block-16 checksum
 //!   (844.536810 -> 844.551163) and its time, and leaves block 32 untouched
 //!   (978.949310 either way). Any block-16 row taken here is a GEBP row.
@@ -250,13 +250,14 @@ fn main() {
     // Each session owns its kernels and its activations, and shares the
     // weights, which is how a served model is actually laid out.
     let run_session = |warm: bool, barrier: &std::sync::Barrier| -> Vec<f64> {
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
         let mut kernels: Vec<Box<dyn Kernel>> = Vec::new();
         let mut activations: Vec<Tensor> = Vec::new();
         let mut outputs: Vec<Tensor> = Vec::new();
         for _ in 0..layers {
             for weight in &weights {
                 kernels.push(build_kernel(
-                    weight.k, weight.n, block_size, accuracy, asymmetric,
+                    &provider, weight.k, weight.n, block_size, accuracy, asymmetric,
                 ));
                 activations.push(Tensor::floats(
                     common::FloatDType::F32,
@@ -266,16 +267,25 @@ fn main() {
                 outputs.push(Tensor::zeros(common::FloatDType::F32, &[1, weight.n]));
             }
         }
+        let kernels: Vec<_> = kernels
+            .into_iter()
+            .enumerate()
+            .map(|(index, kernel)| {
+                let ins = weights[index % weights.len()].inputs(&activations[index]);
+                common::PreparedKernel::new(&provider, kernel, &ins, &[outputs[index].view_mut()])
+            })
+            .collect();
         // `dyn Kernel` is not `Sync`, and `with_decode_pool_scope` may run its
         // closure on another thread, so the kernels are moved in and back out
         // each pass rather than borrowed. That is two `Vec` moves per token,
         // which is nothing beside a 100 MB weight read.
         let mut state = (kernels, outputs);
-        let step = |(kernels, mut outputs): (Vec<Box<dyn Kernel>>, Vec<Tensor>),
-                    activations: &[Tensor],
-                    weights: &[Weight]|
-         -> (Vec<Box<dyn Kernel>>, Vec<Tensor>) {
-            for (index, kernel) in kernels.iter().enumerate() {
+        fn step<'a>(
+            (mut kernels, mut outputs): (Vec<common::PreparedKernel<'a>>, Vec<Tensor>),
+            activations: &[Tensor],
+            weights: &[Weight],
+        ) -> (Vec<common::PreparedKernel<'a>>, Vec<Tensor>) {
+            for (index, kernel) in kernels.iter_mut().enumerate() {
                 let weight = &weights[index % weights.len()];
                 let ins = weight.inputs(&activations[index]);
                 kernel
@@ -283,12 +293,32 @@ fn main() {
                     .expect("execute");
             }
             (kernels, outputs)
-        };
+        }
         if warm {
             for _ in 0..3 {
                 state = step(state, &activations, &weights);
             }
         }
+        // Warmup retains its original caller-pool placement. Rebind the same
+        // warmed kernels once in the actual decode context, before the barrier
+        // and timers; no workspace owner is built inside a measured token.
+        state = with_decode_pool_scope(spmd, || {
+            let (kernels, mut outputs) = state;
+            let kernels = kernels
+                .into_iter()
+                .enumerate()
+                .map(|(index, prepared)| {
+                    let ins = weights[index % weights.len()].inputs(&activations[index]);
+                    common::PreparedKernel::new(
+                        &provider,
+                        prepared.into_kernel(),
+                        &ins,
+                        &[outputs[index].view_mut()],
+                    )
+                })
+                .collect();
+            (kernels, outputs)
+        });
         // One sample per token: the whole projection chain, inside one
         // `with_decode_pool_scope`, which is exactly how
         // `native_decode/cpu.rs` drives a single-token forward. Getting this
