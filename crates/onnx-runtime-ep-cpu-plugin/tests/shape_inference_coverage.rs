@@ -148,8 +148,6 @@ const DECLINED: &[(&str, &str)] = &[
     ("com.microsoft", "FusedAttention"),
     ("com.microsoft", "FusedGemm"),
     ("com.microsoft", "FusedMatMulBias"),
-    ("pkg.nxrt._private", "BlockQuantizedMatMul"),
-    ("pkg.nxrt._private", "BlockQuantizedMoE"),
     ("pkg.nxrt._private", "CompressedSparseAttention"),
     ("pkg.nxrt._private", "IndexShare"),
     ("pkg.nxrt._private", "PackedVarlenAttention"),
