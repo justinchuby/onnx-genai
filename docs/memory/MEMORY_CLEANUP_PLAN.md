@@ -4354,3 +4354,44 @@ benchmark has been run for this change. First-touch/NUMA, actual AVX2 execution,
 quota cost, total allocation traffic and latency require separate evidence.
 Native dense NN/NT SGEMM payloads and optional MLAS removal remain subsequent
 work; the host-pool concurrency boundary described above is still unresolved.
+
+
+### Native NN fallback shares the existing MatMulNBits operation phase
+
+The final Kn-dense fallback now has a prepared f32 tile: native SIMD NN borrows
+packed A plus bounded B slots; M1 and non-native direct routes keep zero panel
+storage. The original row-decoder/fused-quantized minimum remains executable.
+The maximum including NN is only a preferred capacity on the same operation
+loan. Binding selects the complete funded layout from this dispatch's actual
+offer; a shorter offer disables NN before any Kn materialization, without a
+second allocation or request. A current NT/cache success cannot reduce this bound,
+since failed Nk placement admission may still permit the lower-peak Local Kn
+materialization. Conversely direct 2-bit (without groups), direct accuracy-4
+int4 (without groups), borrowed int4, deterministic int8 GEBP, M1 decode,
+rounded affine and serialized MLAS paths do not plan unreachable NN panels.
+Grouped 2-bit prefill remains eligible for the actual float fallback.
+Optional packing capacity has a typed decline separate from configuration
+errors. Packed-A padding overflow or aggregate preferred-layout overflow also
+disables only NN; a representable decoder minimum remains executable.
+
+Expanded-B addressability is a dense-materialization capability, not a condition
+for streaming decoded rows. Planning leaves an impossible dense candidate out
+rather than rejecting an otherwise representable decoder phase. The descriptor-
+only regression uses unbacked origins and never allocates or reads their huge
+payloads; a separate Generic execution case validates real grouped 2-bit output.
+
+One NN strip implementation serves both remaining owning drivers and the new
+operation-borrowed driver. It preserves the original grid, KC/ip/jp traversal
+and microkernel; B packing fully overwrites consumed prefixes and padded columns,
+leaving unread KC gaps uninitialized. The common packing plan now also expresses
+serial target=1 with one slot and no ambient-pool validation or creation. Parallel
+NN retains its Rayon Task/Worker indexing and pool checks; NT dispatch is not
+changed by this step. GEMM ledger recording is shared by the direct, borrowed
+NN and existing NT boundaries.
+
+Other MatMul/projection/Conv/DeformConv NN callers still own their current
+packing storage and need operation-loan propagation before those owners can be
+removed. All still-live entry points share one compute recipe during caller migration. NT Host scheduling
+requires its separate verified capability/grain decision. No latency, first-
+touch/NUMA or zero-overhead claim follows from storage ownership or equality of
+numerical outputs.

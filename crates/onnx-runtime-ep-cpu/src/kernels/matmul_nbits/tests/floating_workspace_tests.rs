@@ -3,8 +3,8 @@ use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
 use onnx_runtime_ir::DeviceId;
 use std::mem::size_of_val;
 
-// Existing fixtures have M=2,K=16,N=4: one 8-float column matrix,
-// and one 16-float decoded row for each actual Rayon shard.
+// Baseline grouped-input fixtures keep their original executable decoder
+// bound; optional NN panels affect preferred capacity only.
 fn prefill_bytes() -> u64 {
     let per_shard = 4usize.div_ceil(rayon::current_num_threads().max(1));
     (32 + (0..4).step_by(per_shard).count() * 64) as u64
@@ -512,9 +512,11 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
         .build()
         .unwrap();
     rayon.install(|| {
-        // M=3,N=5: 15 column values + 3 decoded rows of K=16 = 252 bytes.
+        // Preserve the original executable floor; optional NN cannot force a
+        // larger minimum or another operation loan under this tight budget.
+        let phase_bytes = 252u64;
         for weight_room in [0u64, 320] {
-            let books = Arc::new(RecordingGovernor::new_host(252 + weight_room));
+            let books = Arc::new(RecordingGovernor::new_host(phase_bytes + weight_room));
             let manager = ProcessMemoryManager::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = CpuMemoryResources::new(
@@ -540,17 +542,17 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
                     packed.view(), scales.view(), TensorView::absent(DataType::Uint8), groups.view(),
                 ];
                 let req = request(kernel.as_ref().as_any().downcast_ref::<MatMulNBitsKernel>().unwrap(), &inputs, &output.view_mut());
-                assert_eq!(req.capacity.minimum(), 252);
+                assert_eq!(req.capacity.minimum(), phase_bytes);
                 let mut allocation = provider.allocate_workspace(req.capacity, req.alignment, req.role()).unwrap();
                 let identity = allocation.managed_owner().unwrap().identity();
                 if let Some(owner) = owner { assert_eq!(identity, owner); } else { owner = Some(identity); }
-                unsafe { std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, 252); }
+                unsafe { std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, phase_bytes as usize); }
                 let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
                 kernel.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view)).unwrap();
                 assert_eq!(output.to_f32(), vec![16. * value; 15]);
                 retained = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap().dense_weights.stats().1;
                 if retained > 0 && iteration > 0 {
-                    let bytes = unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), 252) };
+                    let bytes = unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), phase_bytes as usize) };
                     assert!(bytes.iter().all(|&v| v == 0xab));
                 }
                 provider.deallocate_workspace(allocation).unwrap();
@@ -558,8 +560,8 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
                 if retained > 0 {
                     if let Some(cold) = cold_issuer { assert_eq!(issuer, cold); } else { cold_issuer = Some(issuer); }
                 }
-                assert_eq!(books.used(Tier::Host), 252 + retained as u64);
-                assert!(books.used(Tier::Host) <= 252 + weight_room);
+                assert_eq!(books.used(Tier::Host), phase_bytes + retained as u64);
+                assert!(books.used(Tier::Host) <= phase_bytes + weight_room);
             }
             if weight_room == 0 { assert_eq!(retained, 0); }
             if weight_room > 0 && crate::kernels::matmul::NtGemm::resolve(crate::backend::CpuBackend::auto_detect()).is_some() {
@@ -567,8 +569,289 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
             }
             drop(kernel);
             drop(provider);
-            pool.trim_idle(252).unwrap();
+            pool.trim_idle(phase_bytes).unwrap();
             assert_eq!(books.used(Tier::Host), 0);
+        }
+    });
+}
+
+#[test]
+fn grouped_two_bit_prefill_reaches_the_funded_dense_nn_fallback() {
+    const CHILD: &str = "NXRT_GROUPED_TWO_BIT_DENSE_CHILD";
+    const NAME: &str = "kernels::matmul_nbits::tests::floating_workspace_tests::grouped_two_bit_prefill_reaches_the_funded_dense_nn_fallback";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "generic")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{output}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(output.contains(&format!("test {NAME} ... ok")), "{output}");
+        assert!(
+            output.contains("test result: ok. 1 passed; 0 failed;"),
+            "{output}"
+        );
+        return;
+    }
+    let _probe = lock_dispatch_probe();
+    assert_eq!(
+        crate::backend::CpuBackend::auto_detect(),
+        crate::backend::CpuBackend::Generic
+    );
+    let mut kernel = test_kernel(16, 3, 16);
+    kernel.bits = 2;
+    let a = Owned::f32(&[2, 16], &[0.5; 32]);
+    let packed = Owned::u8(&[3, 1, 4], &[0xff; 12]);
+    let scales = Owned::f32(&[3, 1], &[1.; 3]);
+    let groups = Owned::i32(&[16], &[0; 16]);
+    let inputs = [
+        a.view(),
+        packed.view(),
+        scales.view(),
+        TensorView::absent(DataType::Uint8),
+        groups.view(),
+    ];
+    let mut output = Owned::zeros_f32(&[2, 3]);
+    let prepared = FloatingWorkspace::new(&kernel, &inputs, &output.view_mut()).unwrap();
+    assert!(
+        prepared.dense.is_some(),
+        "group indices prevent the direct 2-bit route"
+    );
+    let req = prepared.requirement();
+    let mut storage = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16)];
+    let view = WorkspaceView::new(
+        DevicePtrMut(storage.as_mut_ptr().cast()),
+        storage.len() * 16,
+    );
+    Kernel::execute_with_workspace(&kernel, &inputs, &mut [output.view_mut()], Some(view)).unwrap();
+    assert_eq!(output.to_f32(), vec![8.; 6]);
+    let decode_a = Owned::f32(&[1, 16], &[0.5; 16]);
+    let decode_inputs = [
+        decode_a.view(),
+        packed.view(),
+        scales.view(),
+        TensorView::absent(DataType::Uint8),
+        groups.view(),
+    ];
+    let mut decode_out = Owned::zeros_f32(&[1, 3]);
+    assert!(
+        FloatingWorkspace::new(&kernel, &decode_inputs, &decode_out.view_mut())
+            .unwrap()
+            .dense
+            .is_none(),
+        "decode must not plan unreachable NN scratch"
+    );
+}
+
+#[test]
+fn streamed_metadata_does_not_require_an_addressable_expanded_weight_matrix() {
+    let _probe = lock_dispatch_probe();
+    assert_optional_dense_capacity_baseline(3, (isize::MAX as usize) / 8 - 32, false);
+}
+
+// Only descriptors are inspected; none of these huge payloads are allocated.
+fn assert_optional_dense_capacity_baseline(n: usize, k: usize, stage_activation: bool) {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let block = 16usize;
+            let blocks = k.div_ceil(block);
+
+            let mut kernel = test_kernel(k, n, block);
+            kernel.bits = 2;
+            let a_shape = [2, k];
+            let a_strides = if stage_activation {
+                [(2 * k) as i64, 2]
+            } else {
+                [k as i64, 1]
+            };
+            let b_shape = [n, blocks, 4];
+            let b_strides = onnx_runtime_ir::compute_contiguous_strides(&b_shape).unwrap();
+            let s_shape = [n, blocks];
+            let s_strides = [blocks as i64, 1];
+            let g_shape = [k];
+            let g_strides = [1];
+            // Descriptor-only planning must never read these unbacked origins or
+            // create input payload slices. Actual binding/admission is not run.
+            let origin = DevicePtr(std::ptr::dangling::<u128>().cast());
+            let inputs = [
+                TensorView::new(
+                    origin,
+                    if stage_activation {
+                        DataType::Float16
+                    } else {
+                        DataType::Float32
+                    },
+                    &a_shape,
+                    &a_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    origin,
+                    DataType::Uint8,
+                    &b_shape,
+                    &b_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    origin,
+                    DataType::Float32,
+                    &s_shape,
+                    &s_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::absent(DataType::Uint8),
+                TensorView::new(
+                    origin,
+                    DataType::Int32,
+                    &g_shape,
+                    &g_strides,
+                    DeviceId::cpu(),
+                ),
+            ];
+            let mut output = Owned::zeros_f32(&[2, n]);
+            let plan = FloatingWorkspace::new(&kernel, &inputs, &output.view_mut()).unwrap();
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let native =
+                crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::SimdX86;
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let native = false;
+            if native || std::alloc::Layout::array::<f32>(k * n).is_err() {
+                assert!(plan.dense.is_none());
+                assert_eq!(
+                    plan.requirement().capacity.minimum(),
+                    plan.requirement().capacity.preferred()
+                );
+            }
+            assert!(plan.decoder.is_some());
+            assert!(plan.requirement().capacity.minimum() > 0);
+        });
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn optional_nn_uses_only_the_current_offer_after_nt_admission_refusal() {
+    const CHILD: &str = "NXRT_OPTIONAL_NN_OFFER_CHILD";
+    const NAME: &str = "kernels::matmul_nbits::tests::floating_workspace_tests::optional_nn_uses_only_the_current_offer_after_nt_admission_refusal";
+    if !crate::backend::require_simd_x86(NAME) {
+        return;
+    }
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "simd")
+            .env("ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL", "1")
+            .env("ONNX_GENAI_CPU_DECODE_THREADS", "1")
+            .env("ONNX_GENAI_CPU_DECODE_AFFINITY", "off")
+            .env("RAYON_NUM_THREADS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains(&format!("test {NAME} ... ok")), "{stdout}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}"
+        );
+        return;
+    }
+    let _probe = lock_dispatch_probe();
+    use crate::kernels::testutil::RecordingGovernor;
+    use onnx_runtime_ep_api::ExecutionProvider;
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
+    // Both expanded B matrices fit, but optional packed-A padding or the
+    // aggregate phase plus activation staging cannot fit. Baseline must survive.
+    assert_optional_dense_capacity_baseline(1, (isize::MAX as usize / 16) & !15, false);
+    assert_optional_dense_capacity_baseline(1, (isize::MAX as usize / 28) & !15, true);
+    // Active SPMD NK placement needs a second dense copy; Local KN needs one.
+    // The real authority funds the latter and refuses the former, deterministically.
+    let books = Arc::new(RecordingGovernor::new_host(192));
+    let resources = CpuMemoryResources::new(
+        books.weight_memory(HolderId::new(17)),
+        crate::CpuWeightCacheLimits {
+            dense_bytes: 192,
+            expert_bytes: 0,
+        },
+    )
+    .unwrap();
+    let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+    let kernel = provider
+        .get_kernel(&governed_dense_node(16, 3, 2, 16), &[vec![2, 16]], 1)
+        .unwrap();
+    with_decode_pool_scope(true, move || {
+        assert_eq!(DenseWeightPlacement::active().build_peak(192).unwrap(), 384);
+        let a = Owned::f32(&[2, 16], &[0.5; 32]);
+        let b = Owned::u8(&[3, 1, 4], &[0xff; 12]);
+        let scales = Owned::f32(&[3, 1], &[1.; 3]);
+        let groups = Owned::i32(&[16], &[0; 16]);
+        let inputs = [
+            a.view(),
+            b.view(),
+            scales.view(),
+            TensorView::absent(DataType::Uint8),
+            groups.view(),
+        ];
+        let typed = kernel
+            .as_ref()
+            .as_any()
+            .downcast_ref::<MatMulNBitsKernel>()
+            .unwrap();
+        let mut output = Owned::f32(&[2, 3], &[91.; 6]);
+        let req = request(typed, &inputs, &output.view_mut());
+        let minimum = req.capacity.minimum() as usize;
+        let preferred = req.capacity.preferred() as usize;
+        assert!(preferred > minimum);
+        let mut storage = vec![0u128; preferred.div_ceil(16) + 1];
+        let origin = storage.as_mut_ptr();
+        for available in [minimum - 1, minimum, preferred, minimum] {
+            output = Owned::f32(&[2, 3], &[91.; 6]);
+            // SAFETY: initialized fixture-owned bytes; guard is never offered.
+            unsafe { std::ptr::write_bytes(storage.as_mut_ptr(), 0xab, storage.len()) };
+            assert_eq!(storage.as_mut_ptr(), origin);
+            let before = books.claims();
+            let view = WorkspaceView::new(DevicePtrMut(origin.cast()), available);
+            let result =
+                kernel.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view));
+            let bytes =
+                unsafe { std::slice::from_raw_parts(origin.cast::<u8>(), storage.len() * 16) };
+            if available < minimum {
+                assert!(result.unwrap_err().to_string().contains("workspace"));
+                assert_eq!(books.claims(), before);
+                assert_eq!(output.to_f32(), vec![91.; 6]);
+                assert!(bytes.iter().all(|&v| v == 0xab));
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    books.claims() - before,
+                    if available == preferred { 2 } else { 1 },
+                    "minimum offers must refuse NT without requesting unused KN storage"
+                );
+                assert_eq!(output.to_f32(), vec![8.; 6]);
+                assert!(bytes[available..].iter().all(|&v| v == 0xab));
+                if available == preferred {
+                    // Only the actual borrowed NN pack writes beyond baseline.
+                    assert!(bytes[minimum..preferred].iter().any(|&v| v != 0xab));
+                }
+            }
+            assert_eq!(
+                books.used(Tier::Host),
+                0,
+                "transient dense grants must retire"
+            );
         }
     });
 }

@@ -27,6 +27,9 @@
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
+#[path = "matmul/dense_workspace.rs"]
+pub(super) mod dense_workspace;
+
 #[path = "matmul/half_operation.rs"]
 pub(super) mod half_operation;
 #[path = "matmul/half_workspace.rs"]
@@ -1467,16 +1470,7 @@ pub(crate) fn gemm_with_backend(
     k: usize,
     n: usize,
 ) -> Result<()> {
-    dispatch_ledger::record_with(|| {
-        dispatch_ledger::Observation::gemm(
-            dispatch_ledger::KernelFamily::MatMulF32,
-            ledger_backend(backend),
-            "f32",
-            m,
-            n,
-            k,
-        )
-    });
+    record_gemm(backend, m, k, n);
     match backend {
         #[cfg(feature = "mlas")]
         CpuBackend::Mlas => {
@@ -1503,6 +1497,19 @@ pub(crate) fn gemm_with_backend(
             Ok(())
         }
     }
+}
+
+fn record_gemm(backend: CpuBackend, m: usize, k: usize, n: usize) {
+    dispatch_ledger::record_with(|| {
+        dispatch_ledger::Observation::gemm(
+            dispatch_ledger::KernelFamily::MatMulF32,
+            ledger_backend(backend),
+            "f32",
+            m,
+            n,
+            k,
+        )
+    });
 }
 
 /// A resolved NT implementation for an available CPU backend. Private fields
@@ -1548,16 +1555,7 @@ impl NtGemm {
         k: usize,
         n: usize,
     ) -> Result<()> {
-        dispatch_ledger::record_with(|| {
-            dispatch_ledger::Observation::gemm(
-                dispatch_ledger::KernelFamily::MatMulF32,
-                ledger_backend(self.backend),
-                "f32",
-                m,
-                n,
-                k,
-            )
-        });
+        record_gemm(self.backend, m, k, n);
         match self.backend {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             CpuBackend::Accelerate => accelerate_gemm::sgemm_nt(a, b_nk, c, m, k, n),

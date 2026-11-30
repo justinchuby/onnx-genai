@@ -57,12 +57,19 @@ impl<'a> ProjectionScratch<'a> {
         Ok(scratch)
     }
 
+    /// Read-only capacity of this already-bound exclusive operation region.
+    /// Availability selects optional kernels without initializing payloads or
+    /// invoking the allocator/issuer again.
+    pub(super) fn capacity_bytes(&self) -> usize {
+        std::mem::size_of_val(self.storage)
+    }
+
     /// Lend an exact bounded byte prefix without reading or clearing backing.
     /// Arbitrary byte writes can invalidate every previous f32 initialization
     /// proof, so the next float borrow must initialize its prefix anew. The
     /// caller must fill all bytes before publishing an initialized byte slice.
     pub(super) fn byte_storage(&mut self, bytes: usize) -> Result<&mut [MaybeUninit<u8>]> {
-        let capacity = std::mem::size_of_val(self.storage);
+        let capacity = self.capacity_bytes();
         if bytes > capacity {
             return Err(EpError::KernelFailed(format!(
                 "projection byte storage needs {bytes} bytes, but its admitted region has {capacity}; prepare and admit the complete operation workspace before accessing payloads"
