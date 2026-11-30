@@ -7073,3 +7073,20 @@ admission; the capability must not be inferred from a device/vendor identity.
 This synchronous bridge does not replace the ticketed host arbitration protocol,
 merge independent Host/Device ledgers, fund unregistered allocations under the
 process quota, or authorize revoking live holder leases.
+
+### Optional Host workspace upgrades
+
+The governor's `try_allocate_host_workspace` uses non-reclaiming range admission,
+including exact requests. Unsupported range admission or insufficient capacity
+returns no candidate; it never falls through to mandatory pressure. A known
+`BackingAllocationRefused` also declines after provisional grants are refunded.
+Ambiguous allocator failures, context failures, malformed ownership and retirement
+failures remain errors with their typed causes.
+
+`HostWorkspacePool::try_upgrade` retains the mandatory owner while admitting the
+complete candidate, so both owners must fit simultaneously. It preserves existing
+capacity and alignment, installs the candidate before physically retiring the old
+owner, and retains the candidate if the old release is quarantined. Existing
+sufficient owners bypass admission; this proves no issuer callbacks on that path,
+not zero synchronization cost or a latency improvement. This pool primitive is
+not yet connected to optional NN operation workspace selection.

@@ -142,6 +142,16 @@ pub enum MemoryError {
         /// What the backing allocator said.
         reason: String,
     },
+    /// A valid request obtained no backing because storage or address space was
+    /// unavailable. No ownership was created and the allocator context remains
+    /// usable. Optional optimizations may retain their existing allocation.
+    /// Context loss and ambiguous allocator failures must use `AllocationFailed`.
+    #[error("backing allocator refused {requested} bytes of {tier} memory: {reason}")]
+    BackingAllocationRefused {
+        tier: &'static str,
+        requested: u64,
+        reason: String,
+    },
     /// An idle-memory holder failed while servicing a pressure callback.
     /// Keep its typed cause rather than misclassifying the failure as capacity.
     #[error("cannot reclaim {requested} bytes of {tier} memory: {source}")]

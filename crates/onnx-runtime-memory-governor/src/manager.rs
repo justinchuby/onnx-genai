@@ -1843,6 +1843,35 @@ impl ScopedMemoryBinding {
         role: MemoryRole,
         holder: RegisteredMemoryHolder,
     ) -> Result<ManagedAllocation, AllocationTransactionError> {
+        self.allocate_host_workspace_inner(capacity, alignment, role, holder, false)?
+            .ok_or_else(|| AllocationTransactionError::Step {
+                stage: "required Host workspace admission",
+                reason: Arc::from("mandatory allocation returned no owner; required admission must reserve the minimum or report its refusal"),
+            })
+    }
+
+    /// Try a complete optional Host owner without pressure or reclaiming any
+    /// existing owner. Both old and candidate allocations must remain funded.
+    /// `None` means capacity or known backing refusal; context and ownership
+    /// errors remain errors. A governor without range admission declines.
+    pub fn try_allocate_host_workspace(
+        &self,
+        capacity: CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+        holder: RegisteredMemoryHolder,
+    ) -> Result<Option<ManagedAllocation>, AllocationTransactionError> {
+        self.allocate_host_workspace_inner(capacity, alignment, role, holder, true)
+    }
+
+    fn allocate_host_workspace_inner(
+        &self,
+        capacity: CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+        holder: RegisteredMemoryHolder,
+        optional: bool,
+    ) -> Result<Option<ManagedAllocation>, AllocationTransactionError> {
         let invalid = |reason: &str| AllocationTransactionError::Step {
             stage: "workspace range validation",
             reason: Arc::from(format!(
@@ -1885,7 +1914,7 @@ impl ScopedMemoryBinding {
         };
         let minimum_request = request_for(minimum);
         self.validate_request(&minimum_request)?;
-        let negotiated = if capacity.minimum() == capacity.preferred() {
+        let negotiated = if !optional && capacity.minimum() == capacity.preferred() {
             None
         } else if let Some(governor) = self.authority.governor.as_ref() {
             self.try_workspace_range(&minimum_request, capacity, delegated, governor.as_ref())?
@@ -1900,6 +1929,7 @@ impl ScopedMemoryBinding {
         };
         let (request, reserved) = match negotiated {
             Some((bytes, reserved)) => (request_for(bytes), reserved),
+            None if optional => return Ok(None),
             None => {
                 // All provisional preferred reservations have already dropped.
                 // Reuse the existing minimum-only bounded pressure policy.
@@ -1919,12 +1949,20 @@ impl ScopedMemoryBinding {
             }
         };
         publication.process_reserved_bytes = request.process_reserve_bytes;
-        self.allocate_reserved(
+        match self.allocate_reserved(
             request,
             reserved,
             |context| context.allocate_owning(),
             |_| Ok(publication),
-        )
+        ) {
+            Ok(owner) => Ok(Some(owner)),
+            Err(AllocationTransactionError::AllocationMemory { source })
+                if optional && matches!(source, MemoryError::BackingAllocationRefused { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn try_workspace_range(
@@ -2070,9 +2108,12 @@ impl ScopedMemoryBinding {
                         reason: error.reason,
                     });
                 }
-                return Err(AllocationTransactionError::Step {
-                    stage: "allocate",
-                    reason: error.reason,
+                return Err(match error.memory_cause {
+                    Some(source) => AllocationTransactionError::AllocationMemory { source },
+                    None => AllocationTransactionError::Step {
+                        stage: "allocate",
+                        reason: error.reason,
+                    },
                 });
             }
         };
@@ -2649,10 +2690,11 @@ impl AllocationPublication {
 }
 
 /// Error returned by an allocator/provider transaction callback.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct AllocationStepError {
     reason: Arc<str>,
     retain_reservations: bool,
+    memory_cause: Option<MemoryError>,
 }
 
 impl AllocationStepError {
@@ -2660,6 +2702,7 @@ impl AllocationStepError {
         Self {
             reason: reason.into(),
             retain_reservations: false,
+            memory_cause: None,
         }
     }
 
@@ -2671,6 +2714,7 @@ impl AllocationStepError {
         Self {
             reason: reason.into(),
             retain_reservations: true,
+            memory_cause: None,
         }
     }
 }
@@ -2681,17 +2725,28 @@ impl fmt::Display for AllocationStepError {
     }
 }
 
-impl std::error::Error for AllocationStepError {}
+impl std::error::Error for AllocationStepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.memory_cause.as_ref().map(|cause| cause as _)
+    }
+}
 
 impl From<BindingError> for AllocationStepError {
     fn from(error: BindingError) -> Self {
-        Self::new(error.to_string())
+        match error {
+            BindingError::Memory(error) => error.into(),
+            other => Self::new(other.to_string()),
+        }
     }
 }
 
 impl From<MemoryError> for AllocationStepError {
     fn from(error: MemoryError) -> Self {
-        Self::new(error.to_string())
+        Self {
+            reason: Arc::from(error.to_string()),
+            retain_reservations: false,
+            memory_cause: Some(error),
+        }
     }
 }
 
@@ -2824,6 +2879,11 @@ pub enum AllocationTransactionError {
     },
     #[error(transparent)]
     Binding(#[from] BindingError),
+    #[error("backing allocation failed: {source}")]
+    AllocationMemory {
+        #[source]
+        source: MemoryError,
+    },
     #[error("memory capacity admission failed: {0}")]
     Memory(#[from] MemoryError),
 }
