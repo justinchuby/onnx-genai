@@ -221,3 +221,37 @@ fn logical_repeated_input_counts_do_not_require_dense_input_allocations() {
     // Plan only describes panels. Actual strided source extents are validated
     // at run time; no logical M*K or K*N input allocation is made or required.
 }
+
+#[test]
+fn uninitialized_widening_writes_every_value_over_the_entire_half_domain() {
+    let source = (0..=u16::MAX).collect::<Vec<_>>();
+    for format in [HalfFormat::F16, HalfFormat::Bf16] {
+        for path in [ExecutionPath::Scalar, selected_execution_path()] {
+            let mut storage = vec![MaybeUninit::<f32>::uninit(); source.len() + 3];
+            for slot in &mut storage[source.len()..] {
+                slot.write(37.);
+            }
+            match format {
+                HalfFormat::F16 => F16::pack_uninit(&source, &mut storage[..source.len()], path),
+                HalfFormat::Bf16 => Bf16::pack_uninit(&source, &mut storage[..source.len()], path),
+            }
+            for (&bits, value) in source.iter().zip(&storage) {
+                // SAFETY: every in-range destination has been written by the canonical converter.
+                let got = unsafe { value.assume_init() };
+                let want = match format {
+                    HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                    HalfFormat::Bf16 => half::bf16::from_bits(bits).to_f32(),
+                };
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "{format:?} {path:?} bits={bits:04x}: {got:?} != {want:?}"
+                );
+            }
+            assert!(
+                storage[source.len()..]
+                    .iter()
+                    .all(|v| unsafe { v.assume_init() } == 37.)
+            );
+        }
+    }
+}

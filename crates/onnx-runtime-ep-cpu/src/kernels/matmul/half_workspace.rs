@@ -1,6 +1,6 @@
 //! Shared half-tile classification for workspace planning and execution.
-//! Blocked-half panels and the native BF16 B transpose borrow this lane.
-//! GEBP retains its current temporary payloads until its phase plan is bound.
+//! Blocked-half panels, native BF16 transpose and GEBP phase scratch all
+//! borrow one operation lane; this module introduces no storage owner or quota policy.
 use super::*;
 use onnx_runtime_ep_api::WorkspaceView;
 use std::alloc::Layout;
@@ -49,12 +49,7 @@ enum TileRoute {
     #[cfg(target_arch = "x86_64")]
     NativeBf16 { plan: x86_bf16::Plan },
     #[cfg(target_arch = "x86_64")]
-    Gebp {
-        format: HalfFormat,
-        m: usize,
-        k: usize,
-        n: usize,
-    },
+    Gebp { plan: x86_sgemm::HalfPlan },
 }
 impl TileRoute {
     fn new(format: HalfFormat, m: usize, k: usize, n: usize) -> Result<Self> {
@@ -82,7 +77,9 @@ impl TileRoute {
         }
         #[cfg(target_arch = "x86_64")]
         if half_prefill_gebp_selected(format, m, k, n) && half_prefill_gebp_enabled() {
-            return Ok(Self::Gebp { format, m, k, n });
+            return Ok(Self::Gebp {
+                plan: x86_sgemm::HalfPlan::new(format, m, k, n)?,
+            });
         }
         Ok(Self::Blocked {
             format,
@@ -95,7 +92,7 @@ impl TileRoute {
             #[cfg(target_arch = "x86_64")]
             Self::NativeBf16 { plan } => plan.allocation_layout(),
             #[cfg(target_arch = "x86_64")]
-            Self::Gebp { .. } => Layout::new::<()>(),
+            Self::Gebp { plan } => plan.allocation_layout(),
         }
     }
     /// # Safety
@@ -119,30 +116,15 @@ impl TileRoute {
                 })
             }
             #[cfg(target_arch = "x86_64")]
-            Self::Gebp { format, m, k, n } => {
-                require_empty_lane(region)?;
+            Self::Gebp { plan } => {
+                // SAFETY: caller lends the complete exclusive Host lane;
+                // checked nested binding keeps packed A and phase scratch disjoint.
                 Ok(BoundRoute::Gebp {
-                    format: *format,
-                    m: *m,
-                    k: *k,
-                    n: *n,
+                    bound: unsafe { plan.bind(region) }?,
                 })
             }
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn require_empty_lane(region: Option<WorkspaceView>) -> Result<()> {
-    if let Some(region) = region
-        && region.bytes() != 0
-    {
-        return Err(EpError::KernelFailed(format!(
-            "native half MatMul received {} blocked-panel bytes although its selected route needs none; bind the zero-sized region from the current tile plan",
-            region.bytes()
-        )));
-    }
-    Ok(())
 }
 
 enum BoundRoute<'p, 's> {
@@ -154,10 +136,7 @@ enum BoundRoute<'p, 's> {
     NativeBf16 { bound: x86_bf16::BoundPlan<'p, 's> },
     #[cfg(target_arch = "x86_64")]
     Gebp {
-        format: HalfFormat,
-        m: usize,
-        k: usize,
-        n: usize,
+        bound: x86_sgemm::HalfBoundPlan<'p, 's>,
     },
 }
 impl BoundRoute<'_, '_> {
@@ -173,34 +152,15 @@ impl BoundRoute<'_, '_> {
                 Ok(())
             }
             #[cfg(target_arch = "x86_64")]
-            Self::Gebp { format, m, k, n } => {
-                validate_native_slices(*m, *k, *n, a, b, c)?;
+            Self::Gebp { bound } => {
+                // SAFETY: the private route is constructed only after runtime
+                // AVX2/FMA capability selection in TileRoute::new.
+                unsafe { bound.run(a, b, c) }?;
                 count_half_prefill_gebp();
-                x86_sgemm::half_prefill_gebp(*format, a, b, c, *m, *k, *n);
                 Ok(())
             }
         }
     }
-}
-#[cfg(target_arch = "x86_64")]
-fn validate_native_slices(
-    m: usize,
-    k: usize,
-    n: usize,
-    a: &[u16],
-    b: &[u16],
-    c: &[f32],
-) -> Result<()> {
-    if a.len() < m * k || b.len() < k * n || c.len() != m * n {
-        return Err(EpError::KernelFailed(format!(
-            "native half MatMul [{m}, {k}] x [{k}, {n}] received A={}, B={}, C={} elements; bind complete contiguous inputs and exactly {} output values",
-            a.len(),
-            b.len(),
-            c.len(),
-            m * n
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

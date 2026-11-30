@@ -33,17 +33,25 @@
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use rayon::prelude::*;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 use super::half_gemm::HalfFormat;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+use std::mem::MaybeUninit;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+#[path = "x86_sgemm/half_workspace.rs"]
+mod half_workspace;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) use half_workspace::{BoundPlan as HalfBoundPlan, Plan as HalfPlan};
 
 /// Register-tile rows.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const MR: usize = 6;
 /// Register-tile columns (two `__m256` lanes).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const NR: usize = 16;
 /// K-panel width kept L1-resident.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const KC: usize = 256;
 
 /// Raw pointer to C wrapped so Rayon can hand disjoint column strips to worker
@@ -568,6 +576,17 @@ unsafe fn gemv_m1_strip(
 /// zero-padding rows past `m`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn pack_a(a: &[f32], apack: &mut [f32], m: usize, k: usize) {
+    // SAFETY: this writer never uninitializes a value. Actual rows are fully
+    // overwritten, and the already initialized padding retains its old value.
+    let storage = unsafe { std::slice::from_raw_parts_mut(apack.as_mut_ptr().cast(), apack.len()) };
+    pack_a_rows::<false>(a, storage, m, k);
+}
+
+/// The same A traversal, with initialization policy encoded by the target's
+/// state. Fresh borrowed storage writes padded rows; existing f32 callers keep
+/// their original pre-zeroed padding without adding another clear.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+fn pack_a_rows<const PAD: bool>(a: &[f32], apack: &mut [MaybeUninit<f32>], m: usize, k: usize) {
     let m_panels = m.div_ceil(MR);
     for ip in 0..m_panels {
         let i0 = ip * MR;
@@ -576,11 +595,18 @@ fn pack_a(a: &[f32], apack: &mut [f32], m: usize, k: usize) {
         for p in 0..k {
             let out = &mut dst[p * MR..p * MR + MR];
             for r in 0..mr {
-                out[r] = a[(i0 + r) * k + p];
+                out[r].write(a[(i0 + r) * k + p]);
             }
-            // rows [mr, MR) remain zero (pre-zeroed buffer).
+            if PAD {
+                out[mr..].fill(MaybeUninit::new(0.0));
+            }
         }
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+fn pack_a_uninit(a: &[f32], apack: &mut [MaybeUninit<f32>], m: usize, k: usize) {
+    pack_a_rows::<true>(a, apack, m, k);
 }
 
 /// Pack a `kc x nc` block of B (rows `[pc,pc+kc)`, cols `[j0,j0+nc)`) into
@@ -1331,131 +1357,12 @@ fn pack_b_quant<W, S>(
     }
 }
 
-/// Fused widen→pack GEBP for a contiguous `f16`/`bf16` prefill GEMM:
-/// `c[m,n] = a[m,k] @ b[k,n]` in `f32` (overwrite), with both operands still in
-/// 16-bit storage.
-///
-/// The blocked half GEMM ([`super::half_gemm`]) splits only over rows of C, so
-/// every row block re-widens and re-packs the whole of `B`: at `m = 64` on a
-/// 32-thread host its own block size collapses to one row, i.e. 64 full passes
-/// over the weight. This kernel keeps the packed-panel structure of
-/// [`sgemm_simd_packed`] instead — `B` is widened *directly into* the L1
-/// `KC x NR` panel the existing [`micro_6x16`] consumes, so the weight is
-/// traversed once per column strip regardless of `m`, and the tuned microkernel
-/// is reused unchanged.
-///
-/// `A` is widened once into a dense `m*k` f32 buffer and packed by the shared
-/// [`pack_a`]; that transient is bounded by the activation, not the weight
-/// (`m*k*4` bytes, ~4 MB at `m = 256, k = 4096`), and is freed when the call
-/// returns. No f32 copy of `B` is ever materialized or retained, so this adds
-/// no weight-derived cache.
-///
-/// Because the panels produced here are element-for-element what [`pack_a`] and
-/// [`pack_b`] produce from the widened operands, results are **bit-identical**
-/// to `sgemm_simd(widen(a), widen(b))` for every finite operand.
-///
-/// The one documented exception is a `bf16` *signalling* NaN: widening by shift
-/// keeps its payload, while `half::bf16::to_f32` canonicalizes it to a quiet
-/// NaN, so 126 of the 65536 `bf16` patterns widen to a different NaN encoding
-/// here (`widening_matches_the_half_crate_over_the_whole_domain` pins exactly
-/// which). No finite value differs, NaN still propagates as NaN, and the same
-/// shift is what [`super::half_gemm`] already uses -- so this is inherited
-/// behaviour, not new. `f16` has no such case: the hardware conversion is
-/// bit-identical to `half::f16::to_f32` across the entire domain.
-///
-/// The caller must ensure the host supports AVX2 + FMA
-/// ([`crate::backend::has_simd_x86`]).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn half_prefill_gebp(
-    format: HalfFormat,
-    a: &[u16],
-    b: &[u16],
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) {
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        c.fill(0.0);
-        return;
-    }
-
-    let mut a_wide = vec![0.0f32; m * k];
-    widen_half(format, &a[..m * k], &mut a_wide);
-
-    let m_panels = m.div_ceil(MR);
-    let mut apack = vec![0.0f32; m_panels * k * MR];
-    pack_a(&a_wide, &mut apack, m, k);
-    drop(a_wide);
-
-    let widen = select_half_widen(format);
-    let n_panels = n.div_ceil(NR);
-    let threads = rayon::current_num_threads().max(1);
-    let target_tasks = threads.saturating_mul(8).max(1);
-    let panels_per_strip = n_panels.div_ceil(target_tasks).clamp(1, 16);
-    let strip_cols = panels_per_strip * NR;
-    let strip_count = n.div_ceil(strip_cols);
-
-    let cptr = CPtr(c.as_mut_ptr());
-    let apack = &apack;
-
-    (0..strip_count).into_par_iter().for_each(|s| {
-        let j0 = s * strip_cols;
-        let nc = strip_cols.min(n - j0);
-        let strip_panels = nc.div_ceil(NR);
-        let mut bpack = vec![0.0f32; KC * strip_panels * NR];
-        // SAFETY: `cptr` addresses the caller's `c`; this task only writes
-        // columns [j0, j0+nc), disjoint from every other strip.
-        let c_base = cptr.get();
-
-        let mut pc = 0usize;
-        while pc < k {
-            let kc = KC.min(k - pc);
-            pack_b_half(widen, b, &mut bpack, n, pc, kc, j0, nc);
-            let first = pc == 0;
-
-            for ip in 0..m_panels {
-                let i0 = ip * MR;
-                let mr = MR.min(m - i0);
-                let apanel = &apack[ip * k * MR + pc * MR..ip * k * MR + pc * MR + kc * MR];
-                let mut jr = 0usize;
-                let mut jp = 0usize;
-                while jr < nc {
-                    let nr = NR.min(nc - jr);
-                    let bpanel = &bpack[jp * KC * NR..jp * KC * NR + kc * NR];
-                    // SAFETY: AVX2/FMA verified by the caller; `c_base` points
-                    // at valid `m*n` storage and (i0, j0+jr) with (mr, nr)
-                    // stays in bounds; this strip owns these columns.
-                    unsafe {
-                        micro_6x16(
-                            apanel.as_ptr(),
-                            bpanel.as_ptr(),
-                            c_base.add(i0 * n + j0 + jr),
-                            n,
-                            kc,
-                            mr,
-                            nr,
-                            first,
-                        );
-                    }
-                    jr += NR;
-                    jp += 1;
-                }
-            }
-            pc += KC;
-        }
-    });
-}
-
 /// Widen a contiguous run of 16-bit floats into `f32`, using the vector
 /// conversion when the host has it. Delegates to the same helpers the blocked
 /// half GEMM packs with, so both kernels widen identically.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 #[inline]
-fn widen_half(format: HalfFormat, source: &[u16], destination: &mut [f32]) {
+fn widen_half(format: HalfFormat, source: &[u16], destination: &mut [MaybeUninit<f32>]) {
     super::half_gemm::widen_contiguous(format, source, destination);
 }
 
@@ -1467,12 +1374,12 @@ fn widen_half(format: HalfFormat, source: &[u16], destination: &mut [f32]) {
 /// The whole block is packed under one feature dispatch: the conversion is
 /// otherwise a handful of instructions per 16 columns, so a per-panel call
 /// would cost more than the work it guards.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 #[allow(clippy::too_many_arguments)]
 fn pack_b_half(
     widen: HalfWiden,
     b: &[u16],
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     n: usize,
     pc: usize,
     kc: usize,
@@ -1480,11 +1387,13 @@ fn pack_b_half(
     nc: usize,
 ) {
     match widen {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         HalfWiden::F16c => {
             // SAFETY: `HalfWiden::F16c` is only selected after runtime
             // detection of AVX2 and F16C.
             unsafe { pack_b_half_f16c(b, bpack, n, pc, kc, j0, nc) }
         }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         HalfWiden::Bf16Avx2 => {
             // SAFETY: `HalfWiden::Bf16Avx2` is only selected after runtime
             // detection of AVX2.
@@ -1497,38 +1406,47 @@ fn pack_b_half(
 /// Which widening the host can use for a given 16-bit format. `f16` needs F16C
 /// for the hardware conversion; `bf16` widens with a shift, so AVX2 (already
 /// required by the microkernel) is enough.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HalfWiden {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     F16c,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Bf16Avx2,
     Scalar(HalfFormat),
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 fn select_half_widen(format: HalfFormat) -> HalfWiden {
     // Both arms check *every* feature their target function declares, rather
     // than leaning on the AVX2 the microkernel already required: this is also
     // reached from tests, which do not go through that gate.
-    match format {
-        HalfFormat::F16
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("f16c") =>
-        {
-            HalfWiden::F16c
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        match format {
+            HalfFormat::F16
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("f16c") =>
+            {
+                HalfWiden::F16c
+            }
+            HalfFormat::Bf16 if std::arch::is_x86_feature_detected!("avx2") => HalfWiden::Bf16Avx2,
+            other => HalfWiden::Scalar(other),
         }
-        HalfFormat::Bf16 if std::arch::is_x86_feature_detected!("avx2") => HalfWiden::Bf16Avx2,
-        other => HalfWiden::Scalar(other),
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        HalfWiden::Scalar(format)
     }
 }
 
 /// Portable widen-and-pack, used when the host lacks the vector conversion.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 #[allow(clippy::too_many_arguments)]
 fn pack_b_half_scalar(
     format: HalfFormat,
     b: &[u16],
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     n: usize,
     pc: usize,
     kc: usize,
@@ -1544,7 +1462,7 @@ fn pack_b_half_scalar(
             let src = &b[(pc + p) * n + jcol..(pc + p) * n + jcol + nr];
             let out = &mut dst[p * NR..p * NR + NR];
             widen_half(format, src, &mut out[..nr]);
-            out[nr..NR].fill(0.0);
+            out[nr..NR].fill(MaybeUninit::new(0.0));
         }
     }
 }
@@ -1560,7 +1478,7 @@ fn pack_b_half_scalar(
 #[allow(clippy::too_many_arguments)]
 unsafe fn pack_b_half_f16c(
     b: &[u16],
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     n: usize,
     pc: usize,
     kc: usize,
@@ -1585,15 +1503,15 @@ unsafe fn pack_b_half_f16c(
                 unsafe {
                     let lo = _mm_loadu_si128(src.as_ptr().cast());
                     let hi = _mm_loadu_si128(src.as_ptr().add(8).cast());
-                    _mm256_storeu_ps(out.as_mut_ptr(), _mm256_cvtph_ps(lo));
-                    _mm256_storeu_ps(out.as_mut_ptr().add(8), _mm256_cvtph_ps(hi));
+                    _mm256_storeu_ps(out.as_mut_ptr().cast(), _mm256_cvtph_ps(lo));
+                    _mm256_storeu_ps(out.as_mut_ptr().add(8).cast(), _mm256_cvtph_ps(hi));
                 }
                 continue;
             }
             for (slot, &bits) in out[..nr].iter_mut().zip(src) {
-                *slot = half::f16::from_bits(bits).to_f32();
+                slot.write(half::f16::from_bits(bits).to_f32());
             }
-            out[nr..NR].fill(0.0);
+            out[nr..NR].fill(MaybeUninit::new(0.0));
         }
     }
 }
@@ -1609,7 +1527,7 @@ unsafe fn pack_b_half_f16c(
 #[allow(clippy::too_many_arguments)]
 unsafe fn pack_b_half_bf16_avx2(
     b: &[u16],
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     n: usize,
     pc: usize,
     kc: usize,
@@ -1636,46 +1554,23 @@ unsafe fn pack_b_half_bf16_avx2(
                     let hi = _mm_loadu_si128(src.as_ptr().add(8).cast());
                     let lo = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(lo));
                     let hi = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(hi));
-                    _mm256_storeu_ps(out.as_mut_ptr(), _mm256_castsi256_ps(lo));
-                    _mm256_storeu_ps(out.as_mut_ptr().add(8), _mm256_castsi256_ps(hi));
+                    _mm256_storeu_ps(out.as_mut_ptr().cast(), _mm256_castsi256_ps(lo));
+                    _mm256_storeu_ps(out.as_mut_ptr().add(8).cast(), _mm256_castsi256_ps(hi));
                 }
                 continue;
             }
             for (slot, &bits) in out[..nr].iter_mut().zip(src) {
-                *slot = half::bf16::from_bits(bits).to_f32();
+                slot.write(half::bf16::from_bits(bits).to_f32());
             }
-            out[nr..NR].fill(0.0);
+            out[nr..NR].fill(MaybeUninit::new(0.0));
         }
     }
 }
 
-/// The one arch-independent fact this file rests on, tested outside the arch
-/// gate so it is stated where it cannot quietly stop being checked.
-///
-/// **This module does not close a coverage gap, because there is not one.**
-/// That is worth recording, because the opposite was reported and it is a
-/// reasonable thing to believe from reading: `matmul.rs:52` declares `mod
-/// x86_sgemm` with no `cfg` at all, and the test module below it is gated
-/// `all(test, any(target_arch = "x86", target_arch = "x86_64"))`, so the
-/// obvious reading is 21 tests absent on aarch64 over code that is still
-/// compiled there. Checked rather than read: **every one of this file's 38
-/// top-level items carries its own `target_arch` gate**, so on aarch64 the
-/// module is empty and the gated test module is exactly right. It is zero
-/// tests over zero code, not zero tests over live code.
-///
-/// The instrument is `cargo check --target aarch64-unknown-linux-gnu --tests`,
-/// which answers in one command what no amount of reading settles: on aarch64
-/// `Int4Weight` and `NR` do not resolve. A first draft of this module tried to
-/// run the packer's differential test unconditionally and failed to compile
-/// there for exactly that reason — the code under test does not exist. CI
-/// already runs the strict form of that check (`scripts/check_cross_compile.sh`
-/// → `cargo clippy --target aarch64-unknown-linux-gnu --all-targets -D
-/// warnings`, with this crate in scope), so that draft would have been caught
-/// on the way in.
-///
-/// What is left is genuinely portable: the arithmetic identity that licenses
-/// the packer's hoist. It depends on nothing in this file, so it belongs
-/// outside the gate even though the code it describes is x86-only.
+/// Arithmetic identity behind the clipped quantized panel offset. This stays
+/// portable independently of the x86 SIMD routines. The shared half-workspace
+/// planner/packing helpers also compile in portable tests; neither those tests
+/// nor this identity prove that any x86 instruction path executed.
 #[cfg(test)]
 mod portable_block_arithmetic {
 
@@ -1731,6 +1626,35 @@ mod portable_block_arithmetic {
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 mod tests {
     use super::*;
+
+    fn run_half_prefill_fixture(
+        format: HalfFormat,
+        a: &[u16],
+        b: &[u16],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let plan = HalfPlan::new(format, m, k, n).unwrap();
+        let bytes = plan.allocation_layout().size();
+        let mut storage = vec![MaybeUninit::<f32>::uninit(); bytes / 4];
+        let lane = onnx_runtime_ep_api::WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
+            bytes,
+        );
+        // SAFETY: numerical callers check AVX2/FMA (zero-work cases need no
+        // instructions); the complete fixture-owned lane is exclusive/disjoint.
+        unsafe { plan.bind(Some(lane)).unwrap().run(a, b, c) }.unwrap();
+    }
+
+    /// # Safety
+    /// Every slot, including unused padding, must already be initialized.
+    unsafe fn initialized_fixture_values(storage: &[MaybeUninit<f32>]) -> Vec<f32> {
+        // These differential fixtures start with initialized zeros; packers only
+        // overwrite valid floats, so even the deliberately unused KC gaps remain initialized.
+        storage.iter().map(|v| unsafe { v.assume_init() }).collect()
+    }
     use crate::backend::require_simd_x86;
 
     /// Naive reference GEMM (row-major, f32 accumulate) for cross-checking.
@@ -2400,7 +2324,7 @@ mod tests {
         sgemm_simd(&a_wide, &b_wide, &mut expect, m, k, n);
 
         let mut got = vec![0.0f32; m * n];
-        half_prefill_gebp(format, &a_bits, &b_bits, &mut got, m, k, n);
+        run_half_prefill_fixture(format, &a_bits, &b_bits, &mut got, m, k, n);
 
         assert_eq!(
             got, expect,
@@ -2437,12 +2361,12 @@ mod tests {
         }
         for format in [HalfFormat::F16, HalfFormat::Bf16] {
             let mut c = Vec::new();
-            half_prefill_gebp(format, &[], &[], &mut c, 0, 4, 4);
+            run_half_prefill_fixture(format, &[], &[], &mut c, 0, 4, 4);
             assert!(c.is_empty());
 
             // k == 0 is a zero-length reduction: C is all zeros, not untouched.
             let mut c = vec![7.0f32; 6];
-            half_prefill_gebp(format, &[], &[], &mut c, 2, 0, 3);
+            run_half_prefill_fixture(format, &[], &[], &mut c, 2, 0, 3);
             assert_eq!(c, vec![0.0f32; 6]);
         }
     }
@@ -2495,8 +2419,8 @@ mod tests {
         for format in [HalfFormat::F16, HalfFormat::Bf16] {
             let (b_bits, _) = half_operand(format, 8 * n, 3);
             let mut reference = vec![0.0f32; KC * nc.div_ceil(NR) * NR];
-            let mut scalar = reference.clone();
-            let mut simd = reference.clone();
+            let mut scalar = vec![MaybeUninit::new(0.0); reference.len()];
+            let mut simd = vec![MaybeUninit::new(0.0); reference.len()];
             pack_b_half_reference(format, &b_bits, &mut reference, n, 1, kc, 0, nc);
             pack_b_half_scalar(format, &b_bits, &mut scalar, n, 1, kc, 0, nc);
             pack_b_half(
@@ -2509,6 +2433,10 @@ mod tests {
                 0,
                 nc,
             );
+            // SAFETY: this fixture starts with initialized zeros; writers never uninitialize.
+            let scalar = unsafe { initialized_fixture_values(&scalar) };
+            // SAFETY: all fixture slots start initialized, including unused KC gaps.
+            let simd = unsafe { initialized_fixture_values(&simd) };
             assert_eq!(reference, scalar, "{format:?} fallback packing diverged");
             assert_eq!(reference, simd, "{format:?} packing must not depend on ISA");
         }
@@ -2534,7 +2462,7 @@ mod tests {
             for pc in (0..rows).step_by(KC) {
                 let kc = KC.min(rows - pc);
                 let mut reference = vec![0.0f32; KC * NR];
-                let mut simd = reference.clone();
+                let mut simd = vec![MaybeUninit::new(0.0); reference.len()];
                 pack_b_half_reference(format, &all_bits, &mut reference, n, pc, kc, 0, nc);
                 pack_b_half(
                     select_half_widen(format),
@@ -2546,6 +2474,8 @@ mod tests {
                     0,
                     nc,
                 );
+                // SAFETY: all fixture slots start initialized, including unused KC gaps.
+                let simd = unsafe { initialized_fixture_values(&simd) };
                 for (got, want) in simd.iter().zip(&reference) {
                     if got.to_bits() == want.to_bits() {
                         continue;
@@ -2561,12 +2491,13 @@ mod tests {
                 HalfFormat::F16 => 0,
                 // The bf16 signalling-NaN patterns: sign x (payload != 0) with
                 // the quiet bit clear, i.e. 2 * (2^6 - 1) = 126.
-                HalfFormat::Bf16 => 126,
+                HalfFormat::Bf16 if matches!(select_half_widen(format), HalfWiden::Bf16Avx2) => 126,
+                HalfFormat::Bf16 => 0,
             };
             assert_eq!(
                 divergent, expected,
                 "{format:?}: NaN-encoding divergences moved; the doc comment on \
-                 `half_prefill_gebp` states this count"
+                 `HalfPlan` packing documentation states this count"
             );
         }
     }
