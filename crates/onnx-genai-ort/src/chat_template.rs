@@ -493,8 +493,9 @@ impl ChatTemplate {
         // `strip`/`lstrip`/`rstrip`, `title`, ...) that minijinja does not expose
         // natively. `minijinja-contrib`'s pycompat callback resolves those method
         // calls; without it real-world templates (e.g. qwen3) fail to render.
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_unknown_method_callback(python_method);
         env.add_filter("tojson", tojson);
+        env.add_filter("replace", python_replace_filter);
         env.add_function("raise_exception", raise_exception);
         let has_tools=match &tools {
             Value::Null=>false,
@@ -750,6 +751,107 @@ fn raise_exception(message: String) -> std::result::Result<(), minijinja::Error>
         minijinja::ErrorKind::InvalidOperation,
         message,
     ))
+}
+
+/// Keep Python's positional-only old/new and optional positional-or-keyword
+/// count semantics. Contrib pycompat currently treats a keyword dictionary as
+/// the positional i32 count; all other methods retain its canonical behavior.
+fn python_method(
+    state: &minijinja::State<'_, '_>,
+    value: &minijinja::Value,
+    method: &str,
+    args: &[minijinja::Value],
+) -> std::result::Result<minijinja::Value, minijinja::Error> {
+    use minijinja::value::{Kwargs, from_args};
+    let Some(text) = value.as_str().filter(|_| method == "replace") else {
+        return minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args);
+    };
+    let (positional_args, kwargs): (&[minijinja::Value], Kwargs) = from_args(args)?;
+    let (old, new): (&str, &str) = from_args(&positional_args[..positional_args.len().min(2)])?;
+    let count = replacement_count(
+        &positional_args[positional_args.len().min(2)..],
+        &kwargs,
+        false,
+    )?;
+    Ok(minijinja::Value::from(replace_literal(
+        text, old, new, count,
+    )))
+}
+
+// Keep MiniJinja's existing Cow<str> conversion and String result/safety
+// semantics. Chat templates disable HTML autoescaping; count=None follows
+// Jinja 3.1.6 do_replace's unlimited default, unlike the Python string method.
+fn python_replace_filter(
+    state: &minijinja::State<'_, '_>,
+    text: Cow<'_, str>,
+    old: Cow<'_, str>,
+    new: Cow<'_, str>,
+    args: &[minijinja::Value],
+) -> std::result::Result<String, minijinja::Error> {
+    use minijinja::value::{Kwargs, from_args};
+    let (positional, kwargs): (&[minijinja::Value], Kwargs) = from_args(args)?;
+    let count = replacement_count(positional, &kwargs, true)?;
+    if count < 0 {
+        return Ok(minijinja::filters::replace(state, text, old, new));
+    }
+    Ok(replace_literal(&text, &old, &new, count))
+}
+
+fn replacement_count(
+    positional: &[minijinja::Value],
+    kwargs: &minijinja::value::Kwargs,
+    none_is_all: bool,
+) -> std::result::Result<i64, minijinja::Error> {
+    use minijinja::value::from_args;
+    let positional = if positional.is_empty() {
+        None
+    } else {
+        Some(from_args::<(&minijinja::Value,)>(positional)?.0)
+    };
+    if positional.is_some() && kwargs.has("count") {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::TooManyArguments,
+            "replace count was supplied both positionally and by keyword; provide one count",
+        ));
+    }
+    let keyword = if kwargs.has("count") {
+        Some(kwargs.get::<&minijinja::Value>("count")?)
+    } else {
+        None
+    };
+    kwargs.assert_all_used()?;
+    match positional.or(keyword) {
+        None => Ok(-1),
+        Some(value) if none_is_all && value.is_none() => Ok(-1),
+        Some(value) => python_replace_count(value),
+    }
+}
+
+fn replace_literal(text: &str, old: &str, new: &str, count: i64) -> String {
+    if count < 0 {
+        text.replace(old, new)
+    } else {
+        // A count beyond this platform's address space replaces every possible
+        // occurrence, just as Python does; never truncate it by casting.
+        text.replacen(old, new, usize::try_from(count).unwrap_or(usize::MAX))
+    }
+}
+
+fn python_replace_count(value: &minijinja::Value) -> std::result::Result<i64, minijinja::Error> {
+    if value.kind() == minijinja::value::ValueKind::Bool {
+        return Ok(i64::from(value.is_true()));
+    }
+    if !value.is_integer() {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "str.replace count must be an integer (or bool), not a float, string or None; provide an integer count",
+        ));
+    }
+    minijinja::value::from_args::<(i64,)>(std::slice::from_ref(value))
+        .map(|(count,)| count)
+        .map_err(|error| minijinja::Error::new(error.kind(),
+            "replace count exceeds the supported signed 64-bit integer range; provide an integer from -9223372036854775808 to 9223372036854775807")
+            .with_source(error))
 }
 
 /// `tojson` that emits plain JSON, the way Hugging Face chat templates expect.
