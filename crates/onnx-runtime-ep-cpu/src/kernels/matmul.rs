@@ -8368,7 +8368,21 @@ mod tests {
 
             // Native bf16 path.
             let mut native = vec![0.0f32; m * n];
-            x86_bf16::gemm(&a_bits, &b_bits, &mut native, m, k, n);
+            let plan = x86_bf16::Plan::new(m, k, n).unwrap();
+            let mut transpose =
+                vec![std::mem::MaybeUninit::<u16>::uninit(); plan.allocation_layout().size() / 2];
+            let lane = onnx_runtime_ep_api::WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(transpose.as_mut_ptr().cast()),
+                plan.allocation_layout().size(),
+            );
+            // SAFETY: native_available was checked above; the complete lane is
+            // exclusively owned by this numerical fixture and disjoint from tensors.
+            unsafe {
+                plan.bind(Some(lane))
+                    .unwrap()
+                    .run(&a_bits, &b_bits, &mut native)
+            }
+            .unwrap();
 
             let rel = |got: f32, want: f64| -> f64 {
                 let denom = want.abs().max(1.0);
@@ -8664,7 +8678,22 @@ mod tests {
                 median3(Box::new(move || {
                     let mut c = vec![0.0f32; m * n];
                     let t = Instant::now();
-                    x86_bf16::gemm(&a, &b, &mut c, m, k, n);
+                    {
+                        // Keep test-owned transpose allocation, binding and
+                        // retirement inside this diagnostic's timed recipe.
+                        let plan = x86_bf16::Plan::new(m, k, n).unwrap();
+                        let mut transpose = vec![
+                            std::mem::MaybeUninit::<u16>::uninit();
+                            plan.allocation_layout().size() / 2
+                        ];
+                        let lane = onnx_runtime_ep_api::WorkspaceView::new(
+                            onnx_runtime_ep_api::DevicePtrMut(transpose.as_mut_ptr().cast()),
+                            plan.allocation_layout().size(),
+                        );
+                        // SAFETY: actual ISA check above; complete exclusive
+                        // fixture-owned Host lane is disjoint from a, b and c.
+                        unsafe { plan.bind(Some(lane)).unwrap().run(&a, &b, &mut c) }.unwrap();
+                    }
                     std::hint::black_box(&c);
                     t.elapsed().as_secs_f64() * 1e3
                 }))

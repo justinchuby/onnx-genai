@@ -4212,3 +4212,40 @@ assembly now selects the target's Mach-O or ELF read-only section. This is not
 an x86 hardware execution or latency result. Subsequent diagnostic/adapter
 changes receive focused validation separately; no earlier binary is presented
 as their exact-source proof.
+
+### Native BF16 transpose joins the same operation loan
+
+The runtime-gated AVX-512 BF16 route plans one `N * K * sizeof(u16)`
+B-transpose region. MatMul and its nested/fused callers use their existing
+operation lane; no row task, column or batch owns a grant. Each batch writes
+the original destination-column transpose grid into borrowed
+`MaybeUninit<u16>` storage. Rayon joins before that fully written region is
+exposed to the unchanged dot-product microkernel. Raw BF16 bits are preserved,
+including all NaN payloads; no initial whole-lane clear or address-keyed cache
+is introduced. Unused offered capacity remains untouched.
+
+Checked matrix products, full lane alignment/capacity and complete source/output
+bounds precede payload writes. Zero M/N needs no transpose or source access;
+K0 preserves positive-zero output. The private selected route retains the
+runtime ISA proof, and the backend's compute entry remains explicitly unsafe.
+The original compute row grid is preserved; its chunk-length expression is
+bounded by the already checked output length for M below the fixed row block.
+
+Portable tests cover planning, all 65536 raw bit patterns, ragged transposes,
+parallel destination writes, dirty batch reuse and refusal without writes.
+A hardware-gated x86 fixture compares against the original transpose and
+microkernel recipe; a skipped fixture or ARM cross-compilation is not actual
+AVX-512 execution evidence. This ownership change does not claim latency,
+zero issuer overhead or whole-operation allocation freedom. GEBP still needs
+its separate phase-reused plan, and output/rank metadata ownership remains
+outside this transpose payload change.
+
+Initial native-transpose validation on Apple M1 Max: the MatMul suites passed
+141 native / 159 MLAS tests (two explicitly ignored in each), including all five
+portable transpose/loan tests. The panel allocation, public projection-workspace
+and 165-case Einsum corpus regressions passed in both configurations, as did
+strict CPU all-target lint. Actual x86 macOS strict cross-check passed with and
+without MLAS and the test executable linked; AVX-512 execution remains
+unverified locally. These implementation checks precede rebasing the independently
+validated #2939 test/benchmark caller repairs and do not replace combined-head
+validation of those callers.
