@@ -6,7 +6,6 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{DataType, Node};
 
-use super::add::require_same_dtype;
 use super::{check_arity, contiguous_f32_slice, to_dense_f32, to_dense_i64, write_dense_bytes};
 use crate::dispatch_arith;
 use crate::dtype::{
@@ -30,15 +29,8 @@ impl KernelFactory for ClipFactory {
 impl Kernel for ClipKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Clip", inputs, outputs, 1, 3, 1)?;
-        #[cfg(feature = "mlas")]
-        if clip_contiguous_f32(self, inputs, &mut outputs[0])? {
-            return Ok(());
-        }
-        if clip_contiguous_f32_fast(self, inputs, &mut outputs[0])? {
-            return Ok(());
-        }
         dispatch_arith!(inputs[0].dtype, "Clip", T => {
-            clip_typed::<T>(self, inputs, outputs)
+            clip_execute::<T>(self, inputs, outputs)
         })
     }
 
@@ -47,22 +39,82 @@ impl Kernel for ClipKernel {
     }
 }
 
+fn validate_clip_storage<T: NumericElem>(
+    inputs: &[TensorView],
+    output: &TensorMut,
+) -> Result<usize> {
+    use crate::strided::validate_host_storage;
+    if output.dtype != T::DTYPE || output.shape != inputs[0].shape {
+        return Err(EpError::KernelFailed(format!(
+            "Clip: output must match input dtype {:?} and shape {:?}, got {:?} {:?}; bind an output with the input's type and dimensions",
+            T::DTYPE,
+            inputs[0].shape,
+            output.dtype,
+            output.shape,
+        )));
+    }
+    let input = validate_host_storage::<T>("Clip", "input 0", &inputs[0])?;
+    for (index, bound) in inputs.iter().enumerate().skip(1) {
+        if !bound.is_absent() {
+            let label = if index == 1 {
+                "min input 1"
+            } else {
+                "max input 2"
+            };
+            let geometry = validate_host_storage::<T>("Clip", label, bound)?;
+            if geometry.elements() != 1 {
+                return Err(EpError::KernelFailed(format!(
+                    "Clip: {label} must contain one scalar value, got shape {:?}; bind a scalar of type {:?}",
+                    bound.shape,
+                    T::DTYPE,
+                )));
+            }
+        }
+    }
+    let output_view = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(output.data.0.cast_const()),
+        output.dtype,
+        output.shape,
+        output.strides,
+        output.device,
+    )
+    .with_byte_offset(output.byte_offset);
+    validate_host_storage::<T>("Clip", "output 0", &output_view)?;
+    Ok(input.elements())
+}
+
+fn clip_execute<T: NumericElem + PartialOrd>(
+    kernel: &ClipKernel,
+    inputs: &[TensorView],
+    outputs: &mut [TensorMut],
+) -> Result<()> {
+    // Validate every supplied descriptor before either implementation can read
+    // a bound or form a raw dense slice. The feature never changes this contract.
+    let elements = validate_clip_storage::<T>(inputs, &outputs[0])?;
+    if elements != 0 {
+        #[cfg(feature = "mlas")]
+        if clip_contiguous_f32(kernel, inputs, &mut outputs[0])? {
+            return Ok(());
+        }
+        if clip_dense(kernel, inputs, &mut outputs[0])? {
+            return Ok(());
+        }
+    }
+    clip_typed::<T>(kernel, inputs, outputs)
+}
+
 /// Fast dense Clip using shared SIMD infrastructure. Uses NEON on aarch64,
 /// plain scalar loop elsewhere. Avoids the `to_dense` allocation that
 /// dominates MobileNetV2 inference (35 Clip nodes × large spatial tensors).
 ///
-/// Accepts any **dense** tensor (strides are a permutation of contiguous strides),
-/// not just strictly row-major contiguous. For per-element Clip, logical layout
-/// is irrelevant — only memory density matters.
+/// Accepts forward dense permutations, not just row-major contiguous layout.
+/// The shared walker validates Host spans, alignment and slice exclusivity;
+/// reversed, unaligned and overlapping half storage use the typed snapshot.
 ///
 /// Handles f32, f16, and bf16 inputs. Bounds are read as f32 regardless of
-/// their storage dtype (ONNX Clip requires homogeneous types, but we widen
-/// the bounds since we compute in f32 anyway for f16/bf16).
-fn clip_contiguous_f32_fast(
-    kernel: &ClipKernel,
-    inputs: &[TensorView],
-    output: &mut TensorMut,
-) -> Result<bool> {
+/// their homogeneous storage dtype after validation; half bounds widen to the
+/// same f32 compute domain as their input values.
+fn clip_dense(kernel: &ClipKernel, inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     let input_dtype = inputs[0].dtype;
     // Only handle float types we have SIMD for.
     if !matches!(
@@ -110,22 +162,9 @@ fn read_scalar_as_f32(view: &TensorView) -> Result<f32> {
             let v = scalar_typed::<half::bf16>("Clip bound", view)?;
             Ok(v.to_f32())
         }
-        DataType::Float64 => {
-            let v = scalar_typed::<f64>("Clip bound", view)?;
-            Ok(v as f32)
-        }
-        _ => {
-            // Integer bounds: try i64 then i32.
-            if let Ok(v) = scalar_typed::<i64>("Clip bound", view) {
-                Ok(v as f32)
-            } else if let Ok(v) = scalar_typed::<i32>("Clip bound", view) {
-                Ok(v as f32)
-            } else {
-                Err(EpError::KernelFailed(
-                    "Clip: unsupported bound dtype for fast path".into(),
-                ))
-            }
-        }
+        dtype => Err(EpError::KernelFailed(format!(
+            "Clip: dense float bounds require FLOAT/FLOAT16/BFLOAT16, got {dtype:?}; use the validated input dtype"
+        ))),
     }
 }
 
@@ -152,13 +191,11 @@ fn clip_contiguous_f32(
         return Ok(false);
     }
     let minimum = if inputs.len() > 1 && !inputs[1].is_absent() {
-        require_same_dtype("Clip", &inputs[1], DataType::Float32)?;
         scalar_typed::<f32>("Clip min", &inputs[1])?
     } else {
         kernel.min.unwrap_or(f32::NEG_INFINITY)
     };
     let maximum = if inputs.len() > 2 && !inputs[2].is_absent() {
-        require_same_dtype("Clip", &inputs[2], DataType::Float32)?;
         scalar_typed::<f32>("Clip max", &inputs[2])?
     } else {
         kernel.max.unwrap_or(f32::INFINITY)
@@ -167,6 +204,9 @@ fn clip_contiguous_f32(
         return Err(EpError::KernelFailed(
             "Clip: min must not exceed max".into(),
         ));
+    }
+    if !super::dense_elementwise::dense_storage::<f32>(&inputs[0], output)? {
+        return Ok(false);
     }
     let input_start = inputs[0].data_ptr::<u8>() as usize;
     let input_end = input_start.saturating_add(inputs[0].byte_size());
@@ -190,21 +230,12 @@ fn clip_typed<T: NumericElem + PartialOrd>(
     inputs: &[TensorView],
     outputs: &mut [TensorMut],
 ) -> Result<()> {
-    if outputs[0].dtype != T::DTYPE {
-        return Err(EpError::KernelFailed(format!(
-            "Clip: output dtype {:?} must match input dtype {:?}",
-            outputs[0].dtype,
-            T::DTYPE
-        )));
-    }
     let min = if inputs.len() > 1 && !inputs[1].is_absent() {
-        require_same_dtype("Clip", &inputs[1], T::DTYPE)?;
         Some(scalar_typed::<T>("Clip min", &inputs[1])?)
     } else {
         kernel.min.map(T::from_f32_scalar)
     };
     let max = if inputs.len() > 2 && !inputs[2].is_absent() {
-        require_same_dtype("Clip", &inputs[2], T::DTYPE)?;
         Some(scalar_typed::<T>("Clip max", &inputs[2])?)
     } else {
         kernel.max.map(T::from_f32_scalar)
@@ -861,6 +892,276 @@ mod tests {
     use crate::kernels::testutil::Owned;
     use onnx_runtime_ep_api::ExecutionProvider;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId, static_shape};
+    #[test]
+    fn clip_rejects_mixed_types_and_output_shapes_before_writing() {
+        let kernel = ClipKernel {
+            min: None,
+            max: None,
+        };
+        let input = Owned::f32(&[3], &[-2., 0.5, 3.]);
+        let bound = Owned::i64(&[], &[1]);
+        let mut output = Owned::f32(&[3], &[77.; 3]);
+        for inputs in [
+            vec![input.view(), bound.view()],
+            vec![
+                input.view(),
+                TensorView::absent(DataType::Float32),
+                bound.view(),
+            ],
+        ] {
+            let error = kernel
+                .execute(&inputs, &mut [output.view_mut()])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Clip")
+                    && error.contains("input")
+                    && error.contains("Int64")
+                    && error.contains("Float32"),
+                "{error}"
+            );
+            assert_eq!(output.to_f32(), [77.; 3]);
+        }
+        let mut wrong_type = Owned::zeros(DataType::Float16, &[3]);
+        let before = wrong_type.bytes.clone();
+        let error = kernel
+            .execute(&[input.view()], &mut [wrong_type.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("output must match input dtype"), "{error}");
+        assert_eq!(wrong_type.bytes, before);
+        let mut wrong_shape = Owned::f32(&[1, 3], &[77.; 3]);
+        let error = kernel
+            .execute(&[input.view()], &mut [wrong_shape.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("shape [3]") && error.contains("[1, 3]"),
+            "{error}"
+        );
+        assert_eq!(wrong_shape.to_f32(), [77.; 3]);
+        let bounds = Owned::f32(&[2], &[0., 1.]);
+        let error = kernel
+            .execute(&[input.view(), bounds.view()], &mut [output.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("min input 1") && error.contains("one scalar"),
+            "{error}"
+        );
+        assert_eq!(output.to_f32(), [77.; 3]);
+    }
+
+    #[test]
+    fn clip_rejects_unreadable_views_before_any_payload_access() {
+        use onnx_runtime_ep_api::DevicePtr;
+        let kernel = ClipKernel {
+            min: None,
+            max: None,
+        };
+        let input = Owned::f32(&[3], &[-2., 0.5, 3.]);
+        let bound = Owned::f32(&[], &[1.]);
+        let mut output = Owned::f32(&[3], &[77.; 3]);
+        for index in 0..3 {
+            let mut inputs = [input.view(), bound.view(), bound.view()];
+            inputs[index].device = onnx_runtime_ir::DeviceId::cuda(0);
+            inputs[index].data = DevicePtr(4usize as *const std::ffi::c_void);
+            let error = kernel
+                .execute(&inputs, &mut [output.view_mut()])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Clip")
+                    && error.contains("Host-accessible")
+                    && error.contains(&format!("input {index}")),
+                "{error}"
+            );
+            assert_eq!(output.to_f32(), [77.; 3]);
+        }
+        let mut unreadable = output.view_mut();
+        unreadable.device = onnx_runtime_ir::DeviceId::cuda(0);
+        unreadable.data = onnx_runtime_ep_api::DevicePtrMut(4usize as *mut std::ffi::c_void);
+        let error = kernel
+            .execute(&[input.view()], &mut [unreadable])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("output 0") && error.contains("Host-accessible"),
+            "{error}"
+        );
+        assert_eq!(output.to_f32(), [77.; 3]);
+        // Metadata-only rejections must happen before even a valid descriptor's
+        // unreadable data pointer is accessed.
+        let mut poison = input.view();
+        poison.data = DevicePtr(4usize as *const std::ffi::c_void);
+        let mut malformed = bound.view();
+        malformed.strides = &[1];
+        let error = kernel
+            .execute(&[poison, malformed], &mut [output.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("min input 1") && error.contains("rank mismatch"),
+            "{error}"
+        );
+        let mut wrapped = input.view();
+        wrapped.data = DevicePtr((usize::MAX - 3) as *const std::ffi::c_void);
+        let error = kernel
+            .execute(&[wrapped], &mut [output.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("input 0") && error.contains("unaddressable span"),
+            "{error}"
+        );
+        assert_eq!(output.to_f32(), [77.; 3]);
+    }
+
+    #[test]
+    fn clip_half_overlap_uses_a_complete_snapshot_and_preserves_empty_validation() {
+        let kernel = ClipKernel {
+            min: Some(0.),
+            max: Some(1.),
+        };
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let original = if dtype == DataType::Float16 {
+                Owned::f16(&[5], &[-2., 0.5, 3., -1., 77.])
+            } else {
+                Owned::bf16(&[5], &[-2., 0.5, 3., -1., 77.])
+            };
+            for offset in [0, 2] {
+                let mut backing = original.bytes.clone();
+                let ptr = backing.as_mut_ptr();
+                let shape = [4];
+                let strides = [1];
+                let input = TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                );
+                let output = TensorMut::new(
+                    onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                )
+                .with_byte_offset(offset);
+                kernel.execute(&[input], &mut [output]).unwrap();
+                let actual = Owned {
+                    bytes: backing[offset..offset + 8].to_vec(),
+                    shape: vec![4],
+                    strides: vec![1],
+                    dtype,
+                };
+                let values = if dtype == DataType::Float16 {
+                    actual.to_f16_as_f32()
+                } else {
+                    actual.to_bf16_as_f32()
+                };
+                assert_eq!(values, [0., 0.5, 1., 0.]);
+            }
+            let empty = Owned::zeros(dtype, &[0]);
+            let mut out = Owned::zeros(dtype, &[0]);
+            kernel
+                .execute(&[empty.view()], &mut [out.view_mut()])
+                .unwrap();
+            let mismatch = Owned::f32(&[], &[0.]);
+            let error = kernel
+                .execute(&[empty.view(), mismatch.view()], &mut [out.view_mut()])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("min input 1") && error.contains("Float32"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_unaligned_float_storage_uses_the_typed_snapshot() {
+        let kernel = ClipKernel {
+            min: Some(0.),
+            max: Some(1.),
+        };
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let original = match dtype {
+                DataType::Float32 => Owned::f32(&[4], &[-2., 0.5, 3., -1.]),
+                DataType::Float16 => Owned::f16(&[4], &[-2., 0.5, 3., -1.]),
+                _ => Owned::bf16(&[4], &[-2., 0.5, 3., -1.]),
+            };
+            let mut source = vec![0u8; original.bytes.len() + 1];
+            source[1..].copy_from_slice(&original.bytes);
+            let mut target = vec![77u8; original.bytes.len() + 1];
+            let shape = [4];
+            let strides = [1];
+            let input = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(source.as_ptr().wrapping_add(1).cast()),
+                dtype,
+                &shape,
+                &strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let output = TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(target.as_mut_ptr().wrapping_add(1).cast()),
+                dtype,
+                &shape,
+                &strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            kernel.execute(&[input], &mut [output]).unwrap();
+            assert_eq!(target[0], 77);
+            let actual = Owned {
+                bytes: target[1..].to_vec(),
+                shape: vec![4],
+                strides: vec![1],
+                dtype,
+            };
+            let values = match dtype {
+                DataType::Float32 => actual.to_f32(),
+                DataType::Float16 => actual.to_f16_as_f32(),
+                _ => actual.to_bf16_as_f32(),
+            };
+            assert_eq!(values, [0., 0.5, 1., 0.]);
+        }
+    }
+
+    #[test]
+    fn clip_negative_strides_preserve_the_logical_view_and_backing() {
+        let kernel = ClipKernel {
+            min: Some(0.),
+            max: Some(1.),
+        };
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let values = [-2., 0.5, 3., -1., 99., 99., 99., 99.];
+            let (input, mut output) = match dtype {
+                DataType::Float32 => (Owned::f32(&[8], &values), Owned::f32(&[8], &[77.; 8])),
+                DataType::Float16 => (Owned::f16(&[8], &values), Owned::f16(&[8], &[77.; 8])),
+                _ => (Owned::bf16(&[8], &values), Owned::bf16(&[8], &[77.; 8])),
+            };
+            let shape = [4];
+            let strides = [-1];
+            let mut source = input.view();
+            source.shape = &shape;
+            source.strides = &strides;
+            source.byte_offset = 3 * dtype.byte_size();
+            let mut target = output.view_mut();
+            target.shape = &shape;
+            target.strides = &strides;
+            target.byte_offset = 3 * dtype.byte_size();
+            assert!(onnx_runtime_ir::is_dense(source.shape, source.strides));
+            kernel.execute(&[source], &mut [target]).unwrap();
+            let actual = match dtype {
+                DataType::Float32 => output.to_f32(),
+                DataType::Float16 => output.to_f16_as_f32(),
+                _ => output.to_bf16_as_f32(),
+            };
+            assert_eq!(actual, [0., 0.5, 1., 0., 77., 77., 77., 77.]);
+        }
+    }
+
     #[test]
     fn clip_tensor_bounds() {
         let x = Owned::f32(&[3], &[-2., 0.5, 3.]);
@@ -1617,7 +1918,7 @@ mod tests {
 
     /// Proves the fast (non-MLAS) path fires on contiguous f32 input.
     ///
-    /// Calls `clip_contiguous_f32_fast` directly rather than going through
+    /// Calls `clip_dense` directly rather than going through
     /// `execute`, because with `--features mlas` the MLAS activation path runs
     /// first and returns, so the fast path would never be reached and the hit
     /// counter would never move. This test is about the fast path itself, so it
@@ -1635,12 +1936,9 @@ mod tests {
             min: None,
             max: None,
         };
-        let handled = clip_contiguous_f32_fast(
-            &kernel,
-            &[x.view(), lo.view(), hi.view()],
-            &mut y.view_mut(),
-        )
-        .unwrap();
+        let inputs = [x.view(), lo.view(), hi.view()];
+        validate_clip_storage::<f32>(&inputs, &y.view_mut()).unwrap();
+        let handled = clip_dense(&kernel, &inputs, &mut y.view_mut()).unwrap();
         assert!(handled, "fast path declined contiguous f32 input");
         let after = CLIP_F32_FAST_TEST_HITS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
@@ -1705,12 +2003,9 @@ mod tests {
             min: None,
             max: None,
         };
-        let handled = clip_contiguous_f32_fast(
-            &kernel,
-            &[x.view(), lo.view(), hi.view()],
-            &mut y.view_mut(),
-        )
-        .unwrap();
+        let inputs = [x.view(), lo.view(), hi.view()];
+        validate_clip_storage::<f32>(&inputs, &y.view_mut()).unwrap();
+        let handled = clip_dense(&kernel, &inputs, &mut y.view_mut()).unwrap();
         assert!(handled, "fast path declined contiguous f32 input");
         let after = CLIP_F32_FAST_TEST_HITS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
