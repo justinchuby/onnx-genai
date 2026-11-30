@@ -137,6 +137,9 @@ impl ExecutionProvider for ContextCountingCpu {
     fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
         self.cpu.shutdown()
     }
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        self.cpu.supports_overridable_initializer_inputs()
+    }
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         self.cpu.workspace_preparation_context()
     }
@@ -1115,7 +1118,14 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
     use onnx_runtime_memory_governor::{
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
     };
-    for (later_node, unknown_later) in [(false, false), (true, false), (true, true)] {
+    for (later_node, unknown_later, explicit_prepare) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
             inner: LedgerGovernor::new(LeaseLedger::new_for_device(
                 onnx_runtime_memory_api::DeviceKey::HOST,
@@ -1180,15 +1190,20 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
             value = output;
         }
         graph.add_output(value);
+        let metadata_queries = ep.metadata_queries.clone();
         let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
         let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
-        let report = executor
-            .prepare_with_device_bindings(&[("input", &input)], &mut [])
-            .unwrap();
-        assert!(matches!(
-            report,
-            WorkspacePreparationReport::Deferred { .. }
-        ));
+        if explicit_prepare {
+            let report = executor
+                .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                .unwrap();
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+        } else {
+            assert!(executor.workspace_collection_memo.is_none());
+        }
         if unknown_later {
             let error = executor.run(&[("input", &input)]).unwrap_err();
             assert!(error.to_string().contains("160"), "{error}");
@@ -1231,6 +1246,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         assert_eq!(books.used(Tier::Host), target + 160);
         assert_eq!(manager.process_used(Tier::Host), target);
         assert!(state.pending.lock().unwrap().is_none());
+        let queries = metadata_queries.load(Ordering::Relaxed);
         let callbacks = books.callbacks();
         let workspace_calls = calls.snapshot();
         for round in 0..16 {
@@ -1250,6 +1266,11 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
             calls.snapshot().0 - workspace_calls.0,
             16,
             "each Run checks out one pooled lane; later nodes must fit without another checkout"
+        );
+        assert_eq!(
+            metadata_queries.load(Ordering::Relaxed),
+            queries,
+            "warm automatic metadata hits must not re-query kernels"
         );
         assert_deferred_collection(&executor);
         drop(executor);
@@ -1612,4 +1633,79 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare() {
+    for overridable_weight in [false, true] {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: None,
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: queries.clone(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = block_context_graph(false);
+        let rows = graph.create_symbol(None);
+        for name in ["x", "router", "y"] {
+            let value = graph
+                .values
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some(name))
+                .map(|(id, _)| id)
+                .unwrap();
+            graph.value_mut(value).shape[0] = Dim::Symbolic(rows);
+        }
+        if overridable_weight {
+            let weight = graph
+                .values
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some("w1"))
+                .map(|(id, _)| id)
+                .unwrap();
+            graph.add_input(weight);
+        }
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut pointer = None;
+        let mut previous = None;
+        let mut previous_queries = 0;
+        for count in [1, 2, 2, 3, 1, 1] {
+            let x = Tensor::from_f32(&[count, 32], &vec![1.; count * 32]).unwrap();
+            let router = Tensor::from_f32(&[count, 4], &vec![0.; count * 4]).unwrap();
+            let visits = workspace_summary_visits_for_test();
+            let output = executor.run(&[("x", &x), ("router", &router)]).unwrap();
+            assert_eq!(output[0].to_vec_f32(), vec![32.; count * 64]);
+            if overridable_weight {
+                assert!(
+                    executor.workspace_collection_memo.is_none(),
+                    "mutable initializer inputs must not trigger repeated cold collections"
+                );
+            } else {
+                let memo = executor.workspace_collection_memo.as_ref().unwrap();
+                assert_eq!(
+                    *pointer.get_or_insert(Arc::as_ptr(memo)),
+                    Arc::as_ptr(memo),
+                    "dynamic roots patch the existing metadata collection"
+                );
+                assert_eq!(memo.collected.dependencies.binding(rows), Some(Some(count)));
+                assert!(executor.workspace_refresh.is_current());
+                if previous.is_some() {
+                    assert_eq!(
+                        workspace_summary_visits_for_test(),
+                        visits,
+                        "Deferred block metadata retains its summary without a full fold"
+                    );
+                }
+            }
+            let current_queries = queries.load(Ordering::Relaxed);
+            if previous == Some(count) {
+                assert_eq!(
+                    current_queries, previous_queries,
+                    "unchanged Runs reuse compiled metadata"
+                );
+            }
+            previous = Some(count);
+            previous_queries = current_queries;
+        }
+    }
 }

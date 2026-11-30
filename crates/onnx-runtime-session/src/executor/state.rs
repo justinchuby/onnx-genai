@@ -783,6 +783,8 @@ pub(crate) struct Executor {
     /// Present only during a scoped loan of the enclosing executor's actual
     /// workspace owners. This carries growth/capture policy, never raw addresses.
     pub(super) parent_workspace_policy: Option<ParentWorkspacePolicy>,
+    /// Build-time gate: graphs without root metadata sites keep the context-free fast path.
+    pub(super) has_workspace_metadata: bool,
     pub(super) workspace_collection_memo: Option<Arc<WorkspaceCollectionMemo>>,
     pub(super) workspace_refresh: WorkspaceRefreshFrontier,
     pub(super) workspace_node_locations: Vec<String>,
@@ -1030,6 +1032,18 @@ impl WorkspaceRefreshFrontier {
     }
     pub(super) fn is_current(&self) -> bool {
         !self.rebuild && self.dirty.is_empty()
+    }
+    pub(super) fn take_dirty_buffer(&mut self) -> Vec<WorkspaceSiteId> {
+        // A staged candidate is not yet a current execution certificate.
+        self.rebuild = true;
+        std::mem::take(&mut self.dirty)
+    }
+    pub(super) fn restore_dirty_buffer(&mut self, dirty: Vec<WorkspaceSiteId>) {
+        self.dirty = dirty;
+    }
+    pub(super) fn mark_current(&mut self) {
+        self.rebuild = false;
+        self.dirty.clear();
     }
     #[cfg(test)]
     pub(super) fn matched_for_test() -> Self {

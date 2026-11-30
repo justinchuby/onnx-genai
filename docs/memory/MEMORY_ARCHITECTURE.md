@@ -472,8 +472,9 @@ existing scope entry without graph traversal or allocation on dispatch.
 
 A real If test removes the prepared physical owner, then verifies that the child
 restores the enclosing 64-byte minimum before requesting its 160-byte weight
-payload, although its own minimum is only 8 bytes. Automatic dependency-aware
-profile refresh remains unfinished; Run does not add a whole-graph prepass.
+payload, although its own minimum is only 8 bytes. Eligible root Runs now
+refresh dependency-aware metadata as described below; stable hits do not add a
+whole-graph collection prepass.
 The ORT bridge currently supplies an unresolved floor.
 
 Root collection delegates each metadata node to one `collect_workspace_site`
@@ -525,7 +526,7 @@ not allocate a dirty list; once capacity is established, the list is reused.
 A Run without a collection keeps the prior fast path and skips the extra provider
 context query. This classification neither issues quota calls nor scans graph
 nodes. It gates reuse of the existing proof and selects root patches during
-explicit preparation. Automatic Run refresh remains unfinished.
+explicit preparation and eligible root Runs.
 
 Each registered site now retains one canonical preparation result. One checked
 constructor derives reservation peaks, retirement minima and a pending-site
@@ -576,6 +577,24 @@ do not issue quota calls. The 65-node regression also verifies zero full-summary
 visits for covered growth and a full fold for decreases; this is a traversal
 measurement, not a latency or RSS benchmark. Nested changes and context/configuration changes still use full cold
 collection; temporary nested estimates never gain retirement permission.
+Root Eager Runs with synchronous Host workspace support now publish metadata
+without requiring explicit prepare. The build-time root Metadata-site gate keeps
+graphs without such sites off the additional context path. Borrowed lanes,
+pinned/captured execution and overridable initializer inputs do not automatically
+collect; the latter still lacks a reusable override-fact certificate. After
+initial compilation, collection runs before artifact-use acquisition. A new
+candidate can register producers, so finalization is checked again before use.
+Stable metadata hits neither query kernel workspace metadata nor finalize again.
+Collection publishes no physical ownership and reserves no preferred workspace;
+HostAdmission still establishes the minimum before weights and upgrades only
+after weight funding. Automatic refresh preserves optional-refusal history.
+Dirty selection reuses the frontier's Vec, including ordinary error returns;
+publication alone restores current status. Actual context/instance checks remain
+at dispatch and child inheritance. Dynamic block-shape tests exercise Run-only
+root patches; cold admission tests compare explicit preparation with no prepare,
+retain later-site minima, reject unknown successors and check warm quota/query
+stability. These counters do not establish inference latency or RSS gains.
+
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. A

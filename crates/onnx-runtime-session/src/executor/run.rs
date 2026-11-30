@@ -181,17 +181,6 @@ impl Executor {
         });
         let bindings = self.bind_symbols(inputs, external)?;
         self.validate_required_inputs(inputs, external)?;
-        // Validate once per root Run, never scan the graph on the dispatch path.
-        // Child metadata can add a lower bound; inherited permission remains retained.
-        // reset_run_state already invalidated the frontier. Preserve the
-        // no-collection fast path without an EP context/TLS query.
-        if self.workspace_collection_memo.is_some() {
-            self.update_workspace_refresh_frontier(
-                &bindings,
-                external,
-                self.ep.workspace_preparation_context().read(),
-            );
-        }
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
         let decode_memo_eligible = self.decode_memo_eligible(mode, nested)
@@ -223,6 +212,36 @@ impl Executor {
         // provider terminal outcome. Pending or failed finalization returns
         // before buffers are bound and before eager, capture, or replay work.
         self.ensure_provider_artifacts_ready(&resolved)?;
+        // Compilation/finalization can retire a previously witnessed instance.
+        // Refresh only after those mutations, before dispatch can consume a floor.
+        if !nested
+            && mode == RunMode::Eager
+            && self.has_workspace_metadata
+            && self.overridable_inputs.is_empty()
+            && self.parent_workspace_policy.is_none()
+            && !self.pin_workspace_lane
+            && matches!(self.workspace_replacement(), WorkspaceReplacement::Allowed)
+            && self.ep.synchronous_host_workspace().is_some()
+        {
+            if self.refresh_workspace_metadata_for_run(&bindings, external)? {
+                // Collection can compile a bounded specialization and register
+                // another producer. Finalize it before acquiring artifact use;
+                // recompiling actual shapes here would alternate the bindings.
+                self.provider_artifact_readiness.finalize_if_needed(
+                    self.ep.as_ref(),
+                    self.artifact_config,
+                    &self.graph,
+                    &self.finalized_expert_banks,
+                )?;
+            }
+        } else if self.workspace_collection_memo.is_some() {
+            // Preserve existing proof classification for capture and borrowed lanes.
+            self.update_workspace_refresh_frontier(
+                &bindings,
+                external,
+                self.ep.workspace_preparation_context().read(),
+            );
+        }
         let route_residency = self
             .provider_artifact_readiness
             .route_residency(self.ep.name(), self.instance_id)?;

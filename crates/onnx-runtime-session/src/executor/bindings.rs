@@ -726,6 +726,24 @@ impl Executor {
             .report())
     }
 
+    /// Publish metadata only: Run does not promise or reserve physical capacity.
+    /// Actual Host admission still establishes minimum workspace before weights
+    /// and negotiates optional capacity afterward. Do not reset refusal history.
+    pub(super) fn refresh_workspace_metadata_for_run(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+    ) -> Result<bool> {
+        let context = self.ep.workspace_preparation_context().read();
+        if let Some(candidate) = self.workspace_collection_candidate(symbols, external, context)? {
+            self.publish_workspace_candidate(external, context, candidate)?;
+            self.workspace_refresh.mark_current();
+            return Ok(true);
+        }
+        self.workspace_refresh.mark_current();
+        Ok(false)
+    }
+
     /// None is a matching metadata collection, including a Partial plan. No
     /// owner/admission promise is made; callers choose their reservation phase.
     pub(super) fn workspace_collection_candidate(
@@ -743,7 +761,7 @@ impl Executor {
                     .as_ref()
                     .expect("matching collection"),
             );
-            let mut dirty = Vec::new();
+            let mut dirty = self.workspace_refresh.take_dirty_buffer();
             base.collected
                 .dependencies
                 .changed_sites(symbols, &mut dirty);
@@ -754,59 +772,64 @@ impl Executor {
                     .iter()
                     .all(|site| base.collected.dependencies.root_plan_index(*site).is_some())
             {
-                let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-                let mut builder = WorkspaceCollectionBuilder::default();
-                let mut updates = Vec::with_capacity(dirty.len());
-                for original in dirty {
-                    let node = base.collected.dependencies.site(original).node;
-                    let pi = base
-                        .collected
-                        .dependencies
-                        .root_plan_index(original)
-                        .expect("root patch has a plan index");
-                    if self.plan.get(pi).map(|entry| entry.node_id) != Some(node) {
-                        return Err(SessionError::Internal(format!(
-                            "workspace patch plan index {pi} no longer names node #{}; rebuild preparation before reusing the dependency index",
-                            node.0
-                        )));
+                let result = (|| {
+                    let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+                    let mut builder = WorkspaceCollectionBuilder::default();
+                    let mut updates = Vec::with_capacity(dirty.len());
+                    for &original in &dirty {
+                        let node = base.collected.dependencies.site(original).node;
+                        let pi = base
+                            .collected
+                            .dependencies
+                            .root_plan_index(original)
+                            .expect("root patch has a plan index");
+                        if self.plan.get(pi).map(|entry| entry.node_id) != Some(node) {
+                            return Err(SessionError::Internal(format!(
+                                "workspace patch plan index {pi} no longer names node #{}; rebuild preparation before reusing the dependency index",
+                                node.0
+                            )));
+                        }
+                        let bindings = RecordedWorkspaceSymbols::new(
+                            symbols,
+                            &reads,
+                            WorkspaceSiteRegistration::Root {
+                                plan_index: pi,
+                                node,
+                            },
+                        );
+                        let preparation = self.collect_workspace_site(
+                            pi,
+                            bindings.site,
+                            &bindings,
+                            external,
+                            workspace_context,
+                            &mut builder,
+                        )?;
+                        updates.push(WorkspaceSiteUpdate {
+                            original,
+                            candidate: bindings.site,
+                            preparation,
+                            key: self.kernel_bindings[pi].clone(),
+                        });
                     }
-                    let bindings = RecordedWorkspaceSymbols::new(
-                        symbols,
-                        &reads,
-                        WorkspaceSiteRegistration::Root {
-                            plan_index: pi,
-                            node,
-                        },
-                    );
-                    let preparation = self.collect_workspace_site(
-                        pi,
-                        bindings.site,
-                        &bindings,
-                        external,
-                        workspace_context,
-                        &mut builder,
-                    )?;
-                    updates.push(WorkspaceSiteUpdate {
-                        original,
-                        candidate: bindings.site,
-                        preparation,
-                        key: self.kernel_bindings[pi].clone(),
-                    });
-                }
-                let validity = builder.finish()?;
-                for update in &mut updates {
-                    if !validity.covers_site(update.candidate) {
-                        update.key = None;
+                    let validity = builder.finish()?;
+                    for update in &mut updates {
+                        if !validity.covers_site(update.candidate) {
+                            update.key = None;
+                        }
                     }
-                }
-                return WorkspaceCollectionPatch::new(
-                    base,
-                    updates,
-                    reads.into_inner().finish(),
-                    validity,
-                )
-                .map(|patch| Some(WorkspaceCollectionCandidate::Patch(patch)));
+                    WorkspaceCollectionPatch::new(
+                        base,
+                        updates,
+                        reads.into_inner().finish(),
+                        validity,
+                    )
+                    .map(|patch| Some(WorkspaceCollectionCandidate::Patch(patch)))
+                })();
+                self.workspace_refresh.restore_dirty_buffer(dirty);
+                return result;
             }
+            self.workspace_refresh.restore_dirty_buffer(dirty);
         }
         self.collect_workspace_requirements(symbols, external, workspace_context)
             .map(|collected| Some(WorkspaceCollectionCandidate::Full(collected)))

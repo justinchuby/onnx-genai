@@ -1504,6 +1504,9 @@ impl Executor {
             }),
             value_shapes,
             value_dtypes,
+            has_workspace_metadata: plan.iter().any(|entry| {
+                entry.workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::Metadata
+            }),
             plan,
             input_index,
             supplied_host_inputs,
