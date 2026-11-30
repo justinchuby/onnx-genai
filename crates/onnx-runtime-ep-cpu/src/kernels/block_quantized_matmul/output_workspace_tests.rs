@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::testutil::InitialWorkspaceForTest;
 use crate::kernels::testutil::Owned;
 use onnx_runtime_ep_api::DevicePtrMut;
 
@@ -10,7 +11,7 @@ fn kernel(arithmetic: ActivationArithmetic, dense: bool) -> BlockQuantizedMatMul
         arithmetic,
         packed_b_constant: dense,
         weight_identity: DenseWeightIdentity::default(),
-        prepared_projection: std::cell::Cell::new(None),
+        prepared_projection: std::cell::RefCell::new(None),
         weight_cache: WeightCache::new(Default::default(), if dense { 1 << 20 } else { 0 }),
     }
 }
@@ -37,7 +38,7 @@ fn prepare(k: &BlockQuantizedMatMulKernel, inputs: &[TensorView]) -> WorkspaceRe
         .collect::<Vec<_>>();
     k.workspace_requirement_for_execution(inputs, &[], &facts, &[], None)
         .unwrap()
-        .require_ready()
+        .initial_requirement()
         .unwrap()
 }
 
@@ -88,7 +89,7 @@ fn dense_hit_does_not_initialize_or_write_the_projection_region() {
                 .cast::<u8>()
                 .write_bytes(0xff, regions[1].bytes())
         };
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+        k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
             .unwrap();
         check(&y);
         // SAFETY: execution is synchronous and every canary byte was initialized.
@@ -117,8 +118,12 @@ fn streamed_and_q8_results_overwrite_dirty_workspace_on_every_dispatch() {
         for poison in [u128::MAX, 0xcccccccccccccccccccccccccccccccc] {
             backing.fill(poison);
             prepare(&k, &inputs);
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
-                .unwrap();
+            k.execute_admitted_with_workspace(
+                &inputs,
+                &mut [y.view_mut()],
+                Some(view(&mut backing)),
+            )
+            .unwrap();
             check(&y);
         }
         assert_eq!(k.weight_cache.activity(), (0, 0));
@@ -168,14 +173,9 @@ fn full_composite_binding_refuses_before_any_source_materialization() {
             };
             let mut y = Owned::f32(&[2, 2], &[37.; 4]);
             let error = k
-                .execute_with_workspace(&inputs, &mut [y.view_mut()], workspace)
+                .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], workspace)
                 .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("BlockQuantizedMatMul execution workspace binding"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("workspace needs"), "{error}");
             assert_eq!(y.to_f32(), [37.; 4]);
             assert!(backing.iter().all(|&v| v == 91));
             assert_eq!(k.weight_cache.activity(), (0, 0));
@@ -196,7 +196,7 @@ fn partial_q8_conversion_failure_keeps_y_and_retries_with_a_fresh_plan() {
     let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::f32(&[2, 2], &[37.; 4]);
     let error = k
-        .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+        .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
         .unwrap_err();
     assert!(
         error.to_string().contains("grouped row 1 block 0"),
@@ -205,12 +205,12 @@ fn partial_q8_conversion_failure_keeps_y_and_retries_with_a_fresh_plan() {
     assert_eq!(y.to_f32(), [37.; 4]);
     let good = f.iter().map(Owned::view).collect::<Vec<_>>();
     let error = k
-        .execute_with_workspace(&good, &mut [y.view_mut()], Some(view(&mut backing)))
+        .execute_admitted_with_workspace(&good, &mut [y.view_mut()], Some(view(&mut backing)))
         .unwrap_err();
     assert!(error.to_string().contains("absent or consumed"), "{error}");
     assert_eq!(y.to_f32(), [37.; 4]);
     prepare(&k, &good);
-    k.execute_with_workspace(&good, &mut [y.view_mut()], Some(view(&mut backing)))
+    k.execute_admitted_with_workspace(&good, &mut [y.view_mut()], Some(view(&mut backing)))
         .unwrap();
     check(&y);
 }
@@ -259,7 +259,7 @@ fn output_publication_protects_every_source_under_exact_and_shifted_aliases() {
                 );
                 let req = prepare(&k, &inputs);
                 let mut scratch = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
-                k.execute_with_workspace(
+                k.execute_admitted_with_workspace(
                     &inputs,
                     std::slice::from_mut(&mut y),
                     Some(view(&mut scratch)),
@@ -307,13 +307,13 @@ fn checked_result_layout_and_empty_execution_keep_shape_guards() {
             "zero rows must need no admitted backing"
         );
         let mut y = Owned::zeros_f32(&[0, 2]);
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], None)
+        k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], None)
             .unwrap();
         let mut unreadable = inputs;
         unreadable[1].data = onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(4096));
         unreadable[1].strides = &[68, 68, 2];
         assert_eq!(prepare(&k, &unreadable).capacity.minimum(), 0);
-        k.execute_with_workspace(&unreadable, &mut [y.view_mut()], None)
+        k.execute_admitted_with_workspace(&unreadable, &mut [y.view_mut()], None)
             .unwrap();
         let (base, _) = k
             .execution_workspace_layout(2, plan, 0, InputStaging::default())
@@ -332,7 +332,7 @@ fn checked_result_layout_and_empty_execution_keep_shape_guards() {
         prepare(&k, &inputs);
         let mut wrong_empty = Owned::zeros_f32(&[0]);
         let error = k
-            .execute_with_workspace(&inputs, &mut [wrong_empty.view_mut()], None)
+            .execute_admitted_with_workspace(&inputs, &mut [wrong_empty.view_mut()], None)
             .unwrap_err();
         assert!(error.to_string().contains("Y must have shape"), "{error}");
 
@@ -342,7 +342,7 @@ fn checked_result_layout_and_empty_execution_keep_shape_guards() {
         prepare(&k, &inputs);
         let mut wrong_rank = Owned::f32(&[4], &[37.; 4]);
         let error = k
-            .execute_with_workspace(&inputs, &mut [wrong_rank.view_mut()], None)
+            .execute_admitted_with_workspace(&inputs, &mut [wrong_rank.view_mut()], None)
             .unwrap_err();
         assert!(error.to_string().contains("Y must have shape"), "{error}");
         assert_eq!(wrong_rank.to_f32(), [37.; 4]);
@@ -376,7 +376,7 @@ fn partial_projection_failure_keeps_y_after_staging_was_written() {
         let regions = layout.bind(Some(view(&mut backing))).unwrap();
         let mut y = Owned::f32(&[1, 2], &[37.; 2]);
         let error = k
-            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+            .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
             .unwrap_err();
         assert!(
             error.to_string().contains("weight output 1 block 0"),
@@ -390,7 +390,7 @@ fn partial_projection_failure_keeps_y_after_staging_was_written() {
         let good = Owned::u8(&[2, 1, 34], &packed);
         let inputs = [x.view(), good.view()];
         prepare(&k, &inputs);
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+        k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
             .unwrap();
         assert_eq!(y.to_f32(), [4064.; 2]);
     });
@@ -435,7 +435,7 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
             let req = k
                 .workspace_requirement_for_execution(&views, &[], &facts, &[], Some(cached))
                 .unwrap()
-                .require_ready()
+                .initial_requirement()
                 .unwrap();
             let base = *contiguous_bytes.get_or_insert(req.capacity.minimum());
             assert_eq!(
@@ -456,8 +456,12 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
                 .unwrap();
             let regions = layout.bind(Some(view(&mut backing))).unwrap();
             let (hits, builds) = k.weight_cache.activity();
-            k.execute_with_workspace(&views, &mut [y.view_mut()], Some(view(&mut backing)))
-                .unwrap();
+            k.execute_admitted_with_workspace(
+                &views,
+                &mut [y.view_mut()],
+                Some(view(&mut backing)),
+            )
+            .unwrap();
             check(&y);
             if dense && iteration == 2 {
                 assert_eq!(
@@ -481,7 +485,7 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
                 .to_string()
                 .contains("packed_B")
         );
-        assert!(k.prepared_projection.get().is_none());
+        assert!(k.prepared_projection.borrow().is_none());
     }
 }
 
@@ -502,10 +506,10 @@ fn short_composite_rejects_before_reading_strided_packed_payload() {
         req.capacity.minimum() as usize - 1,
     );
     assert!(
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+        k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
             .unwrap_err()
             .to_string()
-            .contains("workspace binding")
+            .contains("workspace needs")
     );
     assert_eq!(y.to_f32(), [37.; 4]);
     assert_eq!(k.weight_cache.activity(), (0, 0));
@@ -550,7 +554,7 @@ fn strided_packed_source_can_overlap_final_output_in_either_direction() {
             );
             let req = prepare(&k, &inputs);
             let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
-            k.execute_with_workspace(
+            k.execute_admitted_with_workspace(
                 &inputs,
                 std::slice::from_mut(&mut y),
                 Some(view(&mut backing)),
@@ -645,7 +649,7 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                     backing.fill(poison);
                     prepare(&k, &inputs);
                     let before = k.weight_cache.activity();
-                    k.execute_with_workspace(
+                    k.execute_admitted_with_workspace(
                         &inputs,
                         &mut [y.view_mut()],
                         Some(view(&mut backing)),
@@ -695,10 +699,10 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
             req.capacity.minimum() as usize - 1,
         );
         assert!(
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+            k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
                 .unwrap_err()
                 .to_string()
-                .contains("workspace binding")
+                .contains("workspace needs")
         );
         assert_eq!(y.bytes, float_owner(dtype, &[2, 2], &[37.; 4]).bytes);
         assert!(backing.iter().all(|&v| v == u128::MAX));
@@ -708,7 +712,7 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
         inputs[0].shape = &[0, 32];
         assert_eq!(prepare(&k, &inputs).capacity.minimum(), 0);
         let mut empty = float_owner(dtype, &[0, 2], &[]);
-        k.execute_with_workspace(&inputs, &mut [empty.view_mut()], None)
+        k.execute_admitted_with_workspace(&inputs, &mut [empty.view_mut()], None)
             .unwrap();
         let metadata = inputs
             .iter()
@@ -722,7 +726,7 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
             error.to_string().contains("bias") && error.to_string().contains("Host"),
             "{error}"
         );
-        assert!(k.prepared_projection.get().is_none());
+        assert!(k.prepared_projection.borrow().is_none());
     }
 }
 
@@ -781,7 +785,7 @@ fn converted_inputs_keep_exact_and_shifted_output_aliases_safe() {
                     let req = prepare(&k, &inputs);
                     let mut scratch =
                         vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
-                    k.execute_with_workspace(
+                    k.execute_admitted_with_workspace(
                         &inputs,
                         std::slice::from_mut(&mut y),
                         Some(view(&mut scratch)),
@@ -828,7 +832,7 @@ fn cached_metadata_refines_actual_input_layout_and_failed_views_revoke_the_plan(
         let req = k
             .workspace_requirement_for_execution(&inputs, &[], &metadata, &[], Some(cached))
             .unwrap()
-            .require_ready()
+            .initial_requirement()
             .unwrap();
         assert_eq!(
             req.capacity.minimum(),
@@ -836,7 +840,7 @@ fn cached_metadata_refines_actual_input_layout_and_failed_views_revoke_the_plan(
         );
         let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
         let mut y = Owned::zeros_f32(&[2, 2]);
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+        k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
             .unwrap();
         check(&y);
     }
@@ -849,5 +853,203 @@ fn cached_metadata_refines_actual_input_layout_and_failed_views_revoke_the_plan(
             .to_string()
             .contains("A")
     );
-    assert!(k.prepared_projection.get().is_none());
+    assert!(k.prepared_projection.borrow().is_none());
+}
+
+// Use the actual pool/service and Block cache; no synthetic admission kernel.
+#[test]
+fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() {
+    use crate::kernels::testutil::RecordingGovernor;
+    use onnx_runtime_ep_api::{
+        ExecutionProvider, WorkspaceAdmissionRequest, WorkspaceAllocation,
+        WorkspaceExecutionPreparation, WorkspaceTightFloor,
+    };
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+    };
+
+    fn resolve<'k>(
+        kernel: &'k BlockQuantizedMatMulKernel,
+        cpu: &crate::CpuExecutionProvider,
+        inputs: &[TensorView],
+        slot: &mut Option<WorkspaceAllocation>,
+        preparation: WorkspaceExecutionPreparation,
+        minimum: WorkspaceRequirement,
+    ) -> Result<onnx_runtime_ep_api::ResolvedWorkspace<'k>> {
+        let service = cpu.synchronous_host_workspace().unwrap();
+        preparation.resolve_execution(
+            kernel,
+            inputs,
+            Some(service.execution_proof()),
+            WorkspaceTightFloor::Known(minimum),
+            |request| -> Result<_> {
+                if let WorkspaceAdmissionRequest::Tight(target) = request {
+                    let requirement = target.requirement();
+                    *slot = Some(service.replace_tight(
+                        slot,
+                        requirement.capacity.minimum(),
+                        requirement.alignment,
+                        requirement.role(),
+                    )?);
+                }
+                let owner = slot
+                    .as_mut()
+                    .expect("fixture owns an active physical workspace");
+                Ok(Some(WorkspaceView::new(
+                    DevicePtrMut(owner.as_mut_ptr()),
+                    owner.len(),
+                )))
+            },
+        )
+    }
+    let sizing = kernel(ActivationArithmetic::Float32, true);
+    let x = Owned::f32(&[2, 32], &[1.; 64]);
+    let mut bytes = [1u8; 68];
+    for block in bytes.chunks_exact_mut(34) {
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    }
+    let packed = Owned::u8(&[2, 1, 34], &bytes);
+    let inputs = [x.view(), packed.view()];
+    let minimum = prepare(&sizing, &inputs);
+    let dense_bytes = 32 * 2 * std::mem::size_of::<f32>();
+    let budget = minimum.capacity.minimum() + dense_bytes as u64;
+    let books = RecordingGovernor::new_host(budget);
+    let memory = books.weight_memory(HolderId::new(91));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
+    let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+    let cpu = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+    let k = BlockQuantizedMatMulKernel {
+        k: 32,
+        n: 2,
+        format: BlockFormat::Q8_0,
+        arithmetic: ActivationArithmetic::Float32,
+        packed_b_constant: true,
+        weight_identity: DenseWeightIdentity::default(),
+        prepared_projection: std::cell::RefCell::new(None),
+        weight_cache: WeightCache::new(memory, dense_bytes),
+    };
+    let mut slot = Some(
+        cpu.allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(budget),
+            minimum.alignment,
+            minimum.role(),
+        )
+        .unwrap(),
+    );
+    let historical = manager.snapshot().unwrap().allocations[0].identity;
+    let facts = inputs
+        .iter()
+        .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+        .collect::<Vec<_>>();
+    let preparation = k
+        .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
+        .unwrap();
+    assert!(matches!(
+        preparation,
+        WorkspaceExecutionPreparation::HostAdmission(_)
+    ));
+    let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
+    assert_eq!(
+        slot.as_ref().unwrap().len() as u64,
+        minimum.capacity.minimum()
+    );
+    let allocations = manager.snapshot().unwrap().allocations;
+    assert_eq!(allocations.len(), 1);
+    assert_ne!(allocations[0].identity, historical);
+    assert_eq!(manager.process_used(Tier::Host), minimum.capacity.minimum());
+    assert_eq!(books.used(Tier::Host), budget);
+    assert_eq!(
+        k.weight_cache.stats(),
+        (0, 0),
+        "admission alone must not decode/publish payload"
+    );
+    assert_eq!(k.weight_cache.activity(), (0, 0));
+    // Abandoning the dispatch returns its cold ticket and opens the fill gate.
+    drop(resolved);
+    assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
+    assert!(k.prepared_projection.borrow().is_none());
+
+    let preparation = k
+        .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
+        .unwrap();
+    let counts = (books.claims(), books.releases());
+    let short = WorkspaceView::new(
+        DevicePtrMut(slot.as_mut().unwrap().as_mut_ptr()),
+        minimum.capacity.minimum() as usize - 1,
+    );
+    let error = preparation
+        .resolve_execution(
+            &k,
+            &inputs,
+            Some(cpu.synchronous_host_workspace().unwrap().execution_proof()),
+            WorkspaceTightFloor::Known(minimum),
+            |_| -> Result<_> { Ok(Some(short)) },
+        )
+        .err()
+        .expect("short Host offer must fail before admission");
+    assert!(error.to_string().contains("workspace needs"), "{error}");
+    assert_eq!((books.claims(), books.releases()), counts);
+    assert_eq!(k.weight_cache.stats(), (0, 0));
+
+    let preparation = k
+        .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
+        .unwrap();
+    let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
+    let mut wrong = Owned::f32(&[1, 2], &[37.; 2]);
+    let error = k
+        .execute_with_workspace(&inputs, &mut [wrong.view_mut()], resolved.view())
+        .unwrap_err();
+    assert!(error.to_string().contains("Y must have shape"), "{error}");
+    assert_eq!(wrong.to_f32(), [37.; 2]);
+    assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
+    assert_eq!(k.weight_cache.stats(), (0, 0));
+    drop(resolved);
+
+    let mut y = Owned::f32(&[2, 2], &[37.; 4]);
+    let preparation = k
+        .workspace_requirement_for_execution(&inputs, &[y.view_mut()], &facts, &[], None)
+        .unwrap();
+    let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
+    k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
+        .unwrap();
+    drop(resolved);
+    assert_eq!(y.to_f32(), [32.; 4]);
+    assert_eq!(k.weight_cache.stats(), (1, dense_bytes));
+    assert_eq!(k.weight_cache.activity().1, 1);
+    // These counters cover the governed weight/workspace authority. Owning
+    // GEMM backend scratch is unchanged and is not attributed by this probe.
+    let counts = (books.claims(), books.releases());
+    for factor in 1..=4 {
+        let x = Owned::f32(&[2, 32], &[factor as f32 / 4.; 64]);
+        let inputs = [x.view(), packed.view()];
+        let facts = inputs
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+            .collect::<Vec<_>>();
+        let preparation = k
+            .workspace_requirement_for_execution(&inputs, &[y.view_mut()], &facts, &[], None)
+            .unwrap();
+        let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
+        k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
+            .unwrap();
+        drop(resolved);
+        assert_eq!(y.to_f32(), [8. * factor as f32; 4]);
+        assert_eq!(
+            (books.claims(), books.releases()),
+            counts,
+            "warm cache and already owned workspace must not negotiate quota"
+        );
+    }
+    assert_eq!(k.weight_cache.activity().1, 1);
+    drop(k);
+    assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
+    cpu.deallocate_workspace(slot.take().unwrap()).unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }

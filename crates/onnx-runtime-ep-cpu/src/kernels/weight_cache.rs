@@ -227,7 +227,9 @@ pub(super) struct WeightBuildTicket<K, P> {
 
 pub(super) enum WeightPreparation<K, P> {
     Ready(LoadedWeights<P>),
-    Build(WeightBuildTicket<K, P>),
+    // Cold owned key groups can be much larger than a warm reader. Keep that
+    // metadata indirect; hits and refusals do not allocate a ticket box.
+    Build(Box<WeightBuildTicket<K, P>>),
     Declined(MemoryError),
 }
 
@@ -478,7 +480,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             WeightAdmission::Granted(grant) => grant,
             WeightAdmission::Declined(reason) => return Ok(WeightPreparation::Declined(reason)),
         };
-        Ok(WeightPreparation::Build(WeightBuildTicket {
+        Ok(WeightPreparation::Build(Box::new(WeightBuildTicket {
             values,
             specs: specs
                 .iter()
@@ -493,7 +495,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             grant,
             _fill: fill,
             _memory: self.memory.clone(),
-        }))
+        })))
     }
 
     /// Immediate callers use the same admission ticket as staged preparation.
@@ -506,7 +508,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
     ) -> Result<WeightLoad<P>> {
         match self.prepare_group(specs)? {
             WeightPreparation::Ready(loaded) => Ok(WeightLoad::Ready(loaded)),
-            WeightPreparation::Build(ticket) => ticket
+            WeightPreparation::Build(ticket) => (*ticket)
                 .build(|index, _bytes| build(index))
                 .map(WeightLoad::Ready),
             WeightPreparation::Declined(reason) => Ok(WeightLoad::Declined(reason)),
@@ -723,7 +725,7 @@ impl<K: WeightCacheKey, T: Copy + Default + Send + Sync + 'static> WeightPrepara
             Self::Ready(loaded) => Ok(WeightLoad::Ready(loaded)),
             Self::Declined(reason) => Ok(WeightLoad::Declined(reason)),
             Self::Build(ticket) => {
-                ticket.build(|index, bytes| {
+                (*ticket).build(|index, bytes| {
                     let elements = bytes / std::mem::size_of::<T>();
                     let mut payload = Vec::new();
                     payload.try_reserve_exact(elements).map_err(|error| EpError::KernelFailed(format!(
@@ -850,7 +852,7 @@ mod tests {
             WeightPreparation::Build(ticket) => ticket,
             _ => panic!("abandonment must not publish or negatively cache the miss"),
         };
-        let loaded = ticket
+        let loaded = (*ticket)
             .build(|_, bytes| {
                 assert_eq!(bytes, 16);
                 Ok(vec![3.0; 4])
@@ -884,7 +886,7 @@ mod tests {
             panic!("cold miss must be admitted")
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = ticket.build(|_, _| -> Result<Vec<f32>> { panic!("test builder unwind") });
+            let _ = (*ticket).build(|_, _| -> Result<Vec<f32>> { panic!("test builder unwind") });
         }));
         assert!(result.is_err());
         assert_eq!(governor.used(Tier::Host), 0);

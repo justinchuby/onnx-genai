@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::testutil::InitialWorkspaceForTest;
 use crate::kernels::testutil::{Owned, PreparedTestKernel, Repacked};
 use onnx_runtime_ep_api::DevicePtrMut;
 use onnx_runtime_ir::{Attribute, NodeId};
@@ -74,7 +75,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                     format: BlockFormat::Q8_0,
                     packed_b_constant: true,
                     weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
+                    prepared_projection: std::cell::RefCell::new(None),
                     weight_cache: WeightCache::new(Default::default(), 1 << 20),
                 };
                 let mut y = match dtype {
@@ -118,7 +119,7 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         format: BlockFormat::Q8_0,
         packed_b_constant: false,
         weight_identity: DenseWeightIdentity::default(),
-        prepared_projection: std::cell::Cell::new(None),
+        prepared_projection: std::cell::RefCell::new(None),
         weight_cache: WeightCache::new(Default::default(), 1 << 20),
     };
     let a = Owned::f32(&[1, 32], &[1.; 32]);
@@ -148,10 +149,10 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         kernel
             .workspace_requirement_for_execution(&views, &[y.view_mut()], &metadata, &[], None)
             .unwrap()
-            .require_ready()
+            .initial_requirement()
             .unwrap();
         let error = kernel
-            .execute_with_workspace(&views, &mut [y.view_mut()], workspace)
+            .execute_admitted_with_workspace(&views, &mut [y.view_mut()], workspace)
             .unwrap_err();
         assert!(
             error

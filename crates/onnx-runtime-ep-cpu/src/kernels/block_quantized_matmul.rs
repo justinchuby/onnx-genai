@@ -8,7 +8,9 @@
 //! block dots and caller-owned activation scratch; it never selects dense-f32
 //! compute based on cache admission.
 
-use super::weight_cache::{WeightCache, WeightCacheStatus, WeightLoad, WeightSpec};
+use super::weight_cache::{
+    WeightCache, WeightCacheStatus, WeightLoad, WeightPreparation, WeightSpec,
+};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -229,6 +231,33 @@ impl InputStaging {
     }
 }
 
+enum DenseAdmission {
+    Streamed,
+    Required {
+        bytes: usize,
+        ticket: Option<WeightPreparation<DenseWeightCacheKey, Vec<f32>>>,
+    },
+}
+struct PreparedProjection {
+    projection: PackedProjectionPlan,
+    requirement: WorkspaceRequirement,
+    dense: DenseAdmission,
+}
+impl PreparedProjection {
+    fn preparation(&self) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(match self.dense {
+            DenseAdmission::Streamed => {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement)
+            }
+            DenseAdmission::Required { .. } => {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(
+                    onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement)?,
+                )
+            }
+        })
+    }
+}
+
 pub struct BlockQuantizedMatMulKernel {
     k: usize,
     n: usize,
@@ -236,7 +265,7 @@ pub struct BlockQuantizedMatMulKernel {
     arithmetic: ActivationArithmetic,
     packed_b_constant: bool,
     weight_identity: DenseWeightIdentity,
-    prepared_projection: std::cell::Cell<Option<PackedProjectionPlan>>,
+    prepared_projection: std::cell::RefCell<Option<PreparedProjection>>,
     weight_cache: WeightCache<DenseWeightCacheKey>,
 }
 
@@ -282,7 +311,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             arithmetic,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::new(
                 self.memory.clone(),
                 if node
@@ -341,7 +370,8 @@ impl Kernel for BlockQuantizedMatMulKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
-        self.prepared_projection.set(None);
+        let previous = self.prepared_projection.borrow_mut().take();
+        drop(previous);
         let rows = self.metadata_rows(metadata)?;
         let packed_bytes = self.packed_lane_bytes(rows, inputs)?;
         let activation = inputs.first().filter(|v| !v.is_absent()).ok_or_else(|| error("live workspace planning needs activation A; bind its Host tensor view before admission"))?;
@@ -353,10 +383,105 @@ impl Kernel for BlockQuantizedMatMulKernel {
             .transpose()?;
         let staging = InputStaging::for_sources(rows, &activation, bias.as_ref());
         let (plan, requirement) = self.plan_workspace(rows, packed_bytes, staging)?;
-        self.prepared_projection.set(Some(plan));
-        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+        let dense = if rows > 0 && self.arithmetic == ActivationArithmetic::Float32 {
+            let bytes = self.k.checked_mul(self.n).and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+                .ok_or_else(|| error(format!("dense weight byte count exceeds addressability for K={}, N={}; reduce projection dimensions", self.k, self.n)))?;
+            if bytes > 0
+                && bytes <= self.weight_cache.byte_limit()
+                && requirement.capacity.minimum() > 0
+            {
+                DenseAdmission::Required {
+                    bytes,
+                    ticket: None,
+                }
+            } else {
+                DenseAdmission::Streamed
+            }
+        } else {
+            DenseAdmission::Streamed
+        };
+        let prepared = PreparedProjection {
+            projection: plan,
             requirement,
-        ))
+            dense,
+        };
+        let preparation = prepared.preparation()?;
+        *self.prepared_projection.borrow_mut() = Some(prepared);
+        Ok(preparation)
+    }
+
+    fn prepare_host_workspace_admission(
+        &self,
+        inputs: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionAttempt, HostAdmissionDecision};
+        let (bytes, previous_ticket) = {
+            let mut prepared = self.prepared_projection.borrow_mut();
+            let prepared = prepared.as_mut().ok_or_else(|| error("Host admission has no live projection plan; prepare current inputs before admitting weights"))?;
+            let DenseAdmission::Required { bytes, ticket } = &mut prepared.dense else {
+                return Err(error(
+                    "Host admission was requested for a streamed-only plan; use its Ready workspace preparation",
+                ));
+            };
+            // Return the previous grant/fill permit before asking this cache
+            // again. Cold tickets are owned and deliberately non-reentrant.
+            (*bytes, ticket.take())
+        };
+        drop(previous_ticket);
+        let packed = inputs.get(1).filter(|v| !v.is_absent()).ok_or_else(|| {
+            error(
+                "Host dense admission needs present packed_B storage; bind the packed weight view",
+            )
+        })?;
+        let source = PackedByteSource::full(OP, packed)?;
+        let key = if self.packed_b_constant {
+            Some(self.weight_identity.resolve(
+                packed,
+                self.format,
+                self.k,
+                self.n,
+                0,
+                None,
+                || source.digest(),
+            )?)
+        } else {
+            None
+        };
+        let preparation = self.weight_cache.prepare_group(&[match key.as_deref() {
+            Some(key) => WeightSpec::cached(key)?,
+            None => WeightSpec::transient(bytes),
+        }])?;
+        if matches!(
+            &preparation,
+            WeightPreparation::Declined(
+                onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+                    | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. }
+            )
+        ) && attempt == HostAdmissionAttempt::CurrentOwner
+            && offer.tight_target().is_some()
+        {
+            return Ok(HostAdmissionDecision::RetryTightMinimum);
+        }
+        let mut prepared = self.prepared_projection.borrow_mut();
+        let Some(PreparedProjection {
+            dense: DenseAdmission::Required { ticket, .. },
+            ..
+        }) = prepared.as_mut()
+        else {
+            return Err(error(
+                "projection plan changed during Host admission; keep preparation and execution exclusive for one kernel",
+            ));
+        };
+        *ticket = Some(preparation);
+        Ok(HostAdmissionDecision::Ready)
+    }
+
+    fn discard_host_workspace_admission(&self) {
+        let previous = self.prepared_projection.borrow_mut().take();
+        drop(previous);
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -393,6 +518,42 @@ fn require_compute_dtype(name: &str, got: DataType) -> Result<()> {
 }
 
 impl BlockQuantizedMatMulKernel {
+    #[cfg(test)]
+    fn execute_admitted_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        let preparation = self
+            .prepared_projection
+            .borrow()
+            .as_ref()
+            .map(PreparedProjection::preparation)
+            .transpose()?;
+        let Some(preparation) = preparation else {
+            return self.execute_with_workspace(inputs, outputs, workspace);
+        };
+        let provider = matches!(
+            preparation,
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+        )
+        .then(crate::CpuExecutionProvider::new);
+        let host = provider
+            .as_ref()
+            .and_then(|p| p.synchronous_host_workspace())
+            .map(|service| service.execution_proof());
+        let resolved = preparation.resolve_execution(self, inputs, host,
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved, |request| -> Result<_> {
+                let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(_) = request else {
+                    return Err(error("manual test workspace cannot retire governed backing; use a real pool fixture for tight replacement"));
+                };
+                Ok(workspace)
+            })?;
+        self.execute_with_workspace(inputs, outputs, resolved.view())
+    }
+
     fn metadata_rows(&self, inputs: &[TensorMetadata<'_>]) -> Result<usize> {
         let Some(a) = inputs.first().filter(|a| a.present) else {
             return Err(error(
@@ -499,7 +660,7 @@ impl BlockQuantizedMatMulKernel {
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        let projection_plan = self.prepared_projection.take();
+        let projection_plan = self.prepared_projection.borrow_mut().take();
         check_arity(OP, inputs, outputs, 2, 3, 1)?;
         require_compute_dtype("A", inputs[0].dtype)?;
         require_dtype("packed_B", inputs[1].dtype, DataType::Uint8)?;
@@ -538,9 +699,10 @@ impl BlockQuantizedMatMulKernel {
         )?;
 
         let m = self.projection_rows(a_shape)?;
-        let plan = projection_plan.ok_or_else(|| error(
+        let prepared = projection_plan.ok_or_else(|| error(
             "execution plan is absent or consumed; call workspace_requirement_for_execution in the selected execution context before workspace admission and launch"
         ))?;
+        let plan = prepared.projection;
         let bias_view = inputs.get(2).filter(|input| !input.is_absent());
         if let Some(bias) = bias_view {
             require_compute_dtype("bias", bias.dtype)?;
@@ -585,56 +747,33 @@ impl BlockQuantizedMatMulKernel {
             .map(|source| source.read(&mut bias_lane))
             .transpose()?;
         let activations = activation_source.read(&mut activation_lane)?;
-        let dense = if self.arithmetic == ActivationArithmetic::Q8_0 {
-            None
-        } else {
-            let dense_bytes = self
-            .k
-            .checked_mul(self.n)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| error(format!(
-                "dense weight byte count overflow for K={}, N={}; supply dimensions whose f32 projection fits the address space", self.k, self.n
-            )))?;
-            let cache_budget = self.weight_cache.byte_limit();
-            let use_dense = dense_bytes <= cache_budget;
-            if use_dense {
-                let key = if self.packed_b_constant {
-                    Some(self.weight_identity.resolve(
-                        &inputs[1],
+        let dense = match prepared.dense {
+            DenseAdmission::Streamed => None,
+            DenseAdmission::Required { bytes, ticket } => {
+                let preparation = ticket.ok_or_else(|| error(
+                    "dense Host weight ticket is absent; resolve workspace preparation with synchronous Host support and hold its cleanup guard through execution"))?;
+                match preparation.build_slices(|_, output| {
+                    BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS.fetch_add(1, Ordering::Relaxed);
+                    let packed = source.read(&mut packed_lane)?;
+                    decode_dense_weight_into(
                         self.format,
                         self.k,
                         self.n,
-                        0,
-                        None,
-                        || source.digest(),
-                    )?)
-                } else {
-                    None
-                };
-                match self.weight_cache.load_group(
-                    &[match key.as_deref() {
-                        Some(key) => WeightSpec::cached(key)?,
-                        None => WeightSpec::transient(dense_bytes),
-                    }],
-                    |_, output| {
-                        BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS.fetch_add(1, Ordering::Relaxed);
-                        let packed = source.read(&mut packed_lane)?;
-                        decode_dense_weight_into(
-                            self.format,
-                            self.k,
-                            self.n,
-                            packed,
-                            output,
-                            DenseWeightLayout::Kn,
-                        )
-                    },
-                )? {
+                        packed,
+                        output,
+                        DenseWeightLayout::Kn,
+                    )
+                })? {
                     WeightLoad::Ready(mut loaded) => {
                         if loaded.statuses[0] == WeightCacheStatus::Hit {
                             BLOCK_QUANT_MATMUL_CACHED_DENSE_TEST_HITS
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        Some((loaded.weights.remove(0), dense_bytes, cache_budget))
+                        Some((
+                            loaded.weights.remove(0),
+                            bytes,
+                            self.weight_cache.byte_limit(),
+                        ))
                     }
                     WeightLoad::Declined(reason) => {
                         onnx_runtime_ep_api::record_kernel_variant!(
@@ -644,12 +783,6 @@ impl BlockQuantizedMatMulKernel {
                         None
                     }
                 }
-            } else {
-                onnx_runtime_ep_api::record_kernel_variant!(
-                    "block_matmul.streamed_rows",
-                    "dense projection requires {dense_bytes} bytes; dense cache budget is {cache_budget} bytes"
-                );
-                None
             }
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
@@ -1794,8 +1927,8 @@ mod tests {
     };
     use super::*;
     use crate::CpuExecutionProvider;
-    use crate::kernels::testutil::Owned;
     use crate::kernels::testutil::PreparedTestKernel;
+    use crate::kernels::testutil::{InitialWorkspaceForTest, Owned};
     use onnx_runtime_ep_api::ExecutionProvider;
     use onnx_runtime_ir::{Attribute, Graph, NodeId, static_shape};
     use onnx_runtime_loader::Model;
@@ -1886,7 +2019,7 @@ mod tests {
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::with_limit(0),
         });
         let mut packed = Vec::new();
@@ -1915,7 +2048,7 @@ mod tests {
                 let req = kernel
                     .workspace_requirement_for_execution(&inputs, &[], &metadata, &[], Some(cached))
                     .unwrap()
-                    .require_ready()
+                    .initial_requirement()
                     .unwrap();
                 let tile = if super::super::matmul::serial_projection_is_portable() {
                     4
@@ -1942,7 +2075,7 @@ mod tests {
                                 preparation
                             )
                             .unwrap()
-                            .require_ready()
+                            .initial_requirement()
                             .unwrap(),
                         req
                     );
@@ -1951,7 +2084,12 @@ mod tests {
                         0,
                         "live refinement must not issue a metadata query"
                     );
-                    let selected = kernel.prepared_projection.get().unwrap();
+                    let selected = kernel
+                        .prepared_projection
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .projection;
                     let explicit = super::super::decoded_projection::DecodedProjectionPlan::new(
                         NonZeroUsize::new(width).unwrap(),
                         NonZeroUsize::new(tile).unwrap(),
@@ -1961,14 +2099,18 @@ mod tests {
                         explicit.layout(R, K, N).unwrap().bytes()
                     );
                     kernel
-                        .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                        .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
                         .unwrap();
                     assert!(y.to_f32().iter().all(|v| *v == K as f32));
                     assert!(scratch[expected / 4..].iter().all(|v| *v == 83.));
                     let unchanged = y.bytes.clone();
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_admitted_with_workspace(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                Some(view)
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -1997,7 +2139,11 @@ mod tests {
                     );
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_admitted_with_workspace(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                Some(view)
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -2153,7 +2299,7 @@ mod tests {
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = kernel.dequantize_weight_kn(&view.view()).unwrap();
@@ -2309,7 +2455,7 @@ mod tests {
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let weight = kernel.dequantize_weight_kn(&packed_weight.view()).unwrap();
@@ -2368,7 +2514,7 @@ mod tests {
             format: BlockFormat::Iq4Nl,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2410,7 +2556,7 @@ mod tests {
             format: BlockFormat::Iq4Xs,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2440,7 +2586,7 @@ mod tests {
             format: BlockFormat::Iq3S,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2475,7 +2621,7 @@ mod tests {
             format: BlockFormat::Iq3Xxs,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2510,7 +2656,7 @@ mod tests {
             format: BlockFormat::Iq2S,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2546,7 +2692,7 @@ mod tests {
             format: BlockFormat::Iq2Xs,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2580,7 +2726,7 @@ mod tests {
             format: BlockFormat::Iq2Xxs,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2624,7 +2770,7 @@ mod tests {
             format: BlockFormat::Iq1S,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2653,7 +2799,7 @@ mod tests {
             format: BlockFormat::Iq1M,
             packed_b_constant: false,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
@@ -2881,7 +3027,7 @@ mod tests {
                 format,
                 packed_b_constant: true,
                 weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
+                prepared_projection: std::cell::RefCell::new(None),
                 weight_cache: WeightCache::new(memory, budget),
             };
             let views = [a.view(), b.view()];
@@ -2896,7 +3042,7 @@ mod tests {
             let requirement = kernel
                 .workspace_requirement_for_execution(&views, &[y.view_mut()], &metadata, &[], None)
                 .unwrap()
-                .require_ready()
+                .initial_requirement()
                 .unwrap();
             assert!(requirement.capacity.minimum() > 0);
             let error = kernel
@@ -2944,10 +3090,14 @@ mod tests {
                         None,
                     )
                     .unwrap()
-                    .require_ready()
+                    .initial_requirement()
                     .unwrap();
                 kernel
-                    .execute_with_workspace(&[a.view(), b.view()], &mut [y.view_mut()], Some(view))
+                    .execute_admitted_with_workspace(
+                        &[a.view(), b.view()],
+                        &mut [y.view_mut()],
+                        Some(view),
+                    )
                     .unwrap();
                 cpu.deallocate_workspace(loan).unwrap();
                 let counts = (books.claims(), books.releases());
@@ -3105,7 +3255,7 @@ mod tests {
                                 format,
                                 packed_b_constant: constant,
                                 weight_identity: DenseWeightIdentity::default(),
-                                prepared_projection: std::cell::Cell::new(None),
+                                prepared_projection: std::cell::RefCell::new(None),
                                 weight_cache: WeightCache::with_limit_and_memory(bytes, memory),
                             };
                             let streamed = BlockQuantizedMatMulKernel {
@@ -3115,7 +3265,7 @@ mod tests {
                                 format,
                                 packed_b_constant: constant,
                                 weight_identity: DenseWeightIdentity::default(),
-                                prepared_projection: std::cell::Cell::new(None),
+                                prepared_projection: std::cell::RefCell::new(None),
                                 weight_cache: WeightCache::with_limit(0),
                             };
                             let mut packed = packed_for_format(format, 1, n, k);
@@ -3299,7 +3449,7 @@ mod tests {
                 format,
                 packed_b_constant: true,
                 weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
+                prepared_projection: std::cell::RefCell::new(None),
                 weight_cache: WeightCache::with_limit(budget),
             };
             let dense = make(bytes);
@@ -3365,7 +3515,7 @@ mod tests {
                 format: BlockFormat::Mxfp4,
                 packed_b_constant: true,
                 weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
+                prepared_projection: std::cell::RefCell::new(None),
                 weight_cache: WeightCache::with_limit(0),
             };
             let a = floats(&[2, 32], &[1.; 64]);
@@ -3428,7 +3578,7 @@ mod tests {
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::with_limit(1024),
         };
         let a = Owned::f32(&[0, 32], &[]);
@@ -3488,7 +3638,7 @@ mod tests {
                     format,
                     packed_b_constant: false,
                     weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
+                    prepared_projection: std::cell::RefCell::new(None),
                     weight_cache: WeightCache::default(),
                 };
                 let mut expected = Owned::zeros(dtype, &[1, n]);
@@ -3506,7 +3656,7 @@ mod tests {
                     format,
                     packed_b_constant: false,
                     weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
+                    prepared_projection: std::cell::RefCell::new(None),
                     weight_cache: WeightCache::default(),
                 };
                 cached.set_constant_inputs(&[false, true]);
@@ -3572,7 +3722,7 @@ mod tests {
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
             weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
+            prepared_projection: std::cell::RefCell::new(None),
             weight_cache: WeightCache::default(),
         };
         kernel.set_constant_inputs(&[false, true]);
@@ -3876,7 +4026,7 @@ mod tests {
                 format,
                 packed_b_constant: false,
                 weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
+                prepared_projection: std::cell::RefCell::new(None),
                 weight_cache: WeightCache::default(),
             };
 

@@ -2883,6 +2883,23 @@ pub(crate) mod testutil {
         }
     }
 
+    pub trait InitialWorkspaceForTest {
+        fn initial_requirement(
+            self,
+        ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceRequirement>;
+    }
+    impl InitialWorkspaceForTest for onnx_runtime_ep_api::WorkspaceExecutionPreparation {
+        fn initial_requirement(
+            self,
+        ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceRequirement> {
+            match self {
+                Self::Ready(requirement) => Ok(requirement),
+                Self::HostAdmission(minimum) => Ok(minimum.requirement()),
+                Self::Bind(_) => Err(onnx_runtime_ep_api::EpError::KernelFailed("test geometry requires a bound workspace refinement; resolve its prefix with a real owner".into())),
+            }
+        }
+    }
+
     pub trait PreparedTestKernel: onnx_runtime_ep_api::Kernel {
         fn execute_prepared(
             &self,

@@ -446,6 +446,49 @@ once, and cache entries are published only after every builder succeeds. The
 its result to private warm cache-hit metadata, not routing, numerical compute,
 whole-kernel allocations or inference throughput.
 
+### Synchronous Host derived-weight admission
+
+`BlockQuantizedMatMul` separates physical workspace ownership from derived-weight
+payload construction. Live preparation declares an exact, positive Host minimum
+when a dense projection is eligible. The caller uses `resolve_execution` with
+its explicit synchronous Host service and retains `ResolvedWorkspace` through
+validation and execution. Q8 arithmetic, empty work, zero dense bytes and
+cache-ineligible projections retain their ordinary Ready preparation.
+
+The physical loan is established before the weight cache returns a retained
+reader, an owned cold build ticket, or a per-dispatch refusal. Only a capacity
+refusal with an offered `tight_target` permits one exact physical replacement
+and retry. That target combines the kernel minimum with the caller's proven
+shared-lane floor; preferred bytes and historical retained peaks are excluded.
+Unknown downstream requirements never authorize retirement. Eager can certify
+its single-kernel scope. Native Session currently uses a validated existing
+metadata collection; automatic profile refresh and inherited child-scope floors
+remain unfinished. The ORT bridge currently supplies an unresolved floor.
+
+The Block execution plan owns the reader/ticket/refusal. Execution consumes it
+instead of admitting weights again, and builds payloads only after complete
+input and workspace binding checks. Dropping an abandoned guard or failing
+execution returns the unused ticket. Repreparation drops old ownership before
+another cold request; a fill ticket is not reentrant on its cache. Refusals are
+not permanent negative-cache entries.
+
+The canonical typed builder uses the ticket's admitted sizes, validates exact
+payload/allocation sizes, and publishes only after the whole group succeeds.
+Cold tickets are boxed to keep their owned key metadata out of warm inline
+state. Hits and refusals do not construct that box. A transient source that
+builds on every call can therefore pay an additional metadata allocation on
+every call; this is not a claim of zero allocation or measured latency cost.
+
+Real CPU pool tests cover historical-owner retirement, an admitted but unbuilt
+payload, abandonment, short-loan rejection, execution failure, cached numerical
+reuse and final retirement. The ORT private-Block test executes with CPU fallback
+disabled. These tests establish the resource flow, not throughput or RSS. GEMM's
+existing owning scratch paths are unchanged; consolidating those into the
+operation loan and measuring complete admission/execution cost remain separate
+work.
+
+### Provider-owned cold replacement
+
 Cold replacement borrows the caller's `Option<WorkspaceAllocation>`. The option
 retains the original owner until the provider actually takes it for retirement.
 CUDA rejects real stream capture before release-barrier waiting, growth grants,
