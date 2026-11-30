@@ -282,15 +282,39 @@ impl PreparedProjection {
     }
 }
 
+struct BlockNodeState {
+    cache: WeightCache<DenseWeightCacheKey>,
+    identity: DenseWeightIdentity,
+}
+impl BlockNodeState {
+    fn new(cache: WeightCache<DenseWeightCacheKey>) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            identity: Default::default(),
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockStateParameters {
+    k: usize,
+    n: usize,
+    format: BlockFormat,
+    arithmetic: ActivationArithmetic,
+    cache_bytes: usize,
+}
+struct BoundBlockNodeState {
+    parameters: BlockStateParameters,
+    state: Arc<BlockNodeState>,
+}
+
 pub struct BlockQuantizedMatMulKernel {
     k: usize,
     n: usize,
     format: BlockFormat,
     arithmetic: ActivationArithmetic,
     packed_b_constant: bool,
-    weight_identity: DenseWeightIdentity,
     prepared_projection: std::cell::RefCell<Option<PreparedProjection>>,
-    weight_cache: WeightCache<DenseWeightCacheKey>,
+    node_state: Arc<BlockNodeState>,
 }
 
 pub struct BlockQuantizedMatMulFactory {
@@ -334,9 +358,8 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             format,
             arithmetic,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::new(
+            node_state: BlockNodeState::new(WeightCache::new(
                 self.memory.clone(),
                 if node
                     .attr(onnx_runtime_optimizer::quantized_matmul::STREAM_DECODED_ROWS)
@@ -347,7 +370,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
                 } else {
                     self.cache_bytes
                 },
-            ),
+            )),
         }))
     }
 }
@@ -365,6 +388,53 @@ fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmeti
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
+    fn bind_node_run_state(
+        &mut self,
+        bind: &mut dyn FnMut(
+            Arc<dyn std::any::Any + Send + Sync>,
+        ) -> Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<()> {
+        if self.arithmetic != ActivationArithmetic::Float32
+            || self.node_state.cache.byte_limit() == 0
+        {
+            return Ok(());
+        }
+        if self.prepared_projection.get_mut().is_some() {
+            return Err(error(
+                "cannot bind node weight state while a projection plan or weight ticket is live; finish or discard that execution before rebinding",
+            ));
+        }
+        let parameters = BlockStateParameters {
+            k: self.k,
+            n: self.n,
+            format: self.format,
+            arithmetic: self.arithmetic,
+            cache_bytes: self.node_state.cache.byte_limit(),
+        };
+        let state = bind(Arc::new(BoundBlockNodeState {
+            parameters,
+            state: Arc::clone(&self.node_state),
+        }));
+        let shared=Arc::downcast::<BoundBlockNodeState>(state).map_err(|_|error("node run state is not Block projection weight state; keep each node's preparation scoped to its selected operation"))?;
+        if parameters != shared.parameters {
+            return Err(error(format!(
+                "node weight state has incompatible packing/cache configuration: expected {parameters:?}, got {:?}; bind shape variants of the same node configuration",
+                shared.parameters
+            )));
+        }
+        if !self
+            .node_state
+            .cache
+            .shares_source_with(&shared.state.cache)
+        {
+            return Err(error(
+                "cannot bind node weight state from a different derived-weight grant source; create shape variants from clones of the same CpuMemoryResources",
+            ));
+        }
+        self.node_state = Arc::clone(&shared.state);
+        Ok(())
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.packed_b_constant = constant_inputs.get(1).copied().unwrap_or(false);
     }
@@ -420,7 +490,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
                 .checked_mul(self.n)
                 .and_then(|elements| std::alloc::Layout::array::<f32>(elements).ok())
                 .map(|layout| layout.size())
-                .filter(|&bytes| bytes > 0 && bytes <= self.weight_cache.byte_limit())
+                .filter(|&bytes| bytes > 0 && bytes <= self.node_state.cache.byte_limit())
                 .map_or(DenseAdmission::Streamed, |bytes| DenseAdmission::Required {
                     bytes,
                     ticket: None,
@@ -486,7 +556,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
         })?;
         let source = PackedByteSource::full(OP, packed)?;
         let key = if self.packed_b_constant {
-            Some(self.weight_identity.resolve(
+            Some(self.node_state.identity.resolve(
                 packed,
                 self.format,
                 self.k,
@@ -498,10 +568,13 @@ impl Kernel for BlockQuantizedMatMulKernel {
         } else {
             None
         };
-        let preparation = self.weight_cache.prepare_group(&[match key.as_deref() {
-            Some(key) => WeightSpec::cached(key)?,
-            None => WeightSpec::transient(bytes),
-        }])?;
+        let preparation = self
+            .node_state
+            .cache
+            .prepare_group(&[match key.as_deref() {
+                Some(key) => WeightSpec::cached(key)?,
+                None => WeightSpec::transient(bytes),
+            }])?;
         if matches!(
             &preparation,
             WeightPreparation::Declined(
@@ -848,7 +921,7 @@ impl BlockQuantizedMatMulKernel {
                         Some((
                             loaded.weights.remove(0),
                             bytes,
-                            self.weight_cache.byte_limit(),
+                            self.node_state.cache.byte_limit(),
                         ))
                     }
                     WeightLoad::Declined(reason) => {
@@ -2095,9 +2168,8 @@ mod tests {
             n: N,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::with_limit(0),
+            node_state: BlockNodeState::new(WeightCache::with_limit(0)),
         });
         let mut packed = Vec::new();
         for _ in 0..N {
@@ -2375,9 +2447,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = kernel.dequantize_weight_kn(&view.view()).unwrap();
         let values = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -2531,9 +2602,8 @@ mod tests {
             n,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let weight = kernel.dequantize_weight_kn(&packed_weight.view()).unwrap();
 
@@ -2590,9 +2660,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq4Nl,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let expected: Vec<f32> = IQ4_NL_CODEBOOK
@@ -2632,9 +2701,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq4Xs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = Vec::with_capacity(IQ_SUPER_QK);
@@ -2662,9 +2730,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq3S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![0.0; IQ_SUPER_QK];
@@ -2697,9 +2764,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq3Xxs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2732,9 +2798,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2768,9 +2833,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2Xs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2802,9 +2866,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2Xxs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let sign_masks = [0u8, 129, 130, 3];
@@ -2846,9 +2909,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq1S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![-1.75; IQ_SUPER_QK];
@@ -2875,9 +2937,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq1M,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![-1.75; IQ_SUPER_QK];
@@ -3103,9 +3164,8 @@ mod tests {
                 n,
                 format,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
                 prepared_projection: std::cell::RefCell::new(None),
-                weight_cache: WeightCache::new(memory, budget),
+                node_state: BlockNodeState::new(WeightCache::new(memory, budget)),
             };
             let views = [a.view(), b.view()];
             let metadata = views
@@ -3190,16 +3250,16 @@ mod tests {
             }
             if arithmetic == ActivationArithmetic::Float32 && budget != 0 {
                 assert_eq!(
-                    kernel.weight_cache.stats().0,
+                    kernel.node_state.cache.stats().0,
                     1,
                     "dense route must retain its admitted weight"
                 );
                 assert!(
-                    kernel.weight_cache.activity().1 > 0,
+                    kernel.node_state.cache.activity().1 > 0,
                     "dense positive control must exercise expansion"
                 );
             } else {
-                assert_eq!(kernel.weight_cache.activity(), (0, 0));
+                assert_eq!(kernel.node_state.cache.activity(), (0, 0));
             }
             drop(cpu);
             pool.trim_idle(u64::MAX).unwrap();
@@ -3331,9 +3391,10 @@ mod tests {
                                 n,
                                 format,
                                 packed_b_constant: constant,
-                                weight_identity: DenseWeightIdentity::default(),
                                 prepared_projection: std::cell::RefCell::new(None),
-                                weight_cache: WeightCache::with_limit_and_memory(bytes, memory),
+                                node_state: BlockNodeState::new(
+                                    WeightCache::with_limit_and_memory(bytes, memory),
+                                ),
                             };
                             let streamed = BlockQuantizedMatMulKernel {
                                 arithmetic: ActivationArithmetic::Float32,
@@ -3341,9 +3402,8 @@ mod tests {
                                 n,
                                 format,
                                 packed_b_constant: constant,
-                                weight_identity: DenseWeightIdentity::default(),
                                 prepared_projection: std::cell::RefCell::new(None),
-                                weight_cache: WeightCache::with_limit(0),
+                                node_state: BlockNodeState::new(WeightCache::with_limit(0)),
                             };
                             let mut packed = packed_for_format(format, 1, n, k);
                             let mut padded: Vec<_> =
@@ -3387,7 +3447,7 @@ mod tests {
                                         .all(|value| value.is_finite())
                                 );
                                 assert_eq!(
-                                    actual.weight_cache.activity(),
+                                    actual.node_state.cache.activity(),
                                     (0, 0),
                                     "refused projection must not decode any dense weight"
                                 );
@@ -3439,12 +3499,13 @@ mod tests {
             .unwrap();
         let view = weights.view();
         let resolved = concrete
-            .weight_identity
+            .node_state
+            .identity
             .resolve(&view, BlockFormat::Mxfp4, k, n, 0, None, || {
                 PackedByteSource::full(OP, &view)?.digest()
             })
             .unwrap();
-        let active = concrete.weight_cache.test_get(&resolved).unwrap();
+        let active = concrete.node_state.cache.test_get(&resolved).unwrap();
         second
             .execute_prepared(&[input.view(), weights.view()], &mut [actual.view_mut()])
             .unwrap();
@@ -3459,7 +3520,8 @@ mod tests {
                 .as_any()
                 .downcast_ref::<BlockQuantizedMatMulKernel>()
                 .unwrap()
-                .weight_cache
+                .node_state
+                .cache
                 .stats(),
             (0, 0),
             "an active reader prevents cross-cache eviction and forces row execution"
@@ -3525,9 +3587,8 @@ mod tests {
                 n,
                 format,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
                 prepared_projection: std::cell::RefCell::new(None),
-                weight_cache: WeightCache::with_limit(budget),
+                node_state: BlockNodeState::new(WeightCache::with_limit(budget)),
             };
             let dense = make(bytes);
             for budget in [bytes - 1, 0] {
@@ -3567,12 +3628,12 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(streamed.weight_cache.stats(), (0, 0));
-                assert_eq!(streamed.weight_cache.activity(), (0, 0));
-                assert_eq!(streamed.weight_identity.stats(), (0, 0));
+                assert_eq!(streamed.node_state.cache.stats(), (0, 0));
+                assert_eq!(streamed.node_state.cache.activity(), (0, 0));
+                assert_eq!(streamed.node_state.identity.stats(), (0, 0));
             }
-            assert_eq!(dense.weight_cache.stats(), (1, bytes));
-            assert_eq!(dense.weight_cache.activity().1, 1);
+            assert_eq!(dense.node_state.cache.stats(), (1, bytes));
+            assert_eq!(dense.node_state.cache.activity().1, 1);
         }
     }
 
@@ -3591,9 +3652,8 @@ mod tests {
                 n: 2,
                 format: BlockFormat::Mxfp4,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
                 prepared_projection: std::cell::RefCell::new(None),
-                weight_cache: WeightCache::with_limit(0),
+                node_state: BlockNodeState::new(WeightCache::with_limit(0)),
             };
             let a = floats(&[2, 32], &[1.; 64]);
             let bias = floats(&[2], &[0.5, -0.5]);
@@ -3641,8 +3701,8 @@ mod tests {
                 .execute_prepared(&[a.view(), b, bias.view()], &mut [y.view_mut()])
                 .unwrap();
             assert_eq!(compute_values(&y, dtype), vec![33.5, 31.5, 33.5, 31.5]);
-            assert_eq!(kernel.weight_identity.stats(), (0, 0));
-            assert_eq!(kernel.weight_cache.activity(), (0, 0));
+            assert_eq!(kernel.node_state.identity.stats(), (0, 0));
+            assert_eq!(kernel.node_state.cache.activity(), (0, 0));
         }
     }
 
@@ -3654,9 +3714,8 @@ mod tests {
             n: 2,
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::with_limit(1024),
+            node_state: BlockNodeState::new(WeightCache::with_limit(1024)),
         };
         let a = Owned::f32(&[0, 32], &[]);
         let b = Owned::u8(
@@ -3677,8 +3736,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("bias must have shape [2]"), "{error}");
-        assert_eq!(kernel.weight_identity.stats(), (0, 0));
-        assert_eq!(kernel.weight_cache.activity(), (0, 0));
+        assert_eq!(kernel.node_state.identity.stats(), (0, 0));
+        assert_eq!(kernel.node_state.cache.activity(), (0, 0));
     }
 
     #[test]
@@ -3714,9 +3773,8 @@ mod tests {
                     n,
                     format,
                     packed_b_constant: false,
-                    weight_identity: DenseWeightIdentity::default(),
                     prepared_projection: std::cell::RefCell::new(None),
-                    weight_cache: WeightCache::default(),
+                    node_state: BlockNodeState::new(WeightCache::default()),
                 };
                 let mut expected = Owned::zeros(dtype, &[1, n]);
                 uncached
@@ -3732,9 +3790,8 @@ mod tests {
                     n,
                     format,
                     packed_b_constant: false,
-                    weight_identity: DenseWeightIdentity::default(),
                     prepared_projection: std::cell::RefCell::new(None),
-                    weight_cache: WeightCache::default(),
+                    node_state: BlockNodeState::new(WeightCache::default()),
                 };
                 cached.set_constant_inputs(&[false, true]);
                 let hits_before = BLOCK_QUANT_MATMUL_CACHED_DENSE_TEST_HITS.load(Ordering::Relaxed);
@@ -3753,7 +3810,7 @@ mod tests {
                     .unwrap();
 
                 assert_eq!(
-                    cached.weight_cache.stats().0,
+                    cached.node_state.cache.stats().0,
                     1,
                     "{format:?}/{dtype:?} should reuse one cached dense matrix"
                 );
@@ -3798,9 +3855,8 @@ mod tests {
             n,
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
-            weight_identity: DenseWeightIdentity::default(),
             prepared_projection: std::cell::RefCell::new(None),
-            weight_cache: WeightCache::default(),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         kernel.set_constant_inputs(&[false, true]);
 
@@ -3808,19 +3864,19 @@ mod tests {
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
             .unwrap();
-        let identity_after_first = kernel.weight_identity.stats();
-        let activity_after_first = kernel.weight_cache.activity();
+        let identity_after_first = kernel.node_state.identity.stats();
+        let activity_after_first = kernel.node_state.cache.activity();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
             .unwrap();
 
         assert_eq!(
-            kernel.weight_cache.stats().0,
+            kernel.node_state.cache.stats().0,
             1,
             "constant packed_B should occupy one bounded dense cache entry across repeated calls"
         );
         assert_eq!(
-            kernel.weight_identity.stats(),
+            kernel.node_state.identity.stats(),
             identity_after_first,
             "a stable constant cache hit must not copy or hash packed_B again"
         );
@@ -3830,7 +3886,7 @@ mod tests {
             "the initial contiguous weight should be hashed once without materialization"
         );
         assert_eq!(
-            kernel.weight_cache.activity(),
+            kernel.node_state.cache.activity(),
             (activity_after_first.0 + 1, activity_after_first.1),
             "the repeated call must hit without another dense expansion"
         );
@@ -4102,9 +4158,8 @@ mod tests {
                 n: N,
                 format,
                 packed_b_constant: false,
-                weight_identity: DenseWeightIdentity::default(),
                 prepared_projection: std::cell::RefCell::new(None),
-                weight_cache: WeightCache::default(),
+                node_state: BlockNodeState::new(WeightCache::default()),
             };
 
             let decode_start = Instant::now();

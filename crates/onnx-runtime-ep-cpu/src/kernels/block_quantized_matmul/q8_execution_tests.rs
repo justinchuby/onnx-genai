@@ -74,9 +74,8 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                     n: 2,
                     format: BlockFormat::Q8_0,
                     packed_b_constant: true,
-                    weight_identity: DenseWeightIdentity::default(),
                     prepared_projection: std::cell::RefCell::new(None),
-                    weight_cache: WeightCache::new(Default::default(), 1 << 20),
+                    node_state: BlockNodeState::new(WeightCache::new(Default::default(), 1 << 20)),
                 };
                 let mut y = match dtype {
                     DataType::Float32 => Owned::zeros_f32(&[1, 2]),
@@ -101,7 +100,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                         ActivationArithmetic::Q8_0 => {
                             assert_eq!(values[0], 0.);
                             assert!(values[1] > 0.);
-                            assert_eq!(kernel.weight_cache.activity(), (0, 0));
+                            assert_eq!(kernel.node_state.cache.activity(), (0, 0));
                         }
                     }
                 }
@@ -118,9 +117,8 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         n: 2,
         format: BlockFormat::Q8_0,
         packed_b_constant: false,
-        weight_identity: DenseWeightIdentity::default(),
         prepared_projection: std::cell::RefCell::new(None),
-        weight_cache: WeightCache::new(Default::default(), 1 << 20),
+        node_state: BlockNodeState::new(WeightCache::new(Default::default(), 1 << 20)),
     };
     let a = Owned::f32(&[1, 32], &[1.; 32]);
     let b = Owned::u8(&[2, 1, 34], &packed_for_format(BlockFormat::Q8_0, 1, 2, 32));

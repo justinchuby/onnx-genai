@@ -282,6 +282,10 @@ impl<K: WeightCacheKey, P: WeightPayload> Default for WeightCache<K, P> {
 }
 
 impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
+    pub(super) fn shares_source_with(&self, other: &Self) -> bool {
+        self.memory.shares_source_with(&other.memory)
+    }
+
     pub(super) fn new(memory: DerivedWeightMemory, max_bytes: usize) -> Self {
         let inner = Arc::new(Mutex::new(CacheState::default()));
         if max_bytes != 0 {

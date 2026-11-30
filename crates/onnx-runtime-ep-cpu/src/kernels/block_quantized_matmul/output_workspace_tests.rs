@@ -10,9 +10,11 @@ fn kernel(arithmetic: ActivationArithmetic, dense: bool) -> BlockQuantizedMatMul
         format: BlockFormat::Q8_0,
         arithmetic,
         packed_b_constant: dense,
-        weight_identity: DenseWeightIdentity::default(),
         prepared_projection: std::cell::RefCell::new(None),
-        weight_cache: WeightCache::new(Default::default(), if dense { 1 << 20 } else { 0 }),
+        node_state: BlockNodeState::new(WeightCache::new(
+            Default::default(),
+            if dense { 1 << 20 } else { 0 },
+        )),
     }
 }
 
@@ -122,7 +124,7 @@ fn dense_hit_preserves_streamed_scratch_outside_operation_prefix() {
             "dense call {call} touched scratch outside its admitted NN prefix"
         );
     }
-    let (hits, builds) = k.weight_cache.activity();
+    let (hits, builds) = k.node_state.cache.activity();
     assert_eq!(builds, 1, "the second call must be a resident-cache hit");
     assert!(hits >= 1);
 }
@@ -147,7 +149,7 @@ fn streamed_and_q8_results_overwrite_dirty_workspace_on_every_dispatch() {
             .unwrap();
             check(&y);
         }
-        assert_eq!(k.weight_cache.activity(), (0, 0));
+        assert_eq!(k.node_state.cache.activity(), (0, 0));
     }
 }
 
@@ -199,7 +201,7 @@ fn full_composite_binding_refuses_before_any_source_materialization() {
             assert!(error.to_string().contains("workspace needs"), "{error}");
             assert_eq!(y.to_f32(), [37.; 4]);
             assert!(backing.iter().all(|&v| v == 91));
-            assert_eq!(k.weight_cache.activity(), (0, 0));
+            assert_eq!(k.node_state.cache.activity(), (0, 0));
         }
     }
 }
@@ -476,7 +478,7 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
                 )
                 .unwrap();
             let regions = layout.bind(Some(view(&mut backing))).unwrap();
-            let (hits, builds) = k.weight_cache.activity();
+            let (hits, builds) = k.node_state.cache.activity();
             k.execute_admitted_with_workspace(
                 &views,
                 &mut [y.view_mut()],
@@ -486,11 +488,11 @@ fn packed_strides_refine_each_launch_and_dense_hits_leave_byte_lane_untouched() 
             check(&y);
             if dense && iteration == 2 {
                 assert_eq!(
-                    k.weight_cache.activity().1,
+                    k.node_state.cache.activity().1,
                     builds,
                     "repeated strided source must hit"
                 );
-                assert!(k.weight_cache.activity().0 > hits);
+                assert!(k.node_state.cache.activity().0 > hits);
                 // SAFETY: the entire backing began initialized and execution ended.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(regions[2].ptr().0.cast::<u8>(), regions[2].bytes())
@@ -533,7 +535,7 @@ fn short_composite_rejects_before_reading_strided_packed_payload() {
             .contains("workspace needs")
     );
     assert_eq!(y.to_f32(), [37.; 4]);
-    assert_eq!(k.weight_cache.activity(), (0, 0));
+    assert_eq!(k.node_state.cache.activity(), (0, 0));
     assert!(backing.iter().all(|&v| v == u128::MAX));
 }
 
@@ -669,7 +671,7 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                 for poison in [u128::MAX, 0xcccccccccccccccccccccccccccccccc] {
                     backing.fill(poison);
                     prepare(&k, &inputs);
-                    let before = k.weight_cache.activity();
+                    let before = k.node_state.cache.activity();
                     let operation_bytes = if dense {
                         dense_operation_prefix(&k, view(&mut backing))
                     } else {
@@ -686,8 +688,8 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                         "{dtype:?} geometry={geometry} arithmetic={arithmetic:?} dense={dense}"
                     );
                     if dense && before.1 != 0 {
-                        assert_eq!(k.weight_cache.activity().1, before.1);
-                        assert!(k.weight_cache.activity().0 > before.0);
+                        assert_eq!(k.node_state.cache.activity().1, before.1);
+                        assert!(k.node_state.cache.activity().0 > before.0);
                         let untouched = base.bind(Some(view(&mut backing))).unwrap()[0];
                         // SAFETY: backing was initialized to poison; the dense
                         // hit preserves bytes outside the borrowed NN operation prefix.
@@ -735,7 +737,7 @@ fn short_input_conversion_composite_precedes_inaccessible_payload_reads() {
         );
         assert_eq!(y.bytes, float_owner(dtype, &[2, 2], &[37.; 4]).bytes);
         assert!(backing.iter().all(|&v| v == u128::MAX));
-        assert_eq!(k.weight_cache.activity(), (0, 0));
+        assert_eq!(k.node_state.cache.activity(), (0, 0));
         // Empty output still validates Host descriptors, but never touches the
         // inaccessible activation/bias payload or requests conversion storage.
         inputs[0].shape = &[0, 32];
@@ -958,9 +960,8 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         format: BlockFormat::Q8_0,
         arithmetic: ActivationArithmetic::Float32,
         packed_b_constant: true,
-        weight_identity: DenseWeightIdentity::default(),
         prepared_projection: std::cell::RefCell::new(None),
-        weight_cache: WeightCache::new(memory, dense_bytes),
+        node_state: BlockNodeState::new(WeightCache::new(memory, dense_bytes)),
     };
     let mut slot = Some(
         cpu.allocate_workspace(
@@ -993,11 +994,11 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     assert_eq!(manager.process_used(Tier::Host), minimum.capacity.minimum());
     assert_eq!(books.used(Tier::Host), budget);
     assert_eq!(
-        k.weight_cache.stats(),
+        k.node_state.cache.stats(),
         (0, 0),
         "admission alone must not decode/publish payload"
     );
-    assert_eq!(k.weight_cache.activity(), (0, 0));
+    assert_eq!(k.node_state.cache.activity(), (0, 0));
     // Abandoning the dispatch returns its cold ticket and opens the fill gate.
     drop(resolved);
     assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
@@ -1023,7 +1024,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         .expect("short Host offer must fail before admission");
     assert!(error.to_string().contains("workspace needs"), "{error}");
     assert_eq!((books.claims(), books.releases()), counts);
-    assert_eq!(k.weight_cache.stats(), (0, 0));
+    assert_eq!(k.node_state.cache.stats(), (0, 0));
 
     let preparation = k
         .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
@@ -1036,7 +1037,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     assert!(error.to_string().contains("Y must have shape"), "{error}");
     assert_eq!(wrong.to_f32(), [37.; 2]);
     assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
-    assert_eq!(k.weight_cache.stats(), (0, 0));
+    assert_eq!(k.node_state.cache.stats(), (0, 0));
     drop(resolved);
 
     let mut y = Owned::f32(&[2, 2], &[37.; 4]);
@@ -1048,8 +1049,8 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         .unwrap();
     drop(resolved);
     assert_eq!(y.to_f32(), [32.; 4]);
-    assert_eq!(k.weight_cache.stats(), (1, dense_bytes));
-    assert_eq!(k.weight_cache.activity().1, 1);
+    assert_eq!(k.node_state.cache.stats(), (1, dense_bytes));
+    assert_eq!(k.node_state.cache.activity().1, 1);
     // These counters cover the governed weight/workspace authority. The fixed
     // minimum fixture declines optional upgrades and exercises the valid fallback.
     let counts = (books.claims(), books.releases());
@@ -1074,7 +1075,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
             "warm cache and already owned workspace must not negotiate quota"
         );
     }
-    assert_eq!(k.weight_cache.activity().1, 1);
+    assert_eq!(k.node_state.cache.activity().1, 1);
     drop(k);
     assert_eq!(books.used(Tier::Host), minimum.capacity.minimum());
     cpu.deallocate_workspace(slot.take().unwrap()).unwrap();
@@ -1121,7 +1122,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
             .unwrap();
         let cpu = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
         let mut k = kernel(ActivationArithmetic::Float32, true);
-        k.weight_cache = WeightCache::new(memory, 256);
+        k.node_state = BlockNodeState::new(WeightCache::new(memory, 256));
         let mut slot = Some(
             cpu.allocate_workspace(minimum.capacity, minimum.alignment, minimum.role())
                 .unwrap(),
@@ -1168,8 +1169,8 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
                 .unwrap();
             drop(resolved);
             assert_eq!(y.to_f32(), [32. * factor as f32; 4]);
-            assert_eq!(k.weight_cache.stats(), (1, 256));
-            assert_eq!(k.weight_cache.activity().1, 1);
+            assert_eq!(k.node_state.cache.stats(), (1, 256));
+            assert_eq!(k.node_state.cache.activity().1, 1);
             let owner = slot.as_ref().unwrap();
             assert_eq!(books.used(Tier::Host), owner.len() as u64 + 256);
             if roomy {
@@ -1235,5 +1236,144 @@ fn unaddressable_optional_dense_expansion_preserves_valid_streamed_metadata() {
     let prepared = prepared.as_ref().unwrap();
     assert!(matches!(prepared.dense, DenseAdmission::Streamed));
     assert!(prepared.matrix.is_none());
-    assert_eq!(k.weight_cache.stats(), (0, 0));
+    assert_eq!(k.node_state.cache.stats(), (0, 0));
+}
+
+#[test]
+fn node_weight_state_shares_payload_and_source_memo_but_not_live_plans() {
+    fn bind(
+        kernel: &mut BlockQuantizedMatMulKernel,
+        slot: &mut Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<()> {
+        kernel.bind_node_run_state(&mut |initial| Arc::clone(slot.get_or_insert(initial)))
+    }
+    let mut state = None;
+    let mut first = kernel(ActivationArithmetic::Float32, true);
+    bind(&mut first, &mut state).unwrap();
+    let f = fixture();
+    let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+    let requirement = prepare(&first, &inputs);
+    let mut backing = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+    let mut y = Owned::f32(&[2, 2], &[37.; 4]);
+    first
+        .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
+        .unwrap();
+    check(&y);
+    assert_eq!(first.node_state.identity.stats(), (1, 68));
+    assert_eq!(first.node_state.cache.activity().1, 1);
+    let mut second = kernel(ActivationArithmetic::Float32, true);
+    bind(&mut second, &mut state).unwrap();
+    assert!(Arc::ptr_eq(&first.node_state, &second.node_state));
+    let a = Owned::f32(&[1, 32], &[1.; 32]);
+    let inputs = [a.view(), f[1].view(), f[2].view()];
+    let requirement = prepare(&second, &inputs);
+    let mut scratch = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+    assert!(first.prepared_projection.borrow().is_none());
+    let mut y = Owned::f32(&[1, 2], &[37.; 2]);
+    second
+        .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut scratch)))
+        .unwrap();
+    assert_eq!(y.to_f32(), [32.5, 31.75]);
+    assert_eq!(
+        first.node_state.identity.stats(),
+        (1, 68),
+        "a new shape must not hash the same constant payload again"
+    );
+    assert_eq!(first.node_state.cache.activity().1, 1);
+    assert!(first.node_state.cache.activity().0 >= 1);
+    prepare(&second, &inputs);
+    let original = Arc::clone(&second.node_state);
+    let mut calls = 0;
+    assert!(
+        second
+            .bind_node_run_state(&mut |state| {
+                calls += 1;
+                state
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("projection plan")
+    );
+    assert_eq!(calls, 0);
+    assert!(Arc::ptr_eq(&second.node_state, &original));
+    assert!(second.prepared_projection.borrow().is_some());
+    second.discard_host_workspace_admission();
+}
+
+#[test]
+fn node_weight_state_refuses_foreign_configuration_type_and_grant_source() {
+    let mut producer = kernel(ActivationArithmetic::Float32, true);
+    let mut state = None;
+    producer
+        .bind_node_run_state(&mut |initial| {
+            state = Some(initial.clone());
+            initial
+        })
+        .unwrap();
+    let state = state.unwrap();
+    for mismatch in 0..4 {
+        let mut receiver = kernel(ActivationArithmetic::Float32, true);
+        match mismatch {
+            0 => receiver.k = 64,
+            1 => receiver.n = 3,
+            2 => receiver.format = BlockFormat::Mxfp4,
+            _ => receiver.node_state = BlockNodeState::new(WeightCache::with_limit(1024)),
+        }
+        let before = Arc::clone(&receiver.node_state);
+        assert!(
+            receiver
+                .bind_node_run_state(&mut |_| state.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("configuration")
+        );
+        assert!(Arc::ptr_eq(&receiver.node_state, &before));
+    }
+    let mut receiver = kernel(ActivationArithmetic::Float32, true);
+    let before = Arc::clone(&receiver.node_state);
+    assert!(
+        receiver
+            .bind_node_run_state(&mut |_| Arc::new(7usize))
+            .unwrap_err()
+            .to_string()
+            .contains("not Block")
+    );
+    assert!(Arc::ptr_eq(&receiver.node_state, &before));
+    use crate::kernels::testutil::RecordingGovernor;
+    use onnx_runtime_memory_governor::HolderId;
+    let books = RecordingGovernor::new_host(1024);
+    let source = books.weight_memory(HolderId::new(91));
+    let foreign = books.weight_memory(HolderId::new(91));
+    producer.node_state = BlockNodeState::new(WeightCache::new(source, 1 << 20));
+    let mut state = None;
+    producer
+        .bind_node_run_state(&mut |initial| {
+            state = Some(initial.clone());
+            initial
+        })
+        .unwrap();
+    receiver.node_state = BlockNodeState::new(WeightCache::new(foreign, 1 << 20));
+    let before = Arc::clone(&receiver.node_state);
+    assert!(
+        receiver
+            .bind_node_run_state(&mut |_| state.as_ref().unwrap().clone())
+            .unwrap_err()
+            .to_string()
+            .contains("different derived-weight grant source")
+    );
+    assert!(Arc::ptr_eq(&receiver.node_state, &before));
+    for (arithmetic, dense) in [
+        (ActivationArithmetic::Q8_0, true),
+        (ActivationArithmetic::Float32, false),
+    ] {
+        let mut streamed = kernel(arithmetic, dense);
+        let mut calls = 0;
+        streamed
+            .bind_node_run_state(&mut |state| {
+                calls += 1;
+                state
+            })
+            .unwrap();
+        assert_eq!(calls, 0);
+    }
 }

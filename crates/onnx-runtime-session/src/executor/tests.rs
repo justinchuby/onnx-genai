@@ -20180,3 +20180,6 @@ mod half_projection_workspace_tests;
 
 #[path = "optional_workspace_tests.rs"]
 mod optional_workspace_tests;
+
+#[path = "block_constant_state_tests.rs"]
+mod block_constant_state_tests;

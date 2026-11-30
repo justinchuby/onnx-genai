@@ -495,6 +495,30 @@ streamed. Packed-input and mandatory composite geometry errors still propagate.
 External backend internals and other kernels' owning GEMM paths are not made
 governed by this change. Complete admission/execution latency remains unmeasured.
 
+### Node-owned Block derived weights
+
+`BlockQuantizedMatMul` binds one `Arc<BlockNodeState>` through the existing
+node-run-state callback. It owns the dense cache and constant-source identity
+memo together; shape-specific matrix plans, workspace layouts and admission
+tickets remain in each kernel. This survives complete retirement of compiled
+shape variants, without a global or cross-Session cache and without cloning a
+second accounting authority. Idle payloads remain eligible for ordinary
+source-domain pressure reclaim.
+
+Binding checks K/N, storage format, arithmetic, cache limit and the exact
+DerivedWeightMemory source (including its holder/domain), rather than merely
+comparing authority identities. A live projection plan forbids rebinding.
+Mutable packed inputs remain transient and never become constant by sharing
+node state. Integer-Q8 and disabled-cache kernels do not bind this state.
+
+The real Session fixture first reproduced 1820 decoded bytes growing to 3640
+on its second activation shape. It now retains one payload per node across
+shape changes and complete compiled-variant retirement, keeps peer Sessions
+independent, validates mutable weights changing at the same input address, and returns all charges after
+owner teardown and workspace trim. Kernel fixtures also verify that a new
+shape reuses the constant digest and does not share a live execution plan.
+These are resource/correctness results, not model throughput or RSS claims.
+
 ### Provider-owned cold replacement
 
 Cold replacement borrows the caller's `Option<WorkspaceAllocation>`. The option
