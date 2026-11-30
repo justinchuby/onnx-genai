@@ -176,20 +176,32 @@ impl BackendAdapter for CpuAdapter {
         let input_views = inputs.iter().map(AlignedTensor::view).collect::<Vec<_>>();
         let output_shape = infer_output_shape(&request.case.equation, &request.case.input_shapes)
             .map_err(|error| AdapterError(error.to_string()))?;
-        let mut output = AlignedTensor::zeros(request.case.dtype, output_shape);
+        let mut output = AlignedTensor::zeros(request.case.dtype, output_shape.clone());
         let metadata = input_views
             .iter()
             .map(|input| TensorMetadata::new(input.dtype, input.shape, true))
             .collect::<Vec<_>>();
-        let workspace_request = kernel
-            .workspace_requirement(
-                &metadata,
-                &[onnx_runtime_ep_api::OutputMetadata::from_view(
-                    &output.view_mut(),
-                )],
-            )
-            .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
+        let output_metadata = [onnx_runtime_ep_api::OutputMetadata::tensor(
+            data_type(request.case.dtype),
+            &output_shape,
+        )];
+        let preparation = kernel
+            .workspace_requirement(&metadata, &output_metadata)
             .map_err(|error| AdapterError(error.to_string()))?;
+        let workspace_request = kernel
+            .workspace_requirement_for_execution(
+                &input_views,
+                &[output.view_mut()],
+                &metadata,
+                &output_metadata,
+                Some(preparation),
+            )
+            .and_then(onnx_runtime_ep_api::WorkspaceExecutionPreparation::require_ready)
+            .map_err(|error| {
+                AdapterError(format!(
+                    "CPU conformance live workspace planning failed: {error}"
+                ))
+            })?;
         assert!(workspace_request.alignment <= std::mem::align_of::<u64>());
         let bytes = usize::try_from(workspace_request.capacity.minimum())
             .map_err(|error| AdapterError(error.to_string()))?;
@@ -223,11 +235,32 @@ impl BackendAdapter for CpuAdapter {
                 )));
             }
         };
+        let workspace_bytes = match benchmark_last_workspace_bytes(&*kernel) {
+            Some(bytes) => bytes,
+            None if matches!(
+                request.case.dtype,
+                ConformanceDType::Float16 | ConformanceDType::BFloat16
+            ) && matches!(route, ForcedRoute::MatMul)
+                && workspace_request.capacity.minimum()
+                    == workspace_request.capacity.preferred() =>
+            {
+                // Nested half MatMul does not expose exact consumed-byte
+                // attribution. Report its resolved exact required scratch
+                // capacity, not the rounded offered allocation, malloc or RSS.
+                bytes
+            }
+            None => {
+                return Err(AdapterError(format!(
+                    "CPU conformance {:?} route {:?} has no exact workspace attribution or exact nested-half requirement; add explicit route attribution before reporting capacity",
+                    request.case.dtype, route,
+                )));
+            }
+        };
         Ok(BackendObservation {
             backend: BackendKind::Cpu,
             route,
             planner_quality,
-            workspace_bytes: benchmark_last_workspace_bytes(&*kernel).expect("known Einsum kernel"),
+            workspace_bytes,
             captures: 0,
             replays: 0,
             capture_fallbacks: 0,

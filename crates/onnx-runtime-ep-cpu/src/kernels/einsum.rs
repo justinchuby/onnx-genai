@@ -700,6 +700,16 @@ impl Kernel for EinsumKernel {
         _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
         let dtype = self.validate_workspace_metadata(inputs)?;
+        if self.output_len != 0
+            && self.mode == EinsumExecutionMode::Optimized
+            && matches!(dtype, DataType::Float16 | DataType::BFloat16)
+            && matches!(
+                self.plan.planning_classification(),
+                EinsumPlanningClassification::Gemm(_)
+            )
+        {
+            return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
+        }
         let bytes_per_element = match self.mode {
             EinsumExecutionMode::GenericNative => accumulator_element_size(dtype),
             EinsumExecutionMode::Oracle
@@ -751,6 +761,74 @@ impl Kernel for EinsumKernel {
             ));
         }
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+            WorkspaceRequirement {
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
+                alignment: layout.align(),
+                ..WorkspaceRequirement::NONE
+            },
+        ))
+    }
+
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[TensorMetadata<'_>],
+        output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        let preparation = self.workspace_requirement(metadata, output_metadata)?;
+        if let onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) = preparation {
+            return Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+                requirement,
+            ));
+        }
+        self.validate_execution(inputs, outputs)?;
+        let EinsumPlanningClassification::Gemm(gemm) = self.plan.planning_classification() else {
+            unreachable!("only optimized half GEMM metadata is deferred");
+        };
+        let left_ordered =
+            ordered_operand_layout(&inputs[0], &self.plan.operands()[0], gemm.left_axis_order())?;
+        let right_ordered = ordered_operand_layout(
+            &inputs[1],
+            &self.plan.operands()[1],
+            gemm.right_axis_order(),
+        )?;
+        if let Some(preparation) = self.with_direct_gemm(
+            inputs,
+            outputs,
+            gemm,
+            &left_ordered,
+            &right_ordered,
+            |inputs, outputs| {
+                let metadata = inputs
+                    .iter()
+                    .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                    .collect::<Vec<_>>();
+                let output_metadata = [onnx_runtime_ep_api::OutputMetadata::tensor(
+                    outputs[0].dtype,
+                    outputs[0].shape,
+                )];
+                self.matmul.workspace_requirement_for_execution(
+                    inputs,
+                    outputs,
+                    &metadata,
+                    &output_metadata,
+                    None,
+                )
+            },
+        )? {
+            return Ok(preparation);
+        }
+        // Materialization computes into the existing f32 canonical accumulator;
+        // it does not execute the half MatMul route and needs no panel lane.
+        let layout = AllocationLayout::array::<f32>(self.output_len).map_err(|_| {
+            geometry_overflow(
+                self.plan.equation(),
+                "materialized GEMM accumulator workspace",
+            )
+        })?;
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
                 capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
                 alignment: layout.align(),
@@ -982,7 +1060,7 @@ impl EinsumKernel {
         route
     }
 
-    fn validate_execution(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+    fn validate_execution(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
         check_arity(
             "Einsum",
             inputs,
@@ -1714,6 +1792,69 @@ impl EinsumKernel {
         }
     }
 
+    // Keep live sizing and execution on exactly the same collapsed-view route.
+    // The callback cannot retain descriptors borrowing these local shape/stride tables.
+    fn with_direct_gemm<R>(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        gemm: &EinsumContractionPlan,
+        left_ordered: &Layout,
+        right_ordered: &Layout,
+        run: impl FnOnce(&[TensorView<'_>], &mut [TensorMut<'_>]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let left = collapse_operand_layout(
+            left_ordered,
+            gemm.batch_axes().len(),
+            gemm.left_free_axes().len(),
+            gemm.contract_axes().len(),
+        );
+        let right = collapse_operand_layout(
+            right_ordered,
+            gemm.batch_axes().len(),
+            gemm.contract_axes().len(),
+            gemm.right_free_axes().len(),
+        );
+        let output = collapsed_output_layout(&self.plan, gemm, &outputs[0]);
+
+        let output_aliases_input = inputs
+            .iter()
+            .any(|input| views_may_overlap(input, &outputs[0]));
+        if output_aliases_input {
+            return Ok(None);
+        }
+        let (Some(left), Some(right), Some(output)) = (left, right, output) else {
+            return Ok(None);
+        };
+        let left_view = TensorView::new(
+            inputs[0].data,
+            inputs[0].dtype,
+            &left.shape,
+            &left.strides,
+            inputs[0].device,
+        )
+        .with_byte_offset(inputs[0].byte_offset)
+        .with_backing(inputs[0].backing);
+        let right_view = TensorView::new(
+            inputs[1].data,
+            inputs[1].dtype,
+            &right.shape,
+            &right.strides,
+            inputs[1].device,
+        )
+        .with_byte_offset(inputs[1].byte_offset)
+        .with_backing(inputs[1].backing);
+        let output_view = TensorMut::new(
+            outputs[0].data,
+            outputs[0].dtype,
+            &output.shape,
+            &output.strides,
+            outputs[0].device,
+        )
+        .with_byte_offset(outputs[0].byte_offset);
+        run(&[left_view, right_view], &mut [output_view]).map(Some)
+    }
+
     fn execute_gemm(
         &self,
         inputs: &[TensorView],
@@ -1748,57 +1889,30 @@ impl EinsumKernel {
             &self.plan.operands()[1],
             gemm.right_axis_order(),
         )?;
-        let left = collapse_operand_layout(
-            &left_ordered,
-            gemm.batch_axes().len(),
-            gemm.left_free_axes().len(),
-            gemm.contract_axes().len(),
-        );
-        let right = collapse_operand_layout(
-            &right_ordered,
-            gemm.batch_axes().len(),
-            gemm.contract_axes().len(),
-            gemm.right_free_axes().len(),
-        );
-        let output = collapsed_output_layout(&self.plan, gemm, &outputs[0]);
-
-        let output_aliases_input = inputs
-            .iter()
-            .any(|input| views_may_overlap(input, &outputs[0]));
-        if !output_aliases_input
-            && let (Some(left), Some(right), Some(output)) = (left, right, output)
+        if self
+            .with_direct_gemm(
+                inputs,
+                outputs,
+                gemm,
+                &left_ordered,
+                &right_ordered,
+                |inputs, outputs| {
+                    self.matmul
+                        .execute_with_workspace(inputs, outputs, workspace)?;
+                    if matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16) {
+                        // Nested half execution can use panel scratch. Do not
+                        // report zero or charge the overprovisioned caller offer;
+                        // exact attribution needs the nested execution's plan.
+                        self.last_workspace_bytes
+                            .store(usize::MAX, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+            )?
+            .is_some()
         {
-            let left_view = TensorView::new(
-                inputs[0].data,
-                inputs[0].dtype,
-                &left.shape,
-                &left.strides,
-                inputs[0].device,
-            )
-            .with_byte_offset(inputs[0].byte_offset)
-            .with_backing(inputs[0].backing);
-            let right_view = TensorView::new(
-                inputs[1].data,
-                inputs[1].dtype,
-                &right.shape,
-                &right.strides,
-                inputs[1].device,
-            )
-            .with_byte_offset(inputs[1].byte_offset)
-            .with_backing(inputs[1].backing);
-            let output_view = TensorMut::new(
-                outputs[0].data,
-                outputs[0].dtype,
-                &output.shape,
-                &output.strides,
-                outputs[0].device,
-            )
-            .with_byte_offset(outputs[0].byte_offset);
-            self.matmul
-                .execute(&[left_view, right_view], &mut [output_view])?;
             return Ok(EinsumRoute::MatMulDirect);
         }
-
         let left_view = TensorView::new(
             inputs[0].data,
             inputs[0].dtype,
@@ -3042,10 +3156,12 @@ fn views_may_overlap(input: &TensorView, output: &TensorMut) -> bool {
 }
 
 /// Execution workspace attributed by the most recent successful dispatch.
+/// `None` means unavailable attribution (including nested half MatMul), not zero.
 #[doc(hidden)]
 pub fn benchmark_last_workspace_bytes(kernel: &dyn Kernel) -> Option<usize> {
     let kernel = kernel.as_any().downcast_ref::<EinsumKernel>()?;
-    Some(kernel.last_workspace_bytes.load(Ordering::Relaxed))
+    let bytes = kernel.last_workspace_bytes.load(Ordering::Relaxed);
+    (bytes != usize::MAX).then_some(bytes)
 }
 
 /// Execute one validation dispatch and return the native branch that fired.
@@ -3867,6 +3983,152 @@ mod tests {
             .unwrap();
         assert_close(&actual.to_f32(), &expected.to_f32(), 1e-5);
         assert_eq!(route(&*broadcasted), 7);
+    }
+
+    #[test]
+    fn lowered_half_matmul_refines_and_borrows_the_complete_operation_lane() {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let kernel = kernel(
+                    "ik,kj->ij",
+                    &[vec![2, 3], vec![3, 2]],
+                    ExecutionMode::Optimized,
+                );
+                let a = Owned::f16(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+                let b = Owned::f16(&[3, 2], &[1., 0., 0., 1., 1., 0.]);
+                let mut y = Owned::f16(&[2, 2], &[19.; 4]);
+                let metadata = [
+                    TensorMetadata::new(DataType::Float16, &[2, 3], true),
+                    TensorMetadata::new(DataType::Float16, &[3, 2], true),
+                ];
+                let preparation = kernel.workspace_requirement(&metadata, &[]).unwrap();
+                assert_eq!(
+                    preparation,
+                    onnx_runtime_ep_api::WorkspacePreparation::Deferred
+                );
+                let requirement = kernel
+                    .workspace_requirement_for_execution(
+                        &[a.view(), b.view()],
+                        &[y.view_mut()],
+                        &metadata,
+                        &[],
+                        Some(preparation),
+                    )
+                    .unwrap()
+                    .require_ready()
+                    .unwrap();
+                assert_eq!(requirement.capacity.minimum(), 48);
+                let mut backing = [0u128; 3];
+                let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 47);
+                assert!(
+                    kernel
+                        .execute_with_workspace(
+                            &[a.view(), b.view()],
+                            &mut [y.view_mut()],
+                            Some(short)
+                        )
+                        .is_err()
+                );
+                assert_eq!(y.to_f16_as_f32(), vec![19.; 4]);
+                let full = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 48);
+                for _ in 0..2 {
+                    kernel
+                        .execute_with_workspace(
+                            &[a.view(), b.view()],
+                            &mut [y.view_mut()],
+                            Some(full),
+                        )
+                        .unwrap();
+                    assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
+                    assert_eq!(
+                        benchmark_last_workspace_bytes(&*kernel),
+                        None,
+                        "nested half scratch must never be reported as known zero"
+                    );
+                    assert_eq!(
+                        route(&*kernel),
+                        (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
+                    );
+                }
+            });
+    }
+
+    #[test]
+    fn lowered_f32_direct_reports_known_zero_workspace() {
+        let kernel = kernel(
+            "ik,kj->ij",
+            &[vec![2, 3], vec![3, 2]],
+            ExecutionMode::Optimized,
+        );
+        let a = Owned::f32(&[2, 3], &[1.; 6]);
+        let b = Owned::f32(&[3, 2], &[1.; 6]);
+        let mut y = Owned::zeros_f32(&[2, 2]);
+        kernel
+            .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
+            .unwrap();
+        assert_eq!(y.to_f32(), [3.; 4]);
+        assert_eq!(
+            route(&*kernel),
+            (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
+        );
+        assert_eq!(benchmark_last_workspace_bytes(&*kernel), Some(0));
+    }
+
+    #[test]
+    fn lowered_half_alias_keeps_the_materialized_f32_accumulator_bound() {
+        let kernel = kernel(
+            "ik,kj->ij",
+            &[vec![2, 3], vec![3, 2]],
+            ExecutionMode::Optimized,
+        );
+        let a = Owned::f16(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+        let b = Owned::f16(&[3, 2], &[1., 0., 0., 1., 1., 0.]);
+        let av = a.view();
+        let mut output = TensorMut::new(
+            DevicePtrMut(av.data.0.cast_mut()),
+            DataType::Float16,
+            &[2, 2],
+            &[2, 1],
+            av.device,
+        );
+        let metadata = [
+            TensorMetadata::new(DataType::Float16, &[2, 3], true),
+            TensorMetadata::new(DataType::Float16, &[3, 2], true),
+        ];
+        let preparation = kernel.workspace_requirement(&metadata, &[]).unwrap();
+        let requirement = kernel
+            .workspace_requirement_for_execution(
+                &[av, b.view()],
+                std::slice::from_ref(&output),
+                &metadata,
+                &[],
+                Some(preparation),
+            )
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        assert_eq!(
+            requirement.capacity.minimum(),
+            16,
+            "alias route still computes into the original f32 canonical accumulator"
+        );
+        let mut backing = [0u128; 1];
+        let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 16);
+        kernel
+            .execute_with_workspace(
+                &[av, b.view()],
+                std::slice::from_mut(&mut output),
+                Some(workspace),
+            )
+            .unwrap();
+        assert_eq!(a.to_f16_as_f32(), vec![4., 2., 10., 5., 5., 6.]);
+        assert_eq!(
+            route(&*kernel),
+            (EinsumRoute::MatMulMaterialized.telemetry_index() + 1) as u8
+        );
     }
 
     #[test]

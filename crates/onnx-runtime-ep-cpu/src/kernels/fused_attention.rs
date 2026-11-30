@@ -38,7 +38,7 @@ use onnx_runtime_ir::{DataType, Node, broadcast_shapes, compute_contiguous_strid
 
 use super::add::broadcast_effective_strides;
 use super::check_arity;
-use super::matmul::matmul_dense;
+use super::matmul::{half_operation::OperationPlan, matmul_dense};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 use crate::strided::numel;
@@ -99,7 +99,77 @@ fn matmul_result_shape(a: &[usize], b: &[usize], stage: &str) -> Result<Vec<usiz
 }
 
 impl Kernel for FusedAttentionKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if super::matmul::half_metadata(inputs) {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+            )
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        check_arity("FusedAttention", inputs, outputs, 3, 4, 1)?;
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            self.half_plan(&inputs[0], &inputs[1])?.requirement(),
+        ))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        self.run(inputs, outputs, workspace)
+    }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+impl FusedAttentionKernel {
+    fn half_plan(&self, q: &TensorView, k: &TensorView) -> Result<OperationPlan> {
+        if super::matmul::half_storage_format(q.dtype, k.dtype).is_none() {
+            return Ok(OperationPlan::EMPTY);
+        }
+        if self.k_transposed {
+            let geom = super::matmul::matmul_geometry(q, k)?;
+            return OperationPlan::dense(q, k, &geom, crate::backend::CpuBackend::auto_detect());
+        }
+        if k.shape.len() < 2 || k.strides.len() != k.shape.len() {
+            return Err(EpError::KernelFailed("FusedAttention score K needs rank >=2 with matching strides; provide a complete matrix view".into()));
+        }
+        let rank = k.shape.len();
+        let mut shape = smallvec::SmallVec::<[usize; 8]>::from_slice(k.shape);
+        shape.swap(rank - 2, rank - 1);
+        let mut strides = smallvec::SmallVec::<[i64; 8]>::from_slice(k.strides);
+        strides.swap(rank - 2, rank - 1);
+        let kt = TensorView::new(k.data, k.dtype, &shape, &strides, k.device)
+            .with_byte_offset(k.byte_offset);
+        let geom = super::matmul::matmul_geometry(q, &kt)?;
+        OperationPlan::dense(q, &kt, &geom, crate::backend::CpuBackend::auto_detect())
+    }
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
         check_arity("FusedAttention", inputs, outputs, 3, 4, 1)?;
         let q = &inputs[0];
         let k = &inputs[1];
@@ -112,11 +182,16 @@ impl Kernel for FusedAttentionKernel {
             ));
         }
 
+        let half_plan = self.half_plan(q, k)?;
+        // SAFETY: exclusive score-tile scratch is disjoint from all tensors;
+        // both stages and all workers finish before the operation loan retires.
+        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+
         // Stage 1: scores = Q · Kᵀ. When `k_transposed`, K is already Kᵀ and we
         // multiply as-is; otherwise expose Kᵀ as a strided view (swap the last
         // two axes) so the shared GEMM never copies to transpose.
         let (scores, scores_shape) = if self.k_transposed {
-            let s = matmul_dense(q, k)?;
+            let s = matmul_dense(q, k, half_tile.as_mut())?;
             let shape = matmul_result_shape(q.shape, k.shape, "Q·K")?;
             (s, shape)
         } else {
@@ -127,7 +202,7 @@ impl Kernel for FusedAttentionKernel {
             kt_strides.swap(rank - 2, rank - 1);
             let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
                 .with_byte_offset(k.byte_offset);
-            let s = matmul_dense(q, &kt)?;
+            let s = matmul_dense(q, &kt, half_tile.as_mut())?;
             let shape = matmul_result_shape(q.shape, &kt_shape, "Q·Kᵀ")?;
             (s, shape)
         };
@@ -181,19 +256,15 @@ impl Kernel for FusedAttentionKernel {
             &probs_strides,
             DeviceId::cpu(),
         );
-        let out = matmul_dense(&probs_view, v)?;
+        let out = matmul_dense(&probs_view, v, None)?;
         write_dense_f32_narrow("FusedAttention", &mut outputs[0], &out)
     }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
 
     /// Reference SDPA on 2-D `[seq_q, d]` Q, `[seq_k, d]` K, `[seq_k, dv]` V:
     /// `Softmax((Q·Kᵀ)*scale [+ mask], axis=-1) · V`, computed with independent
@@ -283,7 +354,7 @@ mod tests {
             scale,
             k_transposed: true,
         }
-        .execute(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
+        .execute_prepared(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
         .unwrap();
         approx(&out.to_f32(), &want, 1e-6);
     }
@@ -306,7 +377,7 @@ mod tests {
             scale,
             k_transposed: false,
         }
-        .execute(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
+        .execute_prepared(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
         .unwrap();
         approx(&out.to_f32(), &want, 1e-6);
     }
@@ -337,7 +408,7 @@ mod tests {
             scale,
             k_transposed: true,
         }
-        .execute(
+        .execute_prepared(
             &[qv.view(), kv.view(), vv.view(), mv.view()],
             &mut [out.view_mut()],
         )
@@ -387,7 +458,7 @@ mod tests {
             scale,
             k_transposed: true,
         }
-        .execute(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
+        .execute_prepared(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
         .unwrap();
         let got = out.to_f32();
 
@@ -472,7 +543,7 @@ mod tests {
             scale,
             k_transposed: true,
         }
-        .execute(
+        .execute_prepared(
             &[qv.view(), kv.view(), vv.view(), mv.view()],
             &mut [out.view_mut()],
         )
@@ -535,7 +606,7 @@ mod tests {
             scale,
             k_transposed: true,
         }
-        .execute(
+        .execute_prepared(
             &[qv.view(), kv.view(), vv.view(), mv.view()],
             &mut [out.view_mut()],
         )
@@ -572,7 +643,7 @@ mod tests {
             scale: 1.0,
             k_transposed: true,
         }
-        .execute(
+        .execute_prepared(
             &[
                 Owned::f32(&[2, 2], &q).view(),
                 Owned::f32(&[2, 2], &kt).view(),
@@ -603,7 +674,7 @@ mod tests {
             scale: 1.,
             k_transposed: false,
         }
-        .execute(&[q.view(), k.view(), v.view()], &mut [out.view_mut()])
+        .execute_prepared(&[q.view(), k.view(), v.view()], &mut [out.view_mut()])
         .unwrap();
         let want = reference(
             &q.to_bf16_as_f32(),

@@ -27,6 +27,11 @@
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
+#[path = "matmul/half_operation.rs"]
+pub(super) mod half_operation;
+#[path = "matmul/half_workspace.rs"]
+mod half_workspace;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -38,7 +43,7 @@ use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use super::check_arity;
-use super::half_gemm::{self, HalfFormat, MatrixLayout};
+use super::half_gemm::{self, HalfFormat};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::half_gemv;
 #[cfg(feature = "mlas")]
@@ -74,7 +79,7 @@ mod accelerate_gemm;
 pub(crate) use accelerate_gemm::neon_gemv_f16_col_parallel;
 
 /// Test-only counter: incremented each time the FP16 GEMV decode path is reached
-/// inside [`MatMulKernel::execute_with_backend`]. Guards against dispatch
+/// inside [`MatMulKernel::run_with_backend`]. Guards against dispatch
 /// regressions where a broader half-precision GEMM intercepts M=1 decode before
 /// the bandwidth-optimal GEMV.
 #[cfg(all(
@@ -2882,7 +2887,7 @@ pub(super) fn untransposed_f16_decode(
             b.device
         )));
     }
-    if k.checked_mul(n) != Some(b.numel()) {
+    if !half_operation::apple_decode_metadata(a, b, k, n) {
         return Ok(None);
     }
     let activation = prepack.dense(0, a)?;
@@ -2913,13 +2918,15 @@ impl Kernel for MatMulKernel {
         inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
         outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
-            onnx_runtime_ep_api::WorkspacePreparation::Deferred
-        } else {
-            onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
-            )
-        })
+        Ok(
+            if super::matmul::wide::metadata_required(inputs, outputs) || half_metadata(inputs) {
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            } else {
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+                )
+            },
+        )
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -2929,21 +2936,28 @@ impl Kernel for MatMulKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
+        let requirement = if wide::required(inputs, outputs) {
+            wide::workspace(inputs, outputs, true)?
+        } else if half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none() {
+            onnx_runtime_ep_api::WorkspaceRequirement::NONE
+        } else {
+            let geom = matmul_geometry(&inputs[0], &inputs[1])?;
+            self.half_plan(inputs, &geom, CpuBackend::auto_detect())?
+                .requirement()
+        };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            super::matmul::wide::workspace(inputs, outputs, true)?,
+            requirement,
         ))
     }
+
     fn execute_with_workspace(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<()> {
-        check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
-        if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace);
-        }
-        self.execute(inputs, outputs)
+        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, workspace)
     }
 
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
@@ -2961,7 +2975,7 @@ impl Kernel for MatMulKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_backend(inputs, outputs, CpuBackend::auto_detect())
+        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, None)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -3049,6 +3063,22 @@ impl MatMulKernel {
         )
     }
 
+    fn half_plan(
+        &self,
+        inputs: &[TensorView],
+        geom: &MatMulGeometry,
+        backend: CpuBackend,
+    ) -> Result<half_operation::OperationPlan> {
+        half_operation::OperationPlan::projection(
+            &inputs[0],
+            &inputs[1],
+            geom,
+            backend,
+            half_operation::DecodeRoutes::RowsOrVectors,
+            self.prepack.constant_inputs[1],
+        )
+    }
+    #[cfg(test)]
     fn execute_with_backend(
         &self,
         inputs: &[TensorView],
@@ -3056,11 +3086,42 @@ impl MatMulKernel {
         backend: CpuBackend,
     ) -> Result<()> {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
+        let requirement = if wide::required(inputs, outputs) {
+            wide::workspace(inputs, outputs, true)?
+        } else {
+            let geom = matmul_geometry(&inputs[0], &inputs[1])?;
+            self.half_plan(inputs, &geom, backend)?.requirement()
+        };
+        let mut backing = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+        let workspace = (!backing.is_empty()).then(|| {
+            onnx_runtime_ep_api::WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                backing.len() * 16,
+            )
+        });
+        self.run_with_backend(inputs, outputs, || backend, workspace)
+    }
+
+    fn run_with_backend(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        backend: impl FnOnce() -> CpuBackend,
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, None);
+            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace);
         }
 
+        // F64 consumes the original views and never chooses a widened/half
+        // backend. Preserve that short circuit without an eager config query.
+        let backend = backend();
         let geom = matmul_geometry(&inputs[0], &inputs[1])?;
+        let half_plan = self.half_plan(inputs, &geom, backend)?;
+        // SAFETY: the executor lends complete exclusive Host workspace, disjoint
+        // from all views, for this blocking operation and its serial batches.
+        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (numel(&geom.batch_shape) as u64)
                 .saturating_mul(geom.m as u64)
@@ -3210,7 +3271,9 @@ impl MatMulKernel {
         // 16-bit storage and are packed in cache-sized panels for f32
         // accumulation. Bf16 may use the runtime-gated AVX-512 BF16 kernel;
         // every other host uses the portable blocked implementation.
-        if let Some(result) = try_matmul_half(&inputs[0], &inputs[1], &geom, backend)? {
+        if let Some(result) =
+            try_matmul_half(&inputs[0], &inputs[1], &geom, backend, half_tile.as_mut())?
+        {
             return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
         }
 
@@ -3261,51 +3324,44 @@ impl MatMulKernel {
                 geom.batch_shape.is_empty() || geom.batch_shape.iter().all(|&d| d == 1);
 
             if !out.is_empty() && geom.k > 0 {
-                if is_column_major && trivial_batch {
-                    // B is column-major [K,N]: memory is row-major B^T[N,K].
-                    // Pass the raw data and let BNNS transpose internally.
-                    let bt_bits =
-                        unsafe { std::slice::from_raw_parts(b_view.data_ptr::<u16>(), b_len) };
-                    if !accelerate_gemm::bnns_matmul_f16_trans_b(
-                        a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
-                    ) {
-                        // Fallback: materialise contiguous copy
-                        if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
-                            half_gemm_tile(
-                                HalfFormat::F16,
-                                a_bits,
-                                b_contig.as_slice(),
-                                &mut out,
-                                geom.m,
-                                geom.k,
-                                geom.n,
-                            );
-                        }
-                    }
-                } else if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
-                    // Non-column-major or batched: use the prepared copy,
-                    // borrowing the cache or owning a temporary until compute ends.
-                    if trivial_batch {
-                        if !accelerate_gemm::bnns_matmul_f16(
-                            a_bits,
-                            b_contig.as_slice(),
-                            &mut out,
-                            geom.m,
-                            geom.k,
-                            geom.n,
+                let tile=half_tile.as_mut().ok_or_else(|| EpError::KernelFailed("half MatMul constant-layout rescue needs its prepared fallback lane; prepare and bind operation workspace before dispatch".into()))?;
+                {
+                    if is_column_major && trivial_batch {
+                        // B is column-major [K,N]: memory is row-major B^T[N,K].
+                        // Pass the raw data and let BNNS transpose internally.
+                        let bt_bits =
+                            unsafe { std::slice::from_raw_parts(b_view.data_ptr::<u16>(), b_len) };
+                        if !accelerate_gemm::bnns_matmul_f16_trans_b(
+                            a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
                         ) {
-                            half_gemm_tile(
-                                HalfFormat::F16,
+                            // Fallback: materialise contiguous copy
+                            if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
+                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                            }
+                        }
+                    } else if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
+                        // Non-column-major or batched: use the prepared copy,
+                        // borrowing the cache or owning a temporary until compute ends.
+                        if trivial_batch {
+                            if !accelerate_gemm::bnns_matmul_f16(
                                 a_bits,
                                 b_contig.as_slice(),
                                 &mut out,
                                 geom.m,
                                 geom.k,
                                 geom.n,
-                            );
+                            ) {
+                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                            }
+                        } else {
+                            bnns_half_dense_into(
+                                a_bits,
+                                b_contig.as_slice(),
+                                &geom,
+                                &mut out,
+                                tile,
+                            )?;
                         }
-                    } else {
-                        bnns_half_dense_into(a_bits, b_contig.as_slice(), &geom, &mut out);
                     }
                 }
             }
@@ -3358,8 +3414,13 @@ impl MatMulKernel {
             );
         }
 
-        let out =
-            matmul_dense_prepacked_with_backend(&inputs[0], &inputs[1], &self.prepack, backend)?;
+        let out = matmul_dense_prepacked_with_backend(
+            &inputs[0],
+            &inputs[1],
+            &self.prepack,
+            backend,
+            half_tile.as_mut(),
+        )?;
         // If either operand was 1-D, the corresponding size-1 axis is squeezed
         // out of the result; the narrowing writer uses the output view's own
         // shape and dtype (f32/f16/bf16/f64), so the buffer matches element for
@@ -3681,23 +3742,29 @@ fn try_matmul_half(
     b: &TensorView,
     geom: &MatMulGeometry,
     backend: CpuBackend,
+    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
 ) -> Result<Option<Vec<f32>>> {
-    let Some(format) = half_storage_format(a.dtype, b.dtype) else {
-        return Ok(None);
+    let format = match half_operation::select_dense(a, b, geom, backend) {
+        half_operation::DenseSelection::NotHalf => return Ok(None),
+        half_operation::DenseSelection::Widened => {
+            count_half_yielded_to_widened();
+            return Ok(None);
+        }
+        half_operation::DenseSelection::Half(format) => format,
     };
-    if !a.is_contiguous() || !b.is_contiguous() {
-        return Ok(None);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = format;
+    if geom.result_len == 0 || geom.k == 0 {
+        a.validate()?;
+        b.validate()?;
+        return Ok(Some(vec![0.0; geom.result_len]));
     }
-    if widened_sgemm_beats_half_gemm(format, geom, backend) {
-        count_half_yielded_to_widened();
-        return Ok(None);
-    }
+    let tile=tile.ok_or_else(|| EpError::KernelFailed(format!(
+        "half MatMul [{}, {}] x [{}, {}] reached execution without its prepared tile lane; prepare and pass the operation workspace before reading payloads",geom.m,geom.k,geom.k,geom.n
+    )))?;
     a.validate()?;
     b.validate()?;
     let mut out = vec![0.0f32; geom.result_len];
-    if out.is_empty() || geom.k == 0 {
-        return Ok(Some(out));
-    }
     let a_len = a.numel();
     let b_len = b.numel();
     // SAFETY: validated contiguous Float16/BFloat16 views address exactly
@@ -3706,69 +3773,67 @@ fn try_matmul_half(
     let a_bits = unsafe { std::slice::from_raw_parts(a.data_ptr::<u16>(), a_len) };
     let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), b_len) };
 
-    // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
-    // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
-    // Called from the dispatch level, NOT from inside a Rayon parallel region.
-    //
-    // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
-    // tuned crossover: there is no integer between 1 and 2, so this carries no
-    // machine-specific assumption and should not be "tuned" to a higher value.
-    // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
-    // the arithmetic intensity is high enough for AMX to outperform even at
-    // small M despite the ~50 µs GCD dispatch overhead per call.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
-        #[cfg(test)]
-        BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t0 = std::time::Instant::now();
-        bnns_half_dense_into(a_bits, b_bits, geom, &mut out);
-        let elapsed = t0.elapsed();
-        BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        BNNS_PREFILL_NANOS.fetch_add(
-            elapsed.as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        return Ok(Some(out));
-    }
+    {
+        // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
+        // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
+        // Called from the dispatch level, NOT from inside a Rayon parallel region.
+        //
+        // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
+        // tuned crossover: there is no integer between 1 and 2, so this carries no
+        // machine-specific assumption and should not be "tuned" to a higher value.
+        // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
+        // the arithmetic intensity is high enough for AMX to outperform even at
+        // small M despite the ~50 µs GCD dispatch overhead per call.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
+            #[cfg(test)]
+            BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            bnns_half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+            let elapsed = t0.elapsed();
+            BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BNNS_PREFILL_NANOS.fetch_add(
+                elapsed.as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(Some(out));
+        }
 
-    half_dense_into(format, a_bits, b_bits, geom, &mut out);
+        half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+    }
     Ok(Some(out))
 }
 
 /// Drive the half GEMM over a single, batched, or broadcast operand pair into
 /// `out` (row-major f32), reusing the shared batch-broadcast walk.
 fn half_dense_into(
-    format: HalfFormat,
     a: &[u16],
     b: &[u16],
     geom: &MatMulGeometry,
     out: &mut [f32],
-) {
-    let (m, k, n) = (geom.m, geom.k, geom.n);
+    tile: &mut half_workspace::BoundTile<'_, '_>,
+) -> Result<()> {
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
     if geom.batch_shape.is_empty() {
-        half_gemm_tile(format, a, b, out, m, k, n);
-        return;
+        tile.run(a, b, out)?;
+        return Ok(());
     }
     let mut bidx = vec![0usize; geom.batch_shape.len()];
     let mut b_out = 0usize;
     loop {
         let a_off = broadcast_offset(&bidx, &geom.a_batch, &geom.a_batch_strides) * a_mat;
         let b_off = broadcast_offset(&bidx, &geom.b_batch, &geom.b_batch_strides) * b_mat;
-        half_gemm_tile(
-            format,
+        tile.run(
             &a[a_off..a_off + a_mat],
             &b[b_off..b_off + b_mat],
             &mut out[b_out * c_mat..b_out * c_mat + c_mat],
-            m,
-            k,
-            n,
-        );
+        )?;
         b_out += 1;
         if !next_index(&geom.batch_shape, &mut bidx) {
             break;
         }
     }
+    Ok(())
 }
 
 /// Drive BNNS fp16→f32 matmul over a single, batched, or broadcast operand pair.
@@ -3776,14 +3841,20 @@ fn half_dense_into(
 /// region) to avoid oversubscribing GCD threads. Falls back to the portable
 /// half GEMM if BNNS fails for a particular tile.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn bnns_half_dense_into(a: &[u16], b: &[u16], geom: &MatMulGeometry, out: &mut [f32]) {
+fn bnns_half_dense_into(
+    a: &[u16],
+    b: &[u16],
+    geom: &MatMulGeometry,
+    out: &mut [f32],
+    tile: &mut half_workspace::BoundTile<'_, '_>,
+) -> Result<()> {
     let (m, k, n) = (geom.m, geom.k, geom.n);
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
     if geom.batch_shape.is_empty() {
         if !accelerate_gemm::bnns_matmul_f16(a, b, out, m, k, n) {
-            half_gemm_tile(HalfFormat::F16, a, b, out, m, k, n);
+            tile.run(a, b, out)?;
         }
-        return;
+        return Ok(());
     }
     let mut bidx = vec![0usize; geom.batch_shape.len()];
     let mut b_out = 0usize;
@@ -3794,52 +3865,14 @@ fn bnns_half_dense_into(a: &[u16], b: &[u16], geom: &MatMulGeometry, out: &mut [
         let b_tile = &b[b_off..b_off + b_mat];
         let c_tile = &mut out[b_out * c_mat..b_out * c_mat + c_mat];
         if !accelerate_gemm::bnns_matmul_f16(a_tile, b_tile, c_tile, m, k, n) {
-            half_gemm_tile(HalfFormat::F16, a_tile, b_tile, c_tile, m, k, n);
+            tile.run(a_tile, b_tile, c_tile)?;
         }
         b_out += 1;
         if !next_index(&geom.batch_shape, &mut bidx) {
             break;
         }
     }
-}
-
-/// Select the runtime-gated AVX-512 BF16 microkernel when available; otherwise
-/// use the fused widen-pack prefill GEBP (x86-64, AVX2/FMA, `m` above the
-/// measured crossover) or the portable blocked half GEMM.
-fn half_gemm_tile(
-    format: HalfFormat,
-    a: &[u16],
-    b: &[u16],
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if format == HalfFormat::Bf16 && x86_bf16::native_available() {
-        count_half_native_bf16();
-        x86_bf16::gemm(a, b, c, m, k, n);
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if half_prefill_gebp_selected(format, m, k, n) && half_prefill_gebp_enabled() {
-        count_half_prefill_gebp();
-        x86_sgemm::half_prefill_gebp(format, a, b, c, m, k, n);
-        return;
-    }
-
-    half_gemm::gemm(
-        format,
-        a,
-        MatrixLayout::row_major(k),
-        b,
-        MatrixLayout::row_major(n),
-        c,
-        m,
-        k,
-        n,
-    );
+    Ok(())
 }
 
 /// Whether a contiguous half GEMM tile is better served by the fused
@@ -3970,7 +4003,7 @@ pub(crate) fn reset_half_prefill_gebp_calls() {
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     /// Test-only count of half GEMM tiles served by the native AVX-512 BF16
-    /// kernel. `half_gemm_tile` tries that kernel *before* the fused
+    /// kernel. `half_workspace::TilePlan` tries that kernel *before* the fused
     /// widen-pack GEBP, so on a host with `avx512bf16` a bf16 tile never
     /// reaches the GEBP. Counting both arms lets a test assert that exactly
     /// one of them ran, which keeps the dispatch guarded on every CPU instead
@@ -4132,26 +4165,18 @@ pub(crate) fn try_half_decode_gemv(
     geom: &MatMulGeometry,
 ) -> Result<Option<Vec<f32>>> {
     let (k, n) = (geom.k, geom.n);
-    if geom.m != 1
-        || numel(&geom.batch_shape) > 1
-        || geom.b_promoted_rank != 2
-        || !b.is_contiguous()
-        || b.numel() != k.saturating_mul(n)
-        || !half_decode_gemv_enabled()
-    {
-        return Ok(None);
-    }
-    let Some(format) = half_storage_format(a.dtype, b.dtype) else {
+    let Some(format) = half_operation::x86_decode_format(a, b, geom) else {
         return Ok(None);
     };
-    if !half_gemv::simd_available(format) {
-        return Ok(None);
-    }
     b.validate()?;
     let a_dense = prepack.dense(0, a)?;
     if a_dense.len() != k {
-        return Ok(None);
+        return Err(EpError::KernelFailed(format!(
+            "half decode prepared A has {} values, expected K={k}; preserve the validated activation geometry",
+            a_dense.len()
+        )));
     }
+
     // SAFETY: `b` was just validated as a contiguous Float16/BFloat16 view
     // whose element count equals `k * n`. Both are transparent over `u16`, so
     // reading their storage as raw bit patterns is sound, and the view
@@ -4180,9 +4205,13 @@ pub(crate) fn try_half_decode_gemv(
 /// inputs use the blocked half GEMM; other low/medium precision layouts widen to
 /// dense `f32`. Both routes accumulate in `f32`. Shared by [`MatMulKernel`] and
 /// the fused `FusedMatMulBias` kernel.
-pub(crate) fn matmul_dense(a: &TensorView, b: &TensorView) -> Result<Vec<f32>> {
+pub(crate) fn matmul_dense(
+    a: &TensorView,
+    b: &TensorView,
+    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
+) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(a, b, &geom, CpuBackend::auto_detect())? {
+    if let Some(result) = try_matmul_half(a, b, &geom, CpuBackend::auto_detect(), tile)? {
         return Ok(result);
     }
     let a_dense = to_dense_f32_widen("MatMul", a)?;
@@ -4196,32 +4225,33 @@ pub(crate) fn matmul_dense_prepacked(
     a: &TensorView,
     b: &TensorView,
     prepack: &MatMulPrepack,
+    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
 ) -> Result<Vec<f32>> {
-    matmul_dense_prepacked_with_backend(a, b, prepack, CpuBackend::auto_detect())
+    matmul_dense_prepacked_with_backend(a, b, prepack, CpuBackend::auto_detect(), tile)
 }
 
-/// Compute `MatMul(A, B)` directly into a caller-supplied output slice,
-/// skipping the intermediate `Vec<f32>` allocation. Returns the number of
-/// elements written (equal to the result length from matmul_geometry).
-/// Used by FusedMatMulBias's direct-output path.
+/// Compute `MatMul(A, B)` into the complete caller-supplied output buffer,
+/// skipping the intermediate `Vec<f32>` allocation.
 pub(crate) fn matmul_dense_prepacked_into(
     a: &TensorView,
     b: &TensorView,
     prepack: &MatMulPrepack,
     out: &mut [f32],
-) -> Result<usize> {
-    let backend = CpuBackend::auto_detect();
+) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
-    if out.len() < geom.result_len {
+    if out.len() != geom.result_len {
         return Err(EpError::KernelFailed(format!(
-            "FusedMatMulBias direct: output buffer {} < result length {}",
+            "FusedMatMulBias direct output has {} elements, expected {}; supply the complete result buffer",
             out.len(),
             geom.result_len
         )));
     }
-    let out_slice = &mut out[..geom.result_len];
-    matmul_prepacked_into(a, b, &geom, backend, prepack, out_slice)?;
-    Ok(geom.result_len)
+    if out.is_empty() {
+        validate_f32_widen_input("MatMul prepared A", a)?;
+        validate_f32_widen_input("MatMul prepared B", b)?;
+        return Ok(());
+    }
+    matmul_prepacked_into(a, b, &geom, CpuBackend::auto_detect(), prepack, out)
 }
 
 fn matmul_dense_prepacked_with_backend(
@@ -4229,9 +4259,10 @@ fn matmul_dense_prepacked_with_backend(
     b: &TensorView,
     prepack: &MatMulPrepack,
     backend: CpuBackend,
+    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
 ) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(a, b, &geom, backend)? {
+    if let Some(result) = try_matmul_half(a, b, &geom, backend, tile)? {
         return Ok(result);
     }
     validate_f32_widen_input("MatMul prepared A", a)?;
@@ -4585,10 +4616,70 @@ fn broadcast_offset(bidx: &[usize], batch: &[usize], batch_strides: &[i64]) -> u
     off as usize
 }
 
+pub(super) fn half_metadata(inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>]) -> bool {
+    inputs
+        .first()
+        .zip(inputs.get(1))
+        .is_some_and(|(a, b)| half_storage_format(a.dtype, b.dtype).is_some())
+}
+#[cfg(test)]
+fn with_half_fixture<T>(
+    plan: &half_operation::OperationPlan,
+    run: impl FnOnce(Option<&mut half_workspace::BoundTile<'_, '_>>) -> Result<T>,
+) -> Result<T> {
+    let requirement = plan.requirement();
+    let mut backing = vec![
+        std::mem::MaybeUninit::<u128>::uninit();
+        (requirement.capacity.minimum() as usize).div_ceil(16)
+    ];
+    let workspace = (!backing.is_empty()).then(|| {
+        onnx_runtime_ep_api::WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            backing.len() * 16,
+        )
+    });
+    // SAFETY: explicit fixture-owned aligned backing is exclusive until the
+    // blocking callback returns; no borrowed tile can escape this operation.
+    let mut tile = unsafe { plan.bind(workspace) }?;
+    run(tile.as_mut())
+}
+#[cfg(test)]
+fn try_matmul_half_fixture(
+    a: &TensorView,
+    b: &TensorView,
+    geom: &MatMulGeometry,
+    backend: CpuBackend,
+) -> Result<Option<Vec<f32>>> {
+    let plan = half_operation::OperationPlan::dense(a, b, geom, backend)?;
+    with_half_fixture(&plan, |tile| try_matmul_half(a, b, geom, backend, tile))
+}
+#[cfg(test)]
+fn matmul_dense_fixture(a: &TensorView, b: &TensorView) -> Result<Vec<f32>> {
+    let geom = matmul_geometry(a, b)?;
+    let plan = half_operation::OperationPlan::dense(a, b, &geom, CpuBackend::auto_detect())?;
+    with_half_fixture(&plan, |tile| matmul_dense(a, b, tile))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn f64_projection_does_not_query_the_unused_f32_half_backend() {
+        let a = crate::kernels::testutil::Owned::f64(&[1, 1], &[2.0]);
+        let b = crate::kernels::testutil::Owned::f64(&[1, 1], &[3.0]);
+        let mut y = crate::kernels::testutil::Owned::f64(&[1, 1], &[f64::NAN]);
+        MatMulKernel::new(Default::default(), None)
+            .run_with_backend(
+                &[a.view(), b.view()],
+                &mut [y.view_mut()],
+                || panic!("F64 must not choose an unused backend"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(y.to_f64(), [6.0]);
+    }
+
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
 
     #[test]
     fn f64_projection_family_preserves_extreme_finite_operands_before_final_rounding() {
@@ -4613,7 +4704,9 @@ mod tests {
             } else {
                 vec![a.view(), b.view(), bias.view()]
             };
-            kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+            kernel
+                .execute_prepared(&inputs, &mut [output.view_mut()])
+                .unwrap();
             let expected = if op == "MatMul" { 7.0 } else { 7.5 };
             assert!(
                 (output.to_f64()[0] - expected).abs() < 1e-12,
@@ -5142,7 +5235,9 @@ mod tests {
                     } else {
                         vec![a.view(), b.view()]
                     };
-                    first.execute(&inputs, &mut [out.view_mut()]).unwrap();
+                    first
+                        .execute_prepared(&inputs, &mut [out.view_mut()])
+                        .unwrap();
                     assert_eq!(out.to_f32(), vec![if fused { 0.5 } else { 0.375 }; 6]);
                     assert!(
                         kernel
@@ -5161,7 +5256,9 @@ mod tests {
                     vec![a.view(), b.view()]
                 };
                 let mut run = || {
-                    kernel.execute(&inputs, &mut [out.view_mut()]).unwrap();
+                    kernel
+                        .execute_prepared(&inputs, &mut [out.view_mut()])
+                        .unwrap();
                     assert_eq!(out.to_f32(), vec![if fused { 0.5 } else { 0.375 }; 2]);
                 };
                 let cold = books.claims();
@@ -5230,7 +5327,9 @@ mod tests {
             } else {
                 vec![a.view(), b.view()]
             };
-            kernel.execute(&inputs, &mut [out.view_mut()]).unwrap();
+            kernel
+                .execute_prepared(&inputs, &mut [out.view_mut()])
+                .unwrap();
             assert_eq!(out.to_f32(), vec![if fused { 0.5 } else { 0.375 }; 2]);
             assert_eq!(
                 books.used(Tier::Host),
@@ -5477,7 +5576,7 @@ mod tests {
             };
             let mut out = Owned::zeros_f32(&if vector { vec![1] } else { vec![1, n] });
             let mut run = || {
-                let result = kernel.execute(&inputs, &mut [out.view_mut()]);
+                let result = kernel.execute_prepared(&inputs, &mut [out.view_mut()]);
                 if result.is_ok() {
                     assert_eq!(
                         out.to_f32(),
@@ -5724,7 +5823,9 @@ mod tests {
             };
             let mut output = Owned::zeros_f32(&[1, 7]);
             let mut run = || {
-                kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+                kernel
+                    .execute_prepared(&inputs, &mut [output.view_mut()])
+                    .unwrap();
                 assert_eq!(
                     output.to_f32(),
                     vec![if op == "MatMul" { 0.625 } else { 0.75 }; 7]
@@ -5800,7 +5901,7 @@ mod tests {
             let mut output = Owned::zeros_f32(&[2, 2]);
             let mut execute = || {
                 kernel
-                    .execute(&[a.view(), b.view()], &mut [output.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [output.view_mut()])
                     .unwrap();
                 assert_eq!(output.to_f32(), [0.375; 4]);
             };
@@ -6017,7 +6118,9 @@ mod tests {
                     } else {
                         peer.as_ref()
                     };
-                    kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+                    kernel
+                        .execute_prepared(&inputs, &mut [output.view_mut()])
+                        .unwrap();
                     let expected = match (slot, index == 1) {
                         (0, false) => vec![6., 6., 18., 18.],
                         (0, true) => vec![9., 9., 12., 12.],
@@ -6143,7 +6246,9 @@ mod tests {
                     } else {
                         vec![a, b, bias]
                     };
-                    kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+                    kernel
+                        .execute_prepared(&inputs, &mut [output.view_mut()])
+                        .unwrap();
                     assert_eq!(output.to_f32(), vec![0.375; m * n]);
                 };
                 run(
@@ -6674,7 +6779,7 @@ mod tests {
                 view.shape = &shape;
                 view.strides = &strides;
                 let mut output = Owned::zeros_f32(&[m, n]);
-                kernel.execute(&[a.view(), view], &mut [output.view_mut()])?;
+                kernel.execute_prepared(&[a.view(), view], &mut [output.view_mut()])?;
                 assert_eq!(output.to_f32(), vec![k as f32 * 0.125; m * n]);
                 Ok::<_, EpError>(())
             };
@@ -7097,7 +7202,7 @@ mod tests {
                     } else {
                         vec![a.view(), b.view(), bias.view()]
                     };
-                    kernel.execute(&inputs, &mut [out.view_mut()])?;
+                    kernel.execute_prepared(&inputs, &mut [out.view_mut()])?;
                     assert_eq!(out.to_f32(), vec![0.375; 4]);
                     Ok::<_, EpError>(())
                 };
@@ -7352,7 +7457,7 @@ mod tests {
             );
             kernel.set_constant_inputs(&[false, true]);
             kernel
-                .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                 .unwrap();
             (out.to_f32(), kernel.prepack.dense_live_bytes())
         };
@@ -7435,7 +7540,9 @@ mod tests {
                     if op == "FusedMatMulBias" {
                         inputs.push(bias.view());
                     }
-                    runtime.execute(&inputs, &mut [out.view_mut()]).unwrap();
+                    runtime
+                        .execute_prepared(&inputs, &mut [out.view_mut()])
+                        .unwrap();
                     assert_eq!(out.to_f32(), vec![0.625; 7]);
                 }
             }
@@ -7487,7 +7594,7 @@ mod tests {
             ] {
                 let mut out = Owned::zeros_f32(&[m, n]);
                 kernel
-                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                     .unwrap();
                 let concrete = kernel
                     .as_ref()
@@ -7516,7 +7623,7 @@ mod tests {
         // reference semantics).
         let a = Owned::f32(&[0, 1, 1], &[]);
         let b = Owned::f32(&[0, 1, 1], &[]);
-        let out = matmul_dense(&a.view(), &b.view()).unwrap();
+        let out = matmul_dense_fixture(&a.view(), &b.view()).unwrap();
         assert!(out.is_empty());
     }
 
@@ -7528,7 +7635,7 @@ mod tests {
         let b = Owned::f32(&[3, 2], &[7., 8., 9., 10., 11., 12.]);
         let mut out = Owned::zeros_f32(&[2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![58., 64., 139., 154.]);
     }
@@ -7543,7 +7650,7 @@ mod tests {
         {
             let _span = trace.span("MatMul", "compute");
             MatMulKernel::default()
-                .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                 .unwrap();
         }
 
@@ -7816,7 +7923,7 @@ mod tests {
         let b = Owned::f32(&[2, 3], &[7., 9., 11., 8., 10., 12.]).with_view(&[3, 2], &[1, 3]);
         let mut out = Owned::zeros_f32(&[2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // Same as the contiguous case above.
         assert_eq!(out.to_f32(), vec![58., 64., 139., 154.]);
@@ -7829,7 +7936,7 @@ mod tests {
         let b = Owned::f32(&[2, 2, 2], &[1., 0., 0., 1., 2., 0., 0., 2.]);
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // batch0: A@I = A; batch1: [[5,6],[7,8]]*2 = [[10,12],[14,16]]
         assert_eq!(out.to_f32(), vec![1., 2., 3., 4., 10., 12., 14., 16.]);
@@ -7842,7 +7949,7 @@ mod tests {
         let b = Owned::f32(&[2, 2], &[1., 0., 0., 1.]); // identity
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![1., 2., 3., 4., 5., 6., 7., 8.]);
     }
@@ -7854,7 +7961,7 @@ mod tests {
         let b = Owned::f32(&[3, 2], &[7., 8., 9., 10., 11., 12.]);
         let mut out = Owned::zeros_f32(&[2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // [1*7+2*9+3*11, 1*8+2*10+3*12] = [58, 64]
         assert_eq!(out.to_f32(), vec![58., 64.]);
@@ -7867,7 +7974,7 @@ mod tests {
         let b = Owned::f16(&[3, 2], &[7., 8., 9., 10., 11., 12.]);
         let mut out = Owned::zeros(onnx_runtime_ir::DataType::Float16, &[2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f16_as_f32(), vec![58., 64., 139., 154.]);
     }
@@ -7917,7 +8024,7 @@ mod tests {
             let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
 
             reset_half_yielded_to_widened_calls();
-            let took_half = try_matmul_half(&a.view(), &b.view(), &geom, backend)
+            let took_half = try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
                 .unwrap()
                 .is_some();
             assert_eq!(
@@ -7940,7 +8047,7 @@ mod tests {
         let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
         reset_half_yielded_to_widened_calls();
         assert!(
-            try_matmul_half(&a.view(), &b.view(), &geom, backend)
+            try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
                 .unwrap()
                 .is_some(),
             "bf16 must stay on the blocked half GEMM"
@@ -7953,7 +8060,7 @@ mod tests {
         let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
         reset_half_yielded_to_widened_calls();
         assert!(
-            try_matmul_half(&a.view(), &b.view(), &geom, CpuBackend::Generic)
+            try_matmul_half_fixture(&a.view(), &b.view(), &geom, CpuBackend::Generic)
                 .unwrap()
                 .is_some(),
             "a backend with no tuned SGEMM must keep the half GEMM"
@@ -7971,7 +8078,7 @@ mod tests {
         let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
         reset_half_yielded_to_widened_calls();
         assert!(
-            try_matmul_half(&a.view(), &b.view(), &geom, backend)
+            try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
                 .unwrap()
                 .is_some(),
             "a small B must keep the half GEMM"
@@ -8023,12 +8130,12 @@ mod tests {
             }
 
             let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-            let got = matmul_dense(&a.view(), &b.view()).unwrap();
+            let got = matmul_dense_fixture(&a.view(), &b.view()).unwrap();
             assert_eq!(got.len(), m * n);
             // Confirm this shape really exercised the widened route.
             reset_half_yielded_to_widened_calls();
             assert_eq!(
-                try_matmul_half(&a.view(), &b.view(), &geom, backend)
+                try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
                     .unwrap()
                     .is_some(),
                 m < HALF_WIDEN_MIN_M
@@ -8100,10 +8207,14 @@ mod tests {
                 // f16 above the widening crossover deliberately declines here
                 // and is served by the tuned SGEMM instead; the value checks
                 // below are route-independent and cover both.
-                let took_half =
-                    try_matmul_half(&a.view(), &b.view(), &geometry, CpuBackend::auto_detect())
-                        .unwrap()
-                        .is_some();
+                let took_half = try_matmul_half_fixture(
+                    &a.view(),
+                    &b.view(),
+                    &geometry,
+                    CpuBackend::auto_detect(),
+                )
+                .unwrap()
+                .is_some();
                 #[cfg(all(target_arch = "x86_64", feature = "mlas"))]
                 let expect_widen = dtype == DataType::Float16
                     && m >= HALF_WIDEN_MIN_M
@@ -8129,10 +8240,10 @@ mod tests {
                 let mut first = Owned::zeros(dtype, &[m, n]);
                 let mut second = Owned::zeros(dtype, &[m, n]);
                 MatMulKernel::default()
-                    .execute(&[a.view(), b.view()], &mut [first.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [first.view_mut()])
                     .unwrap();
                 MatMulKernel::default()
-                    .execute(&[a.view(), b.view()], &mut [second.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [second.view_mut()])
                     .unwrap();
                 let first = match dtype {
                     DataType::Float16 => first.to_f16_as_f32(),
@@ -8178,7 +8289,7 @@ mod tests {
         );
         let mut out = Owned::zeros(onnx_runtime_ir::DataType::Float16, &[1, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f16_as_f32(), vec![20.015625, 20.0]);
     }
@@ -8189,7 +8300,7 @@ mod tests {
         let b = Owned::bf16(&[2, 2, 2], &[1., 0., 0., 1., 2., 0., 0., 2.]);
         let mut out = Owned::zeros(onnx_runtime_ir::DataType::BFloat16, &[2, 2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(
             out.to_bf16_as_f32(),
@@ -8311,7 +8422,7 @@ mod tests {
         let b = Owned::bf16(&[k, n], &b_f32);
         let mut out = Owned::zeros(onnx_runtime_ir::DataType::BFloat16, &[m, n]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         // f64 reference over bf16-rounded operands, then rounded to bf16 output.
@@ -8387,9 +8498,9 @@ mod tests {
                         half_gemm::gemm(
                             format,
                             &a,
-                            MatrixLayout::row_major(k),
+                            half_gemm::MatrixLayout::row_major(k),
                             &b,
-                            MatrixLayout::row_major(n),
+                            half_gemm::MatrixLayout::row_major(n),
                             &mut c,
                             m,
                             k,
@@ -8482,7 +8593,7 @@ mod tests {
             // Arm 1: the blocked half GEMM, forced by asking for a backend the
             // gate never yields for.
             let half = median5(|| {
-                let out = try_matmul_half(&av, &bv, &geom, CpuBackend::Generic)
+                let out = try_matmul_half_fixture(&av, &bv, &geom, CpuBackend::Generic)
                     .unwrap()
                     .unwrap();
                 std::hint::black_box(&out);
@@ -8597,7 +8708,7 @@ mod tests {
         let b = Owned::i32(&[2, 2], &[1, 0, 0, 1]);
         let mut out = Owned::zeros(onnx_runtime_ir::DataType::Int32, &[2, 2]);
         let err = MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap_err();
         assert!(format!("{err}").contains("WHAT"));
     }
@@ -8658,7 +8769,7 @@ mod tests {
             let b = Owned::f32(&[k, n], &b_data);
             let mut out = Owned::zeros_f32(&[m, n]);
             MatMulKernel::default()
-                .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                 .unwrap();
 
             let actual = out.to_f32();
@@ -9147,7 +9258,7 @@ mod tests {
                     let run = || {
                         let mut out = Owned::zeros_f32(&[m, n]);
                         kernel
-                            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                             .unwrap();
                         assert_eq!(out.to_f32(), vec![0.625; m * n]);
                     };
@@ -9463,7 +9574,7 @@ mod tests {
         let a1 = Owned::f32(&[1, 2], &[1., 2.]);
         let mut out1 = Owned::zeros_f32(&[1, 2]);
         kernel
-            .execute(&[a1.view(), weight.view()], &mut [out1.view_mut()])
+            .execute_prepared(&[a1.view(), weight.view()], &mut [out1.view_mut()])
             .unwrap();
         assert_eq!(out1.to_f32(), vec![2., 6.]);
         // On macOS with M=1 and f16 weights, the f16 GEMV path reads weights
@@ -9500,7 +9611,7 @@ mod tests {
         let a2 = Owned::f32(&[1, 2], &[4., 5.]);
         let mut out2 = Owned::zeros_f32(&[1, 2]);
         kernel
-            .execute(&[a2.view(), weight.view()], &mut [out2.view_mut()])
+            .execute_prepared(&[a2.view(), weight.view()], &mut [out2.view_mut()])
             .unwrap();
         assert_eq!(out2.to_f32(), vec![8., 15.]);
 
@@ -9553,7 +9664,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         // `execute` resolves its backend by auto-detection, and only MLAS has a
@@ -9640,7 +9751,7 @@ mod tests {
             let b = Owned::f16(&[k, n], b_data);
             let mut out = Owned::zeros_f32(&[m, n]);
             kernel
-                .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                 .unwrap();
             let expected = naive_matmul(&a_data, b_data, m, k, n);
             for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
@@ -9792,7 +9903,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         assert!(
@@ -9851,7 +9962,7 @@ mod tests {
                 let mut kernel = MatMulKernel::default();
                 kernel.set_constant_inputs(&[false, true]);
                 kernel
-                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                     .unwrap();
                 // Built with the non-default `mlas` feature, an x86 host
                 // auto-detects `CpuBackend::Mlas`, and `try_packed_half_prefill`
@@ -9868,11 +9979,11 @@ mod tests {
                 if !mlas_claims_this {
                     // Which of the two fast routes runs is a property of the
                     // host, not of the kernel, so derive the expectation from
-                    // the very predicates `half_gemm_tile` dispatches on rather
+                    // the very predicates `half_workspace::TilePlan` dispatches on rather
                     // than restating a hardware assumption here. Two of them
                     // bite on real runners:
                     //
-                    //   * `x86_bf16::native_available()` -- `half_gemm_tile`
+                    //   * `x86_bf16::native_available()` -- `half_workspace::TilePlan`
                     //     tries the native AVX-512 BF16 kernel *before* the
                     //     GEBP, so on a host with `avx512bf16` a bf16 tile
                     //     legitimately never reaches the GEBP. That is the same
@@ -9942,7 +10053,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(
             half_prefill_gebp_calls(),
@@ -10005,7 +10116,7 @@ mod tests {
                 reset_half_decode_gemv_calls();
                 reset_half_prefill_gebp_calls();
                 kernel
-                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                     .unwrap();
                 assert_eq!(
                     half_decode_gemv_calls(),
@@ -10051,7 +10162,7 @@ mod tests {
         reset_half_decode_gemv_calls();
         reset_half_prefill_gebp_calls();
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(
             half_decode_gemv_calls(),
@@ -10094,7 +10205,7 @@ mod tests {
             let mut kernel = MatMulKernel::default();
             kernel.set_constant_inputs(&[false, true]);
             kernel
-                .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                 .unwrap();
             assert_eq!(
                 half_decode_gemv_calls(),
@@ -10180,7 +10291,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(
             (half_decode_gemv_calls(), half_prefill_gebp_calls()),
@@ -10232,7 +10343,7 @@ mod tests {
             let mut kernel = MatMulKernel::default();
             kernel.set_constant_inputs(&[false, true]);
             kernel
-                .execute(&[a.view(), weight.view()], &mut [out.view_mut()])
+                .execute_prepared(&[a.view(), weight.view()], &mut [out.view_mut()])
                 .unwrap();
             out.to_f32()
         };
@@ -10299,7 +10410,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
@@ -10328,7 +10439,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, false]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         assert!(
@@ -10388,7 +10499,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b_view], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b_view], &mut [out.view_mut()])
             .unwrap();
 
         for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
@@ -10450,7 +10561,7 @@ mod tests {
         // B *is* a constant here: even so, no weight copy may be materialised.
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         let expected = naive_matmul(&a_data, &b_data, 1, k, n);
@@ -10522,7 +10633,7 @@ mod tests {
         let b = Owned::f32(&[3, 4], &b_data);
         let mut out = Owned::zeros_f32(&[2, 4]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), naive_matmul(&a_data, &b_data, 2, 3, 4));
     }
@@ -10534,7 +10645,7 @@ mod tests {
         let b = Owned::f32(&[2, 2, 2], &[1., 0., 0., 1., 2., 0., 0., 2.]);
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![1., 2., 3., 4., 10., 12., 14., 16.]);
 
@@ -10543,7 +10654,7 @@ mod tests {
         let b = Owned::f32(&[2, 2], &[1., 0., 0., 1.]);
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![1., 2., 3., 4., 5., 6., 7., 8.]);
     }
@@ -10555,7 +10666,7 @@ mod tests {
         let b = Owned::f32(&[3], &[7., 9., 11.]);
         let mut out = Owned::zeros_f32(&[2]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // [1*7+2*9+3*11, 4*7+5*9+6*11] = [58, 139]
         assert_eq!(out.to_f32(), vec![58., 139.]);
@@ -10568,7 +10679,7 @@ mod tests {
         let b = Owned::f32(&[3], &[4., 5., 6.]);
         let mut out = Owned::zeros_f32(&[]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // 1*4 + 2*5 + 3*6 = 32
         assert_eq!(out.to_f32(), vec![32.]);
@@ -10587,7 +10698,7 @@ mod tests {
             &out.view_mut()
         ));
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert!(out.to_f32().is_empty());
     }
@@ -10607,7 +10718,7 @@ mod tests {
             &out.view_mut()
         ));
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         // C = [[19,22],[43,50]] scattered: buf[0]=19, buf[1]=22, buf[3]=43, buf[4]=50.
         assert_eq!(out.to_f32(), vec![19., 22., 0., 43., 50., 0.]);
@@ -10621,7 +10732,7 @@ mod tests {
         let b = Owned::f32(&[3, 2], &[7., 8., 9., 10., 11., 12.]);
         let mut out = Owned::zeros_f32(&[2, 3]);
         let err = MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap_err();
         assert!(format!("{err}").contains("does not match result length"));
         // Nothing was written.
@@ -10723,7 +10834,9 @@ mod tests {
         // Output aliases input A: direct path must be rejected.
         assert!(!output_is_direct_f32_eligible(&a, &b, &c));
 
-        MatMulKernel::default().execute(&[a, b], &mut [c]).unwrap();
+        MatMulKernel::default()
+            .execute_prepared(&[a, b], &mut [c])
+            .unwrap();
         // Fallback computed the full result into a temp buffer before writing.
         assert_eq!(shared, vec![2.0, 1.0, 4.0, 3.0]);
     }
@@ -11212,7 +11325,7 @@ mod tests {
 
         let before = GEMV_F16_TEST_HITS.load(Ordering::Relaxed);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = GEMV_F16_TEST_HITS.load(Ordering::Relaxed);
 
@@ -11258,7 +11371,7 @@ mod tests {
 
         let before = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
 
@@ -11292,7 +11405,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         // Compute f64 reference from the actual bf16-rounded values
@@ -11343,7 +11456,7 @@ mod tests {
         let mut kernel = MatMulKernel::default();
         kernel.set_constant_inputs(&[false, true]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         let a_f16: Vec<half::f16> = a_data.iter().map(|&v| half::f16::from_f32(v)).collect();
@@ -11400,7 +11513,7 @@ mod tests {
         kernel.set_constant_inputs(&[false, false]);
 
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
 
         // Compute f64 reference: C[i,j] = sum_p A[i,p] * B[p,j]
@@ -11465,7 +11578,7 @@ mod tests {
 
         let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
 
@@ -11534,7 +11647,7 @@ mod tests {
 
         let before = GEMV_F16_COLMAJ_TEST_HITS.load(Ordering::Relaxed);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = GEMV_F16_COLMAJ_TEST_HITS.load(Ordering::Relaxed);
 
@@ -11599,7 +11712,7 @@ mod tests {
 
         let before = GEMV_F16_COLMAJ_TEST_HITS.load(Ordering::Relaxed);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = GEMV_F16_COLMAJ_TEST_HITS.load(Ordering::Relaxed);
 
@@ -11642,7 +11755,7 @@ mod tests {
 
         let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
 
@@ -11691,7 +11804,7 @@ mod tests {
 
         let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
 
@@ -11758,7 +11871,7 @@ mod tests {
         let rescue_before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         let bnns_before = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let rescue_after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         let bnns_after = BNNS_F16_TEST_HITS.load(Ordering::SeqCst);
@@ -11799,7 +11912,7 @@ mod tests {
 
         let before = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = NONCONTIG_RESCUE_TEST_HITS.load(Ordering::SeqCst);
 
@@ -11838,7 +11951,7 @@ mod tests {
 
         let before = THIN_M_GEMM_TEST_HITS.load(Ordering::Relaxed);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = THIN_M_GEMM_TEST_HITS.load(Ordering::Relaxed);
 
@@ -11869,7 +11982,7 @@ mod tests {
             let mut kernel = MatMulKernel::default();
             kernel.set_constant_inputs(&[false, true]);
             kernel
-                .execute(&[a.view(), b.view()], &mut [out_neon.view_mut()])
+                .execute_prepared(&[a.view(), b.view()], &mut [out_neon.view_mut()])
                 .unwrap();
 
             // Reference: naive f64 accumulation.

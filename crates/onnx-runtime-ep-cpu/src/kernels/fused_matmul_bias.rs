@@ -17,6 +17,7 @@ use super::add::broadcast_apply;
 use super::check_arity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::half_gemm::HalfFormat;
+use super::matmul::half_operation::{DecodeRoutes, OperationPlan};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::matmul::neon_gemv_f16_col_parallel;
 use super::matmul::{
@@ -73,13 +74,17 @@ impl Kernel for FusedMatMulBiasKernel {
         inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
         outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
-            onnx_runtime_ep_api::WorkspacePreparation::Deferred
-        } else {
-            onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
-            )
-        })
+        Ok(
+            if super::matmul::wide::metadata_required(inputs, outputs)
+                || super::matmul::half_metadata(inputs)
+            {
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            } else {
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+                )
+            },
+        )
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -89,27 +94,24 @@ impl Kernel for FusedMatMulBiasKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        check_arity("FusedMatMulBias", inputs, outputs, 3, 3, 1)?;
+        let requirement = if super::matmul::wide::required(inputs, outputs) {
+            super::matmul::wide::workspace(inputs, outputs, true)?
+        } else {
+            self.half_plan(inputs, outputs)?.requirement()
+        };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            super::matmul::wide::workspace(inputs, outputs, true)?,
+            requirement,
         ))
     }
+
     fn execute_with_workspace(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<()> {
-        check_arity("FusedMatMulBias", inputs, outputs, 3, 3, 1)?;
-        if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul(
-                "FusedMatMulBias",
-                inputs,
-                outputs,
-                false,
-                workspace,
-            );
-        }
-        self.execute(inputs, outputs)
+        self.run(inputs, outputs, workspace)
     }
 
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
@@ -127,10 +129,60 @@ impl Kernel for FusedMatMulBiasKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+impl FusedMatMulBiasKernel {
+    fn direct_output_is_eligible(inputs: &[TensorView], outputs: &[TensorMut]) -> bool {
+        let bias_shape = inputs[2].shape;
+        let out_shape = outputs[0].shape;
+        bias_shape.len()==1 && !out_shape.is_empty() && bias_shape[0]==out_shape[out_shape.len()-1]
+            && output_is_direct_f32_eligible(&inputs[0],&inputs[1],&outputs[0])
+            // The bias must also stay readable until the direct epilogue ends.
+            && output_is_direct_f32_eligible(&inputs[0],&inputs[2],&outputs[0])
+    }
+    fn half_plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<OperationPlan> {
+        if Self::direct_output_is_eligible(inputs, outputs)
+            || super::matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none()
+        {
+            return Ok(OperationPlan::EMPTY);
+        }
+        let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
+        OperationPlan::projection(
+            &inputs[0],
+            &inputs[1],
+            &geom,
+            crate::backend::CpuBackend::auto_detect(),
+            DecodeRoutes::MatricesOnly,
+            false,
+        )
+    }
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
         check_arity("FusedMatMulBias", inputs, outputs, 3, 3, 1)?;
         if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("FusedMatMulBias", inputs, outputs, false, None);
+            return super::matmul::wide::matmul(
+                "FusedMatMulBias",
+                inputs,
+                outputs,
+                false,
+                workspace,
+            );
         }
+
+        let half_plan = self.half_plan(inputs, outputs)?;
+        // SAFETY: exclusive complete operation workspace is lent by executor;
+        // all tile runs and worker callbacks join before this borrow retires.
+        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
 
         // FP16 storage GEMV fast path for FusedMatMulBias:
         // When B is a constant Float16 weight and M=1 (decode), GEMV directly
@@ -241,20 +293,22 @@ impl Kernel for FusedMatMulBiasKernel {
             && !out_shape.is_empty()
             && bias_shape[0] == out_shape[out_shape.len() - 1];
 
-        if is_1d_bias && output_is_direct_f32_eligible(&inputs[0], &inputs[1], &outputs[0]) {
+        if Self::direct_output_is_eligible(inputs, outputs) {
             let out_tensor = &mut outputs[0];
             out_tensor.validate()?;
             let numel = out_tensor.numel();
+            if numel == 0 {
+                return matmul_dense_prepacked_into(&inputs[0], &inputs[1], &self.prepack, &mut []);
+            }
             let ptr = out_tensor.data_ptr_mut::<f32>();
             // SAFETY: same as MatMulKernel's direct-output path — eligibility
             // check proved contiguous f32 CPU tensor, no alias, and the executor's
             // bounds contract ensures numel slots exist.
             let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, numel) };
-            let written =
-                matmul_dense_prepacked_into(&inputs[0], &inputs[1], &self.prepack, out_slice)?;
+            matmul_dense_prepacked_into(&inputs[0], &inputs[1], &self.prepack, out_slice)?;
             // Add 1-D bias in-place.
             let n = bias_shape[0];
-            for chunk in out_slice[..written].chunks_exact_mut(n) {
+            for chunk in out_slice.chunks_exact_mut(n) {
                 for (o, &b) in chunk.iter_mut().zip(bias.iter()) {
                     *o += b;
                 }
@@ -264,7 +318,8 @@ impl Kernel for FusedMatMulBiasKernel {
 
         // Fallback: allocate intermediate buffer (non-f32 output, strided, or
         // broadcast bias that needs the generic broadcast_apply path).
-        let mut out = matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack)?;
+        let mut out =
+            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, half_tile.as_mut())?;
         round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         if is_1d_bias {
             let n = bias_shape[0];
@@ -279,16 +334,12 @@ impl Kernel for FusedMatMulBiasKernel {
         }
         write_dense_f32_narrow("FusedMatMulBias", &mut outputs[0], &out)
     }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
 
     #[test]
     fn fused_matmul_bias_bf16_matches_widened_f32_reference() {
@@ -300,7 +351,7 @@ mod tests {
         let bias = Owned::f32(&[2], &bias_vals);
         let mut ref_out = Owned::zeros_f32(&[2, 2]);
         FusedMatMulBiasKernel::default()
-            .execute(
+            .execute_prepared(
                 &[a.view(), b.view(), bias.view()],
                 &mut [ref_out.view_mut()],
             )
@@ -311,7 +362,7 @@ mod tests {
         let bias = Owned::bf16(&[2], &bias_vals);
         let mut bf16_out = Owned::zeros(onnx_runtime_ir::DataType::BFloat16, &[2, 2]);
         FusedMatMulBiasKernel::default()
-            .execute(
+            .execute_prepared(
                 &[a.view(), b.view(), bias.view()],
                 &mut [bf16_out.view_mut()],
             )
@@ -337,7 +388,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[10., 20.]);
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedMatMulBiasKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![68., 84., 149., 174.]);
     }
@@ -352,7 +403,7 @@ mod tests {
 
         let mut mm = Owned::zeros_f32(&[2, 3]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [mm.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [mm.view_mut()])
             .unwrap();
         let mut expect = mm.to_f32();
         for row in 0..2 {
@@ -363,7 +414,7 @@ mod tests {
 
         let mut out = Owned::zeros_f32(&[2, 3]);
         FusedMatMulBiasKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), expect);
     }
@@ -376,7 +427,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[100., 200.]);
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         FusedMatMulBiasKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         // Identity matmul leaves A; add [100,200] across the last axis.
         assert_eq!(
@@ -401,6 +452,7 @@ mod route_tests {
         reset_half_decode_gemv_calls, reset_half_decode_transposed_calls,
     };
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
 
     fn f16_weight(k: usize, n: usize) -> Vec<f32> {
         (0..k * n)
@@ -428,7 +480,7 @@ mod route_tests {
         reset_half_decode_gemv_calls();
         reset_half_decode_transposed_calls();
         kernel
-            .execute(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
 
         assert_eq!(
@@ -482,7 +534,7 @@ mod route_tests {
                 let mut kernel = FusedMatMulBiasKernel::default();
                 kernel.set_constant_inputs(&[false, true, true]);
                 kernel
-                    .execute(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
+                    .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
                     .unwrap();
                 (y.to_f32(), half_decode_gemv_calls())
             };
@@ -544,7 +596,7 @@ mod route_tests {
         let mut kernel = FusedMatMulBiasKernel::default();
         kernel.set_constant_inputs(&[false, true, true]);
         kernel
-            .execute(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
 
         // Bytes the kernel really holds, read off the prepack this execution
@@ -608,6 +660,7 @@ mod route_tests {
 mod mixed_projection_boundary_tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
     #[test]
     fn standalone_mixed_projection_retains_its_wide_expression() {
         let x = half::f16::from_bits(0x3555).to_f32();
@@ -619,7 +672,7 @@ mod mixed_projection_boundary_tests {
         let mut kernel = FusedMatMulBiasKernel::default();
         kernel.set_constant_inputs(&[false, true, true]);
         kernel
-            .execute(
+            .execute_prepared(
                 &[a.view(), weight.view(), bias.view()],
                 &mut [output.view_mut()],
             )

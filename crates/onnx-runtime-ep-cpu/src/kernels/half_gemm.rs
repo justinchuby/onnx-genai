@@ -11,7 +11,10 @@
 //! (the common AVX2-class case, including CI runners) the x86 inner loop uses a
 //! fused `_mm256_fmadd_ps`; aarch64 uses baseline `vfmaq_f32`.
 
+use crate::scoped_scratch::ScratchSlots;
+use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout, WorkspaceView};
 use rayon::prelude::*;
+use std::{alloc::Layout, mem::MaybeUninit};
 
 const MR: usize = 4;
 const NR: usize = 8;
@@ -280,6 +283,7 @@ pub(crate) fn widen_contiguous(format: HalfFormat, source: &[u16], destination: 
 ///
 /// `a` and `b` contain raw `f16` or `bf16` bit patterns selected by `format`.
 /// Their logical layouts may be row-major or transposed. `c` is overwritten.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm(
     format: HalfFormat,
@@ -292,20 +296,11 @@ pub(crate) fn gemm(
     k: usize,
     n: usize,
 ) {
-    gemm_with_path(
-        format,
-        a,
-        a_layout,
-        b,
-        b_layout,
-        c,
-        m,
-        k,
-        n,
-        selected_execution_path(),
-    );
+    let plan = Plan::new(m, k, n).expect("valid half GEMM geometry");
+    run_owned(&plan, format, a, a_layout, b, b_layout, c);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_with_path(
     format: HalfFormat,
@@ -319,10 +314,284 @@ fn gemm_with_path(
     n: usize,
     path: ExecutionPath,
 ) {
-    debug_assert_eq!(c.len(), m * n);
-    match format {
-        HalfFormat::F16 => gemm_impl::<F16>(a, a_layout, b, b_layout, c, m, k, n, path),
-        HalfFormat::Bf16 => gemm_impl::<Bf16>(a, a_layout, b, b_layout, c, m, k, n, path),
+    let plan = Plan::with_path(m, k, n, path).expect("valid half GEMM geometry");
+    run_owned(&plan, format, a, a_layout, b, b_layout, c);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_owned(
+    plan: &Plan,
+    format: HalfFormat,
+    a: &[u16],
+    a_layout: MatrixLayout,
+    b: &[u16],
+    b_layout: MatrixLayout,
+    c: &mut [f32],
+) {
+    let mut backing = Vec::new();
+    backing.resize_with(
+        plan.allocation_layout().size() / 4,
+        MaybeUninit::<f32>::uninit,
+    );
+    let region = WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        plan.layout.bytes(),
+    );
+    // SAFETY: this owning entry point exclusively lends its complete fresh
+    // backing until the blocking run returns. Inputs/output are separate slices.
+    let mut bound = unsafe { plan.bind(Some(region)) }.expect("complete half GEMM storage");
+    bound
+        .run(format, a, a_layout, b, b_layout, c)
+        .expect("valid half GEMM operands");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotIndexing {
+    Serial,
+    Task,
+    Worker,
+}
+
+/// Checked geometry for the original row-blocked schedule. This value contains
+/// no payload or allocation owner; a caller can nest its layout in one loan.
+pub(crate) struct Plan {
+    m: usize,
+    k: usize,
+    n: usize,
+    path: ExecutionPath,
+    workers: Option<std::num::NonZeroUsize>,
+    parallel: bool,
+    mc: usize,
+    indexing: SlotIndexing,
+    slots: usize,
+    a_width: usize,
+    width: usize,
+    layout: WorkspaceLayout<1>,
+}
+impl Plan {
+    pub(crate) fn new(m: usize, k: usize, n: usize) -> Result<Self> {
+        Self::with_path(m, k, n, selected_execution_path())
+    }
+    fn with_path(m: usize, k: usize, n: usize, path: ExecutionPath) -> Result<Self> {
+        Self::with_pool_width(m, k, n, path, rayon::current_num_threads)
+    }
+    fn with_pool_width(
+        m: usize,
+        k: usize,
+        n: usize,
+        path: ExecutionPath,
+        pool_width: impl FnOnce() -> usize,
+    ) -> Result<Self> {
+        let fail = || {
+            EpError::KernelFailed(format!(
+                "half GEMM [{m}, {k}] x [{k}, {n}] exceeds addressable panel/output capacity; reduce matrix dimensions"
+            ))
+        };
+        Layout::array::<f32>(m.checked_mul(n).ok_or_else(fail)?).map_err(|_| fail())?;
+        // MatrixLayout can repeat source locations (including zero strides).
+        // Only actual strided extents are addressability requirements; run
+        // checks those against the supplied slices before any payload write.
+        if m == 0 || n == 0 {
+            // The old no-work path returned before touching Rayon. In particular,
+            // an empty projection must not initialize the process worker pool.
+            return Ok(Self {
+                m,
+                k,
+                n,
+                path,
+                workers: None,
+                parallel: false,
+                mc: 1,
+                indexing: SlotIndexing::Serial,
+                slots: 0,
+                a_width: 0,
+                width: 0,
+                layout: WorkspaceLayout::EMPTY,
+            });
+        }
+        let workers = pool_width();
+        let worker_count = std::num::NonZeroUsize::new(workers).ok_or_else(|| {
+            EpError::KernelFailed(
+                "half GEMM requires at least one worker; prepare in a valid Rayon pool".into(),
+            )
+        })?;
+        let split_mc = {
+            let rows = m.div_ceil(workers.saturating_mul(2)).clamp(1, MAX_MC);
+            if rows == 1 {
+                1
+            } else {
+                rows.div_ceil(MR).saturating_mul(MR).min(MAX_MC)
+            }
+        };
+        // Retain the measured parallel predicate and test override unchanged.
+        let parallel = forced_route().unwrap_or_else(|| {
+            workers > 1
+                && m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MIN_WORK
+                && m.div_ceil(split_mc) > 1
+        });
+        let mc = if parallel {
+            split_mc
+        } else {
+            MAX_MC.min(m).max(1)
+        };
+        let tasks = m.div_ceil(mc);
+        let (indexing, slots) = if m == 0 || k == 0 || n == 0 {
+            (SlotIndexing::Serial, 0)
+        } else if !parallel || workers == 1 {
+            // A forced single-worker parallel iterator may execute directly on
+            // an external caller with no Rayon thread index. Only one callback
+            // can be live, so retain the grid and reuse the serial slot.
+            (SlotIndexing::Serial, 1)
+        } else if tasks < workers {
+            (SlotIndexing::Task, tasks)
+        } else {
+            (SlotIndexing::Worker, workers)
+        };
+        // Packing uses dense prefixes with actual panel depth/columns; unlike
+        // QGEMM, no microkernel addressing requires fixed KC/NC padding.
+        let depth = k.min(KC);
+        let a_width = if slots == 0 { 0 } else { mc * depth };
+        let width = if slots == 0 {
+            0
+        } else {
+            a_width + depth * n.min(NC)
+        };
+        let storage =
+            Layout::array::<f32>(width.checked_mul(slots).ok_or_else(fail)?).map_err(|_| fail())?;
+        Ok(Self {
+            m,
+            k,
+            n,
+            path,
+            workers: Some(worker_count),
+            parallel,
+            mc,
+            indexing,
+            slots,
+            a_width,
+            width,
+            layout: WorkspaceLayout::new([storage])?,
+        })
+    }
+    pub(crate) fn allocation_layout(&self) -> Layout {
+        self.layout.allocation_layout()
+    }
+    fn validate_pool(&self) -> Result<()> {
+        let Some(workers) = self.workers else {
+            return Ok(());
+        };
+        let current = rayon::current_num_threads();
+        if current != workers.get() {
+            return Err(EpError::KernelFailed(format!(
+                "half GEMM [{}, {}] x [{}, {}] planned for {} workers but execution has {current}; reprepare and admit workspace in the execution pool",
+                self.m, self.k, self.k, self.n, workers
+            )));
+        }
+        Ok(())
+    }
+    /// # Safety
+    /// Caller exclusively lends the complete region through the returned bound
+    /// plan. The loan cannot overlap inputs, output or any other live region.
+    /// Binding checks capacity/pool before reading or modifying any payload.
+    pub(crate) unsafe fn bind<'p, 's>(
+        &'p self,
+        region: Option<WorkspaceView>,
+    ) -> Result<BoundPlan<'p, 's>> {
+        self.validate_pool()?;
+        let [storage] = self.layout.bind(region)?;
+        let storage = if storage.bytes() == 0 {
+            &mut []
+        } else {
+            // SAFETY: checked layout and caller's exclusive loan prove the full
+            // aligned backing. MaybeUninit imposes no initialization requirement.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    storage.ptr().0.cast::<MaybeUninit<f32>>(),
+                    storage.bytes() / 4,
+                )
+            }
+        };
+        Ok(BoundPlan {
+            plan: self,
+            storage,
+        })
+    }
+}
+
+pub(crate) struct BoundPlan<'p, 's> {
+    plan: &'p Plan,
+    storage: &'s mut [MaybeUninit<f32>],
+}
+impl BoundPlan<'_, '_> {
+    /// Consume row-major matrices without making callers repeat the resolved
+    /// K/N strides. The immutable plan is the single geometry authority.
+    pub(crate) fn run_dense(
+        &mut self,
+        format: HalfFormat,
+        a: &[u16],
+        b: &[u16],
+        c: &mut [f32],
+    ) -> Result<()> {
+        self.run(
+            format,
+            a,
+            MatrixLayout::row_major(self.plan.k),
+            b,
+            MatrixLayout::row_major(self.plan.n),
+            c,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &mut self,
+        format: HalfFormat,
+        a: &[u16],
+        a_layout: MatrixLayout,
+        b: &[u16],
+        b_layout: MatrixLayout,
+        c: &mut [f32],
+    ) -> Result<()> {
+        let p = self.plan;
+        p.validate_pool()?;
+        if c.len() != p.m * p.n {
+            return Err(EpError::KernelFailed(format!(
+                "half GEMM output has {} values, expected {} for [{}, {}]; bind the complete output matrix",
+                c.len(),
+                p.m * p.n,
+                p.m,
+                p.n
+            )));
+        }
+        if p.m == 0 || p.n == 0 {
+            return Ok(());
+        }
+        if p.k != 0 {
+            for (name, values, layout, rows, columns) in
+                [("A", a, a_layout, p.m, p.k), ("B", b, b_layout, p.k, p.n)]
+            {
+                let end = (rows - 1)
+                    .checked_mul(layout.row_stride)
+                    .and_then(|offset| {
+                        (columns - 1)
+                            .checked_mul(layout.column_stride)
+                            .and_then(|last| offset.checked_add(last))
+                    })
+                    .and_then(|last| last.checked_add(1));
+                if end.is_none_or(|end| end > values.len()) {
+                    return Err(EpError::KernelFailed(format!(
+                        "half GEMM {name} [{rows}, {columns}] with strides [{}, {}] exceeds {} supplied elements; bind complete in-bounds matrix storage",
+                        layout.row_stride,
+                        layout.column_stride,
+                        values.len()
+                    )));
+                }
+            }
+        }
+        match format {
+            HalfFormat::F16 => gemm_impl::<F16>(a, a_layout, b, b_layout, c, p, self.storage),
+            HalfFormat::Bf16 => gemm_impl::<Bf16>(a, a_layout, b, b_layout, c, p, self.storage),
+        }
     }
 }
 
@@ -333,57 +602,68 @@ fn gemm_impl<T: HalfElement>(
     b: &[u16],
     b_layout: MatrixLayout,
     c: &mut [f32],
+    plan: &Plan,
+    storage: &mut [MaybeUninit<f32>],
+) -> Result<()> {
+    // No panel storage is needed at K=0, but the existing overwrite semantics
+    // still require writing positive zero to every output.
+    c.fill(0.0);
+    if plan.k == 0 {
+        return Ok(());
+    }
+    let slots = ScratchSlots::new("half GEMM panels", storage, plan.width, plan.slots)?;
+    let block = |block_index: usize, c_block: &mut [f32]| {
+        let first_row = block_index * plan.mc;
+        let rows = c_block.len() / plan.n;
+        let index = match plan.indexing {
+            SlotIndexing::Serial => 0,
+            SlotIndexing::Task => block_index,
+            SlotIndexing::Worker => rayon::current_thread_index()
+                .expect("joined half GEMM callback runs on its validated pool"),
+        };
+        // SAFETY: serial work uses one slot sequentially; Task indices are
+        // unique; each Worker executes at most one blocking callback at a time.
+        // No nested scheduling/user callback occurs while the slot is borrowed.
+        // par_chunks_mut joins all callbacks before storage or the loan retires.
+        unsafe {
+            slots.with_slot(index, |values| {
+                let (a_panel, b_panel) = values.split_at_mut(plan.a_width);
+                gemm_block::<T>(
+                    a, a_layout, b, b_layout, c_block, first_row, rows, plan.k, plan.n, plan.path,
+                    a_panel, b_panel,
+                );
+            })
+        };
+    };
+    if !plan.parallel {
+        count_serial_gemm();
+        for (block_index, c_block) in c.chunks_mut(plan.mc * plan.n).enumerate() {
+            block(block_index, c_block);
+        }
+    } else {
+        c.par_chunks_mut(plan.mc * plan.n)
+            .enumerate()
+            .for_each(|(block_index, c_block)| block(block_index, c_block));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_test_impl<T: HalfElement>(
+    a: &[u16],
+    a_layout: MatrixLayout,
+    b: &[u16],
+    b_layout: MatrixLayout,
+    c: &mut [f32],
     m: usize,
     k: usize,
     n: usize,
     path: ExecutionPath,
 ) {
-    if m == 0 || n == 0 {
-        return;
-    }
-    c.fill(0.0);
-
-    let threads = rayon::current_num_threads();
-    // Splitting is not free: the fork costs, and the workers keep spinning
-    // after the region ends, which competes with whatever runs next. Below
-    // `PARALLEL_MIN_WORK` that costs more than the split saves, so stay serial
-    // -- the same guard `half_gemv` and `accelerate_gemm` already apply.
-    let split_mc = {
-        let rows = m.div_ceil(threads.saturating_mul(2)).clamp(1, MAX_MC);
-        if rows == 1 {
-            1
-        } else {
-            rows.div_ceil(MR).saturating_mul(MR).min(MAX_MC)
-        }
-    };
-    let parallel = forced_route().unwrap_or_else(|| {
-        threads > 1
-            && m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MIN_WORK
-            // A split into a single block cannot use more than one thread, so
-            // it is pure fork overhead. `m == 1` always lands here.
-            && m.div_ceil(split_mc) > 1
-    });
-    let mc = if parallel { split_mc } else { MAX_MC.min(m) };
-
-    let block = |block_index: usize, c_block: &mut [f32]| {
-        let first_row = block_index * mc;
-        let rows = c_block.len() / n;
-        gemm_block::<T>(
-            a, a_layout, b, b_layout, c_block, first_row, rows, k, n, path,
-        );
-    };
-
-    if !parallel {
-        count_serial_gemm();
-        for (block_index, c_block) in c.chunks_mut(mc * n).enumerate() {
-            block(block_index, c_block);
-        }
-        return;
-    }
-
-    c.par_chunks_mut(mc * n)
-        .enumerate()
-        .for_each(|(block_index, c_block)| block(block_index, c_block));
+    let plan = Plan::with_path(m, k, n, path).unwrap();
+    let mut backing = vec![MaybeUninit::<f32>::uninit(); plan.layout.bytes() / 4];
+    gemm_impl::<T>(a, a_layout, b, b_layout, c, &plan, &mut backing).unwrap();
 }
 
 /// Minimum multiply-accumulate count (`m*k*n`) before splitting a half GEMM
@@ -507,12 +787,12 @@ fn gemm_block<T: HalfElement>(
     k: usize,
     n: usize,
     path: ExecutionPath,
+    a_storage: &mut [MaybeUninit<f32>],
+    b_storage: &mut [MaybeUninit<f32>],
 ) {
-    let mut a_panel = Vec::with_capacity(rows * KC);
-    let mut b_panel = Vec::with_capacity(KC * NC);
-
     for depth_start in (0..k).step_by(KC) {
         let panel_depth = KC.min(k - depth_start);
+        let a_panel = initialized_prefix(a_storage, rows * panel_depth);
         pack_a::<T>(
             a,
             a_layout,
@@ -520,12 +800,13 @@ fn gemm_block<T: HalfElement>(
             rows,
             depth_start,
             panel_depth,
-            &mut a_panel,
+            a_panel,
             path,
         );
 
         for column_start in (0..n).step_by(NC) {
             let panel_columns = NC.min(n - column_start);
+            let b_panel = initialized_prefix(b_storage, panel_depth * panel_columns);
             pack_b::<T>(
                 b,
                 b_layout,
@@ -533,7 +814,7 @@ fn gemm_block<T: HalfElement>(
                 panel_depth,
                 column_start,
                 panel_columns,
-                &mut b_panel,
+                b_panel,
                 path,
             );
 
@@ -543,8 +824,8 @@ fn gemm_block<T: HalfElement>(
                     let tile_columns = NR.min(panel_columns - panel_column_start);
                     micro_kernel(
                         path,
-                        &a_panel,
-                        &b_panel,
+                        a_panel,
+                        b_panel,
                         c,
                         n,
                         row_start,
@@ -561,6 +842,18 @@ fn gemm_block<T: HalfElement>(
     }
 }
 
+/// Keep the old Vec::clear/resize initialization in the worker, over exactly
+/// the prefix this pack uses. Never form a float slice over uninitialized lanes.
+fn initialized_prefix(storage: &mut [MaybeUninit<f32>], count: usize) -> &mut [f32] {
+    let prefix = &mut storage[..count];
+    for value in prefix.iter_mut() {
+        value.write(0.0);
+    }
+    // SAFETY: every lane in this exclusive prefix was initialized just above;
+    // padding outside the prefix remains MaybeUninit and is never read.
+    unsafe { std::slice::from_raw_parts_mut(prefix.as_mut_ptr().cast::<f32>(), count) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_a<T: HalfElement>(
     source: &[u16],
@@ -569,11 +862,10 @@ fn pack_a<T: HalfElement>(
     rows: usize,
     depth_start: usize,
     panel_depth: usize,
-    packed: &mut Vec<f32>,
+    packed: &mut [f32],
     path: ExecutionPath,
 ) {
-    packed.clear();
-    packed.resize(rows * panel_depth, 0.0);
+    debug_assert_eq!(packed.len(), rows * panel_depth);
     for row in 0..rows {
         let destination = &mut packed[row * panel_depth..(row + 1) * panel_depth];
         if layout.column_stride == 1 {
@@ -601,11 +893,10 @@ fn pack_b<T: HalfElement>(
     panel_depth: usize,
     column_start: usize,
     panel_columns: usize,
-    packed: &mut Vec<f32>,
+    packed: &mut [f32],
     path: ExecutionPath,
 ) {
-    packed.clear();
-    packed.resize(panel_depth * panel_columns, 0.0);
+    debug_assert_eq!(packed.len(), panel_depth * panel_columns);
 
     // A transposed `B` (`transB = 1`, `MatrixLayout::transposed`) stores each
     // logical *column* contiguously, so the generic element-at-a-time branch
@@ -1501,7 +1792,7 @@ mod half_gemm_par_bench {
 
     fn run(a: &[u16], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize, parallel: bool) {
         with_forced_route(parallel, || {
-            gemm_impl::<F16>(
+            gemm_test_impl::<F16>(
                 a,
                 MatrixLayout::row_major(k),
                 b,
@@ -1580,7 +1871,7 @@ mod half_gemm_guard_tests {
     }
 
     fn gemm_as<T: HalfElement>(a: &[u16], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
-        gemm_impl::<T>(
+        gemm_test_impl::<T>(
             a,
             MatrixLayout::row_major(k),
             b,
@@ -1594,7 +1885,7 @@ mod half_gemm_guard_tests {
     }
 
     fn gemm(a: &[u16], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
-        gemm_impl::<F16>(
+        gemm_test_impl::<F16>(
             a,
             MatrixLayout::row_major(k),
             b,
@@ -1770,3 +2061,7 @@ mod half_gemm_guard_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "half_gemm/workspace_tests.rs"]
+mod workspace_tests;
