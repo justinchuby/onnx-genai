@@ -2782,12 +2782,30 @@ graph {{name: "explicit_other_vocabulary"
             std::fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
             let model = dynamic.path().join("negate.onnx.textproto");
             let text = std::fs::read_to_string(&model).unwrap();
-            assert_eq!(text.matches("dim { dim_value: 32 }").count(), 2);
-            std::fs::write(
-                model,
-                text.replace("dim { dim_value: 32 }", "dim { dim_param: \"vocabulary\" }"),
-            )
-            .unwrap();
+            // Edit the declared ONNX port types, independently of TextFormat
+            // layout and inferred IR facts. Preserve all other protobuf fields.
+            use onnx_runtime_ir::onnx::{tensor_shape_proto::dimension, type_proto};
+            let mut authored = onnx_std::textproto::from_textproto(&text)
+                .unwrap()
+                .to_proto()
+                .unwrap();
+            let graph = authored.graph.as_mut().unwrap();
+            assert_eq!(graph.input.len(), 1);
+            assert_eq!(graph.output.len(), 1);
+            for value in graph.input.iter_mut().chain(&mut graph.output) {
+                let Some(type_proto::Value::TensorType(tensor)) =
+                    value.r#type.as_mut().unwrap().value.as_mut()
+                else {
+                    panic!("Neg policy ports must be tensors")
+                };
+                let shape = tensor.shape.as_mut().unwrap();
+                assert_eq!(shape.dim.len(), 2);
+                assert_eq!(shape.dim[0].value, Some(dimension::Value::DimValue(1)));
+                assert_eq!(shape.dim[1].value, Some(dimension::Value::DimValue(32)));
+                shape.dim[1].value = Some(dimension::Value::DimParam("vocabulary".into()));
+            }
+            let authored = onnx_std::Model::from_proto(authored).unwrap();
+            std::fs::write(model, onnx_std::textproto::to_textproto(&authored).unwrap()).unwrap();
             let mut engine = Engine::from_dir(dynamic.path(), config).unwrap();
             let options = GenerateOptions {
                 greedy: true,

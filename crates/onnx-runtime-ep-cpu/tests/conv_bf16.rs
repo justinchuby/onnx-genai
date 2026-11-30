@@ -46,7 +46,19 @@ fn bf16_conv_runs_at_opset_11_when_semantics_match() {
         .unwrap();
     let inputs: [TensorView<'_>; 3] = [input.view(), weights.view(), bias.view()];
     let mut outputs: [TensorMut<'_>; 1] = [output.view_mut()];
-    kernel.execute(&inputs, &mut outputs).unwrap();
+    let request = kernel
+        .workspace_requirement_for_execution(&inputs, &outputs, &[], &[], None)
+        .unwrap()
+        .require_ready()
+        .unwrap();
+    let mut backing = vec![0u128; (request.capacity.preferred() as usize).div_ceil(16)];
+    let workspace = onnx_runtime_ep_api::WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        backing.len() * 16,
+    );
+    kernel
+        .execute_with_workspace(&inputs, &mut outputs, Some(workspace))
+        .unwrap();
 
     assert_eq!(output.to_f32(), vec![3.75, 6.25, 11.25, 13.75]);
 }

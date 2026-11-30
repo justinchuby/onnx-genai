@@ -11432,7 +11432,44 @@ mod tests {
             HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
         };
         let _probe = lock_dispatch_probe();
-        let books = Arc::new(RecordingGovernor::new_host(136));
+        let node = governed_dense_node(16, 2, 4, 16);
+        let a = [
+            Owned::f16(&[1, 16], &[0.5; 16]),
+            Owned::bf16(&[1, 16], &[1.; 16]),
+        ];
+        let b = Owned::u8(&[2, 1, 8], &[0x99; 16]);
+        let scales = Owned::f32(&[2, 1], &[1.; 2]);
+        let probe = [true, false].map(|retention| {
+            crate::CpuExecutionProvider::initialized_with_resources(
+                CpuMemoryResources::default()
+                    .with_cache_retention(crate::CpuCacheRetention::new(retention)),
+            )
+            .unwrap()
+        });
+        let mut budget = 0;
+        let mut alignment = 1;
+        for provider in &probe {
+            let kernel = provider.get_kernel(&node, &[vec![1, 16]], 1).unwrap();
+            for input in &a {
+                let mut output = Owned::zeros_f32(&[1, 2]);
+                let req = kernel
+                    .workspace_requirement_for_execution(
+                        &[input.view(), b.view(), scales.view()],
+                        &[output.view_mut()],
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+                    .require_ready()
+                    .unwrap();
+                budget = budget.max(req.capacity.minimum());
+                alignment = alignment.max(req.alignment);
+            }
+        }
+        assert!(budget > 0, "activation conversion must require a real lane");
+        drop(probe);
+        let books = Arc::new(RecordingGovernor::new_host(budget));
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let providers = [true, false].map(|retention| {
@@ -11444,16 +11481,9 @@ mod tests {
                     .unwrap();
             crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap()
         });
-        let node = governed_dense_node(16, 2, 4, 16);
         let kernels = providers
             .each_ref()
             .map(|p| p.get_kernel(&node, &[vec![1, 16]], 1).unwrap());
-        let a = [
-            Owned::f16(&[1, 16], &[0.5; 16]),
-            Owned::bf16(&[1, 16], &[1.; 16]),
-        ];
-        let b = Owned::u8(&[2, 1, 8], &[0x99; 16]);
-        let scales = Owned::f32(&[2, 1], &[1.; 2]);
         let mut request_output = Owned::zeros_f32(&[1, 2]);
         let request = kernels[0]
             .workspace_requirement_for_execution(
@@ -11466,12 +11496,26 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
+        for kernel in &kernels {
+            for input in &a {
+                let req = kernel
+                    .workspace_requirement_for_execution(
+                        &[input.view(), b.view(), scales.view()],
+                        &[request_output.view_mut()],
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+                    .require_ready()
+                    .unwrap();
+                assert!(req.capacity.minimum() <= budget && req.alignment <= alignment);
+            }
+        }
         let allocation = providers[0]
             .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact(
-                    (request.capacity.minimum() as usize) as u64,
-                ),
-                request.alignment,
+                onnx_runtime_ep_api::CapacityRange::exact(budget),
+                alignment,
                 request.role(),
             )
             .unwrap();
@@ -11479,8 +11523,8 @@ mod tests {
         assert!(
             providers[1]
                 .allocate_workspace(
-                    onnx_runtime_ep_api::CapacityRange::exact(136),
-                    4,
+                    onnx_runtime_ep_api::CapacityRange::exact(budget),
+                    alignment,
                     request.role()
                 )
                 .is_err(),
@@ -11492,8 +11536,8 @@ mod tests {
             let index = iteration % 2;
             let mut allocation = providers[index]
                 .allocate_workspace(
-                    onnx_runtime_ep_api::CapacityRange::exact(136),
-                    4,
+                    onnx_runtime_ep_api::CapacityRange::exact(budget),
+                    alignment,
                     request.role(),
                 )
                 .unwrap();
@@ -11514,16 +11558,16 @@ mod tests {
             providers[index].deallocate_workspace(allocation).unwrap();
         }
         assert_eq!((books.claims(), books.releases()), calls);
-        assert_eq!(books.used(Tier::Host), 136);
+        assert_eq!(books.used(Tier::Host), budget);
         let pressure = books
-            .reserve(Tier::Host, 136, MemoryRole::KvCache, HolderId::new(27))
+            .reserve(Tier::Host, budget, MemoryRole::KvCache, HolderId::new(27))
             .unwrap();
         assert_eq!(manager.process_used(Tier::Host), 0);
         drop(pressure);
         let allocation = providers[0]
             .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact(136),
-                4,
+                onnx_runtime_ep_api::CapacityRange::exact(budget),
+                alignment,
                 request.role(),
             )
             .unwrap();
@@ -11534,7 +11578,7 @@ mod tests {
         providers[0].deallocate_workspace(allocation).unwrap();
         drop(kernels);
         drop(providers);
-        pool.trim_idle(136).unwrap();
+        pool.trim_idle(budget).unwrap();
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
