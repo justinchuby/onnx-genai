@@ -4183,6 +4183,9 @@ epilogue finishes. FusedAttention lends the score Q/K tile its operation lane;
 its probabilities are F32, so the later probabilities/V product cannot take
 the same-half path. Sequential batches share one bound tile; no outer
 concurrent scheduling may share that mutable borrow.
+Einsum's direct collapsed-view lowering forwards the same operation lane to
+MatMul. Its live requirement uses the same view/alias classification as launch;
+materialized contractions retain their existing F32 accumulator requirement.
 
 This is panel ownership, not a claim that every half-path payload is governed.
 Native BF16's B transpose and GEBP's widened/packed A and strip panels still
