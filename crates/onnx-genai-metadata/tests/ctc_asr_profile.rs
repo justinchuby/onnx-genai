@@ -613,5 +613,10 @@ fn reusable_audio_preprocessing_names_ports_and_rejects_legacy_reuse() {
     );
     assert!(errors(&unbound).join("; ").contains("unbound_features"));
     let unsupported = source.replace("\"version\": \"2\"", "\"version\": \"3\"");
-    assert!(errors(&unsupported).join("; ").contains("version '3'"));
+    let errors = errors(&unsupported).join("; ");
+    assert!(
+        errors.contains("onnx-genai.audio-preprocess@3")
+            && errors.contains("no supported output-name scope"),
+        "unsupported audio adapter must be rejected with its identity and reason: {errors}"
+    );
 }
