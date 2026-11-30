@@ -1571,7 +1571,7 @@ impl Executor {
             pin_workspace_lane: false,
             parent_workspace_policy: None,
             workspace_collection_memo: None,
-            workspace_collection_valid_for_run: false,
+            workspace_refresh: WorkspaceRefreshFrontier::default(),
             workspace_node_locations,
         };
 

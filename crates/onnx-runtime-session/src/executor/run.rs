@@ -183,12 +183,15 @@ impl Executor {
         self.validate_required_inputs(inputs, external)?;
         // Validate once per root Run, never scan the graph on the dispatch path.
         // Child metadata can add a lower bound; inherited permission remains retained.
-        self.workspace_collection_valid_for_run = self.workspace_collection_memo.is_some()
-            && self.workspace_collection_matches(
+        // reset_run_state already invalidated the frontier. Preserve the
+        // no-collection fast path without an EP context/TLS query.
+        if self.workspace_collection_memo.is_some() {
+            self.update_workspace_refresh_frontier(
                 &bindings,
                 external,
                 self.ep.workspace_preparation_context().read(),
             );
+        }
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
         let decode_memo_eligible = self.decode_memo_eligible(mode, nested)
@@ -491,7 +494,7 @@ impl Executor {
     }
 
     fn reset_run_state(&mut self) -> Result<()> {
-        self.workspace_collection_valid_for_run = false;
+        self.workspace_refresh.invalidate();
         self.restore_completed_workspaces();
         // Restore any parked handles before reusing storage, including after
         // unwinding out of execution. Input upload failures publish no loans.

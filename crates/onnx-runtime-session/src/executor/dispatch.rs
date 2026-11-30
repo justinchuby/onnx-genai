@@ -643,7 +643,7 @@ impl Executor {
             retirement_scope: self
                 .workspace_collection_memo
                 .as_ref()
-                .filter(|_| self.workspace_collection_valid_for_run),
+                .filter(|_| self.workspace_refresh.is_current()),
             executor: self.instance_id,
             ep: &ep,
             graph: &self.graph,

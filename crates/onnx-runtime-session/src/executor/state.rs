@@ -784,7 +784,7 @@ pub(crate) struct Executor {
     /// workspace owners. This carries growth/capture policy, never raw addresses.
     pub(super) parent_workspace_policy: Option<ParentWorkspacePolicy>,
     pub(super) workspace_collection_memo: Option<WorkspaceCollectionMemo>,
-    pub(super) workspace_collection_valid_for_run: bool,
+    pub(super) workspace_refresh: WorkspaceRefreshFrontier,
     pub(super) workspace_node_locations: Vec<String>,
 }
 
@@ -794,6 +794,159 @@ pub(crate) struct Executor {
 pub(super) struct WorkspaceSite {
     pub(super) scope: Vec<(NodeId, onnx_runtime_ir::GraphAttribute)>,
     pub(super) node: NodeId,
+}
+
+/// Dense identity within one cold collection, including nested scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WorkspaceSiteId(usize);
+
+struct WorkspaceSymbolDependency {
+    binding: Option<usize>,
+    sites: SmallVec<[WorkspaceSiteId; 2]>,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceDependencyIndex {
+    sites: Vec<WorkspaceSite>,
+    symbols: HashMap<SymbolId, WorkspaceSymbolDependency>,
+}
+impl WorkspaceDependencyIndex {
+    pub(super) fn matches(&self, symbols: &HashMap<SymbolId, usize>) -> bool {
+        self.symbols
+            .iter()
+            .all(|(symbol, saved)| symbols.get(symbol).copied() == saved.binding)
+    }
+
+    fn changed_sites(&self, symbols: &HashMap<SymbolId, usize>, output: &mut Vec<WorkspaceSiteId>) {
+        output.clear();
+        for (symbol, saved) in &self.symbols {
+            if symbols.get(symbol).copied() != saved.binding {
+                output.extend_from_slice(&saved.sites);
+            }
+        }
+        output.sort_unstable();
+        output.dedup();
+    }
+
+    #[cfg(test)]
+    pub(super) fn binding(&self, symbol: SymbolId) -> Option<Option<usize>> {
+        self.symbols
+            .get(&symbol)
+            .map(|dependency| dependency.binding)
+    }
+    #[cfg(test)]
+    pub(super) fn bindings(&self) -> HashMap<SymbolId, Option<usize>> {
+        self.symbols
+            .iter()
+            .map(|(symbol, saved)| (*symbol, saved.binding))
+            .collect()
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.symbols.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceDependencyRecorder {
+    index: WorkspaceDependencyIndex,
+}
+impl WorkspaceDependencyRecorder {
+    pub(super) fn begin_site(
+        &mut self,
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+    ) -> WorkspaceSiteId {
+        let id = WorkspaceSiteId(self.index.sites.len());
+        self.index.sites.push(WorkspaceSite {
+            scope: scope.to_vec(),
+            node,
+        });
+        id
+    }
+    pub(super) fn record(
+        &mut self,
+        site: WorkspaceSiteId,
+        symbol: SymbolId,
+        binding: Option<usize>,
+    ) {
+        let saved = self
+            .index
+            .symbols
+            .entry(symbol)
+            .or_insert_with(|| WorkspaceSymbolDependency {
+                binding,
+                sites: SmallVec::new(),
+            });
+        debug_assert_eq!(
+            saved.binding, binding,
+            "one collection reads immutable symbol bindings"
+        );
+        // Serial reads hit the final consumer immediately. Keep the list sorted
+        // and unique even if a caller interleaves two site-bound readers.
+        if saved.sites.last() != Some(&site)
+            && let Err(index) = saved.sites.binary_search(&site)
+        {
+            saved.sites.insert(index, site);
+        }
+    }
+    pub(super) fn finish(self) -> WorkspaceDependencyIndex {
+        self.index
+    }
+    #[cfg(test)]
+    pub(super) fn bindings(&self) -> HashMap<SymbolId, Option<usize>> {
+        self.index.bindings()
+    }
+}
+
+/// Reusable invalidation frontier; a warm Run only compares watched bindings.
+/// Structural/context invalidation requires a cold rebuild, while symbol changes
+/// name the exact affected sites without walking graph nodes or allocating paths.
+pub(super) struct WorkspaceRefreshFrontier {
+    rebuild: bool,
+    dirty: Vec<WorkspaceSiteId>,
+}
+impl Default for WorkspaceRefreshFrontier {
+    fn default() -> Self {
+        Self {
+            rebuild: true,
+            dirty: Vec::new(),
+        }
+    }
+}
+impl WorkspaceRefreshFrontier {
+    pub(super) fn invalidate(&mut self) {
+        self.rebuild = true;
+        self.dirty.clear();
+    }
+    pub(super) fn refresh(
+        &mut self,
+        dependencies: &WorkspaceDependencyIndex,
+        symbols: &HashMap<SymbolId, usize>,
+    ) {
+        dependencies.changed_sites(symbols, &mut self.dirty);
+        self.rebuild = false;
+    }
+    pub(super) fn is_current(&self) -> bool {
+        !self.rebuild && self.dirty.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn matched_for_test() -> Self {
+        Self {
+            rebuild: false,
+            dirty: Vec::new(),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn dirty_sites<'a>(
+        &self,
+        dependencies: &'a WorkspaceDependencyIndex,
+    ) -> Vec<&'a WorkspaceSite> {
+        self.dirty
+            .iter()
+            .map(|id| &dependencies.sites[id.0])
+            .collect()
+    }
 }
 
 pub(super) enum WorkspacePendingReason {
@@ -946,7 +1099,7 @@ pub(super) enum WorkspaceSitePreparation {
 /// execution-scope admission. Collecting does not publish a memo or own backing.
 pub(super) struct CollectedWorkspaceRequirements {
     /// Actual resolver reads, including symbols that were absent.
-    pub(super) symbols: HashMap<SymbolId, Option<usize>>,
+    pub(super) dependencies: WorkspaceDependencyIndex,
     pub(super) validity: WorkspaceCollectionValidity,
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
@@ -1080,7 +1233,7 @@ impl Executor {
         let local = |lifetime| {
             self.workspace_collection_memo
                 .as_ref()
-                .filter(|_| self.workspace_collection_valid_for_run)
+                .filter(|_| self.workspace_refresh.is_current())
                 .map_or(
                     onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
                     |memo| {

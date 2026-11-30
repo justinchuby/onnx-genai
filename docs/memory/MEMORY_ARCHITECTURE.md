@@ -501,7 +501,19 @@ provider workspace context against the collected context.
 Cold registration prunes abandoned subscriptions and deduplicates the current
 scope. The common one-scope subscription stays inline. These witnesses retain
 neither kernels nor their resources and issue no quota calls. Shape-fact updates
-continue to clear the scope memo. Per-site dirty refresh remains unfinished.
+continue to clear the scope memo.
+
+Collection also builds a symbol-to-site reverse index from these same resolver
+reads. Site identities include the nested scope, so equal node IDs in different
+graphs remain distinct. Run uses a reusable refresh frontier instead of a validity
+boolean: configuration/lifecycle changes require a rebuild; changed watched
+bindings select and deduplicate exactly their consumers. Unchanged bindings do
+not allocate a dirty list; once capacity is established, the list is reused.
+A Run without a collection keeps the prior fast path and skips the extra provider
+context query. This classification neither issues quota calls nor scans graph
+nodes. It currently gates reuse of the existing proof; dirty result patches,
+subscription membership updates and incremental peak summaries remain unfinished.
+It does not yet refresh the selected sites automatically.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. A

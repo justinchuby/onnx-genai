@@ -343,7 +343,9 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
             .as_ref()
             .unwrap()
             .collected
-            .symbols[&rows],
+            .dependencies
+            .binding(rows)
+            .unwrap(),
         Some(1),
         "failed reservation must not publish the oversized signature"
     );
@@ -677,7 +679,7 @@ fn collection_memo_ignores_symbols_that_no_workspace_resolver_read() {
             .as_ref()
             .unwrap()
             .collected
-            .symbols
+            .dependencies
             .is_empty()
     );
     for extent in [1, 2, 64, 1024] {
@@ -741,18 +743,34 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         let collected = executor
             .collect_workspace_requirements(&HashMap::new(), &external, context)
             .unwrap();
-        assert_eq!(collected.symbols[&rows], None);
+        assert_eq!(collected.dependencies.binding(rows).unwrap(), None);
         assert_eq!(collected.pending.len(), 1);
         assert_eq!(!collected.pending[0].site.scope.is_empty(), nested);
         executor.publish_workspace_collection(&external, context, collected);
         assert!(executor.workspace_collection_matches(&HashMap::new(), &external, context));
         let symbols = HashMap::from([(rows, 3)]);
+        executor.update_workspace_refresh_frontier(&symbols, &external, context);
+        let dirty = executor.workspace_refresh.dirty_sites(
+            &executor
+                .workspace_collection_memo
+                .as_ref()
+                .unwrap()
+                .collected
+                .dependencies,
+        );
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].node, NodeId(0));
+        assert_eq!(
+            !dirty[0].scope.is_empty(),
+            nested,
+            "same node IDs in parent/child remain distinct index entries"
+        );
         assert!(!executor.workspace_collection_matches(&symbols, &external, context));
         let collected = executor
             .workspace_collection_candidate(&symbols, &external, context)
             .unwrap()
             .unwrap();
-        assert_eq!(collected.symbols[&rows], Some(3));
+        assert_eq!(collected.dependencies.binding(rows).unwrap(), Some(3));
         assert!(collected.pending.is_empty());
         assert_eq!(collected.step.capacity.minimum(), 24);
         assert_eq!(
@@ -910,7 +928,7 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
         .clone();
     drop(executor.cache.entries.remove(&key).unwrap());
     assert!(
-        executor.workspace_collection_valid_for_run,
+        executor.workspace_refresh.is_current(),
         "the last Run validated the original memo"
     );
     assert!(
@@ -1041,7 +1059,7 @@ fn retirement_and_child_inheritance_recheck_the_provider_context_at_use() {
         "a live instance does not certify another ambient context"
     );
     memo.context = changed;
-    executor.workspace_collection_valid_for_run = true;
+    executor.workspace_refresh = WorkspaceRefreshFrontier::matched_for_test();
     assert!(matches!(
         executor
             .workspace_floors_for_children()
@@ -1060,5 +1078,92 @@ fn retirement_and_child_inheritance_recheck_the_provider_context_at_use() {
     );
     drop(executor);
     pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn run_refresh_frontier_selects_only_consumers_of_changed_symbols() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let a = graph.create_symbol(None);
+    let b = graph.create_symbol(None);
+    let first = graph.create_named_value("a", DataType::Float32, vec![Dim::Symbolic(a)]);
+    let second = graph.create_named_value("b", DataType::Float32, vec![Dim::Symbolic(b)]);
+    graph.add_input(first);
+    graph.add_input(second);
+    for (id, inputs) in [
+        (0, vec![Some(first)]),
+        (1, vec![Some(second)]),
+        (2, vec![Some(first), Some(second)]),
+    ] {
+        let output =
+            graph.create_named_value(format!("out_{id}"), DataType::Float32, static_shape([1]));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(id), "OutputWorkspaceProbe", inputs, vec![output]);
+        node.attributes
+            .insert("workspace_known".into(), Attribute::Int(1));
+        graph.insert_node(node);
+    }
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let first = completed_workspace_input(1);
+    let second = completed_workspace_input(2);
+    executor
+        .prepare_with_device_bindings(&[("a", &first), ("b", &second)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    for (first_count, second_count, expected) in [
+        (1, 2, vec![]),
+        (3, 2, vec![0, 2]),
+        (3, 4, vec![0, 1, 2]),
+        (1, 4, vec![1, 2]),
+        (1, 2, vec![]),
+    ] {
+        let first = completed_workspace_input(first_count);
+        let second = completed_workspace_input(second_count);
+        let outputs = executor.run(&[("a", &first), ("b", &second)]).unwrap();
+        assert!(outputs.iter().all(|output| output.as_bytes() == [0x5a; 4]));
+        drop(outputs);
+        let dependencies = &executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .dependencies;
+        let mut nodes = executor
+            .workspace_refresh
+            .dirty_sites(dependencies)
+            .iter()
+            .map(|site| site.node.0)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        assert_eq!(
+            nodes, expected,
+            "shared consumers are deduplicated and unchanged sites are excluded"
+        );
+        assert_eq!(executor.workspace_refresh.is_current(), nodes.is_empty());
+        let callbacks = books.callbacks();
+        let bindings = executor
+            .bind_symbols(
+                &[("a", &first), ("b", &second)],
+                &ExternalBindings::default(),
+            )
+            .unwrap();
+        executor.update_workspace_refresh_frontier(
+            &bindings,
+            &ExternalBindings::default(),
+            executor.ep.workspace_preparation_context().read(),
+        );
+        assert_eq!(
+            books.callbacks(),
+            callbacks,
+            "dependency classification never negotiates quota"
+        );
+    }
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }

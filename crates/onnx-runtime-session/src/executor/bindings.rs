@@ -240,12 +240,28 @@ impl WorkspaceSymbolBindings for HashMap<SymbolId, usize> {
 
 struct RecordedWorkspaceSymbols<'a> {
     values: &'a HashMap<SymbolId, usize>,
-    reads: &'a std::cell::RefCell<HashMap<SymbolId, Option<usize>>>,
+    reads: &'a std::cell::RefCell<WorkspaceDependencyRecorder>,
+    site: WorkspaceSiteId,
+}
+impl<'a> RecordedWorkspaceSymbols<'a> {
+    fn new(
+        values: &'a HashMap<SymbolId, usize>,
+        reads: &'a std::cell::RefCell<WorkspaceDependencyRecorder>,
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+    ) -> Self {
+        let site = reads.borrow_mut().begin_site(scope, node);
+        Self {
+            values,
+            reads,
+            site,
+        }
+    }
 }
 impl WorkspaceSymbolBindings for RecordedWorkspaceSymbols<'_> {
     fn get_binding(&self, symbol: &SymbolId) -> Option<usize> {
         let value = self.values.get(symbol).copied();
-        self.reads.borrow_mut().insert(*symbol, value);
+        self.reads.borrow_mut().record(self.site, *symbol, value);
         value
     }
 }
@@ -727,22 +743,47 @@ impl Executor {
         &self,
         symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
-        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> bool {
+        self.workspace_collection_configuration_matches(external, context)
+            && self
+                .workspace_collection_memo
+                .as_ref()
+                .is_some_and(|memo| memo.collected.dependencies.matches(symbols))
+    }
+
+    fn workspace_collection_configuration_matches(
+        &self,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> bool {
         self.overridable_inputs.is_empty()
             && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
-                memo.context == workspace_context
-                    && memo
-                        .collected
-                        .symbols
-                        .iter()
-                        .all(|(symbol, previous)| symbols.get(symbol).copied() == *previous)
+                memo.context == context
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.artifact_config
                     && memo.collected.validity.is_current()
                     && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
             })
+    }
+
+    pub(super) fn update_workspace_refresh_frontier(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) {
+        if self.workspace_collection_configuration_matches(external, context) {
+            let memo = self
+                .workspace_collection_memo
+                .as_ref()
+                .expect("matching configuration has a collection");
+            self.workspace_refresh
+                .refresh(&memo.collected.dependencies, symbols);
+        } else {
+            self.workspace_refresh.invalidate();
+        }
     }
 
     pub(super) fn publish_workspace_collection(
@@ -766,11 +807,7 @@ impl Executor {
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> Result<CollectedWorkspaceRequirements> {
-        let reads = std::cell::RefCell::new(HashMap::new());
-        let symbols = &RecordedWorkspaceSymbols {
-            values: symbols,
-            reads: &reads,
-        };
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
         // Track one peak per lifetime class: session-persistent and step-scoped
         // scratch live in separate executor slots, so a single peak cannot stand
         // in for both when a graph mixes governed ops (e.g. QMoE + Attention).
@@ -785,9 +822,10 @@ impl Executor {
                 continue;
             }
             let node_id = self.plan[pi].node_id;
+            let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node_id);
             match self.collect_workspace_site(
                 pi,
-                symbols,
+                &bindings,
                 external,
                 workspace_context,
                 &validity,
@@ -824,7 +862,7 @@ impl Executor {
             .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
         let mut collected = CollectedWorkspaceRequirements {
-            symbols: HashMap::new(),
+            dependencies: WorkspaceDependencyIndex::default(),
             validity,
             persistent: peak_persistent,
             step: peak_step,
@@ -832,10 +870,16 @@ impl Executor {
             retirement,
         };
         for (scope, child) in child_graphs {
-            self.collect_nested_workspace_requirement(child, symbols, &scope, &mut collected)?;
+            self.collect_nested_workspace_requirement(
+                child,
+                symbols,
+                &scope,
+                &reads,
+                &mut collected,
+            )?;
         }
 
-        collected.symbols = reads.into_inner();
+        collected.dependencies = reads.into_inner().finish();
         Ok(collected)
     }
 
@@ -1127,8 +1171,9 @@ impl Executor {
     fn collect_nested_workspace_requirement(
         &self,
         graph: &Graph,
-        symbols: &impl WorkspaceSymbolBindings,
+        symbols: &HashMap<SymbolId, usize>,
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        reads: &std::cell::RefCell<WorkspaceDependencyRecorder>,
         collected: &mut CollectedWorkspaceRequirements,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
@@ -1140,6 +1185,7 @@ impl Executor {
             {
                 continue;
             }
+            let bindings = RecordedWorkspaceSymbols::new(symbols, reads, scope, node_id);
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node_id).into_iter().flatten().copied())
             } else {
@@ -1152,7 +1198,7 @@ impl Executor {
                     Some(value) => graph
                         .value(*value)
                         .tensor_shape()
-                        .and_then(|shape| symbols.resolve_shape(shape)),
+                        .and_then(|shape| bindings.resolve_shape(shape)),
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
@@ -1210,7 +1256,7 @@ impl Executor {
             let output_metadata = if kernel.has_kernel_sized_outputs() {
                 super::dispatch::unresolved_output_metadata(node, graph)
             } else {
-                workspace_output_metadata(graph, node, symbols, None)
+                workspace_output_metadata(graph, node, &bindings, None)
             };
             let requirement = match kernel.workspace_requirement(&metadata, &output_metadata)? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
@@ -1250,7 +1296,13 @@ impl Executor {
             }
             let mut child_scope = scope.to_vec();
             child_scope.push((*node_id, attribute.clone()));
-            self.collect_nested_workspace_requirement(child, symbols, &child_scope, collected)?;
+            self.collect_nested_workspace_requirement(
+                child,
+                symbols,
+                &child_scope,
+                reads,
+                collected,
+            )?;
         }
         Ok(())
     }
@@ -2496,31 +2548,28 @@ mod workspace_symbol_dependency_tests {
         }
         for count in [8, 5] {
             let values = HashMap::from([(rows, count), (unrelated, 1024)]);
-            let reads = std::cell::RefCell::new(HashMap::new());
-            let symbols = RecordedWorkspaceSymbols {
-                values: &values,
-                reads: &reads,
-            };
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
             assert_eq!(
                 exec.exact_runtime_value_shape(sliced, &symbols, 0),
                 Some(vec![count])
             );
             assert_eq!(
-                *reads.borrow(),
+                reads.borrow().bindings(),
                 HashMap::from([(unknown, None), (rows, Some(count))])
             );
         }
         let values = HashMap::from([(rows, 5), (unknown, 9)]);
-        let reads = std::cell::RefCell::new(HashMap::new());
-        let symbols = RecordedWorkspaceSymbols {
-            values: &values,
-            reads: &reads,
-        };
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+        let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
         assert_eq!(
             exec.exact_runtime_value_shape(sliced, &symbols, 0),
             Some(vec![9])
         );
-        assert_eq!(*reads.borrow(), HashMap::from([(unknown, Some(9))]));
+        assert_eq!(
+            reads.borrow().bindings(),
+            HashMap::from([(unknown, Some(9))])
+        );
     }
 
     #[test]
@@ -2538,31 +2587,25 @@ mod workspace_symbol_dependency_tests {
         let node = Node::new(NodeId(10), "Identity", vec![Some(input)], vec![]);
         for capacity in [128, 192] {
             let values = HashMap::from([(first, 64), (second, capacity)]);
-            let reads = std::cell::RefCell::new(HashMap::new());
-            let symbols = RecordedWorkspaceSymbols {
-                values: &values,
-                reads: &reads,
-            };
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
             assert!(
                 matches!(exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
             );
             assert_eq!(
-                *reads.borrow(),
+                reads.borrow().bindings(),
                 HashMap::from([(axis, None), (first, Some(64)), (second, Some(capacity))])
             );
         }
         let values = HashMap::from([(axis, 7), (first, 64), (second, 192)]);
-        let reads = std::cell::RefCell::new(HashMap::new());
-        let symbols = RecordedWorkspaceSymbols {
-            values: &values,
-            reads: &reads,
-        };
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+        let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
         assert_eq!(
             exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0)
                 .unwrap(),
             PlannedInputShape::Exact(vec![7])
         );
-        assert_eq!(*reads.borrow(), HashMap::from([(axis, Some(7))]));
+        assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, Some(7))]));
     }
 
     #[test]
@@ -2576,13 +2619,10 @@ mod workspace_symbol_dependency_tests {
             let values = extent
                 .map(|n| HashMap::from([(axis, n)]))
                 .unwrap_or_default();
-            let reads = std::cell::RefCell::new(HashMap::new());
-            let symbols = RecordedWorkspaceSymbols {
-                values: &values,
-                reads: &reads,
-            };
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
             let metadata = workspace_output_metadata(&graph, &node, &symbols, None);
-            assert_eq!(*reads.borrow(), HashMap::from([(axis, extent)]));
+            assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, extent)]));
             match extent {
                 None => assert!(matches!(metadata[0], OutputMetadata::Unresolved { .. })),
                 Some(n) => assert!(
