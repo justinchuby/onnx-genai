@@ -27,6 +27,9 @@
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
+#[path = "matmul/half_workspace.rs"]
+mod half_workspace;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -38,7 +41,7 @@ use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use super::check_arity;
-use super::half_gemm::{self, HalfFormat, MatrixLayout};
+use super::half_gemm::{self, HalfFormat};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::half_gemv;
 #[cfg(feature = "mlas")]
@@ -3261,53 +3264,46 @@ impl MatMulKernel {
                 geom.batch_shape.is_empty() || geom.batch_shape.iter().all(|&d| d == 1);
 
             if !out.is_empty() && geom.k > 0 {
-                if is_column_major && trivial_batch {
-                    // B is column-major [K,N]: memory is row-major B^T[N,K].
-                    // Pass the raw data and let BNNS transpose internally.
-                    let bt_bits =
-                        unsafe { std::slice::from_raw_parts(b_view.data_ptr::<u16>(), b_len) };
-                    if !accelerate_gemm::bnns_matmul_f16_trans_b(
-                        a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
-                    ) {
-                        // Fallback: materialise contiguous copy
-                        if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
-                            half_gemm_tile(
-                                HalfFormat::F16,
-                                a_bits,
-                                b_contig.as_slice(),
-                                &mut out,
-                                geom.m,
-                                geom.k,
-                                geom.n,
-                            );
-                        }
-                    }
-                } else if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
-                    // Non-column-major or batched: use the prepared copy,
-                    // borrowing the cache or owning a temporary until compute ends.
-                    if trivial_batch {
-                        if !accelerate_gemm::bnns_matmul_f16(
-                            a_bits,
-                            b_contig.as_slice(),
-                            &mut out,
-                            geom.m,
-                            geom.k,
-                            geom.n,
+                with_owned_half_tile(HalfFormat::F16, geom.m, geom.k, geom.n, |tile| {
+                    if is_column_major && trivial_batch {
+                        // B is column-major [K,N]: memory is row-major B^T[N,K].
+                        // Pass the raw data and let BNNS transpose internally.
+                        let bt_bits =
+                            unsafe { std::slice::from_raw_parts(b_view.data_ptr::<u16>(), b_len) };
+                        if !accelerate_gemm::bnns_matmul_f16_trans_b(
+                            a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
                         ) {
-                            half_gemm_tile(
-                                HalfFormat::F16,
+                            // Fallback: materialise contiguous copy
+                            if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
+                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                            }
+                        }
+                    } else if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
+                        // Non-column-major or batched: use the prepared copy,
+                        // borrowing the cache or owning a temporary until compute ends.
+                        if trivial_batch {
+                            if !accelerate_gemm::bnns_matmul_f16(
                                 a_bits,
                                 b_contig.as_slice(),
                                 &mut out,
                                 geom.m,
                                 geom.k,
                                 geom.n,
-                            );
+                            ) {
+                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                            }
+                        } else {
+                            bnns_half_dense_into(
+                                a_bits,
+                                b_contig.as_slice(),
+                                &geom,
+                                &mut out,
+                                tile,
+                            )?;
                         }
-                    } else {
-                        bnns_half_dense_into(a_bits, b_contig.as_slice(), &geom, &mut out);
                     }
-                }
+                    Ok(())
+                })?;
             }
             return write_dense_f32_narrow("MatMul", &mut outputs[0], &out);
         }
@@ -3668,6 +3664,29 @@ pub(crate) fn half_storage_format(
     }
 }
 
+/// Transitional owning operation boundary used until projection workspace
+/// hooks supply this same bound tile. Ownership is outside every batch/tile;
+/// pack callbacks borrow slots and cannot allocate their own panel payloads.
+fn with_owned_half_tile<T>(
+    format: HalfFormat,
+    m: usize,
+    k: usize,
+    n: usize,
+    run: impl FnOnce(&mut half_workspace::BoundTile<'_, '_>) -> Result<T>,
+) -> Result<T> {
+    let plan = half_workspace::TilePlan::new(format, m, k, n)?;
+    let bytes = plan.allocation_layout().size();
+    let mut backing = vec![std::mem::MaybeUninit::<f32>::uninit(); bytes.div_ceil(4)];
+    let region = onnx_runtime_ep_api::WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        bytes,
+    );
+    // SAFETY: this operation owns complete exclusive backing, disjoint from
+    // inputs/output, until the blocking batch/tile driver and all workers join.
+    let mut tile = unsafe { plan.bind(Some(region)) }?;
+    run(&mut tile)
+}
+
 /// Attempt the dedicated portable half GEMM path. Both operands must be
 /// contiguous and have the same `Float16` or `BFloat16` dtype. The operands stay
 /// in 16-bit storage until cache-panel packing, accumulation is always `f32`,
@@ -3706,69 +3725,68 @@ fn try_matmul_half(
     let a_bits = unsafe { std::slice::from_raw_parts(a.data_ptr::<u16>(), a_len) };
     let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), b_len) };
 
-    // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
-    // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
-    // Called from the dispatch level, NOT from inside a Rayon parallel region.
-    //
-    // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
-    // tuned crossover: there is no integer between 1 and 2, so this carries no
-    // machine-specific assumption and should not be "tuned" to a higher value.
-    // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
-    // the arithmetic intensity is high enough for AMX to outperform even at
-    // small M despite the ~50 µs GCD dispatch overhead per call.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
-        #[cfg(test)]
-        BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t0 = std::time::Instant::now();
-        bnns_half_dense_into(a_bits, b_bits, geom, &mut out);
-        let elapsed = t0.elapsed();
-        BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        BNNS_PREFILL_NANOS.fetch_add(
-            elapsed.as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        return Ok(Some(out));
-    }
+    with_owned_half_tile(format, geom.m, geom.k, geom.n, |tile| {
+        // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
+        // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
+        // Called from the dispatch level, NOT from inside a Rayon parallel region.
+        //
+        // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
+        // tuned crossover: there is no integer between 1 and 2, so this carries no
+        // machine-specific assumption and should not be "tuned" to a higher value.
+        // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
+        // the arithmetic intensity is high enough for AMX to outperform even at
+        // small M despite the ~50 µs GCD dispatch overhead per call.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
+            #[cfg(test)]
+            BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            bnns_half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+            let elapsed = t0.elapsed();
+            BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BNNS_PREFILL_NANOS.fetch_add(
+                elapsed.as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(());
+        }
 
-    half_dense_into(format, a_bits, b_bits, geom, &mut out);
+        half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+        Ok(())
+    })?;
     Ok(Some(out))
 }
 
 /// Drive the half GEMM over a single, batched, or broadcast operand pair into
 /// `out` (row-major f32), reusing the shared batch-broadcast walk.
 fn half_dense_into(
-    format: HalfFormat,
     a: &[u16],
     b: &[u16],
     geom: &MatMulGeometry,
     out: &mut [f32],
-) {
-    let (m, k, n) = (geom.m, geom.k, geom.n);
+    tile: &mut half_workspace::BoundTile<'_, '_>,
+) -> Result<()> {
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
     if geom.batch_shape.is_empty() {
-        half_gemm_tile(format, a, b, out, m, k, n);
-        return;
+        tile.run(a, b, out)?;
+        return Ok(());
     }
     let mut bidx = vec![0usize; geom.batch_shape.len()];
     let mut b_out = 0usize;
     loop {
         let a_off = broadcast_offset(&bidx, &geom.a_batch, &geom.a_batch_strides) * a_mat;
         let b_off = broadcast_offset(&bidx, &geom.b_batch, &geom.b_batch_strides) * b_mat;
-        half_gemm_tile(
-            format,
+        tile.run(
             &a[a_off..a_off + a_mat],
             &b[b_off..b_off + b_mat],
             &mut out[b_out * c_mat..b_out * c_mat + c_mat],
-            m,
-            k,
-            n,
-        );
+        )?;
         b_out += 1;
         if !next_index(&geom.batch_shape, &mut bidx) {
             break;
         }
     }
+    Ok(())
 }
 
 /// Drive BNNS fp16→f32 matmul over a single, batched, or broadcast operand pair.
@@ -3776,14 +3794,20 @@ fn half_dense_into(
 /// region) to avoid oversubscribing GCD threads. Falls back to the portable
 /// half GEMM if BNNS fails for a particular tile.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn bnns_half_dense_into(a: &[u16], b: &[u16], geom: &MatMulGeometry, out: &mut [f32]) {
+fn bnns_half_dense_into(
+    a: &[u16],
+    b: &[u16],
+    geom: &MatMulGeometry,
+    out: &mut [f32],
+    tile: &mut half_workspace::BoundTile<'_, '_>,
+) -> Result<()> {
     let (m, k, n) = (geom.m, geom.k, geom.n);
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
     if geom.batch_shape.is_empty() {
         if !accelerate_gemm::bnns_matmul_f16(a, b, out, m, k, n) {
-            half_gemm_tile(HalfFormat::F16, a, b, out, m, k, n);
+            tile.run(a, b, out)?;
         }
-        return;
+        return Ok(());
     }
     let mut bidx = vec![0usize; geom.batch_shape.len()];
     let mut b_out = 0usize;
@@ -3794,52 +3818,14 @@ fn bnns_half_dense_into(a: &[u16], b: &[u16], geom: &MatMulGeometry, out: &mut [
         let b_tile = &b[b_off..b_off + b_mat];
         let c_tile = &mut out[b_out * c_mat..b_out * c_mat + c_mat];
         if !accelerate_gemm::bnns_matmul_f16(a_tile, b_tile, c_tile, m, k, n) {
-            half_gemm_tile(HalfFormat::F16, a_tile, b_tile, c_tile, m, k, n);
+            tile.run(a_tile, b_tile, c_tile)?;
         }
         b_out += 1;
         if !next_index(&geom.batch_shape, &mut bidx) {
             break;
         }
     }
-}
-
-/// Select the runtime-gated AVX-512 BF16 microkernel when available; otherwise
-/// use the fused widen-pack prefill GEBP (x86-64, AVX2/FMA, `m` above the
-/// measured crossover) or the portable blocked half GEMM.
-fn half_gemm_tile(
-    format: HalfFormat,
-    a: &[u16],
-    b: &[u16],
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if format == HalfFormat::Bf16 && x86_bf16::native_available() {
-        count_half_native_bf16();
-        x86_bf16::gemm(a, b, c, m, k, n);
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if half_prefill_gebp_selected(format, m, k, n) && half_prefill_gebp_enabled() {
-        count_half_prefill_gebp();
-        x86_sgemm::half_prefill_gebp(format, a, b, c, m, k, n);
-        return;
-    }
-
-    half_gemm::gemm(
-        format,
-        a,
-        MatrixLayout::row_major(k),
-        b,
-        MatrixLayout::row_major(n),
-        c,
-        m,
-        k,
-        n,
-    );
+    Ok(())
 }
 
 /// Whether a contiguous half GEMM tile is better served by the fused
@@ -3970,7 +3956,7 @@ pub(crate) fn reset_half_prefill_gebp_calls() {
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     /// Test-only count of half GEMM tiles served by the native AVX-512 BF16
-    /// kernel. `half_gemm_tile` tries that kernel *before* the fused
+    /// kernel. `half_workspace::TilePlan` tries that kernel *before* the fused
     /// widen-pack GEBP, so on a host with `avx512bf16` a bf16 tile never
     /// reaches the GEBP. Counting both arms lets a test assert that exactly
     /// one of them ran, which keeps the dispatch guarded on every CPU instead
@@ -8387,9 +8373,9 @@ mod tests {
                         half_gemm::gemm(
                             format,
                             &a,
-                            MatrixLayout::row_major(k),
+                            half_gemm::MatrixLayout::row_major(k),
                             &b,
-                            MatrixLayout::row_major(n),
+                            half_gemm::MatrixLayout::row_major(n),
                             &mut c,
                             m,
                             k,
@@ -9868,11 +9854,11 @@ mod tests {
                 if !mlas_claims_this {
                     // Which of the two fast routes runs is a property of the
                     // host, not of the kernel, so derive the expectation from
-                    // the very predicates `half_gemm_tile` dispatches on rather
+                    // the very predicates `half_workspace::TilePlan` dispatches on rather
                     // than restating a hardware assumption here. Two of them
                     // bite on real runners:
                     //
-                    //   * `x86_bf16::native_available()` -- `half_gemm_tile`
+                    //   * `x86_bf16::native_available()` -- `half_workspace::TilePlan`
                     //     tries the native AVX-512 BF16 kernel *before* the
                     //     GEBP, so on a host with `avx512bf16` a bf16 tile
                     //     legitimately never reaches the GEBP. That is the same

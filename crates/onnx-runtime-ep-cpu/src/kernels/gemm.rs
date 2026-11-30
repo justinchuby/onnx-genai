@@ -35,6 +35,39 @@ pub struct GemmKernel {
     prepack: MatMulPrepack,
 }
 
+/// One live route supplies both fallback capacity and execution dispatch.
+/// Optional packed preparation may decline, so it retains the blocked plan.
+enum HalfExecution {
+    Other,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Decode(HalfFormat),
+    Blocked {
+        format: HalfFormat,
+        plan: half_gemm::Plan,
+    },
+    #[cfg(feature = "mlas")]
+    TryPackedDense,
+    #[cfg(feature = "mlas")]
+    TryPacked {
+        format: HalfFormat,
+        plan: half_gemm::Plan,
+    },
+}
+impl HalfExecution {
+    fn blocked(&self) -> Option<(HalfFormat, &half_gemm::Plan)> {
+        match self {
+            Self::Blocked { format, plan } => Some((*format, plan)),
+            #[cfg(feature = "mlas")]
+            Self::TryPacked { format, plan } => Some((*format, plan)),
+            _ => None,
+        }
+    }
+}
+struct GemmWorkspacePlan {
+    layout: WorkspaceLayout<3>,
+    half: HalfExecution,
+}
+
 /// Factory reading `alpha`/`beta` (default 1.0) and `transA`/`transB`
 /// (default 0).
 pub struct GemmFactory {
@@ -89,11 +122,57 @@ impl GemmKernel {
         index == 1 && self.prepack.retains_constant(index)
     }
 
+    fn half_execution(
+        &self,
+        views: Option<&[TensorView<'_>]>,
+        geometry: GemmGeometry,
+    ) -> Result<HalfExecution> {
+        let Some([a, b, ..]) = views else {
+            return Ok(HalfExecution::Other);
+        };
+        let Some(format) = matmul::half_storage_format(a.dtype, b.dtype) else {
+            return Ok(HalfExecution::Other);
+        };
+        if geometry.elements == 0 || geometry.k == 0 {
+            return Ok(HalfExecution::Other);
+        }
+        let trans_a = Self::transpose_a(geometry, a.shape.len());
+        let (m, k, n) = (geometry.rows, geometry.k, geometry.n);
+        // This is the original decode predicate, resolved once for planning
+        // and execution. Dense A has exactly K values by validated geometry.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !trans_a
+            && m == 1
+            && b.is_contiguous()
+            && b.numel() == k.saturating_mul(n)
+            && half_gemv::simd_available(format)
+            && matmul::half_decode_gemv_enabled()
+        {
+            return Ok(HalfExecution::Decode(format));
+        }
+        if !a.is_contiguous() || !b.is_contiguous() {
+            // Optional MLAS prefill can densify A even when blocked half
+            // packing cannot read it directly. Its declined route is the
+            // existing dense-f32 path, with no half panel region.
+            #[cfg(feature = "mlas")]
+            if !trans_a && !self.trans_b && b.is_contiguous() {
+                return Ok(HalfExecution::TryPackedDense);
+            }
+            return Ok(HalfExecution::Other);
+        }
+        let plan = half_gemm::Plan::new(if trans_a { geometry.m } else { m }, k, n)?;
+        #[cfg(feature = "mlas")]
+        if !trans_a && !self.trans_b {
+            return Ok(HalfExecution::TryPacked { format, plan });
+        }
+        Ok(HalfExecution::Blocked { format, plan })
+    }
+
     fn layout_plan(
         &self,
         metadata: &[TensorMetadata<'_>],
         views: Option<&[TensorView<'_>]>,
-    ) -> Result<WorkspaceLayout<2>> {
+    ) -> Result<GemmWorkspacePlan> {
         let [a, b, ..] = metadata else {
             return Err(EpError::KernelFailed(
                 "Gemm requires A and B metadata; provide both operands before planning workspace"
@@ -107,15 +186,17 @@ impl GemmKernel {
         }
         let geometry = self.geometry(a.shape, b.shape)?;
         if geometry.elements == 0 || geometry.k == 0 {
-            return WorkspaceLayout::new([Layout::new::<[f32; 0]>(); 2]);
+            return Ok(GemmWorkspacePlan {
+                layout: WorkspaceLayout::EMPTY,
+                half: HalfExecution::Other,
+            });
         }
-        let half_direct = views.is_some_and(|views| {
-            views.len() >= 2
-                && matmul::half_storage_format(views[0].dtype, views[1].dtype).is_some()
-                && views[0].is_contiguous()
-                && views[1].is_contiguous()
-        });
-        let mut regions = [Layout::new::<[f32; 0]>(); 2];
+        let half = self.half_execution(views, geometry)?;
+        let half_direct = !matches!(half, HalfExecution::Other);
+        let mut regions = [Layout::new::<[f32; 0]>(); 3];
+        if let Some((_, plan)) = half.blocked() {
+            regions[2] = plan.allocation_layout();
+        }
         for (index, transpose) in [Self::transpose_a(geometry, a.shape.len()), self.trans_b]
             .into_iter()
             .enumerate()
@@ -134,7 +215,10 @@ impl GemmKernel {
                 regions[index] = Layout::array::<f32>(elements).map_err(|_| EpError::KernelFailed(format!("Gemm operand {index} shape {shape:?} exceeds f32 workspace capacity; reduce the matrix dimensions")))?;
             }
         }
-        WorkspaceLayout::new(regions)
+        Ok(GemmWorkspacePlan {
+            layout: WorkspaceLayout::new(regions)?,
+            half,
+        })
     }
 
     fn borrowable(view: &TensorView<'_>, transpose: bool) -> bool {
@@ -155,20 +239,17 @@ impl GemmKernel {
         }
     }
 
-    /// The f16 decode GEMV and prefill packed-SGEMM routes, in that order.
-    ///
-    /// Returns `None` whenever neither applies, leaving the portable blocked
-    /// half GEMM to serve the call exactly as before.
-    ///
-    /// `#[inline(never)]` is load-bearing and was **measured**, not assumed.
-    /// Carrying a second kernel made this body large enough that inlining it
-    /// into [`GemmKernel::execute`] cost the `M = 128` `transB` prefill 12%
-    /// (69.7 -> 78.9 ms, median of 10 per-run minima) -- a path this function
-    /// declines outright and never touches. It is a once-per-execute dispatch
-    /// probe returning an `Option`, so there is nothing to inline it for.
+    /// Keep optional decode/packed preparation outside the caller's hot body.
+    /// Retain inline(never): the existing transposed prefill study measured
+    /// 69.7 -> 78.9 ms when this helper was inlined (12% slower), even though
+    /// that route declined the helper. No new latency claim is made here.
+    /// The shared route already proved eligibility; packed admission can still
+    /// decline and then consumes its pre-bound blocked fallback.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn try_half_fast_path(
         &self,
+        route: &HalfExecution,
         a: &TensorView,
         b: &TensorView,
         m: usize,
@@ -176,91 +257,40 @@ impl GemmKernel {
         n: usize,
         trans_b: bool,
     ) -> Result<Option<Vec<f32>>> {
-        // `bf16` is admitted here as well as `f16`. It was not, and the
-        // asymmetry cost the same decode a different kernel depending on op:
-        // `MatMul` serves a `bf16` `m == 1` from the same GEMV, while `Gemm`
-        // fell into the portable blocked half GEMM.
-        let Some(format) = matmul::half_storage_format(a.dtype, b.dtype) else {
-            return Ok(None);
-        };
-        // The only reader of `format` is the decode arm below, which is x86
-        // only, so off x86 it is bound and never used -- the same reason
-        // `m`, `k` and `n` are discarded on the fallthrough paths.
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let _ = format;
-
-        // Decode: read B in place as f16 rather than widening K*N floats for a
-        // single row. Memory-bound, and measured at parity with ORT in MatMul.
-        // Both stored orders have a kernel, so `trans_b` picks one rather than
-        // disqualifying the call — see the dispatch comment in `execute`.
-        //
-        // No weight diverts this to the fused GEBP. `MatMul` used to divert at
-        // `k * n >= 1M` and `Gemm` never did -- the divergence #1381 recorded.
-        // Re-measured through both production kernels the divert is a loss
-        // (1.3x-5.0x at 8 threads), so it was retired from `MatMul` rather
-        // than copied here, and the two ops now take the same **f16** route at
-        // every weight -- `half_decode_route_tests` pins that. `bf16` is a
-        // f16 route at every weight -- `half_decode_route_tests` pins that,
-        // and pins the `bf16` pair too.
-        //
-        // The transposed `bf16` asymmetry §15 left open is closed: the `[N, K]`
-        // GEMV is instantiated per format from one macro, the way the `[K, N]`
-        // stripe already was, so `trans_b` now picks a layout rather than a
-        // dtype. Both operators, both stored orders and both 16-bit formats
-        // reach the same GEMV backend.
-        //
-        // Reaching the same *backend* is not the same as reaching the same
-        // *kernel*, which is what was still divergent: `trans_b` chose between
-        // two kernels differing by up to 2.98x in speed and 9.3x in accuracy,
-        // so equivalent math was still priced -- and rounded -- by how the
-        // exporter happened to store the weight. `half_decode_gemv_dispatch`
-        // closes that: a constant `[K, N]` weight is transposed once into the
-        // prepack cache so both stored orders run the same `[N, K]` kernel,
-        // bit for bit. Its doc comment carries the measurements.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if m == 1
-            && b.is_contiguous()
-            && b.numel() == k.saturating_mul(n)
-            && half_gemv::simd_available(format)
-            && matmul::half_decode_gemv_enabled()
-        {
+        if let HalfExecution::Decode(format) = route {
             b.validate()?;
             let a_dense = self.prepack.dense(0, a)?;
-            if a_dense.len() == k {
-                // SAFETY: `b` was just validated as a contiguous view of a
-                // 16-bit float dtype (`half_storage_format` admits only
-                // `Float16`/`BFloat16`) whose element count equals `k * n`.
-                // Both are transparent over `u16`, so reading their storage as
-                // raw bit patterns is sound, and the view outlives this call.
-                let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), k * n) };
-                let mut result = vec![0.0f32; n];
-                count_half_decode_gemv();
-                matmul::half_decode_gemv_dispatch(
-                    format,
-                    &self.prepack,
-                    b,
-                    &a_dense,
-                    b_bits,
-                    &mut result,
-                    k,
-                    n,
-                    trans_b,
-                )?;
-                return Ok(Some(result));
+            if a_dense.len() != k {
+                return Err(EpError::KernelFailed(format!(
+                    "Gemm decode A has {} prepared elements, expected K={k}; preserve the validated activation shape",
+                    a_dense.len()
+                )));
             }
+            // SAFETY: the shared route proves half dtype, contiguous B and
+            // exactly K*N elements; validate proves the complete live storage.
+            let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), k * n) };
+            let mut result = vec![0.0f32; n];
+            count_half_decode_gemv();
+            matmul::half_decode_gemv_dispatch(
+                *format,
+                &self.prepack,
+                b,
+                &a_dense,
+                b_bits,
+                &mut result,
+                k,
+                n,
+                trans_b,
+            )?;
+            return Ok(Some(result));
         }
-
-        // Everything past here reads B as [K, N], so a transposed weight would
-        // have to be materialised first -- which is the trade the module header
-        // of `half_gemv` explains is not worth making.
-        if trans_b {
-            let _ = (m, k, n);
-            return Ok(None);
-        }
-
         #[cfg(feature = "mlas")]
-        {
-            matmul::try_packed_half_prefill(
+        if matches!(
+            route,
+            HalfExecution::TryPacked { .. } | HalfExecution::TryPackedDense
+        ) {
+            return matmul::try_packed_half_prefill(
                 &self.prepack,
                 crate::backend::CpuBackend::auto_detect(),
                 a,
@@ -268,15 +298,10 @@ impl GemmKernel {
                 m,
                 k,
                 n,
-            )
+            );
         }
-        #[cfg(not(feature = "mlas"))]
-        {
-            // Off x86 the decode GEMV above is compiled out too, so without
-            // MLAS neither fast path exists and the dimensions go unread.
-            let _ = (m, k, n);
-            Ok(None)
-        }
+        let _ = (route, a, b, m, k, n, trans_b);
+        Ok(None)
     }
 }
 
@@ -300,14 +325,19 @@ impl Kernel for GemmKernel {
         inputs: &[TensorMetadata<'_>],
         _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        if matmul::wide::metadata_required(inputs, _outputs) {
+        if matmul::wide::metadata_required(inputs, _outputs)
+            || inputs
+                .first()
+                .zip(inputs.get(1))
+                .is_some_and(|(a, b)| matmul::half_storage_format(a.dtype, b.dtype).is_some())
+        {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
         let plan = self.layout_plan(inputs, None)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.bytes() as u64),
-                alignment: plan.alignment(),
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.layout.bytes() as u64),
+                alignment: plan.layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
         ))
@@ -329,8 +359,8 @@ impl Kernel for GemmKernel {
         let plan = self.layout_plan(metadata, Some(inputs))?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.bytes() as u64),
-                alignment: plan.alignment(),
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.layout.bytes() as u64),
+                alignment: plan.layout.alignment(),
                 ..WorkspaceRequirement::NONE
             },
         ))
@@ -421,21 +451,38 @@ impl GemmKernel {
             flops
         });
 
-        // f16 fast paths, shared with `MatMul`. `trans_a` still disqualifies —
-        // A is a single row at decode, so transposing it is meaningless, and
-        // the packed prefill path wants it untransposed. `trans_b` no longer
-        // does: at M = 1 a `[N, K]` weight is the *better* GEMV layout, because
-        // every output element is one contiguous dot product.
-        //
-        // Without these, an f16 `Gemm` falls into the portable blocked half
-        // GEMM, which is the worst dense region measured anywhere in this EP:
-        // at K=N=3584 it was 6.57x slower than ORT at M=1/1 thread and 46.67x
-        // at M=1/8 threads, because that path never scales with thread count on
-        // a single-row problem (10.07 ms at 1 thread, 10.26 ms at 8).
-        let half_fast_path: Option<Vec<f32>> = if trans_a || output_elements == 0 || k == 0 {
-            None
+        // Only half routes and transposes need preparation. Preserve ordinary
+        // nontransposed f32 GEMM's existing path without metadata construction.
+        let operation_plan = if matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype)
+            .is_some()
+            || trans_a
+            || self.trans_b
+        {
+            let metadata = std::array::from_fn::<_, 2, _>(|index| {
+                TensorMetadata::new(inputs[index].dtype, inputs[index].shape, true)
+            });
+            Some(self.layout_plan(&metadata, Some(inputs))?)
         } else {
-            self.try_half_fast_path(&inputs[0], &inputs[1], m, k, n, self.trans_b)?
+            None
+        };
+        let regions = if let Some(plan) = &operation_plan {
+            plan.layout.bind(workspace)?
+        } else {
+            [WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(std::ptr::null_mut()), 0); 3]
+        };
+        let mut half_bound = operation_plan
+            .as_ref()
+            .and_then(|p| p.half.blocked())
+            .map(|(format, plan)| {
+                // SAFETY: outer layout proved a complete aligned disjoint region;
+                // the executor lends its exclusive operation backing through run.
+                unsafe { plan.bind(Some(regions[2])) }.map(|bound| (format, bound))
+            })
+            .transpose()?;
+        let half_fast_path = if let Some(plan) = &operation_plan {
+            self.try_half_fast_path(&plan.half, &inputs[0], &inputs[1], m, k, n, self.trans_b)?
+        } else {
+            None
         };
 
         let mut out = if output_elements == 0 || k == 0 {
@@ -447,16 +494,19 @@ impl GemmKernel {
                 }
             }
             half_output
-        } else if let Some(mut half_output) = try_half_gemm_batched(
-            &inputs[0],
-            &inputs[1],
-            if trans_a { geometry.m } else { m },
-            k,
-            n,
-            trans_a,
-            self.trans_b,
-            if trans_a { geometry.batch } else { 1 },
-        )? {
+        } else if let Some((format, bound)) = &mut half_bound {
+            let mut half_output = run_half_gemm_batched(
+                *format,
+                &inputs[0],
+                &inputs[1],
+                if trans_a { geometry.m } else { m },
+                k,
+                n,
+                trans_a,
+                self.trans_b,
+                if trans_a { geometry.batch } else { 1 },
+                bound,
+            )?;
             if self.alpha != 1.0 {
                 for value in &mut half_output {
                     *value *= self.alpha;
@@ -464,16 +514,6 @@ impl GemmKernel {
             }
             half_output
         } else {
-            // Only transposes consume this workspace. Keep ordinary GEMM off
-            // the layout-planning path, including its metadata construction.
-            let regions = if trans_a || self.trans_b {
-                let metadata = std::array::from_fn::<_, 2, _>(|index| {
-                    TensorMetadata::new(inputs[index].dtype, inputs[index].shape, true)
-                });
-                self.layout_plan(&metadata, Some(inputs))?.bind(workspace)?
-            } else {
-                [WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(std::ptr::null_mut()), 0); 2]
-            };
             // Each operand owns a distinct region until GEMM completes. Binding
             // checks arithmetic/alignment, not pointer validity: the executor
             // guarantees exclusive, live Host workspace for this synchronous EP.
@@ -601,6 +641,7 @@ fn try_half_gemm(
     try_half_gemm_batched(a, b, m, k, n, trans_a, trans_b, 1)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn try_half_gemm_batched(
     a: &TensorView,
@@ -620,11 +661,36 @@ fn try_half_gemm_batched(
     if !a.is_contiguous() || !b.is_contiguous() {
         return Ok(None);
     }
+    let plan = half_gemm::Plan::new(m, k, n)?;
+    let mut backing =
+        vec![std::mem::MaybeUninit::<f32>::uninit(); plan.allocation_layout().size() / 4];
+    let region = WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        backing.len() * 4,
+    );
+    // SAFETY: explicit test-owned fixture storage is exclusive through run.
+    let mut bound = unsafe { plan.bind(Some(region)) }?;
+    run_half_gemm_batched(format, a, b, m, k, n, trans_a, trans_b, batch, &mut bound).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_half_gemm_batched(
+    format: HalfFormat,
+    a: &TensorView,
+    b: &TensorView,
+    m: usize,
+    k: usize,
+    n: usize,
+    trans_a: bool,
+    trans_b: bool,
+    batch: usize,
+    bound: &mut half_gemm::BoundPlan<'_, '_>,
+) -> Result<Vec<f32>> {
     a.validate()?;
     b.validate()?;
     let mut output = vec![0.0; batch * m * n];
     if output.is_empty() || k == 0 {
-        return Ok(Some(output));
+        return Ok(output);
     }
 
     // SAFETY: validated contiguous Float16/BFloat16 views contain `numel`
@@ -645,11 +711,9 @@ fn try_half_gemm_batched(
         .chunks_exact(m * k)
         .zip(output.chunks_exact_mut(m * n))
     {
-        half_gemm::gemm(
-            format, a_matrix, a_layout, b_bits, b_layout, y_matrix, m, k, n,
-        );
+        bound.run(format, a_matrix, a_layout, b_bits, b_layout, y_matrix)?;
     }
-    Ok(Some(output))
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -987,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_covers_strided_half_fallback_and_runtime_can_shrink() {
+    fn live_workspace_tracks_half_panels_or_strided_transpose() {
         let kernel = GemmKernel {
             alpha: 1.,
             beta: 1.,
@@ -1010,12 +1074,10 @@ mod tests {
                 TensorMetadata::new(a.dtype, &a.shape, true),
                 TensorMetadata::new(b.dtype, &b.shape, true),
             ];
-            let bound = kernel
-                .workspace_requirement(&metadata, &[])
-                .unwrap()
-                .require_ready()
-                .unwrap();
-            assert_eq!(bound.capacity.minimum(), 24);
+            assert!(matches!(
+                kernel.workspace_requirement(&metadata, &[]).unwrap(),
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            ));
             assert_eq!(
                 kernel
                     .workspace_requirement_for_execution(
@@ -1030,7 +1092,7 @@ mod tests {
                     .unwrap()
                     .capacity
                     .minimum(),
-                0
+                48
             );
             a.strides = vec![1, 3];
             let metadata = [
@@ -1049,7 +1111,11 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap(),
-                bound
+                WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(24),
+                    alignment: 4,
+                    ..WorkspaceRequirement::NONE
+                }
             );
             let mut out = Owned::zeros_f32(&[2, 2]);
             kernel
@@ -2517,3 +2583,7 @@ mod half_decode_route_bench {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gemm/half_workspace_tests.rs"]
+mod half_workspace_tests;
