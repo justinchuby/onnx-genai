@@ -1,5 +1,7 @@
 //! Real Native media handling for external harness tool-result content.
 #![cfg(feature = "native-backend")]
+#[path = "support/tool_fixture.rs"]
+mod tool_fixture;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -49,6 +51,7 @@ fn fixture(vision: bool) -> (tempfile::TempDir, axum::Router) {
     if vision {
         metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
     }
+    tool_fixture::complete_tokenizer(root.path(), &metadata);
     // Tool history is admitted only under an explicit package protocol. This
     // fixture supplies that contract; production must never infer one.
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] = json!([3]);
