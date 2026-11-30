@@ -805,6 +805,22 @@ impl WorkspaceSiteId {
     }
 }
 
+pub(super) enum WorkspaceSiteRegistration<'a> {
+    Root {
+        plan_index: usize,
+        node: NodeId,
+    },
+    Nested {
+        scope: &'a [(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+    },
+}
+struct WorkspaceIndexedSite {
+    identity: WorkspaceSite,
+    plan_index: Option<usize>,
+    symbols: SmallVec<[SymbolId; 4]>,
+}
+
 struct WorkspaceSymbolDependency {
     binding: Option<usize>,
     sites: SmallVec<[WorkspaceSiteId; 2]>,
@@ -812,7 +828,7 @@ struct WorkspaceSymbolDependency {
 
 #[derive(Default)]
 pub(super) struct WorkspaceDependencyIndex {
-    sites: Vec<WorkspaceSite>,
+    sites: Vec<WorkspaceIndexedSite>,
     symbols: HashMap<SymbolId, WorkspaceSymbolDependency>,
 }
 impl WorkspaceDependencyIndex {
@@ -838,34 +854,59 @@ impl WorkspaceDependencyIndex {
     }
 
     pub(super) fn site(&self, id: WorkspaceSiteId) -> &WorkspaceSite {
-        &self.sites[id.index()]
+        &self.sites[id.index()].identity
+    }
+    pub(super) fn root_plan_index(&self, id: WorkspaceSiteId) -> Option<usize> {
+        self.sites[id.index()].plan_index
     }
     fn apply_patch(
         &mut self,
         updates: &[WorkspaceSiteUpdate],
         additions: WorkspaceDependencyIndex,
     ) {
-        self.symbols.retain(|_, saved| {
+        let mut affected_symbols = SmallVec::<[SymbolId; 8]>::new();
+        for update in updates {
+            affected_symbols.extend(std::mem::take(
+                &mut self.sites[update.original.index()].symbols,
+            ));
+        }
+        affected_symbols.sort_unstable_by_key(|symbol| symbol.0);
+        affected_symbols.dedup();
+        // A shared symbol is filtered once, not once per changed consumer.
+        for symbol in affected_symbols {
+            let mut entry = match self.symbols.entry(symbol) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry,
+                std::collections::hash_map::Entry::Vacant(_) => {
+                    unreachable!("forward workspace edge has a reverse dependency")
+                }
+            };
+            let saved = entry.get_mut();
             saved.sites.retain(|site| {
                 updates
                     .binary_search_by_key(site, |update| update.original)
                     .is_err()
             });
-            !saved.sites.is_empty()
-        });
-        for (symbol, addition) in additions.symbols {
-            let saved = self
-                .symbols
-                .entry(symbol)
-                .or_insert_with(|| WorkspaceSymbolDependency {
-                    binding: addition.binding,
-                    sites: SmallVec::new(),
-                });
-            saved.binding = addition.binding;
-            for local in addition.sites {
-                let original = updates[local.index()].original;
-                if let Err(index) = saved.sites.binary_search(&original) {
-                    saved.sites.insert(index, original);
+            if saved.sites.is_empty() {
+                entry.remove();
+            }
+        }
+        for (local, site) in additions.sites.into_iter().enumerate() {
+            self.sites[updates[local].original.index()].symbols = site.symbols;
+        }
+        for (symbol, mut addition) in additions.symbols {
+            for local in &mut addition.sites {
+                *local = updates[local.index()].original;
+            }
+            match self.symbols.entry(symbol) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(addition);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let saved = entry.get_mut();
+                    saved.binding = addition.binding;
+                    saved.sites.extend(addition.sites);
+                    saved.sites.sort_unstable();
+                    saved.sites.dedup();
                 }
             }
         }
@@ -897,13 +938,29 @@ pub(super) struct WorkspaceDependencyRecorder {
 impl WorkspaceDependencyRecorder {
     pub(super) fn begin_site(
         &mut self,
-        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
-        node: NodeId,
+        registration: WorkspaceSiteRegistration<'_>,
     ) -> WorkspaceSiteId {
+        let (identity, plan_index) = match registration {
+            WorkspaceSiteRegistration::Root { plan_index, node } => (
+                WorkspaceSite {
+                    scope: Vec::new(),
+                    node,
+                },
+                Some(plan_index),
+            ),
+            WorkspaceSiteRegistration::Nested { scope, node } => (
+                WorkspaceSite {
+                    scope: scope.to_vec(),
+                    node,
+                },
+                None,
+            ),
+        };
         let id = WorkspaceSiteId(self.index.sites.len());
-        self.index.sites.push(WorkspaceSite {
-            scope: scope.to_vec(),
-            node,
+        self.index.sites.push(WorkspaceIndexedSite {
+            identity,
+            plan_index,
+            symbols: SmallVec::new(),
         });
         id
     }
@@ -931,6 +988,7 @@ impl WorkspaceDependencyRecorder {
             && let Err(index) = saved.sites.binary_search(&site)
         {
             saved.sites.insert(index, site);
+            self.index.sites[site.index()].symbols.push(symbol);
         }
     }
     pub(super) fn finish(self) -> WorkspaceDependencyIndex {
@@ -985,10 +1043,7 @@ impl WorkspaceRefreshFrontier {
         &self,
         dependencies: &'a WorkspaceDependencyIndex,
     ) -> Vec<&'a WorkspaceSite> {
-        self.dirty
-            .iter()
-            .map(|id| &dependencies.sites[id.0])
-            .collect()
+        self.dirty.iter().map(|id| dependencies.site(*id)).collect()
     }
 }
 
@@ -1256,7 +1311,7 @@ pub(super) struct WorkspaceCollectionSummary {
 }
 impl WorkspaceCollectionSummary {
     fn from_views<'a>(
-        sites: &[WorkspaceSite],
+        sites: &[WorkspaceIndexedSite],
         results: impl IntoIterator<Item = (&'a WorkspaceSitePreparation, bool)>,
     ) -> Result<Self> {
         let mut results = results.into_iter();
@@ -1264,7 +1319,8 @@ impl WorkspaceCollectionSummary {
         let mut step = WorkspaceRequirement::NONE;
         let mut retirement = WorkspaceRetirementPlan::default();
         let mut pending_sites = Vec::new();
-        for (index, site) in sites.iter().enumerate() {
+        for (index, indexed) in sites.iter().enumerate() {
+            let site = &indexed.identity;
             let (result, has_membership) = results.next().ok_or_else(|| {
                 SessionError::Internal(
                     "workspace summary is missing a registered site result".into(),
@@ -1356,6 +1412,10 @@ impl WorkspaceCollectionPatch {
             || updates.iter().enumerate().any(|(index, update)| {
                 update.candidate.index() != index
                     || update.original.index() >= base.collected.site_results.len()
+                    || base.collected.dependencies.site(update.original)
+                        != dependencies.site(update.candidate)
+                    || base.collected.dependencies.root_plan_index(update.original)
+                        != dependencies.root_plan_index(update.candidate)
             })
         {
             return Err(SessionError::Internal("workspace patch has invalid instances or non-unique site identities; rebuild preparation before committing metadata".into()));
@@ -2127,4 +2187,161 @@ pub(super) struct ChildCaptureScope<'scope> {
     pub(super) owned: &'scope HashMap<String, Tensor>,
     pub(super) scoped: &'scope HashMap<String, ExternalValue>,
     pub(super) source: &'scope ExternalBindings,
+}
+
+#[cfg(test)]
+mod workspace_dependency_patch_tests {
+    use super::*;
+
+    #[test]
+    fn forward_edges_update_only_the_selected_site_and_preserve_shared_consumers() {
+        let [a, b, c, d] = [SymbolId(0), SymbolId(1), SymbolId(2), SymbolId(3)];
+        let mut recorder = WorkspaceDependencyRecorder::default();
+        let first = recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 0,
+            node: NodeId(0),
+        });
+        recorder.record(first, a, Some(1));
+        recorder.record(first, b, None);
+        let second = recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 3,
+            node: NodeId(1),
+        });
+        recorder.record(second, b, None);
+        recorder.record(second, c, Some(9));
+        let mut index = recorder.finish();
+        for iteration in 0..32 {
+            let mut replacement = WorkspaceDependencyRecorder::default();
+            let local = replacement.begin_site(WorkspaceSiteRegistration::Root {
+                plan_index: 0,
+                node: NodeId(0),
+            });
+            let reads = if iteration % 2 == 0 {
+                [(c, Some(9)), (d, Some(4))]
+            } else {
+                [(a, Some(1)), (b, None)]
+            };
+            for (symbol, binding) in reads {
+                replacement.record(local, symbol, binding);
+            }
+            let update =
+                WorkspaceSiteUpdate {
+                    original: first,
+                    candidate: local,
+                    preparation: WorkspaceSitePreparation::Deferred(vec![
+                        PendingWorkspaceSite::node(&[], NodeId(0), "requires a live value".into()),
+                    ]),
+                    key: None,
+                };
+            index.apply_patch(&[update], replacement.finish());
+            assert_eq!(
+                index.sites[first.index()].symbols.as_slice(),
+                &reads.map(|(symbol, _)| symbol)
+            );
+            assert_eq!(index.sites[second.index()].symbols.as_slice(), &[b, c]);
+            assert_eq!(index.root_plan_index(second), Some(3));
+            assert_eq!(
+                index.symbols.len(),
+                3,
+                "removed reads must not accumulate stale watches"
+            );
+            for (symbol, dependency) in &index.symbols {
+                assert!(dependency.sites.windows(2).all(|pair| pair[0] < pair[1]));
+                for site in &dependency.sites {
+                    assert!(index.sites[site.index()].symbols.contains(symbol));
+                }
+            }
+            for (position, site) in index.sites.iter().enumerate() {
+                for symbol in &site.symbols {
+                    assert!(
+                        index.symbols[symbol]
+                            .sites
+                            .contains(&WorkspaceSiteId(position))
+                    );
+                }
+            }
+            if iteration % 2 == 0 {
+                assert!(
+                    index.matches(&HashMap::from([(a, 100), (c, 9), (d, 4)])),
+                    "a removed read no longer invalidates metadata"
+                );
+                let mut dirty = Vec::new();
+                index.changed_sites(&HashMap::from([(b, 5), (c, 9), (d, 4)]), &mut dirty);
+                assert_eq!(
+                    dirty,
+                    [second],
+                    "the shared missing binding still watches the untouched consumer"
+                );
+                index.changed_sites(&HashMap::from([(c, 10), (d, 4)]), &mut dirty);
+                assert_eq!(dirty, [first, second]);
+            }
+        }
+    }
+    #[test]
+    fn shared_symbols_merge_multiple_dirty_sites_in_one_batch() {
+        let [a, b, control] = [SymbolId(0), SymbolId(1), SymbolId(2)];
+        let mut recorder = WorkspaceDependencyRecorder::default();
+        let mut sites = Vec::new();
+        for index in 0..128 {
+            let site = recorder.begin_site(WorkspaceSiteRegistration::Root {
+                plan_index: index,
+                node: NodeId(index as u32),
+            });
+            sites.push(site);
+            recorder.record(site, a, Some(1));
+            if index % 2 == 0 {
+                recorder.record(site, control, None);
+            } else {
+                recorder.record(site, b, Some(2));
+            }
+        }
+        let mut index = recorder.finish();
+        let mut dirty = Vec::new();
+        index.changed_sites(&HashMap::from([(a, 1), (b, 2), (control, 3)]), &mut dirty);
+        assert_eq!(dirty, sites.iter().copied().step_by(2).collect::<Vec<_>>());
+        let mut replacement = WorkspaceDependencyRecorder::default();
+        let mut updates = Vec::new();
+        for original in &dirty {
+            let local = replacement.begin_site(WorkspaceSiteRegistration::Root {
+                plan_index: original.index(),
+                node: NodeId(original.index() as u32),
+            });
+            replacement.record(local, control, Some(3));
+            replacement.record(local, b, Some(2));
+            updates.push(WorkspaceSiteUpdate {
+                original: *original,
+                candidate: local,
+                preparation: WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+                    &[],
+                    NodeId(original.index() as u32),
+                    "requires live values".into(),
+                )]),
+                key: None,
+            });
+        }
+        index.apply_patch(&updates, replacement.finish());
+        assert!(index.matches(&HashMap::from([(a, 1), (b, 2), (control, 3)])));
+        assert_eq!(
+            index.symbols[&a].sites.as_slice(),
+            &sites.iter().copied().skip(1).step_by(2).collect::<Vec<_>>()
+        );
+        assert_eq!(index.symbols[&b].sites.as_slice(), sites.as_slice());
+        assert_eq!(index.symbols[&control].sites.as_slice(), dirty.as_slice());
+        for original in &sites {
+            let expected = if original.index() % 2 == 0 {
+                vec![control, b]
+            } else {
+                vec![a, b]
+            };
+            assert_eq!(
+                index.sites[original.index()].symbols.as_slice(),
+                expected.as_slice()
+            );
+        }
+        index.changed_sites(&HashMap::from([(a, 9), (b, 2), (control, 3)]), &mut dirty);
+        assert_eq!(
+            dirty,
+            sites.iter().copied().skip(1).step_by(2).collect::<Vec<_>>()
+        );
+    }
 }

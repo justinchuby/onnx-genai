@@ -1362,3 +1362,80 @@ fn dirty_patch_rejects_unchanged_instance_retirement_between_stage_and_commit() 
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn dirty_patch_uses_recorded_plan_position_across_nodes_without_workspace() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let rows = graph.create_symbol(None);
+    let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    let middle = graph.create_named_value("middle", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    let fixed = graph.create_named_value("fixed", DataType::Float32, static_shape([1]));
+    let output = graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    graph.add_input(input);
+    graph.add_output(fixed);
+    graph.add_output(output);
+    for (id, inputs, out) in [(0, vec![], fixed), (2, vec![Some(middle)], output)] {
+        let mut node = Node::new(NodeId(id), "OutputWorkspaceProbe", inputs, vec![out]);
+        node.attributes
+            .insert("workspace_known".into(), Attribute::Int(1));
+        graph.insert_node(node);
+    }
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(input)],
+        vec![middle],
+    ));
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let first = completed_workspace_input(1);
+    executor
+        .prepare_with_device_bindings(&[("input", &first)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let dependencies = &executor
+        .workspace_collection_memo
+        .as_ref()
+        .unwrap()
+        .collected
+        .dependencies;
+    let mut dirty = Vec::new();
+    dependencies.changed_sites(&HashMap::from([(rows, 2)]), &mut dirty);
+    assert_eq!(dirty.len(), 1);
+    let position = dependencies.root_plan_index(dirty[0]).unwrap();
+    assert_ne!(
+        position,
+        dirty[0].index(),
+        "site ordinals are not executor plan positions"
+    );
+    assert_eq!(
+        executor.plan[position].node_id,
+        dependencies.site(dirty[0]).node
+    );
+    let second = completed_workspace_input(2);
+    let stats = executor.cache.stats();
+    let known = executor
+        .prepare_with_device_bindings(&[("input", &second)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(known.step().capacity.minimum(), 16);
+    assert_eq!(executor.cache.stats().prebind_hits - stats.prebind_hits, 1);
+    assert_eq!(
+        executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .dependencies
+            .binding(rows),
+        Some(Some(2))
+    );
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}

@@ -322,7 +322,10 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
 }
 
 fn site() -> WorkspaceSiteId {
-    WorkspaceDependencyRecorder::default().begin_site(&[], NodeId(0))
+    WorkspaceDependencyRecorder::default().begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 0,
+        node: NodeId(0),
+    })
 }
 fn collection_evidence(cached: &CachedKernel) -> WorkspaceCollectionValidity {
     let mut validity = WorkspaceCollectionBuilder::default();
@@ -551,8 +554,14 @@ fn replacing_one_membership_preserves_other_sites_and_never_revives_invalid_scop
     let old = entry(WorkspacePreparation::Ready(requirement(64)), &observed);
     let new = entry(WorkspacePreparation::Ready(requirement(128)), &observed);
     let mut recorder = WorkspaceDependencyRecorder::default();
-    let first = recorder.begin_site(&[], NodeId(0));
-    let second = recorder.begin_site(&[], NodeId(1));
+    let first = recorder.begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 0,
+        node: NodeId(0),
+    });
+    let second = recorder.begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 1,
+        node: NodeId(1),
+    });
     let mut builder = WorkspaceCollectionBuilder::default();
     for site in [first, second] {
         old.workspace_preparation_for_collection(
@@ -608,11 +617,23 @@ fn site_summary_preserves_evidence_minima_preferences_and_borrowed_reasons() {
     let exact_kernel = entry(WorkspacePreparation::Ready(exact), &observed);
     let bounded_kernel = entry(WorkspacePreparation::Ready(bounded), &observed);
     let mut recorder = WorkspaceDependencyRecorder::default();
-    let exact_site = recorder.begin_site(&[], NodeId(0));
-    let bounded_site = recorder.begin_site(&[], NodeId(1));
+    let exact_site = recorder.begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 0,
+        node: NodeId(0),
+    });
+    let bounded_site = recorder.begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 1,
+        node: NodeId(1),
+    });
     let nested = [(NodeId(0), onnx_runtime_ir::GraphAttribute::from("nested"))];
-    recorder.begin_site(&nested, NodeId(0));
-    let deferred_site = recorder.begin_site(&[], NodeId(2));
+    recorder.begin_site(WorkspaceSiteRegistration::Nested {
+        scope: &nested,
+        node: NodeId(0),
+    });
+    let deferred_site = recorder.begin_site(WorkspaceSiteRegistration::Root {
+        plan_index: 2,
+        node: NodeId(2),
+    });
     let mut builder = WorkspaceCollectionBuilder::default();
     for (kernel, site) in [(&exact_kernel, exact_site), (&bounded_kernel, bounded_site)] {
         kernel
@@ -692,7 +713,10 @@ fn site_summary_rejects_missing_results_or_missing_instance_membership() {
         Some(WorkspaceBoundEvidence::Temporary),
     ] {
         let mut recorder = WorkspaceDependencyRecorder::default();
-        recorder.begin_site(&[], NodeId(7));
+        recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 7,
+            node: NodeId(7),
+        });
         let results = evidence
             .map(|evidence| {
                 vec![WorkspaceSitePreparation::Ready {
@@ -728,8 +752,14 @@ fn membership_patch_unwind_revokes_staged_subscriptions_before_publication() {
     ];
     let mut recorder = WorkspaceDependencyRecorder::default();
     let sites = [
-        recorder.begin_site(&[], NodeId(0)),
-        recorder.begin_site(&[], NodeId(1)),
+        recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 0,
+            node: NodeId(0),
+        }),
+        recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 1,
+            node: NodeId(1),
+        }),
     ];
     let mut published = WorkspaceCollectionBuilder::default();
     for (kernel, site) in old.iter().zip(sites) {

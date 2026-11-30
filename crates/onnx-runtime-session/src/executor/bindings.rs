@@ -247,10 +247,9 @@ impl<'a> RecordedWorkspaceSymbols<'a> {
     fn new(
         values: &'a HashMap<SymbolId, usize>,
         reads: &'a std::cell::RefCell<WorkspaceDependencyRecorder>,
-        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
-        node: NodeId,
+        registration: WorkspaceSiteRegistration<'_>,
     ) -> Self {
-        let site = reads.borrow_mut().begin_site(scope, node);
+        let site = reads.borrow_mut().begin_site(registration);
         Self {
             values,
             reads,
@@ -753,15 +752,32 @@ impl Executor {
             if !dirty.is_empty()
                 && dirty
                     .iter()
-                    .all(|site| base.collected.dependencies.site(*site).scope.is_empty())
+                    .all(|site| base.collected.dependencies.root_plan_index(*site).is_some())
             {
                 let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
                 let mut builder = WorkspaceCollectionBuilder::default();
                 let mut updates = Vec::with_capacity(dirty.len());
                 for original in dirty {
                     let node = base.collected.dependencies.site(original).node;
-                    let pi = self.plan.iter().position(|entry| entry.node_id == node).ok_or_else(|| SessionError::Internal(format!("workspace patch cannot locate node #{} in the executor plan; rebuild the session", node.0)))?;
-                    let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node);
+                    let pi = base
+                        .collected
+                        .dependencies
+                        .root_plan_index(original)
+                        .expect("root patch has a plan index");
+                    if self.plan.get(pi).map(|entry| entry.node_id) != Some(node) {
+                        return Err(SessionError::Internal(format!(
+                            "workspace patch plan index {pi} no longer names node #{}; rebuild preparation before reusing the dependency index",
+                            node.0
+                        )));
+                    }
+                    let bindings = RecordedWorkspaceSymbols::new(
+                        symbols,
+                        &reads,
+                        WorkspaceSiteRegistration::Root {
+                            plan_index: pi,
+                            node,
+                        },
+                    );
                     let preparation = self.collect_workspace_site(
                         pi,
                         bindings.site,
@@ -926,7 +942,14 @@ impl Executor {
                 continue;
             }
             let node_id = self.plan[pi].node_id;
-            let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node_id);
+            let bindings = RecordedWorkspaceSymbols::new(
+                symbols,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: pi,
+                    node: node_id,
+                },
+            );
             site_results.push(self.collect_workspace_site(
                 pi,
                 bindings.site,
@@ -1273,7 +1296,14 @@ impl Executor {
             {
                 continue;
             }
-            let bindings = RecordedWorkspaceSymbols::new(symbols, reads, scope, node_id);
+            let bindings = RecordedWorkspaceSymbols::new(
+                symbols,
+                reads,
+                WorkspaceSiteRegistration::Nested {
+                    scope,
+                    node: node_id,
+                },
+            );
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node_id).into_iter().flatten().copied())
             } else {
@@ -2625,7 +2655,14 @@ mod workspace_symbol_dependency_tests {
         for count in [8, 5] {
             let values = HashMap::from([(rows, count), (unrelated, 1024)]);
             let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
             assert_eq!(
                 exec.exact_runtime_value_shape(sliced, &symbols, 0),
                 Some(vec![count])
@@ -2637,7 +2674,14 @@ mod workspace_symbol_dependency_tests {
         }
         let values = HashMap::from([(rows, 5), (unknown, 9)]);
         let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-        let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
+        let symbols = RecordedWorkspaceSymbols::new(
+            &values,
+            &reads,
+            WorkspaceSiteRegistration::Root {
+                plan_index: 0,
+                node: NodeId(0),
+            },
+        );
         assert_eq!(
             exec.exact_runtime_value_shape(sliced, &symbols, 0),
             Some(vec![9])
@@ -2664,7 +2708,14 @@ mod workspace_symbol_dependency_tests {
         for capacity in [128, 192] {
             let values = HashMap::from([(first, 64), (second, capacity)]);
             let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
             assert!(
                 matches!(exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
             );
@@ -2675,7 +2726,14 @@ mod workspace_symbol_dependency_tests {
         }
         let values = HashMap::from([(axis, 7), (first, 64), (second, 192)]);
         let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-        let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
+        let symbols = RecordedWorkspaceSymbols::new(
+            &values,
+            &reads,
+            WorkspaceSiteRegistration::Root {
+                plan_index: 0,
+                node: NodeId(0),
+            },
+        );
         assert_eq!(
             exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0)
                 .unwrap(),
@@ -2696,7 +2754,14 @@ mod workspace_symbol_dependency_tests {
                 .map(|n| HashMap::from([(axis, n)]))
                 .unwrap_or_default();
             let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-            let symbols = RecordedWorkspaceSymbols::new(&values, &reads, &[], NodeId(0));
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
             let metadata = workspace_output_metadata(&graph, &node, &symbols, None);
             assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, extent)]));
             match extent {

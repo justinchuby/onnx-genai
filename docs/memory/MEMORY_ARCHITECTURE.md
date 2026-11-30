@@ -557,10 +557,16 @@ then re-enables the stable validity flag. This also handles delayed destruction
 of prior variants. The 65-node regression changes one root repeatedly and checks
 one metadata-cache lookup, no re-registration of the other 64 memberships,
 actual variant eviction, peak decreases and failed physical admission rollback.
-The implementation still recomputes the summary from borrowed site results,
-scans dependency consumers when replacing edges and locates roots in the plan.
-These are cold costs that remain to be reduced before enabling automatic Run
-refresh. Nested changes and context/configuration changes still use full cold
+Cold registration now retains each root's actual plan position separately from
+its dense workspace SiteId, so metadata-free nodes cannot shift the lookup. A
+patch directly checks that position against the registered node. The dependency
+index stores forward read edges alongside reverse consumers; commit only visits
+old symbols of affected sites. Shared symbols are filtered once per batch, and
+new consumer lists merge as a batch rather than repeatedly shifting arrays.
+Unrelated symbol entries are not scanned during edge replacement. Root/nested
+identity and origin must match before a patch can commit. The implementation
+still recomputes summaries from borrowed site results; that cold cost remains to
+be reduced before enabling automatic Run refresh. Nested changes and context/configuration changes still use full cold
 collection; temporary nested estimates never gain retirement permission.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
