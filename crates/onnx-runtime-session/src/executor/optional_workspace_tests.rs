@@ -409,3 +409,106 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
             dispatch_ledger::disable();
         });
 }
+
+/// The registry must publish real Conv matrix scratch, not just direct-kernel
+/// fixtures. A whole grouped/batched convolution shares one prepared Step lane.
+#[cfg(not(feature = "mlas"))]
+#[test]
+fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_calls() {
+    use onnx_runtime_ir::Attribute;
+    let make_node = |a, b, y| {
+        let mut node = Node::new(NodeId(0), "Conv", vec![Some(a), Some(b)], vec![y]);
+        node.attributes.insert("group".into(), Attribute::Int(2));
+        node.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![2, 1]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 0, 0, 1]));
+        node
+    };
+    let make_graph = || {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 4, 5, 7]));
+        let b = graph.create_named_value("b", DataType::Float32, static_shape([6, 2, 2, 3]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 6, 4, 6]));
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        graph.insert_node(make_node(a, b, y));
+        graph
+    };
+    let graph = make_graph();
+    let node = graph.nodes.values().next().unwrap();
+    let probe = CpuExecutionProvider::new()
+        .get_kernel(node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]], 17)
+        .unwrap();
+    let req = probe
+        .workspace_requirement(
+            &[
+                TensorMetadata::new(DataType::Float32, &[2, 4, 5, 7], true),
+                TensorMetadata::new(DataType::Float32, &[6, 2, 2, 3], true),
+            ],
+            &[],
+        )
+        .unwrap()
+        .require_ready()
+        .unwrap();
+    let minimum = req.capacity.minimum();
+    assert_eq!(minimum, 1152);
+    let mut budgets = vec![minimum - 1, minimum, req.capacity.preferred()];
+    budgets.sort_unstable();
+    budgets.dedup();
+    let expected: Vec<_> = (0..288)
+        .map(|i| {
+            let h = (i % 24) / 6;
+            let w = i % 6;
+            let rows = (0..2).filter(|&r| (1..6).contains(&(h + r * 2))).count();
+            let cols = (0..3).filter(|&c| w + c < 7).count();
+            (2 * rows * cols) as f32
+        })
+        .collect();
+    for budget in budgets {
+        let (resources, books, manager, pool) = resources(budget);
+        let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+        let mut executor =
+            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+        let a = Tensor::from_f32(&[2, 4, 5, 7], &[1.; 280]).unwrap();
+        let b = Tensor::from_f32(&[6, 2, 2, 3], &[1.; 72]).unwrap();
+        let result = executor.prepare_with_device_bindings(&[("a", &a), ("b", &b)], &mut []);
+        if budget < minimum {
+            assert!(
+                result.is_err(),
+                "real authority refusal must reject the required im2col lane"
+            );
+            assert!(manager.snapshot().unwrap().allocations.is_empty());
+            assert_eq!(books.used(Tier::Host), 0);
+        } else {
+            let report = result.unwrap().require_complete().unwrap();
+            assert_eq!(report.step().capacity, req.capacity);
+            let snapshot = manager.snapshot().unwrap();
+            assert_eq!(snapshot.allocations.len(), 1);
+            let identity = snapshot.allocations[0].identity;
+            let warm = books.callbacks();
+            for _ in 0..32 {
+                assert_eq!(
+                    executor.run(&[("a", &a), ("b", &b)]).unwrap()[0].to_vec_f32(),
+                    expected
+                );
+                assert_eq!(
+                    books.callbacks(),
+                    warm,
+                    "all serial Conv groups and batches share the admitted lane"
+                );
+                assert_eq!(
+                    manager.snapshot().unwrap().allocations[0].identity,
+                    identity
+                );
+            }
+        }
+        drop(executor);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
