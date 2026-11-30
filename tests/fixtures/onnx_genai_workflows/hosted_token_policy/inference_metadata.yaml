@@ -1,0 +1,281 @@
+{
+  "schema_version": "v1.14",
+  "package": {
+    "tokenizer": {
+      "algorithm": "word_level",
+      "vocab_size": 32,
+      "artifacts": [
+        {
+          "location": "tokenizer.json"
+        }
+      ],
+      "special_tokens": {
+        "bos_token_id": 2,
+        "eos_token_id": [
+          3
+        ]
+      }
+    }
+  },
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "manifest": {},
+      "inputs": {
+        "request.prompt": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "prompt"
+            ]
+          },
+          "role": {
+            "kind": "runtime",
+            "version": "1.0",
+            "role": "prompt_tokens"
+          },
+          "source": {
+            "kind": "request"
+          }
+        },
+        "request.media": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              32
+            ]
+          },
+          "role": {
+            "kind": "runtime",
+            "version": "1.0",
+            "role": "media"
+          },
+          "source": {
+            "kind": "request"
+          }
+        },
+        "request.limit": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1
+            ]
+          },
+          "role": {
+            "kind": "runtime",
+            "version": "1.0",
+            "role": "max_iterations"
+          },
+          "source": {
+            "kind": "request"
+          }
+        },
+        "initial.active": {
+          "contract": {
+            "dtype": "bool",
+            "shape": [
+              1
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "literal"
+          },
+          "required": false,
+          "default": true
+        }
+      },
+      "outputs": {
+        "tokens": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "tokens"
+            ]
+          },
+          "role": "tokens",
+          "stage": "pre_adapter",
+          "family": {
+            "kind": "materialized"
+          }
+        }
+      },
+      "components": {
+        "preprocess": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "negate.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "x": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  32
+                ]
+              }
+            },
+            "outputs": {
+              "y": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  32
+                ]
+              }
+            }
+          }
+        },
+        "target": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "negate.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "x": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  32
+                ]
+              }
+            },
+            "outputs": {
+              "y": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  32
+                ]
+              }
+            }
+          },
+          "effects": [
+            "model_effect"
+          ]
+        },
+        "select": {
+          "implementation": {
+            "kind": "binding"
+          },
+          "contract": {
+            "id": "onnx-genai.token-policy",
+            "version": "1.0"
+          },
+          "ports": {
+            "inputs": {
+              "logits": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  32
+                ]
+              }
+            },
+            "outputs": {
+              "token": {
+                "dtype": "int64",
+                "shape": [
+                  1,
+                  1
+                ]
+              },
+              "active": {
+                "dtype": "bool",
+                "shape": [
+                  1
+                ]
+              }
+            }
+          }
+        }
+      },
+      "state": {
+        "active": {
+          "contract": {
+            "dtype": "bool",
+            "shape": [
+              1
+            ]
+          },
+          "class": "semantic",
+          "scope": "invocation",
+          "initializer": "initial.active",
+          "recurrence": {
+            "kind": "invariant"
+          },
+          "management": "workflow"
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "preprocess",
+          "inputs": {
+            "x": "request.media"
+          },
+          "outputs": {
+            "y": "computed.media"
+          }
+        },
+        {
+          "kind": "loop",
+          "setup": [],
+          "steps": [
+            {
+              "kind": "invoke",
+              "component": "target",
+              "inputs": {
+                "x": "computed.media"
+              },
+              "outputs": {
+                "y": "actual.logits"
+              }
+            },
+            {
+              "kind": "invoke",
+              "component": "select",
+              "inputs": {
+                "logits": "actual.logits"
+              },
+              "outputs": {
+                "token": "selected.token",
+                "active": "next.active"
+              }
+            },
+            {
+              "kind": "emit",
+              "value": "selected.token",
+              "output": "tokens",
+              "mode": "append"
+            }
+          ],
+          "continue_when": "active",
+          "max_iterations": "request.limit",
+          "termination": "predicate",
+          "carried": [
+            {
+              "cell": "active",
+              "next": "next.active"
+            }
+          ]
+        }
+      ],
+      "effects": {
+        "model_effect": {
+          "retry": "transactional",
+          "speculation_safety": {
+            "kind": "clonable"
+          }
+        }
+      }
+    }
+  }
+}

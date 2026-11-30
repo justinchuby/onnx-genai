@@ -1,0 +1,216 @@
+ir_version: 14
+graph {
+  node {
+    input: "tokens"
+    output: "ctx.token_shape"
+    op_type: "Shape"
+  }
+  node {
+    input: "past"
+    output: "ctx.past_shape"
+    op_type: "Shape"
+  }
+  node {
+    input: "ctx.token_shape"
+    input: "ctx.batch_axis"
+    output: "ctx.batch"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "ctx.token_shape"
+    input: "ctx.sequence_axis"
+    output: "ctx.sequence"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "ctx.past_shape"
+    input: "ctx.past_axis"
+    output: "ctx.past"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "ctx.past"
+    input: "ctx.sequence"
+    output: "ctx.total"
+    op_type: "Add"
+  }
+  node {
+    input: "ctx.batch"
+    input: "ctx.vector_axis"
+    output: "ctx.batch_vec"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "ctx.total"
+    input: "ctx.vector_axis"
+    output: "ctx.total_vec"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "ctx.batch_vec"
+    input: "ctx.total_vec"
+    output: "ctx.mask_shape"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "ctx.mask_shape"
+    output: "attention_mask"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        int64_data: 1
+        name: "one"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "ctx.past"
+    input: "ctx.total"
+    input: "ctx.one"
+    output: "ctx.positions"
+    op_type: "Range"
+  }
+  node {
+    input: "ctx.positions"
+    input: "ctx.batch_unsqueeze"
+    output: "ctx.positions_row"
+    op_type: "Unsqueeze"
+  }
+  node {
+    input: "ctx.positions_row"
+    input: "ctx.token_shape"
+    output: "position_ids"
+    op_type: "Expand"
+  }
+  name: "declared_sequence_inputs"
+  initializer {
+    data_type: 7
+    name: "ctx.batch_axis"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "ctx.sequence_axis"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "ctx.past_axis"
+    raw_data: "\002\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "ctx.vector_axis"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "ctx.batch_unsqueeze"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "ctx.one"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "tokens"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence_len"
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "past"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_param: "past_sequence_len"
+          }
+          dim {
+            dim_value: 8
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "attention_mask"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "context"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "position_ids"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence_len"
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 17
+}

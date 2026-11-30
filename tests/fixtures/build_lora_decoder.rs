@@ -1,5 +1,8 @@
 // Hermetic text-generation package with a real non-square adapted projection.
 use std::path::Path;
+mod workflow_tokenizer {
+    include!("build_workflow_tokenizer.rs");
+}
 
 pub fn build(root: &Path, fixtures: &Path) -> anyhow::Result<()> {
     fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
@@ -18,10 +21,6 @@ pub fn build(root: &Path, fixtures: &Path) -> anyhow::Result<()> {
         serde_yaml::to_value(value).unwrap()
     }
     copy_tree(&fixtures.join("onnx_genai_workflows/decoder"), root)?;
-    std::fs::copy(
-        fixtures.join("tiny-llm/tokenizer.json"),
-        root.join("tokenizer.json"),
-    )?;
     std::fs::write(
         root.join("chat_template.jinja"),
         "{% for message in messages %}{{ message['content'] }} {% endfor %}",
@@ -143,6 +142,7 @@ input{{{input}}} output{{{base}}} output{{{activation}}}
         activation = tensor_type("activations", features)
     );
     std::fs::write(root.join("adapter_projection.onnx.textproto"), graph)?;
+    workflow_tokenizer::install(fixtures, root, width)?;
     Ok(())
 }
 

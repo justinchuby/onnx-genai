@@ -30,6 +30,7 @@ A reader that accepts a schema version must implement that version's typed SSA/d
 | `v1.19` | GGUF LoRA sources declare exact source/target bindings, factor storage and explicit alpha/rank composition; the loader is a semantic-required extension and unsupported adapter variants fail closed. |
 | `v1.20` | Per-binding GGUF A/B storage is explicit, including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K and scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative. |
 | `v1.21` | Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid. |
+| `v1.22` | Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features. |
 
 ## Optional semantic extensions
 
@@ -37,6 +38,7 @@ Packages declare an extension only through its typed declaration location. The r
 
 | Identity | Surface | Schema floor | Declaration location | Normative reference | Admission consumer | Fallback | Current status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `onnx-genai.auxiliary-compute@1.0` | component contract | `v1.7` | `pipeline.workflow.components.<name>.contract + parameters.purpose + optional state_history: empty on state_initialization` | §15: logical decoder execution observation | `onnx_genai_metadata::execution_semantics::auxiliary_compute_contract` | semantic-required (fail closed) | implemented |
 | `tagged-json@v1` | tool protocol | `v1.3` | `package.tool_protocol` | §4.3a, §15 | `onnx_genai_metadata::tool_protocol::resolve` | semantic-required (fail closed) | implemented |
 | `atem-xml@v1` | tool protocol | `v1.3` | `package.tool_protocol` | §4.3a, §15 | `onnx_genai_metadata::tool_protocol::resolve` | semantic-required (fail closed) | implemented |
 | `onnx-genai.token-context@1` | component contract | `v1.4` | `pipeline.workflow.components.<name>.contract` | §12, §15 | `onnx_genai_metadata::validate_token_context_component` | semantic-required (fail closed) | implemented |
@@ -48,6 +50,7 @@ Packages declare an extension only through its typed declaration location. The r
 | `onnx-genai.parameter-overlay@1` | component adapter ABI | `v1.0` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §7, §9 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.image-preprocess@1` | component adapter ABI | `v1.0` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §10, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.image-preprocess@2` | component adapter ABI | `v1.12` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §10.5, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
+| `onnx-genai.image-preprocess@3` | component adapter ABI | `v1.12` | `pipeline.workflow.components.<name>.implementation { kind: adapter }; encoded:uint8[bytes], offsets:int64[images+1]` | §10.5, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.video-preprocess@1` | component adapter ABI | `v1.0` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §10, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.audio-preprocess@1` | component adapter ABI | `v1.0` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §10, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.audio-preprocess@2` | component adapter ABI | `v1.0` | `pipeline.workflow.components.<name>.implementation { kind: adapter }` | §10.8, §15 | `onnx_genai_engine::pipeline::workflow` | semantic-required (fail closed) | implemented |
