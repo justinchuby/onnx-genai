@@ -1,0 +1,486 @@
+{
+  "kind": "paired-study-summary",
+  "host_lock_generation": {
+    "inode": 350964014,
+    "legacy_inode": 344052582,
+    "legacy_drained": true,
+    "path": "/tmp/onnx-genai-hostlock-darwin.flock",
+    "policy": "Never unlink this coordination file. Strictly compare open FD/path inode before and after flock. Recovery must drain legacy unlinked holders first."
+  },
+  "runtime_refs": {
+    "baseline": "da9fbb42a20e608d2c8dad7056e320773b1c03a1",
+    "candidate": "9eaab5782a0f84da1ae9c301a70a361c59bb1840"
+  },
+  "refs": {
+    "baseline": "ebc118453b8dff536e7402c3e8972c505ff48056",
+    "candidate": "274f39478ae79152994f16337db5a5e0772e8b3d"
+  },
+  "protocol": "Candidate: current host-cold-weight-admission branch after uncached QMoE transient window. Baseline: da9fbb42a20e608d2c8dad7056e320773b1c03a1. Freeze exact candidate commit before any timing. No previous mmap/offload cohort may be relabeled as evidence for this path.\nExtend the existing workspace_loan QMoE Session benchmark with an explicit uncached-source case, identically in both clean build trees. Existing mmap/offload case stays supported and guarded independently. Use the checked-in small fixture's actual bytes, converted to inline constants outside timing; ONNX_GENAI_WEIGHT_OFFLOAD=0. No counting/recording governor in timed intervals: production LedgerGovernor only, one Host authority shared by workspace and derived weights, exact discovered workspace + one complete expert payload headroom. Zero expert/dense retention. No prefetch. CPU/Rayon/BLAS width1.\nTreat four routed experts as window arm and one expert as non-window path control. Preserve scalar controls. Run actual Session::run plus output drop, not just a bookkeeping helper. Warm >=200ms; outputs/physical owners/ledger totals/oracles checked outside clocks. Validate counters independently in behavior tests; do not infer per-call admission from cumulative metrics. Inline uncached mode must not claim mmap traffic/cache/residency statistics.\nSame harness bytes and lockfile in baseline/candidate; actual runtime bytes match their frozen commits. Invalidate only package fingerprint checksums under shared host lock and require fresh=false compiler artifacts for key libraries/benchmark with correct source origins. Save exact executable, digest, source/reconstruction/protocol/toolchain/env/SDK digests.\nHold current shared host lock across compile and all measurements. Verify live FD/path inode against current generation; never reuse historical hardcoded inode 344052582. Disk headroom >=2GiB before heavy steps; no model/shared target/cache deletion. Snapshot host process CPU/classification at every boundary; detect foreign work and report qualification limits, never kill others.\nUse eight arm positions B C C B C B B C, opposite expert-case orders in paired positions; each case in a fresh process. Five samples, two same-arm repetitions/sample, scalar controls before/after; fixed batched clock checks. Report wall and process CPU separately. Controls must pass the existing predeclared 10% scalar and 5% repetition gates. Require all four pair contrasts same sign and median contrast larger than maximal within-arm repeat spread for a resolved direction; retain every failed/noisy cohort and report unresolved otherwise. No selective process/sample deletion or sign-driven rerun.\nThis measures native CPU QMoE Session forward overhead on a small fixture, not full LLM throughput or CUDA. The implementation changes grant lifetime AND payload reuse; a difference does not isolate quota/mutex cost. Count reduction is not a timing/RSS result. Keep the full architecture/Linger/PolyStrata goal active regardless of a local benchmark result.\n\nFrozen build refs: baseline ebc118453b8dff536e7402c3e8972c505ff48056 (runtime da9fbb42a20e608d2c8dad7056e320773b1c03a1 plus identical harness); candidate 274f39478ae79152994f16337db5a5e0772e8b3d (runtime9eaab5782a0f84da1ae9c301a70a361c59bb1840 plus harness). Source mode is explicitly inline in every formal process. Mmap and inline smoke cohorts are not timing evidence.\nBefore A/B, execute the same 16-process protocol as an A/A null: both arm labels execute the exact baseline binary digest from the baseline source root. This null is independent fresh processes, not relabelled A/B data. Preserve every interval. Run A/B once even if the null is unqualified, but forbid a qualified effect for any clock/case whose null controls fail or whose null resolves a nonzero direction. No null retry or selective replacement.\nRecord per-process target CPU/wall efficiency range; any target sample ratio outside [0.9,1.1] marks both clocks for that process unqualified. This supplements controls; it cannot certify absent foreign contention. The one-expert path control remains separate: any resolved change prevents exclusive attribution to the multi-expert window.\n",
+  "configuration_sha256": {
+    "/tmp/nxrt-qmoe-uncached-window-study-v1.py": "82f2619376f393f9fb5d5acf2c7342d355521bef397afa25e030db0153dfcd8d",
+    "/tmp/nxrt-transient-expert-window-timing-plan.txt": "8150ff371e631f495edbe8a8ff16549599c42208c8efba12e7d7d3e133c55238",
+    "/tmp/nxrt-analyze-qmoe-uncached-window.py": "c858bc15834ed5b306aef6c01cb196b972642d7bad5823e14c1bd61cef4ef35e",
+    "/tmp/nxrt-serial-runner.py": "66caf32e0a73f1521d86779fb42b1438dd188e6b49f7b43c858c5c108054af5e",
+    "/tmp/nxrt-qmoe-analyzer-controls.py": "8e9c6c38a9801ab0bc0ceae7436281a40193db86442d23e562805bc7d679582e",
+    "/tmp/nxrt-qmoe-uncached-analyzer-controls/controls.json": "d199b1f6fe19d9a72aaa47e23fed4fe0f1054d2b9d48bcec6e53c14682dfacd1"
+  },
+  "sources": {
+    "baseline": {
+      "patch": "",
+      "source_sha256": {
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "d7cc8cd99acf43626682cd308c29fe5174e549ac6dc3e2566cfb7da90c807d7a",
+        "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "23b7549019740e1251e3db287624e560d82bc656be2f46da25028c7e5fa2495d",
+        "crates/onnx-runtime-session/benches/README.md": "683ab07e2d6753d41b561201f76ab901d51a2782989de5fe2df9f4647e7fdb64",
+        "crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4",
+        "Cargo.lock": "a8a38545e58d75775fbc6867391a85bfb1c2dbf92a1fe8f7394330d5b2e5da1e",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d"
+      }
+    },
+    "candidate": {
+      "patch": "",
+      "source_sha256": {
+        "crates/onnx-runtime-session/benches/workspace_loan.rs": "d7cc8cd99acf43626682cd308c29fe5174e549ac6dc3e2566cfb7da90c807d7a",
+        "crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs": "23b7549019740e1251e3db287624e560d82bc656be2f46da25028c7e5fa2495d",
+        "crates/onnx-runtime-session/benches/README.md": "683ab07e2d6753d41b561201f76ab901d51a2782989de5fe2df9f4647e7fdb64",
+        "crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs": "1b3d4cd3fa4c44d0072434a287670fb2247a7c6e4d3c03b508680bd4b231cf1f",
+        "Cargo.lock": "a8a38545e58d75775fbc6867391a85bfb1c2dbf92a1fe8f7394330d5b2e5da1e",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2",
+        "crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d",
+        "crates/onnx-runtime-ep-cpu/tests/qmoe_transient_allocations.rs": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+      }
+    }
+  },
+  "builds": {
+    "baseline": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-9af56f82649c1917/test-bench-workspace_loan"
+      ],
+      "binary_sha256": "db25fc7043a058cb044f2ebaa77c585ee957926eaa246006dd983ebd02a5839c",
+      "smoke_e1_exit_code": 0,
+      "smoke_e4_exit_code": 0
+    },
+    "candidate": {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "exit_code": 0,
+      "invalidated_checksums": [
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-d43b887d2955b07f/lib-onnx_runtime_ep_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-cpu-195d1384b64bc8d4/lib-onnx_runtime_ep_cpu",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit",
+        "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-9af56f82649c1917/test-bench-workspace_loan"
+      ],
+      "binary_sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+      "smoke_e1_exit_code": 0,
+      "smoke_e4_exit_code": 0
+    }
+  },
+  "runs": [
+    {
+      "cohort": "null",
+      "index": 0,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "null/0-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 0,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "null/0-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 1,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "null/1-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 1,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "null/1-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 2,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "null/2-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 2,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "null/2-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 3,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "null/3-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 3,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "null/3-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 4,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "null/4-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 4,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "null/4-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 5,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "null/5-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 5,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "null/5-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 6,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "null/6-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 6,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "null/6-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 7,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "null/7-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "null",
+      "index": 7,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "null/7-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 0,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "comparison/0-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 0,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "comparison/0-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 1,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "comparison/1-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 1,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "comparison/1-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 2,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "comparison/2-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 2,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "comparison/2-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 3,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "comparison/3-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 3,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "comparison/3-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 4,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "comparison/4-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 4,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "comparison/4-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 5,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "comparison/5-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 5,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "comparison/5-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 6,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "comparison/6-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 6,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "comparison/6-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 7,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "comparison/7-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "cohort": "comparison",
+      "index": 7,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "comparison/7-candidate-e1",
+      "exit_code": 0
+    }
+  ],
+  "comparison_valid": true,
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+  "host": "Darwin JustindeMacBook-Pro.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000 arm64\n",
+  "sdk_sha256": "97f264b3b9894f1d2a8d06380b247af3ec4d7d5682e93b9efc64fc68572f3b75",
+  "environment": {
+    "CARGO_TARGET_DIR": "/tmp/nxrt-ci-triage-target",
+    "CARGO_PROFILE_RELEASE_DEBUG": "0",
+    "CARGO_PROFILE_BENCH_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_NET_OFFLINE": "true",
+    "NXRT_ORT_LIB_DIR": "/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib",
+    "ONNX_GENAI_ORT_LIB": "/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib/libonnxruntime.1.32.0.dylib",
+    "RAYON_NUM_THREADS": "1",
+    "ONNX_GENAI_CPU_DECODE_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "ONNX_GENAI_WEIGHT_OFFLOAD": "0",
+    "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH": "0",
+    "ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES": "0"
+  },
+  "cpu_hardware": "Apple M1 Max\n10\n10\n34359738368\n",
+  "completed": true,
+  "cohorts": [
+    "null",
+    "comparison"
+  ],
+  "summary": [
+    {
+      "experts": 1,
+      "clock": "cpu",
+      "null_qualified": true,
+      "null_result": "unresolved",
+      "raw_comparison": "unresolved",
+      "interpretation": "unresolved",
+      "candidate_minus_baseline_ns": 83.08325000000059,
+      "baseline_median_ns": 12174.429250000001,
+      "candidate_median_ns": 12225.36075,
+      "repeat_spread_ns": 180.28899999999885,
+      "contrast_range_ns": [
+        -10.216500000000451,
+        131.01000000000022
+      ]
+    },
+    {
+      "experts": 1,
+      "clock": "wall",
+      "null_qualified": true,
+      "null_result": "unresolved",
+      "raw_comparison": "unresolved",
+      "interpretation": "unresolved",
+      "candidate_minus_baseline_ns": 83.38925000000017,
+      "baseline_median_ns": 12173.6095,
+      "candidate_median_ns": 12225.12875,
+      "repeat_spread_ns": 179.78800000000047,
+      "contrast_range_ns": [
+        -9.816500000000815,
+        131.2475000000013
+      ]
+    },
+    {
+      "experts": 4,
+      "clock": "cpu",
+      "null_qualified": true,
+      "null_result": "unresolved",
+      "raw_comparison": "reduction",
+      "interpretation": "reduction",
+      "candidate_minus_baseline_ns": -520.637749999998,
+      "baseline_median_ns": 21211.19775,
+      "candidate_median_ns": 20676.758,
+      "repeat_spread_ns": 392.5779999999977,
+      "contrast_range_ns": [
+        -661.1974999999984,
+        -361.2955000000002
+      ]
+    },
+    {
+      "experts": 4,
+      "clock": "wall",
+      "null_qualified": true,
+      "null_result": "unresolved",
+      "raw_comparison": "reduction",
+      "interpretation": "reduction",
+      "candidate_minus_baseline_ns": -519.7200000000012,
+      "baseline_median_ns": 21210.774749999997,
+      "candidate_median_ns": 20676.981499999998,
+      "repeat_spread_ns": 390.95100000000093,
+      "contrast_range_ns": [
+        -661.7984999999971,
+        -361.3944999999985
+      ]
+    }
+  ]
+}

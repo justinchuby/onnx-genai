@@ -1,0 +1,22 @@
+{
+  "status": "verified archive before removing three unused copied probe binaries",
+  "removed": [
+    {
+      "path": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/probe-bin",
+      "sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+      "size": 15897040
+    },
+    {
+      "path": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/probe-bin",
+      "sha256": "db25fc7043a058cb044f2ebaa77c585ee957926eaa246006dd983ebd02a5839c",
+      "size": 15896736
+    },
+    {
+      "path": "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+      "sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+      "size": 15897040
+    }
+  ],
+  "bytes": 47690816,
+  "shared_target_sdk_models_sources_preserved": true
+}

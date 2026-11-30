@@ -1,0 +1,2285 @@
+{
+  "scope": "descriptive boundary-only CPU deltas; no post-hoc exclusions or changes to timing qualification",
+  "runner_pid": 81057,
+  "runs": [
+    {
+      "cohort": "null",
+      "index": 0,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.68,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.11,
+          "known_build_model": false
+        },
+        {
+          "pid": 59580,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59623,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59649,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59691,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.13,
+          "known_build_model": false
+        },
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 423,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 442,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 443,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 522,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 568,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98908,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 621,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 622,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 27858,
+          "name": "<other>",
+          "cpu_seconds": 0.22,
+          "known_build_model": false
+        },
+        {
+          "pid": 1712,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82637,
+        82645
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 0,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.1,
+      "positive_deltas": [
+        {
+          "pid": 94478,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 587,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 916,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82651,
+        82653
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 1,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.08,
+      "positive_deltas": [
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 510,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 587,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 1250,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82659,
+        82661
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 1,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.04,
+      "positive_deltas": [
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82667,
+        82669
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 2,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.08,
+      "positive_deltas": [
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 35553,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82675,
+        82677
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 2,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.12,
+      "positive_deltas": [
+        {
+          "pid": 33180,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 411,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 439,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 503,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 700,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 778,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82683,
+        82685
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 3,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.14,
+      "positive_deltas": [
+        {
+          "pid": 367,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 504,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 935,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96116,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96125,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98183,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82691,
+        82697
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 3,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.07,
+      "positive_deltas": [
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98908,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28523,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96116,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28589,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82703,
+        82707
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 4,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.18,
+      "positive_deltas": [
+        {
+          "pid": 420,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 433,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 587,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 704,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 934,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28526,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28589,
+          "name": "<other>",
+          "cpu_seconds": 0.07,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82713,
+        82715
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 4,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.18,
+      "positive_deltas": [
+        {
+          "pid": 8790,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98932,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 35553,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 27858,
+          "name": "<other>",
+          "cpu_seconds": 0.12,
+          "known_build_model": false
+        },
+        {
+          "pid": 73414,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82721,
+        82723
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 5,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.1,
+      "positive_deltas": [
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 513,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 649,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 690,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 771,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82729,
+        82731
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 5,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.09,
+      "positive_deltas": [
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 439,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 443,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 32595,
+          "name": "<other>",
+          "cpu_seconds": 0.05,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82737,
+        82739
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 6,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.06,
+      "positive_deltas": [
+        {
+          "pid": 510,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 700,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96125,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28589,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82745,
+        82747
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 6,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.27,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 98467,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 98470,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 59623,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59669,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59691,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 367,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.06,
+          "known_build_model": false
+        },
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 522,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 778,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82753,
+        82760
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 7,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.3,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59623,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 367,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.07,
+          "known_build_model": false
+        },
+        {
+          "pid": 433,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 510,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 8790,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 82568,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 935,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 68930,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 96124,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82768,
+        82775
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "null",
+      "index": 7,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.1,
+      "positive_deltas": [
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 423,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 98908,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 621,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96116,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82781,
+        82783
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 0,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.05,
+      "positive_deltas": [
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 504,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 587,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 690,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82795,
+        82797
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 0,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.05,
+      "positive_deltas": [
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 37440,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 647,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 934,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82803,
+        82805
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 1,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.11,
+      "positive_deltas": [
+        {
+          "pid": 59486,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 411,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 439,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 63312,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82811,
+        82813
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 1,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.02,
+      "positive_deltas": [
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 510,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82819,
+        82821
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 2,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.17,
+      "positive_deltas": [
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 370,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 29044,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 383,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 11505,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 67238,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 32595,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 96116,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        },
+        {
+          "pid": 28589,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82827,
+        82833
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 2,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.63,
+      "positive_deltas": [
+        {
+          "pid": 443,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 587,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 635,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 678,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 27858,
+          "name": "<other>",
+          "cpu_seconds": 0.55,
+          "known_build_model": false
+        },
+        {
+          "pid": 72924,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82839,
+        82843
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 3,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.15,
+      "positive_deltas": [
+        {
+          "pid": 407,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 935,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 27858,
+          "name": "<other>",
+          "cpu_seconds": 0.09,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82849,
+        82851
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 3,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.1,
+      "positive_deltas": [
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 503,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 522,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98908,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 27858,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82857,
+        82862
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 4,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.06,
+      "positive_deltas": [
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 700,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82868,
+        82870
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 4,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.13,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 439,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 518,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96124,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28591,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82876,
+        82878
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 5,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.16,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98467,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 98470,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 59691,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 367,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 432,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 439,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 510,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 622,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 778,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 934,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82884,
+        82888
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 5,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.46,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 59408,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59623,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 59644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59669,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 367,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 409,
+          "name": "<other>",
+          "cpu_seconds": 0.14,
+          "known_build_model": false
+        },
+        {
+          "pid": 416,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 420,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 433,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 442,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 522,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 622,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 649,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 690,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 72421,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28501,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98183,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 28589,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82894,
+        82902
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 6,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.14,
+      "positive_deltas": [
+        {
+          "pid": 98467,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 520,
+          "name": "<other>",
+          "cpu_seconds": 0.03,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 8790,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 644,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 647,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82910,
+        82912
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 6,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.04,
+      "positive_deltas": [
+        {
+          "pid": 2157,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 98929,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 692,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96134,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82918,
+        82920
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 7,
+      "experts": 4,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.23,
+      "positive_deltas": [
+        {
+          "pid": 1,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 59693,
+          "name": "<other>",
+          "cpu_seconds": 0.05,
+          "known_build_model": false
+        },
+        {
+          "pid": 372,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 394,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 487,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 580,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.02,
+          "known_build_model": false
+        },
+        {
+          "pid": 888,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 28565,
+          "name": "<other>",
+          "cpu_seconds": 0.09,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82926,
+        82928
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    },
+    {
+      "cohort": "comparison",
+      "index": 7,
+      "experts": 1,
+      "known_build_model_cpu_seconds": 0,
+      "other_observed_cpu_seconds": 0.07,
+      "positive_deltas": [
+        {
+          "pid": 515,
+          "name": "<other>",
+          "cpu_seconds": 0.04,
+          "known_build_model": false
+        },
+        {
+          "pid": 592,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 645,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        },
+        {
+          "pid": 96125,
+          "name": "<other>",
+          "cpu_seconds": 0.01,
+          "known_build_model": false
+        }
+      ],
+      "own_pids_excluded": [
+        81057,
+        81128,
+        82934,
+        82936
+      ],
+      "transient_process_visibility": "processes absent at either boundary are not counted"
+    }
+  ],
+  "known_build_model_cpu_seconds": 0,
+  "known_build_model_positive_windows": 0,
+  "other_observed_cpu_seconds": 5.16
+}

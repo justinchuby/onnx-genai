@@ -633,8 +633,14 @@ error and panic keep the payload/grant destruction order. Tests exercise both
 source modes across quantization widths and gates, refusal-then-success, backing
 address reuse and injected failures. The mmap offload retention path still does
 not accept inline banks; an expert-cache ceiling alone does not change that
-eligibility. This is not a default-QMoE zero-callback or latency claim. Both cases release issuer/process usage to zero
-at teardown.
+eligibility. This is not a default-QMoE zero-callback claim. Both cases release
+issuer/process usage to zero at teardown.
+
+A separate [M1 Max single-thread Session comparison](../benchmarks/2026-11-30-m1max-qmoe-uncached-window/README.md)
+measured a four-group paired CPU reduction of about 0.521 µs (about 2.5% of its
+baseline arm median) under predeclared controls and a same-binary null. The
+one-group control was unresolved. This is a small uncached QMoE fixture result,
+not full-model throughput, CUDA performance or a measurement of quota cost alone.
 
 These are local child-cache proofs. They do not certify every future signature
 or unselected branch for the parent graph. Promoting them into parent retirement

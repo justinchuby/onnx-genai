@@ -1,0 +1,139 @@
+{
+  "commands": [
+    {
+      "command": [
+        "cargo",
+        "fmt",
+        "--all"
+      ],
+      "label": "fmt",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--message-format=json"
+      ],
+      "label": "build",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+        "--smoke",
+        "--qmoe-transient=1",
+        "--qmoe-source=mmap"
+      ],
+      "label": "mmap-e1",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+        "--smoke",
+        "--qmoe-transient=4",
+        "--qmoe-source=mmap"
+      ],
+      "label": "mmap-e4",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+        "--smoke",
+        "--qmoe-transient=1",
+        "--qmoe-source=inline"
+      ],
+      "label": "inline-e1",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+        "--smoke",
+        "--qmoe-transient=4",
+        "--qmoe-source=inline"
+      ],
+      "label": "inline-e4",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "-p",
+        "onnx-runtime-session",
+        "--bench",
+        "workspace_loan",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "label": "clippy",
+      "exit_code": 0
+    }
+  ],
+  "smokes": [
+    {
+      "source": "mmap",
+      "selected": 1,
+      "oracle": "oracle\t1\t[1057423195, 3204906843, 0, 1051983653, 3209330441, 3199467301, 1043595045, 1061846793, 3207855909, 0, 1057423195, 3213295451, 3191078693, 1049034587, 1065811803, 3199467301, 1045954297, 3193437945, 0, 1041235792, 3198287675, 3188719440, 1032847184, 1050804027, 3197108048, 0, 1045954297, 3201826553, 3180330832, 1037565689, 1054342905, 3188719440, 3185049337, 1037565689, 0, 3180330832, 1042415419, 1032847184, 3171942224, 3189899067, 1041235792, 0, 3185049337, 1045954297, 1024458576, 3176660729, 3193437945, 1032847184, 3201826553, 1054342905, 0, 3197108048, 1059192635, 1049624400, 3188719440, 3206676283, 1058013008, 0, 3201826553, 1062731513, 1041235792, 3193437945, 3210215161, 1049624400]",
+      "contract": "case\tqmoe_serial\t1\t4\tworkspace=1320\tpayload=2048\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(6) }]\tsource=mmap"
+    },
+    {
+      "source": "mmap",
+      "selected": 4,
+      "oracle": "oracle\t4\t[1057423195, 3204906843, 0, 1051983653, 3209330441, 3199467301, 1043595045, 1061846793, 3207855909, 0, 1057423195, 3213295451, 3191078693, 1049034587, 1065811803, 3199467301, 0, 3197108048, 1045954297, 1037565689, 3188719440, 3193437945, 1045954297, 0, 3188719440, 1050804027, 1041235792, 3180330832, 3198287675, 1049624400, 0, 3193437945, 1059192636, 1037565690, 3189899068, 3206676284, 1045954298, 0, 3201826554, 1050804028, 1042415420, 3193437946, 3198287676, 1050804028, 0, 3193437946, 1056112346, 1045954298, 1060372262, 1078624011, 3224633126, 0, 1074200413, 3230072669, 3207855910, 1065811805, 1082589021, 3216244518, 0, 1077149478, 3221684061, 3213295453, 1068760870, 1074200413]",
+      "contract": "case\tqmoe_serial\t4\t4\tworkspace=1320\tpayload=2048\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(6) }]\tsource=mmap"
+    },
+    {
+      "source": "inline",
+      "selected": 1,
+      "oracle": "oracle\t1\t[1057423195, 3204906843, 0, 1051983653, 3209330441, 3199467301, 1043595045, 1061846793, 3207855909, 0, 1057423195, 3213295451, 3191078693, 1049034587, 1065811803, 3199467301, 1045954297, 3193437945, 0, 1041235792, 3198287675, 3188719440, 1032847184, 1050804027, 3197108048, 0, 1045954297, 3201826553, 3180330832, 1037565689, 1054342905, 3188719440, 3185049337, 1037565689, 0, 3180330832, 1042415419, 1032847184, 3171942224, 3189899067, 1041235792, 0, 3185049337, 1045954297, 1024458576, 3176660729, 3193437945, 1032847184, 3201826553, 1054342905, 0, 3197108048, 1059192635, 1049624400, 3188719440, 3206676283, 1058013008, 0, 3201826553, 1062731513, 1041235792, 3193437945, 3210215161, 1049624400]",
+      "contract": "case\tqmoe_serial\t1\t4\tworkspace=1320\tpayload=2048\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(6) }]\tsource=inline"
+    },
+    {
+      "source": "inline",
+      "selected": 4,
+      "oracle": "oracle\t4\t[1057423195, 3204906843, 0, 1051983653, 3209330441, 3199467301, 1043595045, 1061846793, 3207855909, 0, 1057423195, 3213295451, 3191078693, 1049034587, 1065811803, 3199467301, 0, 3197108048, 1045954297, 1037565689, 3188719440, 3193437945, 1045954297, 0, 3188719440, 1050804027, 1041235792, 3180330832, 3198287675, 1049624400, 0, 3193437945, 1059192636, 1037565690, 3189899068, 3206676284, 1045954298, 0, 3201826554, 1050804028, 1042415420, 3193437946, 3198287676, 1050804028, 0, 3193437946, 1056112346, 1045954298, 1060372262, 1078624011, 3224633126, 0, 1074200413, 3230072669, 3207855910, 1065811805, 1082589021, 3216244518, 0, 1077149478, 3221684061, 3213295453, 1068760870, 1074200413]",
+      "contract": "case\tqmoe_serial\t4\t4\tworkspace=1320\tpayload=2048\towners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(6) }]\tsource=inline"
+    }
+  ],
+  "comparison_valid": false,
+  "invalidated_checksums": [
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ep-api-a2a6a319bc16839d/lib-onnx_runtime_ep_api",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-e8cfd4d716b8be1a/lib-onnx_runtime_session",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-api-8a969b17fae2a247/lib-onnx_runtime_memory_api",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-governor-b73ab9d78971587d/lib-onnx_runtime_memory_governor",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-memory-be21c7dcae0e802a/lib-onnx_runtime_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ir-9a6e6b5345447577/lib-onnx_runtime_ir",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-baf281ab5f179309/lib-onnx_runtime_loader",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-loader-ee16c0b11bb15a71/lib-onnx_runtime_loader",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-21b32f283c743e3c/lib-onnx_runtime_optimizer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-optimizer-89ef212e557d0d6e/lib-onnx_runtime_optimizer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-shape-inference-0c7aabdaf509cf91/lib-onnx_runtime_shape_inference",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-runtime-config-767f9fd9a71be7fd/lib-onnx_genai_runtime_config",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-682e756f12084543/lib-onnx_runtime_tracer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-tracer-f895054a9e4cc69b/lib-onnx_runtime_tracer",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-hostmon-2ca571db87a1655a/lib-onnx_runtime_hostmon",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-genai-ort-sys-6ce02e552346f35d/lib-onnx_genai_ort_sys",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-virtual-memory-b510228be980fb19/lib-onnx_runtime_virtual_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-cuda-memory-2ad35e5cc76b08b6/lib-onnx_runtime_cuda_memory",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-0bceb77d95e51705/lib-onnx_runtime_quantization",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-quantization-093719fe16d572df/lib-onnx_runtime_quantization",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-ort-testkit-2628aa65dc9f5cf0/lib-onnx_runtime_ort_testkit",
+    "/tmp/nxrt-ci-triage-target/release/.fingerprint/onnx-runtime-session-9af56f82649c1917/test-bench-workspace_loan"
+  ],
+  "binary_sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+  "status": "four source/expert smoke cases and strict bench lint passed; not timing evidence"
+}

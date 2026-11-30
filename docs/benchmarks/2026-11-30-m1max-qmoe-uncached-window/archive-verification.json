@@ -1,0 +1,933 @@
+{
+  "copied_raw_files": [
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/host-analysis.json",
+      "destination": "host-analysis.json",
+      "sha256": "c998fab00d2d926bc9de68d3f03631d7d425687e6df232b917e318eb611dcde9"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/receipt.json",
+      "destination": "receipt.json",
+      "sha256": "721fb373d8a208ecd457ae652cb8367e70575c5e47e9270a7e39c0244adc303f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/reconstruct.patch",
+      "destination": "candidate/reconstruct.patch",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/build.stderr",
+      "destination": "candidate/build.stderr",
+      "sha256": "3d7719b35f54fad86c047298676866c9995eb3b1b250223a01b89c06e3a65bb0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/smoke-e1.stderr",
+      "destination": "candidate/smoke-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/smoke-e4.stderr",
+      "destination": "candidate/smoke-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/build.jsonl",
+      "destination": "candidate/build.jsonl",
+      "sha256": "e320c6ee1ac38eef5c891b55ce5126614778032b7a37e0a0f328e1eeecc4eff1"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/smoke-e4.tsv",
+      "destination": "candidate/smoke-e4.tsv",
+      "sha256": "4242be95df5ae8373e4f6bc99899281bd44fc37973c4a969521e539085cfe57c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/smoke-e1.tsv",
+      "destination": "candidate/smoke-e1.tsv",
+      "sha256": "e810406cfdebc998f0d6a718a4166bc224f9753c44de8ff9a4c68982456458af"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/reconstruct.patch",
+      "destination": "baseline/reconstruct.patch",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/build.stderr",
+      "destination": "baseline/build.stderr",
+      "sha256": "308ebc29c319385cd6062d0c38d4e7229f1327247c389d4ad327f4cc9b566d68"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/smoke-e1.stderr",
+      "destination": "baseline/smoke-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/smoke-e4.stderr",
+      "destination": "baseline/smoke-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/build.jsonl",
+      "destination": "baseline/build.jsonl",
+      "sha256": "96fc439ace0971065d5f545e3f48783f5a8dbc39c3e691b07f860d21b9c69f41"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/smoke-e4.tsv",
+      "destination": "baseline/smoke-e4.tsv",
+      "sha256": "1f41593a8b956aa27aa8a5d0137adcbb4ee1df223d2b6ffcafe8f52913af60e9"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/smoke-e1.tsv",
+      "destination": "baseline/smoke-e1.tsv",
+      "sha256": "8d5168c06ae17604ead48784c156e3c90d34b7e813db39630bf9def7adbf3ce9"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e4-before.txt",
+      "destination": "null/2-candidate-e4-before.txt",
+      "sha256": "e4fa86450a96cc882b0810ffc8fb2bc5af49e2c718400861061bdf63dba29725"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e1.tsv",
+      "destination": "null/7-candidate-e1.tsv",
+      "sha256": "6a4f08c164ddec42a67781295a64b4fdeea1e423f90d8a35c7322aff87c1cf0b"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e4.stderr",
+      "destination": "null/5-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e4-after.txt",
+      "destination": "null/4-candidate-e4-after.txt",
+      "sha256": "c9100c31fdfc20654d1f4d7e097ffe4cf15da46e7b21a8d28263edc5c35277cf"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e1.tsv",
+      "destination": "null/5-baseline-e1.tsv",
+      "sha256": "3a4c5e5b885aad4984bf8752a44a8f4abef4aa788895fbbcba6151ff33076fc3"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e1-after.txt",
+      "destination": "null/0-baseline-e1-after.txt",
+      "sha256": "2288030edbad64fdb9cbedd630fdceec5c2bdad8100945a1db4c5296ea4efae6"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e4.stderr",
+      "destination": "null/6-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e1-before.txt",
+      "destination": "null/2-candidate-e1-before.txt",
+      "sha256": "eae9f01787806a2d0db05879cc9129215f5d7cbab89e2ef85ba5ee5ee1d2a91d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e4.tsv",
+      "destination": "null/7-candidate-e4.tsv",
+      "sha256": "08db306620ece649a783caca9bcf8807e9d770ffdd4bc8df128f580833729bdd"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e4.tsv",
+      "destination": "null/5-baseline-e4.tsv",
+      "sha256": "860df4e5f76ce0e884c399972ea7f4636eea6752100f7f259c5351c613cdbf39"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e4-after.txt",
+      "destination": "null/7-candidate-e4-after.txt",
+      "sha256": "bae2be12aa3aa06883cad5d2bd21fa3a788864187ee05806c7ed01f7f867bc23"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e4-after.txt",
+      "destination": "null/5-baseline-e4-after.txt",
+      "sha256": "dd2deb407a72f564f3e2ec6cccd6bb2d1abc41d84390b94ef8a9a7b3c690e6d1"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e4.stderr",
+      "destination": "null/2-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/analysis.stdout",
+      "destination": "null/analysis.stdout",
+      "sha256": "e8ede2a8e962cd6aed10485fd69422df94f3cbebd616e0dfe4ac23775bd7bf6b"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e4-after.txt",
+      "destination": "null/1-candidate-e4-after.txt",
+      "sha256": "fedb7fa0deaafec32c632700c582748bbcfe7295a95a1c1569edf10efa055045"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e4-after.txt",
+      "destination": "null/3-baseline-e4-after.txt",
+      "sha256": "a3461f0e9c11ffa9d8132468a1e47494d4c6b80232d9a6fcf2b12888e5e08ef2"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e1.tsv",
+      "destination": "null/3-baseline-e1.tsv",
+      "sha256": "6767bee0341aed885be6d25b931222d5ee11b728ed043726e0316eea1a49f317"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e1-before.txt",
+      "destination": "null/1-candidate-e1-before.txt",
+      "sha256": "e53c264ee15b639e53186b26d3bd764cabb77cf54dc9375d7be1e49f24c314da"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e4.stderr",
+      "destination": "null/0-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e4.tsv",
+      "destination": "null/2-candidate-e4.tsv",
+      "sha256": "a1fa5a5f72d8009382d7432852b0666efbbbb368ba37ef466872950254b97abb"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e4.stderr",
+      "destination": "null/1-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e4-before.txt",
+      "destination": "null/1-candidate-e4-before.txt",
+      "sha256": "cdef64174acb17e90763c333e25c0338bf52b7746388afbbd6b70c09cee004ff"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e1-after.txt",
+      "destination": "null/6-baseline-e1-after.txt",
+      "sha256": "aab5be2a39b64f11f25c129dcebc436415fbd615de344e8a38354d325e4b58bd"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e4.stderr",
+      "destination": "null/7-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e4.stderr",
+      "destination": "null/3-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e1.tsv",
+      "destination": "null/2-candidate-e1.tsv",
+      "sha256": "b2ef9002bdfec408ab97f9bc6efe3c5c71b4f5f13ef33ca21963b5ff8b3ae1d0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e4-after.txt",
+      "destination": "null/2-candidate-e4-after.txt",
+      "sha256": "c801a38aa579340ca9a4d09a2064e21a7fbb5bbbed0d5f33f9cc31a43d65646f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e4.tsv",
+      "destination": "null/3-baseline-e4.tsv",
+      "sha256": "43dbc99e96d17456386eb92717f6ae2cf9869c43b0ff689262fd9a1f27d08628"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e4.stderr",
+      "destination": "null/4-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e4-after.txt",
+      "destination": "null/6-baseline-e4-after.txt",
+      "sha256": "7d1cebf392f257ba5a6331a3458273e406212a6ecb5dcdb7c225466a80c5ad29"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e4.tsv",
+      "destination": "null/6-baseline-e4.tsv",
+      "sha256": "4924ab2d429bafa9a80c7e44904d56bc4e4b5810761f5b50b1a226d7fa796019"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e4-before.txt",
+      "destination": "null/7-candidate-e4-before.txt",
+      "sha256": "fc644713d8b814e9f7d590c802fce23ca17637e89c053492a2c61b7c669be352"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e1.stderr",
+      "destination": "null/4-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e4.tsv",
+      "destination": "null/1-candidate-e4.tsv",
+      "sha256": "4631275fbd86cd77b87513aa86bcac4c4e8d15d2a63c98dd32157a5830ebb2a3"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e1.stderr",
+      "destination": "null/7-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e1-after.txt",
+      "destination": "null/2-candidate-e1-after.txt",
+      "sha256": "4f02e0bfaa1c4c7c16021dc7a0ef4099d2a18d105cacd095321e3bbaaeea4883"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e4-before.txt",
+      "destination": "null/3-baseline-e4-before.txt",
+      "sha256": "4b5430bb21793ceb55ddc2ef58fb77b7a56d496315267fa2485c2c91aa80fabc"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e1-before.txt",
+      "destination": "null/0-baseline-e1-before.txt",
+      "sha256": "67ad6b652bb33947d3047ad065e04aa6c308522b66a42d8cbde5415d77c495f8"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e1.stderr",
+      "destination": "null/3-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e1-before.txt",
+      "destination": "null/3-baseline-e1-before.txt",
+      "sha256": "e50759afa8fff0fff6730105b8eba578406302dcb975ae9a8326278434e6e123"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e1.stderr",
+      "destination": "null/0-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/3-baseline-e1-after.txt",
+      "destination": "null/3-baseline-e1-after.txt",
+      "sha256": "0b255281e74b7d5c643e27eb65fa4a9c457516376ddb1f0dd0746755c67b07d0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e4-before.txt",
+      "destination": "null/0-baseline-e4-before.txt",
+      "sha256": "3d56ec94fd790a039ed6eb1a28067c0db0842056cade750becdf232fb2e67d68"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e1-after.txt",
+      "destination": "null/1-candidate-e1-after.txt",
+      "sha256": "7bdfa34d0919efc3b0bc479b5864c0fc73b03f60ab612fa8a598e03fec429419"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e1.stderr",
+      "destination": "null/1-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e1-before.txt",
+      "destination": "null/7-candidate-e1-before.txt",
+      "sha256": "d4e039dbc3204a4c80a0f4248e8657e547dc866c69bbfad89f1891b1b05a509f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e1.tsv",
+      "destination": "null/6-baseline-e1.tsv",
+      "sha256": "dd07facb51bb76cd61e443d1dbb634e2dc962e9c56df7511079f57edbfe7810d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/2-candidate-e1.stderr",
+      "destination": "null/2-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/1-candidate-e1.tsv",
+      "destination": "null/1-candidate-e1.tsv",
+      "sha256": "57f103acf9eeb7686e9fe7e6d03d1d70b35227cb043ffdcdff632fdf34b58b83"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/analysis.json",
+      "destination": "null/analysis.json",
+      "sha256": "5b1200dca3214eac221278176427ee34aa076d3d88ce38a7c5860a9856cbed05"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e1-before.txt",
+      "destination": "null/4-candidate-e1-before.txt",
+      "sha256": "d999fa660a49e9128f8a6e40bd06fafa06f29b6d06d98afa795b60e4dc2def21"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/7-candidate-e1-after.txt",
+      "destination": "null/7-candidate-e1-after.txt",
+      "sha256": "7071fdfcaf9e9c5127afcc314e3c8d54d410f2745a94d17055f286406cb570b9"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e1.tsv",
+      "destination": "null/4-candidate-e1.tsv",
+      "sha256": "b5560b867333a655bfaa324bd665902c974478a8d9cb9c4e6dee29150a73355f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e1-before.txt",
+      "destination": "null/5-baseline-e1-before.txt",
+      "sha256": "80bdb0752f9bcf22108e9f8a70b9e644b55ca8be2e61c544136c96e10772586d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e4-before.txt",
+      "destination": "null/6-baseline-e4-before.txt",
+      "sha256": "fddb5daf21f8815eeae5612a8f9d34c84069d916b5e890904f24d9da9428068e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e1.stderr",
+      "destination": "null/6-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e4.tsv",
+      "destination": "null/0-baseline-e4.tsv",
+      "sha256": "bd854e16fbb3f5023c685d3a22174a53f426f14191819671e6d4e5933829fb0e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e1-after.txt",
+      "destination": "null/5-baseline-e1-after.txt",
+      "sha256": "5a5ed43caf0c636a060f3f9ace60ece188d22705df1aa020f9f914fbcce1bdad"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e1.tsv",
+      "destination": "null/0-baseline-e1.tsv",
+      "sha256": "07299077bfb6cb094a9bfad17fa1aa5eba5a4d3afa7d8d62be1bd94b8cbc063e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e1.stderr",
+      "destination": "null/5-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e4-before.txt",
+      "destination": "null/4-candidate-e4-before.txt",
+      "sha256": "ff4e01bc1f51eb606427c32905b534c0c34b3077e1b6942019739f673ea12a6b"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/0-baseline-e4-after.txt",
+      "destination": "null/0-baseline-e4-after.txt",
+      "sha256": "d64038015601acd6c345c3fc3f9acb8ab1114cb581577d42b9158973f69082fb"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/5-baseline-e4-before.txt",
+      "destination": "null/5-baseline-e4-before.txt",
+      "sha256": "99435df4e2031eff7c16910b0739ef82abe9662e91e48e8907bc42aa164f20ef"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/receipt.json",
+      "destination": "null/receipt.json",
+      "sha256": "7471961a8a3826f26e129b6724102756a48dcee91140e6b07878b20b67411f41"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e4.tsv",
+      "destination": "null/4-candidate-e4.tsv",
+      "sha256": "3c12d77dd7bd29bca9b905bbad4ea76ec1f9b4512f48d3be5da467d09ac9f176"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/6-baseline-e1-before.txt",
+      "destination": "null/6-baseline-e1-before.txt",
+      "sha256": "193bceed4497f27ea7f55882c8b72f1ad18f567da0f0f4d28e19f034f82d5f95"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/null/4-candidate-e1-after.txt",
+      "destination": "null/4-candidate-e1-after.txt",
+      "sha256": "e08b5032394e105b57959f191acdf161467a1683301ef3c337aede348e08a593"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e4-before.txt",
+      "destination": "comparison/2-candidate-e4-before.txt",
+      "sha256": "b2ed221301a08764bbd20a3ac6a42c38f12a65e6346155887e66a27358300e81"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e1.tsv",
+      "destination": "comparison/7-candidate-e1.tsv",
+      "sha256": "7c8429ee2d7d618ac664e8ea3e765d85a250150ce8e379b06460f43eabd92196"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e4.stderr",
+      "destination": "comparison/5-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e4-after.txt",
+      "destination": "comparison/4-candidate-e4-after.txt",
+      "sha256": "c8e97887be2f5cd82df9549ed1e3d95a9da76656cbd28dc6396e3b1bf284a218"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e1.tsv",
+      "destination": "comparison/5-baseline-e1.tsv",
+      "sha256": "a640b25d66fbdb373c68d25352e18d1eb17cd964b532a7e188a2f3a15ca1c6e0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e1-after.txt",
+      "destination": "comparison/0-baseline-e1-after.txt",
+      "sha256": "39de5a9b21e2f1a570bf9260437b43422ffd6121e991d4dcaed7423a9ff1d862"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e4.stderr",
+      "destination": "comparison/6-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e1-before.txt",
+      "destination": "comparison/2-candidate-e1-before.txt",
+      "sha256": "1cf870b88830f259db90dacd072bf43767ababc0295f9f4f72a6fdf85bd7737c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e4.tsv",
+      "destination": "comparison/7-candidate-e4.tsv",
+      "sha256": "5191bbc03c2b793b956e40af682b76d38fc2e8b9680fbe7aeb16f3416ce8a419"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e4.tsv",
+      "destination": "comparison/5-baseline-e4.tsv",
+      "sha256": "ca235e0e2524af5a1e2e5afff2029af4d74801e85b756b0bdb3af7f9f98735c0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e4-after.txt",
+      "destination": "comparison/7-candidate-e4-after.txt",
+      "sha256": "7d7b11ccdf035a0957c76a447a101e65257b1d5a2cd50788a17028f2197db894"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e4-after.txt",
+      "destination": "comparison/5-baseline-e4-after.txt",
+      "sha256": "0527ad6611da1795a4dcec640152a019af1bd5d19baae6b0e5f85e0e1bcd3a76"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e4.stderr",
+      "destination": "comparison/2-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/analysis.stdout",
+      "destination": "comparison/analysis.stdout",
+      "sha256": "3ea90f10514fd58ae0945673e2f712eb5408fe267129c16742ca76f2b0c949f8"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e4-after.txt",
+      "destination": "comparison/1-candidate-e4-after.txt",
+      "sha256": "e3402691829d1138d8a706ce6ebf2fab7a75631155c0998ea587b0c86bed564f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e4-after.txt",
+      "destination": "comparison/3-baseline-e4-after.txt",
+      "sha256": "587b94602e517a892f3ab4d5d9872ef80862af11ed1c61f6616875cc3a185d50"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e1.tsv",
+      "destination": "comparison/3-baseline-e1.tsv",
+      "sha256": "d9d3fe3edc9dd9ef541bbec594b2c1c0a1e1ce5b7a091037d560cc50ad70c3da"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e1-before.txt",
+      "destination": "comparison/1-candidate-e1-before.txt",
+      "sha256": "5ef4a03cd61b6cd481f69d7b796917147a485cda0314716539edb01766d5df6c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e4.stderr",
+      "destination": "comparison/0-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e4.tsv",
+      "destination": "comparison/2-candidate-e4.tsv",
+      "sha256": "9f43f9117c1388309b32af0307cf75e51206144518eb0abf0362283f73f8dea3"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e4.stderr",
+      "destination": "comparison/1-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e4-before.txt",
+      "destination": "comparison/1-candidate-e4-before.txt",
+      "sha256": "8607dbfd68bca6a6f275b892dced0667326609709032864482b727e732e30718"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e1-after.txt",
+      "destination": "comparison/6-baseline-e1-after.txt",
+      "sha256": "2472c178db6ad11cff741727b7ce308ad9f79cf40113df19d52469153fa15e4f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e4.stderr",
+      "destination": "comparison/7-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e4.stderr",
+      "destination": "comparison/3-baseline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e1.tsv",
+      "destination": "comparison/2-candidate-e1.tsv",
+      "sha256": "63f001c1aa094b33cd1e29a1e5810fd4f3bf90a12cf7904812059b8e7457f423"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e4-after.txt",
+      "destination": "comparison/2-candidate-e4-after.txt",
+      "sha256": "05ec7f3d8df334097f0c2cf258eec69bae66da48fa2d4e255ba3e6a8f1bec25d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e4.tsv",
+      "destination": "comparison/3-baseline-e4.tsv",
+      "sha256": "a61f2b27b5ed7357f0b6d6b944e1352487ec6ae99353ee20085af39fb5a4cb55"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e4.stderr",
+      "destination": "comparison/4-candidate-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e4-after.txt",
+      "destination": "comparison/6-baseline-e4-after.txt",
+      "sha256": "ec5e932613894a5c8a682e6278ddb6cf71025fcacf685b16887598d879a09622"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e4.tsv",
+      "destination": "comparison/6-baseline-e4.tsv",
+      "sha256": "2322ab9d21e66e5fd394d5380c79387070a63d5bfc57f0c91834e4a2e8469a70"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e4-before.txt",
+      "destination": "comparison/7-candidate-e4-before.txt",
+      "sha256": "e2a35301051f3dfe55e3eeda2828616bf17dbe65e4945f0b5489ee3e7aa2248a"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e1.stderr",
+      "destination": "comparison/4-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e4.tsv",
+      "destination": "comparison/1-candidate-e4.tsv",
+      "sha256": "36b2ea73aa49b568a2358c68ffd179357ba49d489bd5fb92b1506bfe37a64ee8"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e1.stderr",
+      "destination": "comparison/7-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e1-after.txt",
+      "destination": "comparison/2-candidate-e1-after.txt",
+      "sha256": "8126c1ec9e493b9aa698b1a3a39aa7c77854beef7e44fd10ed0f3555f09ada48"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e4-before.txt",
+      "destination": "comparison/3-baseline-e4-before.txt",
+      "sha256": "45d528e2725f48867b41660a771d5b03b3abe237b0f0c399d20b091bbd399175"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e1-before.txt",
+      "destination": "comparison/0-baseline-e1-before.txt",
+      "sha256": "660ee1fcf7afe842d450db7c61e6c087446691b111e4f321c5ba4278ee9ee5e3"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e1.stderr",
+      "destination": "comparison/3-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e1-before.txt",
+      "destination": "comparison/3-baseline-e1-before.txt",
+      "sha256": "2b6149afc255d7fdc3704a38110c9847fa4d23fb815de310284b6e59e2789e13"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e1.stderr",
+      "destination": "comparison/0-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/3-baseline-e1-after.txt",
+      "destination": "comparison/3-baseline-e1-after.txt",
+      "sha256": "8b36b621050e2e89a5af0e5b36fda2d82afa6ab831ebb6f9eb3a1895031fa3b4"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e4-before.txt",
+      "destination": "comparison/0-baseline-e4-before.txt",
+      "sha256": "f3bf7fe8a8dbc164e92000c4d0c99fd7b833e6880e56f041b64c62992c134549"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e1-after.txt",
+      "destination": "comparison/1-candidate-e1-after.txt",
+      "sha256": "5a1da37dfe0f132752c7dce4b43ef1251ac71360d71e60457bfa2f90e9c6f1fa"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e1.stderr",
+      "destination": "comparison/1-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e1-before.txt",
+      "destination": "comparison/7-candidate-e1-before.txt",
+      "sha256": "b50024971c0f7d5cea5106cff4e2760064344826a9921bc31308d08af2a31f93"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e1.tsv",
+      "destination": "comparison/6-baseline-e1.tsv",
+      "sha256": "eeed9d7493e8573fd77c2aef00a91323b5e92d2bf3456ce94f07bf7f9597dc54"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/2-candidate-e1.stderr",
+      "destination": "comparison/2-candidate-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/1-candidate-e1.tsv",
+      "destination": "comparison/1-candidate-e1.tsv",
+      "sha256": "e9ab8f6af0eb88e7c868a963a2d1f5cfd721de25a00eaa49c395091983e1a1ec"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/analysis.json",
+      "destination": "comparison/analysis.json",
+      "sha256": "d37cc45643d35ab0b45d61cabfc82f6e8987e8204ee56bbe50ca69c892ebbbc6"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e1-before.txt",
+      "destination": "comparison/4-candidate-e1-before.txt",
+      "sha256": "23ff49aa74298a427070ef8e6fb20f70f204051f68cc538b2dc83e486a554a3f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/7-candidate-e1-after.txt",
+      "destination": "comparison/7-candidate-e1-after.txt",
+      "sha256": "6863b5a1b3df75e79568c22d6d8c2f2a5bbfdd7130d30a7a6d7211de7e452360"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e1.tsv",
+      "destination": "comparison/4-candidate-e1.tsv",
+      "sha256": "5040dc2ac308854ae1fd9c30b2eec66a3e7ec748a0e01da870fa9db6a4000557"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e1-before.txt",
+      "destination": "comparison/5-baseline-e1-before.txt",
+      "sha256": "ca5b74cdea16ce4d8f441d1948e74ae7a3298a155ab597e654fdef1de7a41753"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e4-before.txt",
+      "destination": "comparison/6-baseline-e4-before.txt",
+      "sha256": "1c248ad01d522bd4e83795d43c27662adc736463b9783366d9e919ca9712bfbc"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e1.stderr",
+      "destination": "comparison/6-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e4.tsv",
+      "destination": "comparison/0-baseline-e4.tsv",
+      "sha256": "76a6a21f801ff3fe2bc3a25d332ad94c59cd59b9d3e497e432aa6fde1e2f04b2"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e1-after.txt",
+      "destination": "comparison/5-baseline-e1-after.txt",
+      "sha256": "ec1368f6642f0f95e09dc08b88b01c5e822f5fdf37ff71f4681976f31e57c4c7"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e1.tsv",
+      "destination": "comparison/0-baseline-e1.tsv",
+      "sha256": "112fdf82be61832212c0ffd3937cf73766ae5b5e06a8154374f3b4d92f33df3b"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e1.stderr",
+      "destination": "comparison/5-baseline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e4-before.txt",
+      "destination": "comparison/4-candidate-e4-before.txt",
+      "sha256": "61b16fb9f181cfb52dae40b5295a8bef74c4ec5e3c98534d5acf9f53d677dd7f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/0-baseline-e4-after.txt",
+      "destination": "comparison/0-baseline-e4-after.txt",
+      "sha256": "0cfe01f5e52f37b3d7ffa17f16fe717f9e573d8aea5b484926ea9a21524c6ed2"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/5-baseline-e4-before.txt",
+      "destination": "comparison/5-baseline-e4-before.txt",
+      "sha256": "a18c8bbad5a24b0c2d9831a2699d3ebec12107bf46f23a9558d7386cc66af2e6"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/receipt.json",
+      "destination": "comparison/receipt.json",
+      "sha256": "07de8a3727d5a22d68304dbf7e081e0931d02f8247d454a502f305f1cc1cf13a"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e4.tsv",
+      "destination": "comparison/4-candidate-e4.tsv",
+      "sha256": "d9822b942afbbca4b991d85dfbd31259a875052b6c15bc7d18646ef6d81e3844"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/6-baseline-e1-before.txt",
+      "destination": "comparison/6-baseline-e1-before.txt",
+      "sha256": "b091640131c7cc294ea59dd85b7c0b21493137cc00bcd893b8c393467bc92596"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/comparison/4-candidate-e1-after.txt",
+      "destination": "comparison/4-candidate-e1-after.txt",
+      "sha256": "9edd31024de7e18d32c3befcf4bc7f622e664c0522f3d5a498e4a07bb3d670d0"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/Cargo.lock",
+      "destination": "baseline/source/Cargo.lock",
+      "sha256": "a8a38545e58d75775fbc6867391a85bfb1c2dbf92a1fe8f7394330d5b2e5da1e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs",
+      "destination": "baseline/source/crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs",
+      "sha256": "3dacee3acffe825b98dd49857088fc07982c60f186c223f7c24084d54b1929b4"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py",
+      "destination": "baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py",
+      "sha256": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin",
+      "destination": "baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin",
+      "sha256": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto",
+      "destination": "baseline/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto",
+      "sha256": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-session/benches/README.md",
+      "destination": "baseline/source/crates/onnx-runtime-session/benches/README.md",
+      "sha256": "683ab07e2d6753d41b561201f76ab901d51a2782989de5fe2df9f4647e7fdb64"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-session/benches/workspace_loan.rs",
+      "destination": "baseline/source/crates/onnx-runtime-session/benches/workspace_loan.rs",
+      "sha256": "d7cc8cd99acf43626682cd308c29fe5174e549ac6dc3e2566cfb7da90c807d7a"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/source/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs",
+      "destination": "baseline/source/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs",
+      "sha256": "23b7549019740e1251e3db287624e560d82bc656be2f46da25028c7e5fa2495d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/Cargo.lock",
+      "destination": "candidate/source/Cargo.lock",
+      "sha256": "a8a38545e58d75775fbc6867391a85bfb1c2dbf92a1fe8f7394330d5b2e5da1e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-ep-cpu/tests/qmoe_transient_allocations.rs",
+      "destination": "candidate/source/crates/onnx-runtime-ep-cpu/tests/qmoe_transient_allocations.rs",
+      "sha256": "ce0fd0e3c041952e371d04e2907d25e758cb25edff3c60c803a6f7f1b21f4a59"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs",
+      "destination": "candidate/source/crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs",
+      "sha256": "1b3d4cd3fa4c44d0072434a287670fb2247a7c6e4d3c03b508680bd4b231cf1f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py",
+      "destination": "candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/generate.py",
+      "sha256": "0987f096166d170ede7028240d26d1c3fdc919f4aec5c42fa08786a85d38121d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin",
+      "destination": "candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/weights.bin",
+      "sha256": "7c6f01c549cd80cce725dbee8c61cc2df0679306ad539e5495b18260e23adbb2"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto",
+      "destination": "candidate/source/crates/onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto",
+      "sha256": "c69fa33e734b1d80e7f1a76a555069a006a2c10490b15594a132cad31f14bb32"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-session/benches/README.md",
+      "destination": "candidate/source/crates/onnx-runtime-session/benches/README.md",
+      "sha256": "683ab07e2d6753d41b561201f76ab901d51a2782989de5fe2df9f4647e7fdb64"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-session/benches/workspace_loan.rs",
+      "destination": "candidate/source/crates/onnx-runtime-session/benches/workspace_loan.rs",
+      "sha256": "d7cc8cd99acf43626682cd308c29fe5174e549ac6dc3e2566cfb7da90c807d7a"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/source/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs",
+      "destination": "candidate/source/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs",
+      "sha256": "23b7549019740e1251e3db287624e560d82bc656be2f46da25028c7e5fa2495d"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/inline-e4.stderr",
+      "destination": "harness-smoke/inline-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/mmap-e4.stdout",
+      "destination": "harness-smoke/mmap-e4.stdout",
+      "sha256": "38857075cd9fde7438a3901841906b9f0e2f5e81a178f6cab6be6e98834cffea"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/build.stdout",
+      "destination": "harness-smoke/build.stdout",
+      "sha256": "2c3531f9fe6530aff0464e802b8a8bcb7cbbe061475d618f6ebeb926b44c5f86"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/clippy.stderr",
+      "destination": "harness-smoke/clippy.stderr",
+      "sha256": "f9d4e0cef6269f5ec4af8bc466a3f8e7f6570bbe10dfb5d0b214467e5cd900c3"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/mmap-e4.stderr",
+      "destination": "harness-smoke/mmap-e4.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/clippy.stdout",
+      "destination": "harness-smoke/clippy.stdout",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/build.stderr",
+      "destination": "harness-smoke/build.stderr",
+      "sha256": "f7bb3c8dc1b9ac47f1926abb312bdc31d967dac878f3c317ba390d4bfa64c47f"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/inline-e4.stdout",
+      "destination": "harness-smoke/inline-e4.stdout",
+      "sha256": "e491cd2c98577fdfa4f05bdad28b08661668f389de265161a4df399c446aecc5"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/inline-e1.stdout",
+      "destination": "harness-smoke/inline-e1.stdout",
+      "sha256": "66e72e66e62591446bdcc30f92958b213b5c61cc82dcbccf5c1fc507db78589e"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/mmap-e1.stderr",
+      "destination": "harness-smoke/mmap-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/fmt.stdout",
+      "destination": "harness-smoke/fmt.stdout",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/fmt.stderr",
+      "destination": "harness-smoke/fmt.stderr",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/mmap-e1.stdout",
+      "destination": "harness-smoke/mmap-e1.stdout",
+      "sha256": "697715772fdd3e8bbf6fa4bc28729816a36ef30a656a564fbd4a31922bcaa59c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/inline-e1.stderr",
+      "destination": "harness-smoke/inline-e1.stderr",
+      "sha256": "31609b12bbbde01181c861ddb3fd14e55669b2b40a3f64df89418ccb9213391c"
+    },
+    {
+      "source": "/tmp/nxrt-qmoe-source-harness-smoke-v1/receipt.json",
+      "destination": "harness-smoke/receipt.json",
+      "sha256": "8e63b263b989e0fa4e40b80b29d46b773a19f65f16e75432bab2b1ac1aa77574"
+    }
+  ],
+  "omitted_copied_executables": [
+    {
+      "path": "/tmp/nxrt-qmoe-uncached-window-study-v1/candidate/probe-bin",
+      "sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+      "size": 15897040
+    },
+    {
+      "path": "/tmp/nxrt-qmoe-uncached-window-study-v1/baseline/probe-bin",
+      "sha256": "db25fc7043a058cb044f2ebaa77c585ee957926eaa246006dd983ebd02a5839c",
+      "size": 15896736
+    },
+    {
+      "path": "/tmp/nxrt-qmoe-source-harness-smoke-v1/probe-bin",
+      "sha256": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71",
+      "size": 15897040
+    }
+  ],
+  "shared_target_preserved": true,
+  "model_and_sdk_preserved": true
+}

@@ -1,0 +1,264 @@
+diff --git a/crates/onnx-runtime-session/benches/README.md b/crates/onnx-runtime-session/benches/README.md
+index 210c91745..17c189fe8 100644
+--- a/crates/onnx-runtime-session/benches/README.md
++++ b/crates/onnx-runtime-session/benches/README.md
+@@ -113,22 +113,37 @@ same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
+ rules. Preserve every observation, source identity and before/after host snapshot.
+ No allocator/retention/worker/cache policy changes belong in this cohort.
+ 
+-`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE
+-Session from the checked-in four-token/four-expert fixture. They require
+-`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the
+-process environment. The first case selects one expert (unchanged-path control);
+-the second selects four. TSV k/n mean selected experts/tokens in this protocol.
++`--qmoe-transient=1` and `--qmoe-transient=4` time a real QMoE Session
++from the checked-in four-token/four-expert fixture. Also explicitly select
++`--qmoe-source=mmap` with `ONNX_GENAI_WEIGHT_OFFLOAD=1`, or
++`--qmoe-source=inline` with `ONNX_GENAI_WEIGHT_OFFLOAD=0`. Both require
++`ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0`. Inline mode converts the same fixture
++bytes into immutable inline banks before constructing the timed session; it
++exercises the uncached transient path rather than mmap offload bookkeeping.
++The first expert case selects one group (non-window control); the second selects
++four. TSV k/n mean selected experts/tokens. Timed labels distinguish
++`qmoe_serial_run_and_output_drop` (mmap) from
++`qmoe_inline_run_and_output_drop` (inline); the case contract also records source.
+ Each invocation includes Session run, decoding, computation and output drop.
+-Mapping, immutable inputs, authority creation and warmup are outside timing.
+-A separate inline-weight resident run verifies the arithmetic; the emitted
+-output bits must also agree across implementation builds.
++Mapping, source conversion, immutable inputs, authority creation and warmup are
++outside timing. A resident run with unlimited headroom provides reference bits;
++in inline mode this is the same storage/arithmetic path, not an independent
++arithmetic oracle. Emitted output bits must also agree across implementation builds.
+ 
+ The timed governor is the production LedgerGovernor, without observer atomics.
+ The pool's discovered retained physical workspace is funded alongside exactly
+ one complete 2,048-byte expert payload. Constant source/shape and stable pool
+-owners/charges are checked outside timing, as are route counts, source traffic,
+-zero retained cache and the single-payload residency bound. Teardown must return
+-all observed charges. These fixture measurements do not establish model
+-throughput or removal of decoded Vec allocation. Use distinct verified parent
+-and candidate executables, two repetitions per sample, scalar brackets and the
+-same eight-position paired protocol; retain all samples and unresolved results.
++owners/charges are checked outside timing. Mmap mode additionally checks route
++counts, source traffic, zero retained cache and the single-payload residency
++bound. Inline mode instead rejects any change to offload traffic/cache/residency
++bookkeeping (excluding independent OS process counters). These metrics do not
++observe every inline payload: source eligibility and callback counts require
++separate behavior tests. Teardown must return all observed charges.
++
++For a quick validation, build `workspace_loan` and run its executable with
++`--smoke --qmoe-transient=4 --qmoe-source=inline` under the matching environment.
++Smoke is not timing evidence. These fixture measurements do not establish full
++model throughput or isolate quota/Mutex costs from decoded backing reuse. Use
++identical harness bytes in distinct verified parent and candidate builds,
++two repetitions per sample, scalar brackets and the same eight-position paired
++protocol; retain all samples and unresolved results.
+diff --git a/crates/onnx-runtime-session/benches/workspace_loan.rs b/crates/onnx-runtime-session/benches/workspace_loan.rs
+index 25e915c56..95326a70a 100644
+--- a/crates/onnx-runtime-session/benches/workspace_loan.rs
++++ b/crates/onnx-runtime-session/benches/workspace_loan.rs
+@@ -858,6 +858,9 @@ fn main() {
+             selected.parse().expect("--qmoe-transient must be 1 or 4"),
+             samples,
+             smoke,
++            std::env::args().find_map(|arg| arg.strip_prefix("--qmoe-source=").map(str::to_owned))
++                .expect("QMoE benchmark requires --qmoe-source=mmap or --qmoe-source=inline; also set ONNX_GENAI_WEIGHT_OFFLOAD to 1 or 0 respectively")
++                .parse().expect("invalid --qmoe-source; use mmap or inline"),
+         );
+         return;
+     }
+diff --git a/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs b/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs
+index e3c19e163..6e555ecb6 100644
+--- a/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs
++++ b/crates/onnx-runtime-session/benches/workspace_loan/qmoe_transient.rs
+@@ -1,4 +1,4 @@
+-//! A real mmap QMoE Session boundary, using the production governor in timing.
++//! A real QMoE Session boundary with explicit weight provenance and production funding.
+ use super::*;
+ use onnx_runtime_loader::{WeightStore, load_model_with_weights};
+ use onnx_runtime_session::{InferenceSession, Tensor as SessionTensor};
+@@ -35,14 +35,55 @@ fn resources(
+     (provider, governor, pool, manager)
+ }
+ 
+-pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Source {
++    Mmap,
++    Inline,
++}
++impl std::str::FromStr for Source {
++    type Err = &'static str;
++    fn from_str(value: &str) -> Result<Self, Self::Err> {
++        match value {
++            "mmap" => Ok(Self::Mmap),
++            "inline" => Ok(Self::Inline),
++            _ => Err(
++                "--qmoe-source must be mmap or inline; select the actual weight provenance to benchmark",
++            ),
++        }
++    }
++}
++impl Source {
++    fn label(self) -> &'static str {
++        match self {
++            Self::Mmap => "mmap",
++            Self::Inline => "inline",
++        }
++    }
++    fn offload(self) -> &'static str {
++        match self {
++            Self::Mmap => "1",
++            Self::Inline => "0",
++        }
++    }
++    fn timed_case(self) -> &'static str {
++        match self {
++            Self::Mmap => "qmoe_serial_run_and_output_drop",
++            Self::Inline => "qmoe_inline_run_and_output_drop",
++        }
++    }
++}
++
++pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) {
+     assert!(
+         [1, 4].contains(&selected),
+         "--qmoe-transient selects 1 or 4 fixture experts"
+     );
+     assert_eq!(
+         std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD").as_deref(),
+-        Ok("1")
++        Ok(source.offload()),
++        "set ONNX_GENAI_WEIGHT_OFFLOAD={} for --qmoe-source={}",
++        source.offload(),
++        source.label()
+     );
+     assert_eq!(
+         std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH").as_deref(),
+@@ -91,8 +132,9 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+         )
+         .unwrap()
+     };
+-    // Independent resident arithmetic oracle: identical bytes become inline,
+-    // so this graph cannot enter the mmap route-first admission path.
++    // Resident arithmetic reference with unlimited headroom, outside timing.
++    // For inline timing this uses the same storage path, not an independent
++    // arithmetic implementation; cross-build output bits must also agree.
+     let mut resident = graph.clone();
+     for weight in resident.initializers.values_mut() {
+         *weight = WeightRef::Inline(
+@@ -105,7 +147,11 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+         );
+     }
+     let (provider, governor, pool, manager) = resources(u64::MAX);
+-    let mut reference = build(resident, Arc::new(WeightStore::new()), provider.clone());
++    let mut reference = build(
++        resident.clone(),
++        Arc::new(WeightStore::new()),
++        provider.clone(),
++    );
+     let expected = reference.run(&inputs).unwrap()[0]
+         .try_as_slice_f32()
+         .unwrap()
+@@ -116,6 +162,18 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+     pool.trim_idle(u64::MAX).unwrap();
+     assert_eq!(governor.used(Tier::Host), 0);
+     assert_eq!(manager.process_used(Tier::Host), 0);
++    let (graph, store) = match source {
++        Source::Mmap => (graph, store),
++        Source::Inline => (resident, Arc::new(WeightStore::new())),
++    };
++    assert!(
++        graph.initializers.values().all(|weight| match source {
++            Source::Mmap => matches!(weight, WeightRef::External { .. }),
++            Source::Inline => matches!(weight, WeightRef::Inline(_)),
++        }),
++        "timed graph must match --qmoe-source={}",
++        source.label()
++    );
+     let (provider, governor, pool, manager) = resources(u64::MAX);
+     let mut probe = build(graph.clone(), store.clone(), provider.clone());
+     drop(probe.run(&inputs).unwrap());
+@@ -138,7 +196,7 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+     let ids = workspace_ids(&manager);
+     assert!(!ids.is_empty());
+     {
+-        let before = onnx_runtime_ep_cpu::weight_offload_stats();
++        let mut before = onnx_runtime_ep_cpu::weight_offload_stats();
+         let outputs = session.run(&inputs).unwrap();
+         let actual = outputs[0].try_as_slice_f32().unwrap();
+         assert_eq!(
+@@ -151,30 +209,44 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+             actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+         );
+         drop(outputs);
+-        let after = onnx_runtime_ep_cpu::weight_offload_stats();
+-        assert_eq!(after.layer_executions - before.layer_executions, 1);
+-        assert_eq!(
+-            after.unique_experts_per_batch - before.unique_experts_per_batch,
+-            selected as u64
+-        );
+-        assert_eq!(
+-            after.bytes_read_from_mmap - before.bytes_read_from_mmap,
+-            (selected * source_per_expert) as u64
+-        );
+-        assert_eq!(
+-            after.host_cache_misses - before.host_cache_misses,
+-            selected as u64
+-        );
+-        assert_eq!(after.host_cache_hits, before.host_cache_hits);
+-        assert_eq!(after.peak_dequantized_experts, 1);
+-        assert_eq!(after.owned_host_cache_bytes, 0);
+-        assert_eq!(after.host_cache_budget_bytes, 0);
++        let mut after = onnx_runtime_ep_cpu::weight_offload_stats();
++        match source {
++            Source::Mmap => {
++                assert_eq!(after.layer_executions - before.layer_executions, 1);
++                assert_eq!(
++                    after.unique_experts_per_batch - before.unique_experts_per_batch,
++                    selected as u64
++                );
++                assert_eq!(
++                    after.bytes_read_from_mmap - before.bytes_read_from_mmap,
++                    (selected * source_per_expert) as u64
++                );
++                assert_eq!(
++                    after.host_cache_misses - before.host_cache_misses,
++                    selected as u64
++                );
++                assert_eq!(after.host_cache_hits, before.host_cache_hits);
++                assert_eq!(after.peak_dequantized_experts, 1);
++                assert_eq!(after.owned_host_cache_bytes, 0);
++                assert_eq!(after.host_cache_budget_bytes, 0);
++            }
++            Source::Inline => {
++                // OS counters change independently of offload bookkeeping.
++                before.linux_process = None;
++                after.linux_process = None;
++                assert_eq!(
++                    after, before,
++                    "inline execution must not fabricate offload traffic/cache/residency statistics"
++                );
++            }
++        }
+         assert_eq!(manager.process_used(Tier::Host), charged);
+         assert_eq!(governor.used(Tier::Host), charged);
+         assert_eq!(workspace_ids(&manager), ids);
+     }
+     println!(
+-        "case\tqmoe_serial\t{selected}\t{ROWS}\tworkspace={charged}\tpayload={payload}\towners={ids:?}"
++        "case\tqmoe_serial\t{selected}\t{ROWS}\tworkspace={charged}\tpayload={payload}\towners={ids:?}\tsource={}",
++        source.label()
+     );
+     // No observer governor is present. Built-in production metrics remain
+     // part of both arms; all validation and output inspection is outside timing.
+@@ -182,7 +254,7 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool) {
+         scalar("qmoe_scalar_control", selected, ROWS, sample, smoke);
+         for _ in 0..2 {
+             timed(
+-                "qmoe_serial_run_and_output_drop",
++                source.timed_case(),
+                 selected,
+                 ROWS,
+                 sample,
