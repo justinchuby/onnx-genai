@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "prompt_template": "{% if prompt %}tok18 {{ prompt }} tok19 {% endif %}tok20 tok21 tok22",
+  "languages": {
+    "kind": "any"
+  },
+  "prompt_conditioning": true,
+  "response_template": {
+    "version": 1,
+    "start_anchor": "tok22",
+    "fields": {
+      "content": {
+        "open": "tok16 ",
+        "close": " tok17",
+        "optional": false
+      }
+    },
+    "preserved_tokens": [
+      "tok16",
+      "tok17"
+    ]
+  }
+}

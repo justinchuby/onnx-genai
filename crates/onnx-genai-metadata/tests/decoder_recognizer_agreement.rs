@@ -122,6 +122,14 @@ const MATRIX: &[Row] = &[
         None,
     ),
     row(
+        "tests/fixtures/onnx_genai_workflows/transcription_role_layout/inference_metadata.yaml",
+        2,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
         "tests/fixtures/onnx_genai_workflows/audio_waveform/inference_metadata.yaml",
         2,
         Composite,

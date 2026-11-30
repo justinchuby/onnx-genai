@@ -1318,3 +1318,16 @@ metadata precedence, typed order and identity, disabled new calls, buffered/SSE
 text and usage, invalid flag/reference refusal and same-router retry. Source
 links require an execution receipt for the revision being evaluated; they do
 not establish the full model/device or reconnect compatibility matrix.
+
+
+### Model-authored ASR context roles
+
+The existing version-1 `transcription_config.json.prompt_template` owns the
+complete decoder serialization. It can condition in a system turn, omit that
+turn for absent/empty context, leave the user turn audio-only, and deliberately
+avoid language text/control insertion. No family/marker detector or extra wire
+field is required. See [explicit ASR layouts](TRANSCRIPTION.md#explicit-system-context-and-audio-only-user-layouts)
+for the b12864 comparison and position-sensitive Native Engine/multipart JSON/SSE
+source definitions. Those fixtures establish authored layout propagation and
+waveform-dependent inference, not external model ASR/language-recognition quality
+or an unexecuted general-format/device cross-product.

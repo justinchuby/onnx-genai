@@ -1,0 +1,52 @@
+ir_version: 11
+opset_import { domain: "" version: 24 }
+graph { name: "declared_asr_role_layout_head"
+node { input: "prompt" input: "tail_indices" output: "tail" op_type: "Gather" attribute { name: "axis" i: 1 type: INT } }
+node { input: "tail" input: "expected_user" output: "tail.equal" op_type: "Equal" }
+node { input: "tail.equal" output: "tail.int" op_type: "Cast" attribute { name: "to" i: 7 type: INT } }
+node { input: "tail.int" output: "tail.matches" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "tail.matches" input: "three" output: "tail.ok" op_type: "Equal" }
+node { input: "prompt" output: "prompt.shape" op_type: "Shape" }
+node { input: "prompt.shape" input: "one" output: "length" op_type: "Gather" }
+node { input: "length" input: "three" output: "no_context" op_type: "Equal" }
+node { input: "length" input: "five" output: "has_prefix" op_type: "GreaterOrEqual" }
+node { input: "prompt" input: "zero" output: "first" op_type: "Gather" attribute { name: "axis" i: 1 type: INT } }
+node { input: "first" input: "system_open" output: "first.ok" op_type: "Equal" }
+node { input: "length" input: "four" output: "system_end_index" op_type: "Sub" }
+node { input: "prompt" input: "system_end_index" output: "system_end" op_type: "Gather" attribute { name: "axis" i: 1 type: INT } }
+node { input: "system_end" input: "system_close" output: "end.ok" op_type: "Equal" }
+node { input: "first.ok" input: "end.ok" output: "prefix.markers" op_type: "And" }
+node { input: "prefix.markers" input: "has_prefix" output: "prefix.ok" op_type: "And" }
+node { input: "no_context" input: "prefix.ok" output: "context.ok" op_type: "Or" }
+node { input: "tail.ok" input: "context.ok" output: "layout.ok" op_type: "And" }
+node { input: "features" output: "audio.mean" op_type: "ReduceMean" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "audio.mean" input: "threshold" output: "is_silent" op_type: "Less" }
+node { input: "prompt" input: "one" output: "context.first" op_type: "Gather" attribute { name: "axis" i: 1 type: INT } }
+node { input: "context.first" input: "context_id" output: "context.matches" op_type: "Equal" }
+node { input: "context.matches" input: "has_prefix" output: "context.active" op_type: "And" }
+node { input: "is_silent" input: "context.active" output: "conditioned.silence" op_type: "Xor" }
+node { input: "conditioned.silence" output: "audio.offset" op_type: "Cast" attribute { name: "to" i: 7 type: INT } }
+node { input: "audio.offset" input: "hello_id" output: "audio.token" op_type: "Add" }
+node { input: "layout.ok" input: "audio.token" input: "invalid_id" output: "token" op_type: "Where" }
+node { input: "token" input: "axes" output: "middle" op_type: "Unsqueeze" }
+node { input: "open" input: "middle" input: "close" output: "tokens" op_type: "Concat" attribute { name: "axis" i: 1 type: INT } }
+initializer { name: "tail_indices" data_type: 7 dims: 3 int64_data: -3 int64_data: -2 int64_data: -1 }
+initializer { name: "expected_user" data_type: 7 dims: 1 dims: 3 int64_data: 20 int64_data: 21 int64_data: 22 }
+initializer { name: "zero" data_type: 7 int64_data: 0 }
+initializer { name: "one" data_type: 7 int64_data: 1 }
+initializer { name: "three" data_type: 7 int64_data: 3 }
+initializer { name: "four" data_type: 7 int64_data: 4 }
+initializer { name: "five" data_type: 7 int64_data: 5 }
+initializer { name: "system_open" data_type: 7 int64_data: 18 }
+initializer { name: "system_close" data_type: 7 int64_data: 19 }
+initializer { name: "threshold" data_type: 1 float_data: -9 }
+initializer { name: "hello_id" data_type: 7 int64_data: 4 }
+initializer { name: "context_id" data_type: 7 int64_data: 31 }
+initializer { name: "invalid_id" data_type: 7 int64_data: 10 }
+initializer { name: "axes" data_type: 7 dims: 1 int64_data: 0 }
+initializer { name: "open" data_type: 7 dims: 1 dims: 1 int64_data: 16 }
+initializer { name: "close" data_type: 7 dims: 1 dims: 1 int64_data: 17 }
+input { name: "features" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 7 } dim { dim_value: 4 } } } } }
+input { name: "prompt" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "prompt_tokens" } } } } }
+output { name: "tokens" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_value: 3 } } } } }
+}

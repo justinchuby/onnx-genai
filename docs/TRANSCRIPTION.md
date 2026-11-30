@@ -185,6 +185,43 @@ insertion and enables registered special-token parsing. Languages may declare
 match exactly; the template owns any case conversion or control-token mapping.
 `prompt_conditioning` defaults to false. Undeclared conditioning fails before SSE.
 
+### Explicit system context and audio-only user layouts
+
+`prompt_template` authors the **complete serialized decoder prompt**, including
+role boundaries and the audio placeholder. It is not appended to a server-made
+user message. For a model whose contract places optional context in a system
+turn and only audio in a user turn, the author can declare, for example:
+
+```json
+{
+  "version": 1,
+  "prompt_template": "{% if prompt %}<system>{{ prompt }}</system>{% endif %}<user><audio/></user><assistant>",
+  "languages": {"kind": "any"},
+  "prompt_conditioning": true
+}
+```
+
+Those spellings are illustrative model facts, not universally recognized tokens.
+The package supplies its actual role serialization and audio-input binding.
+Absent or explicitly empty context omits the conditional system turn. A supplied
+language is available to Jinja; this example deliberately leaves it unused, so
+no language text/control token is added. `languages.kind: any` permits input,
+not automatic language detection by the server. Models that condition on a
+language must author that behavior in their template. Unsupported conditioning
+still refuses before SSE, and the same prompt byte/token/fuel limits apply.
+
+This existing metadata capability covers the layout corrected upstream in
+[llama.cpp b12864](https://github.com/ggml-org/llama.cpp/commit/2924a0e26b10f75e3f970443d5fca204cea4cae1).
+nxrt does not identify a model family or inspect marker substrings to select a
+preset. The `transcription_role_layout` fixture uses arbitrary declared role IDs:
+its Native graph distinguishes moving the **same token multiset** across the
+system/user boundary and independently responds to both context content and real waveform features.
+Engine and multipart JSON/SSE definitions verify optional/empty context, no
+implicit language append, framing/usage, and conditioning/budget refusal followed
+by corrected retry. These are synthetic layout/data-flow checks; natural-language
+ASR accuracy, real external-model weights, automatic language identification and
+broader model/device/CLI/browser acceptance need their own receipts.
+
 An omitted `response_template` returns raw decoded text. A declaration uses the
 same response-boundary parser and tokenizer framing policy as ordinary generated
 responses. Only its `content` channel becomes the transcript; markers, reasoning
