@@ -195,12 +195,46 @@ impl SourceOverrides {
     }
 }
 
+/// Router children render the retained key map; a standalone executable uses
+/// its ordered direct invocation. Hub artifact metadata decides preset routing.
+#[derive(Default)]
+pub(crate) enum StartupOutputMode {
+    #[default]
+    Router,
+    Direct(Option<crate::startup_constraint_arg::CapturedConstraint>),
+}
+impl StartupOutputMode {
+    fn model_runtime(
+        &self,
+        options: &crate::model_preset::PresetOptions,
+    ) -> anyhow::Result<crate::ModelPresetRuntime> {
+        match self {
+            Self::Router => crate::ModelPresetRuntime::resolve(options),
+            Self::Direct(selected) => {
+                crate::ModelPresetRuntime::resolve_direct(options, selected.as_ref())
+            }
+        }
+    }
+    fn catalog_runtime(
+        &self,
+        options: &crate::model_preset::PresetOptions,
+    ) -> anyhow::Result<crate::ModelPresetRuntime> {
+        match self {
+            Self::Router => crate::ModelPresetRuntime::catalog_defaults(options),
+            Self::Direct(selected) => {
+                crate::ModelPresetRuntime::resolve_direct(options, selected.as_ref())
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StartupSources {
     pub(crate) hf_repo: Option<String>,
     pub(crate) hf_file: Option<String>,
     pub(crate) alias: Option<String>,
     pub(crate) preset_path: Option<std::path::PathBuf>,
+    pub(crate) output_mode: StartupOutputMode,
     #[cfg(test)]
     pub(crate) hub: Option<crate::model_hub::HubClient>,
 }
@@ -293,7 +327,7 @@ fn base_options(base: Option<&CatalogBase>, id: &str) -> crate::model_preset::Pr
 }
 
 enum PreparedSource {
-    Local(crate::ModelSpec),
+    Local(Box<crate::ModelSpec>),
     Remote(crate::model_hub::HubModel),
 }
 struct PreparedModel {
@@ -360,7 +394,7 @@ fn prepare_declaration(
         spec.path = path;
         spec.eager = eager(&options)?;
         spec.preset = Some(runtime.clone());
-        PreparedSource::Local(spec)
+        PreparedSource::Local(Box::new(spec))
     };
     Ok(PreparedModel {
         id: id.into(),
@@ -400,11 +434,12 @@ fn configure_catalog_defaults(
     state: &crate::AppState,
     presets: &crate::model_preset::ModelPresets,
     invocation: &crate::model_preset::PresetOptions,
+    output_mode: &StartupOutputMode,
 ) -> anyhow::Result<()> {
     let defaults = presets.cascade(&Default::default(), invocation);
     state
         .registry
-        .set_startup_defaults(crate::ModelPresetRuntime::resolve(&defaults)?)?;
+        .set_startup_defaults(output_mode.catalog_runtime(&defaults)?)?;
     state
         .registry
         .set_startup_source_defaults(SourceOverrides::from_options(&defaults)?)?;
@@ -417,7 +452,7 @@ fn install_preset_catalog(
     invocation: &crate::model_preset::PresetOptions,
 ) -> anyhow::Result<Vec<String>> {
     use std::collections::{BTreeMap, BTreeSet};
-    configure_catalog_defaults(state, presets, invocation)?;
+    configure_catalog_defaults(state, presets, invocation, &StartupOutputMode::Router)?;
     let mut bases = BTreeMap::new();
     let mut names = BTreeSet::new();
     for package in state.registry.cached_packages()? {
@@ -471,7 +506,7 @@ fn install_preset_catalog(
                 }
                 state
                     .registry
-                    .register_startup_preset(spec, None, deduplicate)?;
+                    .register_startup_preset(*spec, None, deduplicate)?;
             }
             PreparedSource::Remote(request) => {
                 anyhow::ensure!(
@@ -506,6 +541,7 @@ pub(crate) async fn prepare_catalog(
         hf_file,
         alias,
         preset_path,
+        output_mode,
         #[cfg(test)]
         hub,
     } = sources;
@@ -536,12 +572,12 @@ pub(crate) async fn prepare_catalog(
                         "preset [{id}] uses a remote source but --model-cache-dir is absent; configure an owned cache before starting the router"
                     )
                 };
-                specs.push(spec);
+                specs.push(*spec);
             }
         }
     } else {
         for spec in &mut specs {
-            spec.preset = Some(crate::ModelPresetRuntime::resolve(invocation)?);
+            spec.preset = Some(output_mode.model_runtime(invocation)?);
         }
     }
     anyhow::ensure!(
@@ -565,16 +601,16 @@ pub(crate) async fn prepare_catalog(
         if state.model_manager.is_some() {
             eager_ids = install_preset_catalog(&state, local_base, presets, invocation)?;
         } else {
-            configure_catalog_defaults(&state, presets, invocation)?;
+            configure_catalog_defaults(&state, presets, invocation, &StartupOutputMode::Router)?;
         }
     } else if hf_repo.is_none() {
         // Cache-only startup retains cache provenance; source overrides are
         // materialized lazily for existing and subsequently published models.
-        configure_catalog_defaults(&state, &empty, invocation)?;
+        configure_catalog_defaults(&state, &empty, invocation, &output_mode)?;
     } else {
         state
             .registry
-            .set_startup_defaults(crate::ModelPresetRuntime::resolve(invocation)?)?;
+            .set_startup_defaults(crate::ModelPresetRuntime::catalog_defaults(invocation)?)?;
     }
     if let Some(repository) = hf_repo {
         let manager = state.model_manager.as_ref().context("--hf-repo requires --model-cache-dir; choose an operator-owned cache directory for pinned resumable downloads")?;
@@ -596,7 +632,9 @@ pub(crate) async fn prepare_catalog(
         } else {
             let mut spec = package.executable_spec().context("startup Hub artifact download succeeded, but this source cannot execute; export an authored ONNX package or select a preset repository")?;
             spec.id = alias.unwrap_or_else(|| package.id().to_owned());
-            spec.preset = Some(crate::ModelPresetRuntime::resolve(invocation)?);
+            let runtime = output_mode.model_runtime(invocation)?;
+            state.registry.set_startup_defaults(runtime.clone())?;
+            spec.preset = Some(runtime);
             let id = spec.id.clone();
             state
                 .registry
@@ -1263,6 +1301,100 @@ mod tests {
                 .filter(|path| path.contains("/resolve/"))
                 .all(|path| path.ends_with("/preset.ini"))
         );
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_hub_artifact_kind_selects_direct_argv_or_router_callbacks() {
+        use clap::{CommandFactory, FromArgMatches};
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: crate::ServeArgs,
+        }
+        let authored = crate::preset_native_decoder::build();
+        let fixture = authored.path();
+        let native = [
+            "inference_metadata.yaml",
+            "model.onnx.textproto",
+            "tokenizer.json",
+        ]
+        .into_iter()
+        .map(|name| (name.into(), std::fs::read(fixture.join(name)).unwrap()))
+        .collect();
+        let hub=source_hub(BTreeMap::from([("owner/native".into(),native),("owner/preset".into(),BTreeMap::from([("preset.ini".into(),b"[*]\nbackend=native\ndevice=cpu\n[served]\nhf-repo=owner/native\nload-on-startup=true\n".to_vec())]))])).await;
+        for (repository, last_grammar, id, is_router) in [
+            ("owner/native", r#"root ::= "world""#, "owner/native", false),
+            ("owner/preset", "root ::= ?", "served", true),
+        ] {
+            let matches = Cli::command()
+                .try_get_matches_from([
+                    "test",
+                    "--hf-repo",
+                    repository,
+                    "--json-schema",
+                    "{}",
+                    "--grammar",
+                    last_grammar,
+                ])
+                .unwrap();
+            let args = Cli::from_arg_matches(&matches).unwrap().serve;
+            let selected = args.output.selected_callback();
+            let invocation = crate::ServeInvocation::from_matches(args, &matches).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let cfg = crate::ServerConfig {
+                parallel: crate::ParallelWorkerCount::ONE,
+                engine_config: onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..config(root.path())
+            };
+            let state = prepare_catalog(
+                Vec::new(),
+                cfg,
+                StartupSources {
+                    hf_repo: Some(repository.into()),
+                    output_mode: StartupOutputMode::Direct(selected),
+                    hub: Some(hub.client.clone()),
+                    ..Default::default()
+                },
+                &invocation.options,
+            )
+            .await
+            .unwrap();
+            let handle = state.registry.lookup_loaded(id).unwrap().unwrap();
+            if is_router {
+                assert_eq!(
+                    handle
+                        .output_constraint
+                        .as_ref()
+                        .unwrap()
+                        .advertised_parameter(),
+                    ("json_schema", json!({}))
+                );
+            } else {
+                assert_eq!(
+                    handle
+                        .output_constraint
+                        .as_ref()
+                        .unwrap()
+                        .advertised_parameter(),
+                    ("grammar", json!(last_grammar))
+                );
+                let (status, output) = call(
+                    crate::app(state.clone()),
+                    "POST",
+                    "/completion",
+                    json!({"model":id,"prompt":[0],"n_predict":1,"return_tokens":true,"logit_bias":{"0":-1000,"1":-1000,"2":-1000,"3":-1000,"4":1000}}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{output}");
+                assert_eq!(output["tokens"], json!([5]));
+                assert_eq!(output["content"], "world");
+            }
+        }
     }
 
     #[cfg(feature = "native-backend")]

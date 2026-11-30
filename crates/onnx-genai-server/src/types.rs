@@ -1184,6 +1184,15 @@ impl JsonSchemaDocument {
         }
     }
 
+    /// Startup sampler callbacks compile the authored schema directly. Chat
+    /// wire conversion applies its separate empty-object policy below.
+    pub(crate) fn into_raw_value(self) -> serde_json::Value {
+        match self {
+            Self::Boolean(value) => serde_json::Value::Bool(value),
+            Self::Object(object) => serde_json::Value::Object(object),
+        }
+    }
+
     pub(crate) fn resolved_value(&self) -> serde_json::Value {
         match self {
             Self::Boolean(value) => serde_json::Value::Bool(*value),
