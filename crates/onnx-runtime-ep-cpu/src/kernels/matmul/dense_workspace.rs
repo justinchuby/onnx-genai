@@ -65,6 +65,49 @@ impl Plan {
             native,
         }))
     }
+    /// Retain executable portable arithmetic if optional native packing cannot
+    /// be represented. Invalid matrix geometry/configuration still propagates.
+    pub(in crate::kernels) fn tiered(
+        backend: CpuBackend,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Self> {
+        match Self::optional(backend, m, k, n)? {
+            Some(plan) => Ok(plan),
+            None => Self::optional(CpuBackend::Generic, m, k, n)?.ok_or_else(||
+                EpError::KernelFailed("portable dense GEMM unexpectedly requires packing; fix the zero-panel capability before executing".into())),
+        }
+    }
+    pub(in crate::kernels) fn run_available(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        scratch: &mut ProjectionScratch<'_>,
+    ) -> Result<()> {
+        if self.region().size() <= scratch.capacity_bytes() {
+            self.run(a, b, c, scratch)
+        } else {
+            self.validate(a, b, c)?;
+            gemm_with_backend(CpuBackend::Generic, a, b, c, self.m, self.k, self.n)
+        }
+    }
+    fn validate(&self, a: &[f32], b: &[f32], c: &[f32]) -> Result<()> {
+        if a.len() < self.m * self.k || b.len() < self.k * self.n || c.len() != self.m * self.n {
+            return Err(EpError::KernelFailed(format!(
+                "dense GEMM [{}, {}] x [{}, {}] received A={} B={} C={}; bind complete matching matrices before execution",
+                self.m,
+                self.k,
+                self.k,
+                self.n,
+                a.len(),
+                b.len(),
+                c.len()
+            )));
+        }
+        Ok(())
+    }
     pub(in crate::kernels) fn region(&self) -> Layout {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Some(plan) = &self.native {
@@ -82,18 +125,7 @@ impl Plan {
         if self.m == 0 || self.n == 0 {
             return Ok(());
         }
-        if a.len() < self.m * self.k || b.len() < self.k * self.n || c.len() != self.m * self.n {
-            return Err(EpError::KernelFailed(format!(
-                "dense GEMM [{}, {}] x [{}, {}] received A={} B={} C={}; bind complete matching matrices before execution",
-                self.m,
-                self.k,
-                self.k,
-                self.n,
-                a.len(),
-                b.len(),
-                c.len()
-            )));
-        }
+        self.validate(a, b, c)?;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Some(plan) = &self.native {
             let storage = scratch.byte_storage(plan.allocation_layout().size())?;

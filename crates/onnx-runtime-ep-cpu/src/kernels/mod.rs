@@ -2900,7 +2900,7 @@ pub(crate) mod testutil {
                 )?
                 .require_ready()?;
             assert!(requirement.alignment <= std::mem::align_of::<u128>());
-            let mut backing = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+            let mut backing = vec![0u128; (requirement.capacity.preferred() as usize).div_ceil(16)];
             let workspace = (!backing.is_empty()).then(|| {
                 onnx_runtime_ep_api::WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),

@@ -24,7 +24,11 @@ use onnx_runtime_ir::{
 };
 use rayon::prelude::*;
 
-use super::{check_arity, matmul::MatMulKernel, to_dense_bytes, write_dense_bytes};
+use super::{
+    check_arity,
+    matmul::{MatMulKernel, operation::OperationPlan},
+    to_dense_bytes, write_dense_bytes,
+};
 #[cfg(test)]
 use crate::CpuCacheRetention;
 use crate::CpuMemoryResources;
@@ -710,6 +714,19 @@ impl Kernel for EinsumKernel {
         {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
+        if self.output_len != 0
+            && self.mode == EinsumExecutionMode::Optimized
+            && dtype == DataType::Float32
+            && matches!(
+                self.plan.planning_classification(),
+                EinsumPlanningClassification::Gemm(_)
+            )
+        {
+            let phase = self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?;
+            return Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                GemmWorkspacePlan::new(self.output_len, phase)?.requirement(),
+            ));
+        }
         let bytes_per_element = match self.mode {
             EinsumExecutionMode::GenericNative => accumulator_element_size(dtype),
             EinsumExecutionMode::Oracle
@@ -820,20 +837,9 @@ impl Kernel for EinsumKernel {
         )? {
             return Ok(preparation);
         }
-        // Materialization computes into the existing f32 canonical accumulator;
-        // it does not execute the half MatMul route and needs no panel lane.
-        let layout = AllocationLayout::array::<f32>(self.output_len).map_err(|_| {
-            geometry_overflow(
-                self.plan.equation(),
-                "materialized GEMM accumulator workspace",
-            )
-        })?;
+        let phase = self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
-                alignment: layout.align(),
-                ..WorkspaceRequirement::NONE
-            },
+            GemmWorkspacePlan::new(self.output_len, phase)?.requirement(),
         ))
     }
 
@@ -1855,6 +1861,16 @@ impl EinsumKernel {
         run(&[left_view, right_view], &mut [output_view]).map(Some)
     }
 
+    fn gemm_phase(&self, shapes: &[&[usize]]) -> Result<OperationPlan> {
+        let geometry = self.plan.resolve_concrete_gemm_geometry(shapes)
+            .map_err(|error| EpError::KernelFailed(format!("Einsum `{}` GEMM workspace geometry failed: {error}; provide matching concrete input shapes", self.plan.equation())))?
+            .ok_or_else(|| EpError::KernelFailed(format!("Einsum `{}` has no GEMM workspace geometry; use the resolved GEMM classification", self.plan.equation())))?;
+        OperationPlan::f32_shapes(
+            &[geometry.m(), geometry.k()],
+            &[geometry.k(), geometry.n()],
+            crate::backend::CpuBackend::auto_detect(),
+        )
+    }
     fn execute_gemm(
         &self,
         inputs: &[TensorView],
@@ -1897,15 +1913,11 @@ impl EinsumKernel {
                 &left_ordered,
                 &right_ordered,
                 |inputs, outputs| {
-                    self.matmul
-                        .execute_with_workspace(inputs, outputs, workspace)?;
-                    if matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16) {
-                        // Nested half execution can use panel scratch. Do not
-                        // report zero or charge the overprovisioned caller offer;
-                        // exact attribution needs the nested execution's plan.
-                        self.last_workspace_bytes
-                            .store(usize::MAX, Ordering::Relaxed);
-                    }
+                    let used = self
+                        .matmul
+                        .execute_with_workspace_usage(inputs, outputs, workspace)?;
+                    self.last_workspace_bytes
+                        .store(used.unwrap_or(usize::MAX), Ordering::Relaxed);
                     Ok(())
                 },
             )?
@@ -1931,6 +1943,14 @@ impl EinsumKernel {
         )
         .with_byte_offset(inputs[1].byte_offset)
         .with_backing(inputs[1].backing);
+        let workspace_plan = GemmWorkspacePlan::new(
+            self.output_len,
+            self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?,
+        )?;
+        let [accumulator, phase] = workspace_plan.bind(workspace)?;
+        // SAFETY: checked composite regions do not overlap; this capability
+        // cannot access the concurrently live canonical accumulator.
+        let mut execution = unsafe { workspace_plan.phase.bind(Some(phase)) }?;
         let left_dense = self.matmul.prepare_operand(0, &left_view)?;
         let right_dense = self.matmul.prepare_operand(1, &right_view)?;
         let materialized_input_bytes = [&left_dense, &right_dense]
@@ -1954,9 +1974,9 @@ impl EinsumKernel {
         let canonical_shape =
             flattened_gemm_shape(geometry.batch_shape(), geometry.m(), geometry.n());
         let canonical_len = checked_numel("GEMM output", &canonical_shape)?;
-        let workspace_bytes = canonical_len
-            .checked_mul(std::mem::size_of::<f32>())
-            .and_then(|bytes| bytes.checked_add(materialized_input_bytes))
+        let workspace_bytes = workspace_plan
+            .selected_bytes(workspace)
+            .checked_add(materialized_input_bytes)
             .ok_or_else(|| geometry_overflow(self.plan.equation(), "GEMM workspace"))?;
         self.last_workspace_bytes
             .store(workspace_bytes, Ordering::Relaxed);
@@ -1964,13 +1984,14 @@ impl EinsumKernel {
         // SAFETY: exclusive CPU workspace; MatMul currently forms initialized
         // f32 references, so its destination must be initialized before entry.
         unsafe {
-            with_zeroed_accumulator::<f32, _>(workspace, canonical_len, |f32_output| {
+            with_zeroed_accumulator::<f32, _>(Some(accumulator), canonical_len, |f32_output| {
                 self.matmul.execute_prepared_operands(
                     &left_dense,
                     &left_shape,
                     &right_dense,
                     &right_shape,
                     f32_output,
+                    &mut execution,
                 )?;
                 write_canonical_output(&self.plan, gemm, f32_output, &mut outputs[0])
             })
@@ -3072,6 +3093,63 @@ unsafe fn initialized<T>(storage: &[MaybeUninit<T>]) -> &[T] {
     unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), storage.len()) }
 }
 
+/// The canonical output remains live during packing and compute: these
+/// regions add, unlike attention's sequential maximum phase.
+struct GemmWorkspacePlan {
+    phase: OperationPlan,
+    minimum: WorkspaceLayout<2>,
+    preferred: WorkspaceLayout<2>,
+}
+impl GemmWorkspacePlan {
+    fn new(len: usize, phase: OperationPlan) -> Result<Self> {
+        let accumulator = AllocationLayout::array::<f32>(len).map_err(|_| {
+            EpError::KernelFailed(
+                "Einsum GEMM accumulator exceeds addressable storage; reduce the output dimensions"
+                    .into(),
+            )
+        })?;
+        let requirement = phase.requirement();
+        let zero = AllocationLayout::new::<()>();
+        let minimum = WorkspaceLayout::new([accumulator, zero])?;
+        let preferred = AllocationLayout::from_size_align(
+            requirement.capacity.preferred() as usize,
+            requirement.alignment,
+        )
+        .ok()
+        .and_then(|region| WorkspaceLayout::new([accumulator, region]).ok())
+        .unwrap_or(minimum);
+        Ok(Self {
+            phase,
+            minimum,
+            preferred,
+        })
+    }
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(
+                self.minimum.bytes() as u64,
+                self.preferred.bytes() as u64,
+            )
+            .expect("GEMM preferred includes accumulator"),
+            alignment: self.preferred.alignment().max(self.minimum.alignment()),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    fn layout(&self, workspace: Option<WorkspaceView>) -> WorkspaceLayout<2> {
+        if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
+            self.preferred
+        } else {
+            self.minimum
+        }
+    }
+    fn selected_bytes(&self, workspace: Option<WorkspaceView>) -> usize {
+        self.layout(workspace).bytes()
+    }
+    fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; 2]> {
+        self.layout(workspace).bind(workspace)
+    }
+}
+
 unsafe fn with_zeroed_accumulator<T: Default + Copy, R>(
     workspace: Option<WorkspaceView>,
     len: usize,
@@ -3155,8 +3233,9 @@ fn views_may_overlap(input: &TensorView, output: &TensorMut) -> bool {
     input_range.0 < output_range.1 && output_range.0 < input_range.1
 }
 
-/// Execution workspace attributed by the most recent successful dispatch.
-/// `None` means unavailable attribution (including nested half MatMul), not zero.
+/// Selected bound phase capacity plus materialized input scratch for the most
+/// recent successful dispatch. A bound fallback region may remain untouched;
+/// this is not allocation traffic, touched bytes or RSS. `None` means unknown.
 #[doc(hidden)]
 pub fn benchmark_last_workspace_bytes(kernel: &dyn Kernel) -> Option<usize> {
     let kernel = kernel.as_any().downcast_ref::<EinsumKernel>()?;
@@ -4045,8 +4124,8 @@ mod tests {
                     assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
                     assert_eq!(
                         benchmark_last_workspace_bytes(&*kernel),
-                        None,
-                        "nested half scratch must never be reported as known zero"
+                        Some(48),
+                        "nested half scratch reports its selected operation phase"
                     );
                     assert_eq!(
                         route(&*kernel),
@@ -4057,7 +4136,7 @@ mod tests {
     }
 
     #[test]
-    fn lowered_f32_direct_reports_known_zero_workspace() {
+    fn lowered_f32_direct_reports_the_selected_operation_phase() {
         let kernel = kernel(
             "ik,kj->ij",
             &[vec![2, 3], vec![3, 2]],
@@ -4074,7 +4153,13 @@ mod tests {
             route(&*kernel),
             (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
         );
-        assert_eq!(benchmark_last_workspace_bytes(&*kernel), Some(0));
+        let phase =
+            OperationPlan::f32_shapes(&[2, 3], &[3, 2], crate::backend::CpuBackend::auto_detect())
+                .unwrap();
+        assert_eq!(
+            benchmark_last_workspace_bytes(&*kernel),
+            Some(phase.requirement().capacity.preferred() as usize)
+        );
     }
 
     #[test]

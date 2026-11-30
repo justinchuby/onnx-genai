@@ -294,15 +294,15 @@ fn empty_session_demand_still_has_no_admission_or_owner() {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
-fn real_gemm_session_funds_native_or_retains_generic_without_warm_issuer_calls() {
+fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls() {
     if !onnx_runtime_ep_cpu::backend::has_simd_x86() {
         return;
     }
-    const NAME: &str = "executor::tests::optional_workspace_tests::real_gemm_session_funds_native_or_retains_generic_without_warm_issuer_calls";
-    if std::env::var_os("NXRT_SESSION_GEMM_OPTIONAL_CHILD").is_none() {
+    const NAME: &str = "executor::tests::optional_workspace_tests::real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls";
+    if std::env::var_os("NXRT_SESSION_DENSE_OPTIONAL_CHILD").is_none() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-            .env("NXRT_SESSION_GEMM_OPTIONAL_CHILD", "1")
+            .env("NXRT_SESSION_DENSE_OPTIONAL_CHILD", "1")
             .env("NXRT_CPU_GEMM_BACKEND", "simd")
             .env("ONNX_GENAI_CPU_DECODE_THREADS", "1")
             .output()
@@ -325,87 +325,86 @@ fn real_gemm_session_funds_native_or_retains_generic_without_warm_issuer_calls()
         .install(|| {
             use onnx_runtime_ep_cpu::dispatch_ledger::{self, Isa, KernelFamily};
             dispatch_ledger::enable();
-            let make_graph = || {
-                let mut graph = Graph::new();
-                graph.opset_imports.insert(String::new(), 17);
-                let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 16]));
-                let b = graph.create_named_value("b", DataType::Float32, static_shape([16, 3]));
-                let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
-                graph.add_input(a);
-                graph.add_input(b);
-                graph.add_output(y);
-                graph.insert_node(Node::new(
-                    NodeId(0),
-                    "Gemm",
-                    vec![Some(a), Some(b)],
-                    vec![y],
-                ));
-                graph
-            };
-            let probe = CpuExecutionProvider::new()
-                .get_kernel(&Node::new(NodeId(0), "Gemm", vec![], vec![]), &[], 17)
-                .unwrap();
-            let req = probe
-                .workspace_requirement(
-                    &[
-                        TensorMetadata::new(DataType::Float32, &[2, 16], true),
-                        TensorMetadata::new(DataType::Float32, &[16, 3], true),
-                    ],
-                    &[],
-                )
-                .unwrap()
-                .require_ready()
-                .unwrap();
-            assert_eq!(req.capacity.minimum(), 0);
-            let preferred = req.capacity.preferred();
-            assert!(preferred > 0);
-            for budget in [0, preferred / 2, preferred] {
-                let (resources, books, manager, pool) = resources(budget);
-                let ep =
-                    Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-                let mut executor =
-                    Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
-                let a = Tensor::from_f32(&[2, 16], &[1.; 32]).unwrap();
-                let b = Tensor::from_f32(&[16, 3], &[1.; 48]).unwrap();
-                let report = executor
-                    .prepare_with_device_bindings(&[("a", &a), ("b", &b)], &mut [])
-                    .unwrap()
-                    .require_complete()
+            for op in ["Gemm", "MatMul"] {
+                let make_graph = || {
+                    let mut graph = Graph::new();
+                    graph.opset_imports.insert(String::new(), 17);
+                    let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 16]));
+                    let b = graph.create_named_value("b", DataType::Float32, static_shape([16, 3]));
+                    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+                    graph.add_input(a);
+                    graph.add_input(b);
+                    graph.add_output(y);
+                    graph.insert_node(Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]));
+                    graph
+                };
+                let probe = CpuExecutionProvider::new()
+                    .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 17)
                     .unwrap();
-                assert_eq!(report.step().capacity, req.capacity);
-                let identity = manager.snapshot().unwrap().allocations[0].identity;
-                let warm = books.callbacks();
-                for _ in 0..16 {
-                    dispatch_ledger::reset();
-                    assert_eq!(
-                        executor.run(&[("a", &a), ("b", &b)]).unwrap()[0].to_vec_f32(),
-                        [16.; 6]
+                let req = probe
+                    .workspace_requirement(
+                        &[
+                            TensorMetadata::new(DataType::Float32, &[2, 16], true),
+                            TensorMetadata::new(DataType::Float32, &[16, 3], true),
+                        ],
+                        &[],
+                    )
+                    .unwrap()
+                    .require_ready()
+                    .unwrap();
+                assert_eq!(req.capacity.minimum(), 0);
+                let preferred = req.capacity.preferred();
+                assert!(preferred > 0);
+                for budget in [0, preferred / 2, preferred] {
+                    let (resources, books, manager, pool) = resources(budget);
+                    let ep = Arc::new(
+                        CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
                     );
-                    assert_eq!(books.callbacks(), warm);
-                    assert_eq!(
-                        manager.snapshot().unwrap().allocations[0].identity,
-                        identity
-                    );
-                    let seen = dispatch_ledger::snapshot();
-                    let observed: Vec<_> = seen
-                        .iter()
-                        .filter(|o| o.family == KernelFamily::MatMulF32)
-                        .collect();
-                    assert_eq!(observed.len(), 1);
-                    assert_eq!(
-                        observed[0].isa,
-                        if budget == preferred {
-                            Isa::Avx2Fma
-                        } else {
-                            Isa::Scalar
-                        }
-                    );
+                    let mut executor =
+                        Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None)
+                            .unwrap();
+                    let a = Tensor::from_f32(&[2, 16], &[1.; 32]).unwrap();
+                    let b = Tensor::from_f32(&[16, 3], &[1.; 48]).unwrap();
+                    let report = executor
+                        .prepare_with_device_bindings(&[("a", &a), ("b", &b)], &mut [])
+                        .unwrap()
+                        .require_complete()
+                        .unwrap();
+                    assert_eq!(report.step().capacity, req.capacity);
+                    let identity = manager.snapshot().unwrap().allocations[0].identity;
+                    let warm = books.callbacks();
+                    for _ in 0..16 {
+                        dispatch_ledger::reset();
+                        assert_eq!(
+                            executor.run(&[("a", &a), ("b", &b)]).unwrap()[0].to_vec_f32(),
+                            [16.; 6]
+                        );
+                        assert_eq!(books.callbacks(), warm);
+                        assert_eq!(
+                            manager.snapshot().unwrap().allocations[0].identity,
+                            identity
+                        );
+                        let seen = dispatch_ledger::snapshot();
+                        let observed: Vec<_> = seen
+                            .iter()
+                            .filter(|o| o.family == KernelFamily::MatMulF32)
+                            .collect();
+                        assert_eq!(observed.len(), 1);
+                        assert_eq!(
+                            observed[0].isa,
+                            if budget == preferred {
+                                Isa::Avx2Fma
+                            } else {
+                                Isa::Scalar
+                            }
+                        );
+                    }
+                    drop(executor);
+                    pool.trim_idle(u64::MAX).unwrap();
+                    assert!(manager.snapshot().unwrap().allocations.is_empty());
+                    assert_eq!(books.used(Tier::Host), 0);
+                    assert_eq!(manager.process_used(Tier::Host), 0);
                 }
-                drop(executor);
-                pool.trim_idle(u64::MAX).unwrap();
-                assert!(manager.snapshot().unwrap().allocations.is_empty());
-                assert_eq!(books.used(Tier::Host), 0);
-                assert_eq!(manager.process_used(Tier::Host), 0);
             }
             dispatch_ledger::disable();
         });

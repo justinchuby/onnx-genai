@@ -237,21 +237,9 @@ impl BackendAdapter for CpuAdapter {
         };
         let workspace_bytes = match benchmark_last_workspace_bytes(&*kernel) {
             Some(bytes) => bytes,
-            None if matches!(
-                request.case.dtype,
-                ConformanceDType::Float16 | ConformanceDType::BFloat16
-            ) && matches!(route, ForcedRoute::MatMul)
-                && workspace_request.capacity.minimum()
-                    == workspace_request.capacity.preferred() =>
-            {
-                // Nested half MatMul does not expose exact consumed-byte
-                // attribution. Report its resolved exact required scratch
-                // capacity, not the rounded offered allocation, malloc or RSS.
-                bytes
-            }
             None => {
                 return Err(AdapterError(format!(
-                    "CPU conformance {:?} route {:?} has no exact workspace attribution or exact nested-half requirement; add explicit route attribution before reporting capacity",
+                    "CPU conformance {:?} route {:?} has no selected-phase workspace attribution; add explicit route attribution before reporting capacity",
                     request.case.dtype, route,
                 )));
             }

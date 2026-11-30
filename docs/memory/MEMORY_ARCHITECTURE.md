@@ -191,6 +191,23 @@ validated minimum region; final execution retains the full admitted owner loan.
 Default and CUDA providers may supply only minimum without changing capture,
 mapped-growth or physical-release rules.
 
+Shared CPU MatMul helpers consume a mandatory bound operation capability.
+Half panels and optional native f32 NN packing are mutually exclusive phases;
+serial batches reuse the same loan without issuing quota requests. Missing
+optional packing capacity selects Generic arithmetic explicitly. It never calls
+an owning NN packing fallback. Existing half/decode, cached-weight, MLAS and
+platform routes retain their dispatch priority.
+
+Fused attention uses the maximum of its QK and PV requirements and drops the QK
+capability before rebinding PV. Offers below the complete preferred layout use
+the minimum phase; this intentionally does not optimize every partial offer.
+Materialized Einsum instead sums its live canonical accumulator and packing
+phase into disjoint regions. Its direct MatMul route does not consume that
+canonical accumulator. Phase telemetry reports selected bound capacity, which
+can include unused fallback storage; it is not touched bytes, allocation traffic,
+RSS or a latency measurement. These structural changes add no per-panel or
+per-batch admission, but do not establish zero planning overhead.
+
 CPU routed-MoE derives an optional tile preference from actual row layout, capped
 at 256 KiB above its original minimum. Cold native admission can now fund a tile;
 minimum-only budgets remain valid and warm minimum-fit lanes never grow just to

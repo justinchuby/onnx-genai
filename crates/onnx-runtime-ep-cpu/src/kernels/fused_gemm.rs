@@ -20,7 +20,7 @@ use onnx_runtime_ir::Node;
 
 use super::add::broadcast_apply;
 use super::check_arity;
-use super::matmul::half_operation::{DecodeRoutes, OperationPlan};
+use super::matmul::operation::{DecodeRoutes, OperationPlan};
 use super::matmul::{MatMulPrepack, matmul_dense_prepacked};
 use super::relu::relu_in_place;
 use crate::dtype::{round_projection_boundary, to_dense_f32_widen, write_dense_f32_narrow};
@@ -63,7 +63,7 @@ impl Kernel for FusedGemmKernel {
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred
             } else {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+                    super::matmul::f32_metadata_requirement(inputs.get(..2).unwrap_or(inputs))?,
                 )
             },
         )
@@ -80,7 +80,7 @@ impl Kernel for FusedGemmKernel {
         let requirement = if super::matmul::wide::required(inputs, outputs) {
             super::matmul::wide::workspace(inputs, outputs, true)?
         } else {
-            self.half_plan(inputs)?.requirement()
+            self.operation_plan(inputs)?.requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             requirement,
@@ -120,10 +120,7 @@ impl Kernel for FusedGemmKernel {
 }
 
 impl FusedGemmKernel {
-    fn half_plan(&self, inputs: &[TensorView]) -> Result<OperationPlan> {
-        if super::matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none() {
-            return Ok(OperationPlan::EMPTY);
-        }
+    fn operation_plan(&self, inputs: &[TensorView]) -> Result<OperationPlan> {
         let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
         OperationPlan::projection(
             &inputs[0],
@@ -131,6 +128,7 @@ impl FusedGemmKernel {
             &geom,
             crate::backend::CpuBackend::auto_detect(),
             DecodeRoutes::None,
+            false,
             false,
         )
     }
@@ -145,14 +143,14 @@ impl FusedGemmKernel {
             return super::matmul::wide::matmul("FusedGemm", inputs, outputs, true, workspace);
         }
 
-        let half_plan = self.half_plan(inputs)?;
+        let operation_plan = self.operation_plan(inputs)?;
         // SAFETY: exclusive complete operation workspace is lent by executor;
         // all tile runs and worker callbacks join before this borrow retires.
-        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+        let mut execution = unsafe { operation_plan.bind(workspace) }?;
 
         // MatMul(A, B) into a dense buffer laid out over the output shape.
         let mut out =
-            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, half_tile.as_mut())?;
+            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, &mut execution)?;
         round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         // Broadcast-add the bias in place, matching a standalone `Add`.
         let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
