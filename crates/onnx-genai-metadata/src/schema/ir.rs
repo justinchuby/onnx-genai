@@ -357,6 +357,8 @@ pub enum PortRole {
     EncoderHiddenStates,
     /// Encoded audio features consumed by a speech decoder.
     AudioFeatures,
+    /// Prepared image features consumed by a multimodal decoder.
+    ImageFeatures,
 }
 
 /// How multiple dataflow values are combined at one destination.

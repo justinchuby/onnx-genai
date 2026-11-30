@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 21);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 22);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -219,6 +219,8 @@ pub const GRAPH_WEIGHTS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 17
 pub const GGUF_FACTOR_STORAGE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 20);
 /// Signed nonzero adapter alpha retains its sign in ordinary alpha/rank scaling.
 pub const SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 21);
+/// Explicit semantic role for prepared visual decoder inputs.
+pub const IMAGE_FEATURE_PORT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 22);
 
 /// The version introducing explicitly bound GGUF LoRA adapters.
 pub const GGUF_ADAPTER_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
@@ -245,6 +247,7 @@ pub enum SchemaFeature {
     GgufAdapter,
     GgufFactorStorage,
     SignedAdapterAlpha,
+    ImageFeaturePorts,
 }
 
 impl SchemaFeature {
@@ -266,6 +269,7 @@ impl SchemaFeature {
             Self::GgufAdapter => GGUF_ADAPTER_SCHEMA_VERSION,
             Self::GgufFactorStorage => GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
             Self::SignedAdapterAlpha => SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
+            Self::ImageFeaturePorts => IMAGE_FEATURE_PORT_SCHEMA_VERSION,
         }
     }
 
@@ -286,6 +290,7 @@ impl SchemaFeature {
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
             Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
             Self::SignedAdapterAlpha => "signed nonzero ordinary adapter alpha/rank scaling",
+            Self::ImageFeaturePorts => "explicit image_features semantic decoder port roles",
             Self::GraphWeights => "graph-scoped GGUF and SafeTensors initializer bindings",
             Self::AudioFeatureInputs => {
                 "externally executed audio programs bound to feature media inputs"
@@ -300,6 +305,9 @@ impl SchemaFeature {
 
     const fn declaration(self) -> &'static str {
         match self {
+            Self::ImageFeaturePorts => {
+                "Declare image_features as an explicit component port role in schema v1.22 or newer"
+            }
             Self::OutputProtocols => {
                 "Declare exactly one of `{ kind: materialized }`, `{ kind: events }`, or \
                  `{ kind: revisions, version: \"1\" }`"
@@ -377,6 +385,9 @@ pub fn gate_feature_use(
         return Ok(());
     }
     match feature {
+        SchemaFeature::ImageFeaturePorts => Err(format!(
+            "{path} uses image_features, which requires minimum schema version {required}; declare schema_version '{required}' or newer and the explicit visual feature port role, or remove the role instead of retaining an older header"
+        )),
         SchemaFeature::OutputProtocols => Err(format!(
             "{path} is not legal in authored schema version {version}; {} require minimum schema \
              version {required}. Remove the v1.5-only declaration to retain legacy output \
@@ -548,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_canonical_version_prints_the_way_a_document_should_write_it() {
-        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.21");
+        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.22");
         assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
     }
 
@@ -587,10 +598,10 @@ mod tests {
 
     #[test]
     fn a_newer_minor_is_refused_by_number_rather_than_by_field_name() {
-        let error = gate(Some("1.22")).expect_err("1.22 is newer than this build");
+        let error = gate(Some("1.23")).expect_err("1.23 is newer than this build");
         let error = error.to_string();
         assert!(
-            error.contains("declares unsupported schema version v1.22"),
+            error.contains("declares unsupported schema version v1.23"),
             "{error}"
         );
         assert!(
@@ -666,7 +677,7 @@ mod tests {
             SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION
         );
         assert_eq!(
-            gate(Some("1.21")).expect("latest supported minor"),
+            gate(Some("1.22")).expect("latest supported minor"),
             SUPPORTED_SCHEMA_VERSION
         );
     }

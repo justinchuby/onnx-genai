@@ -1,3 +1,6 @@
+#[path = "support/canonical_token_policy_oracle.rs"]
+mod canonical_token_policy_oracle;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2878,28 +2881,31 @@ fn output_stops_commit_candidate_tree_prefix_state_and_retry_like_a_budgeted_ref
                 assert_eq!(delivered.last().unwrap().finish_reason, Some(reason));
             }
             if text_stop {
-                let mut invalid = request;
-                invalid.options.max_constraint_bytes = 0;
-                let mut unexpected = Vec::new();
-                let error = engine
-                    .generate_in_session_with_control_callbacks(
-                        session,
-                        invalid,
-                        GenerationControl::new(),
-                        None,
-                        Some(&mut |token| {
-                            unexpected.push(token);
-                            Ok(())
-                        }),
-                    )
-                    .expect_err("output observer must reject its byte bound before commit");
-                assert!(
-                    format!("{error:#}").contains("max_constraint_bytes=0"),
-                    "{error:#}"
-                );
-                assert!(unexpected.is_empty());
-                assert_eq!(engine.session_token_count(session)?, count);
-                assert!(engine.take_candidate_tree_block_traces().is_empty());
+                assert!(result.text.len() > 1);
+                for limit in [0, result.text.len() - 1] {
+                    let mut invalid = request.clone();
+                    invalid.options.max_constraint_bytes = limit;
+                    let mut unexpected = Vec::new();
+                    let error = engine
+                        .generate_in_session_with_control_callbacks(
+                            session,
+                            invalid,
+                            GenerationControl::new(),
+                            None,
+                            Some(&mut |token| {
+                                unexpected.push(token);
+                                Ok(())
+                            }),
+                        )
+                        .expect_err("output observer must reject its byte bound before commit");
+                    assert!(
+                        format!("{error:#}").contains(&format!("max_constraint_bytes={limit}")),
+                        "{error:#}"
+                    );
+                    assert!(unexpected.is_empty());
+                    assert_eq!(engine.session_token_count(session)?, count);
+                    assert!(engine.take_candidate_tree_block_traces().is_empty());
+                }
             }
             assert_eq!(
                 engine.generate_in_session(session, continuation)?.token_ids,
@@ -2959,31 +2965,37 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     assert_eq!(delivered[0].finish_reason, Some(result.finish_reason));
     engine.take_committed_workflow_publications();
     let failed_session = engine.create_session()?;
-    request.options.max_constraint_bytes = 0;
-    let mut unexpected = Vec::new();
-    let error = engine
-        .generate_in_session_with_control_callbacks(
-            failed_session,
-            request,
-            GenerationControl::new(),
-            None,
-            Some(&mut |token| {
-                unexpected.push(token);
-                Ok(())
-            }),
-        )
-        .expect_err("EOF byte-bound failure must roll back specialized state");
-    assert!(
-        format!("{error:#}").contains("max_constraint_bytes=0"),
-        "{error:#}"
-    );
-    assert!(unexpected.is_empty());
-    assert!(engine.take_committed_workflow_publications().is_empty());
-    assert_eq!(engine.session_token_count(failed_session)?, 0);
-    assert_eq!(
-        engine.generate_in_session(failed_session, base)?.token_ids,
-        prefix
-    );
+    assert!(result.text.len() > 1);
+    for limit in [0, result.text.len() - 1] {
+        let mut invalid = request.clone();
+        invalid.options.max_constraint_bytes = limit;
+        let mut unexpected = Vec::new();
+        let error = engine
+            .generate_in_session_with_control_callbacks(
+                failed_session,
+                invalid,
+                GenerationControl::new(),
+                None,
+                Some(&mut |token| {
+                    unexpected.push(token);
+                    Ok(())
+                }),
+            )
+            .expect_err("EOF byte-bound failure must roll back specialized state");
+        assert!(
+            format!("{error:#}").contains(&format!("max_constraint_bytes={limit}")),
+            "{error:#}"
+        );
+        assert!(unexpected.is_empty());
+        assert!(engine.take_committed_workflow_publications().is_empty());
+        assert_eq!(engine.session_token_count(failed_session)?, 0);
+    }
+    // The exact nonzero byte boundary remains usable on the same owner after
+    // both the zero and one-byte-short requests rolled back.
+    request.options.max_constraint_bytes = result.text.len();
+    let retry = engine.generate_in_session(failed_session, request)?;
+    assert_eq!(retry.token_ids, prefix);
+    assert_eq!(retry.text, result.text);
     assert_eq!(
         engine.generate_in_session(session, continuation)?.token_ids,
         expected
@@ -3040,5 +3052,313 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
         engine.generate_in_session(session, base)?.token_ids,
         expected
     );
+    Ok(())
+}
+
+// The existing adversarial proposer shifts its candidates with private state but
+// exports a fixed q. This fixture authors fixed candidates so the actual q stays
+// truthful across every correction/recompute block; state/effects still execute.
+fn hosted_policy_parent_package() -> anyhow::Result<PathBuf> {
+    let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[0; 7])?;
+    let path = root.join("proposer.onnx.textproto");
+    let model = fs::read_to_string(&path)?;
+    let old = r#"node { input: "candidate_shifted" input: "vocabulary" output: "candidate_tokens" op_type: "Mod" }"#;
+    anyhow::ensure!(
+        model.contains(old),
+        "fixture must bind the actual candidate output"
+    );
+    fs::write(
+        path,
+        model.replace(
+            old,
+            r#"node { input: "candidate_base" output: "candidate_tokens" op_type: "Identity" }"#,
+        ),
+    )?;
+    Ok(root)
+}
+
+#[test]
+fn hosted_policy_masks_real_candidate_target_and_leave_rejected_proposals_out_of_history()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::GenerateConstraint;
+    let root = hosted_policy_parent_package()?;
+    install_tool_protocol_tokenizer(&root, &[(5, "world")])?;
+    for greedy in [true, false] {
+        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut request = if greedy {
+            greedy_request(3)
+        } else {
+            sampling_request(41, 3)
+        };
+        request.options.constraint = Some(GenerateConstraint::Regex {
+            pattern: "world(?: world)*".into(),
+            prefix: String::new(),
+        });
+        let (_oracle_root, mut oracle) = canonical_token_policy_oracle::plain_engine(
+            &[8., 0., 0., 0., 0., 0.],
+            &root.join("tokenizer.json"),
+        )?;
+        let expected = oracle.generate(request.clone())?;
+        let result = engine.generate(request)?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert!(
+            oracle
+                .contract_executions()
+                .get("onnx-genai.autoregressive-decode")
+                .is_some_and(|count| *count > 0),
+            "oracle must execute the ordinary decode core, not the new interpreted host"
+        );
+        assert_eq!(result.token_ids.as_slice(), [5, 5, 5]);
+        assert_eq!(
+            &*result.text, "world world world",
+            "constraint must match final detokenized content"
+        );
+        assert_eq!(engine.component_invocations().get("target"), Some(&6));
+        let traces = engine.take_candidate_tree_block_traces();
+        assert_eq!(
+            traces.len(),
+            3,
+            "every forbidden raw winner needs a real verifier/rejection block"
+        );
+        for trace in traces {
+            assert_eq!(
+                trace.verification_rows, 7,
+                "all physical target rows survive a one-token correction"
+            );
+            assert_eq!(
+                trace.candidates.len(),
+                6,
+                "all proposed nodes must reach physical verification"
+            );
+            assert!(
+                trace.accepted_nodes.is_empty(),
+                "a disallowed proposal cannot advance the grammar cursor"
+            );
+            assert_eq!(trace.committed_tokens, [5]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hosted_policy_candidate_budget_zero_one_and_manual_end_advance_only_accepted_tokens()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::reasoning::{ReasoningBudget, ReasoningBudgetSpec};
+    let root = hosted_policy_parent_package()?;
+    install_tool_protocol_tokenizer(
+        &root,
+        &[(0, "content"), (1, "OPEN"), (2, "END"), (3, "TAIL")],
+    )?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for greedy in [true, false] {
+        for (limit, manual, expected) in [
+            (Some(0), false, vec![2, 3, 0]),
+            (Some(1), false, vec![0, 2, 3]),
+            (None, true, vec![2, 3, 0]),
+        ] {
+            let budget = ReasoningBudget::resolve(
+                &tokenizer,
+                ReasoningBudgetSpec {
+                    start_sequences: vec![vec![1]],
+                    initially_active: false,
+                    end_sequences: vec![vec![2, 3]],
+                    forced_tokens: vec![],
+                    prefix_tokens: vec![1],
+                    max_tokens: limit,
+                },
+            )?;
+            if manual {
+                budget.control().request_end()?;
+            }
+            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let mut request = if greedy {
+                greedy_request(3)
+            } else {
+                sampling_request(41, 3)
+            };
+            request.options.reasoning_budget = Some(budget);
+            request
+                .options
+                .logit_bias
+                .insert(0, onnx_genai_engine::logits::LogitBias::Add(1000.));
+            let (_oracle_root, mut oracle) = canonical_token_policy_oracle::plain_engine(
+                &[8., 0., 0., 0., 0., 0.],
+                &root.join("tokenizer.json"),
+            )?;
+            let oracle_result = oracle.generate(request.clone())?;
+            let result = engine.generate(request)?;
+            assert_eq!(result.token_ids, oracle_result.token_ids);
+            assert_eq!(
+                result.token_ids.as_slice(),
+                expected,
+                "greedy={greedy}, limit={limit:?}, manual={manual}"
+            );
+            assert!(
+                engine
+                    .take_candidate_tree_block_traces()
+                    .iter()
+                    .all(|trace| trace.candidates.len() == 6)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_matches_plain()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        GenerateConstraint,
+        reasoning::{ReasoningBudget, ReasoningBudgetSpec},
+    };
+    let root = hosted_policy_parent_package()?;
+    canonical_token_policy_oracle::byte_tokenizer(&root, 6)?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for greedy in [true, false] {
+        let budget = ReasoningBudget::resolve(
+            &tokenizer,
+            ReasoningBudgetSpec {
+                start_sequences: vec![],
+                initially_active: true,
+                end_sequences: vec![vec![2, 3]],
+                forced_tokens: vec![],
+                prefix_tokens: vec![],
+                max_tokens: Some(1),
+            },
+        )?;
+        let mut request = if greedy {
+            greedy_request(4)
+        } else {
+            sampling_request(41, 4)
+        };
+        request.options.reasoning_budget = Some(budget);
+        request.options.stop_on_eos = true;
+        request.options.constraint = Some(GenerateConstraint::Gbnf {
+            grammar: "root ::= \"éENDTAIL\"".into(),
+            activation: None,
+        });
+        let (_oracle_root, mut oracle) = canonical_token_policy_oracle::plain_engine(
+            &[8., 0., 0., 0., 0., 0.],
+            &root.join("tokenizer.json"),
+        )?;
+        let expected = oracle.generate(request.clone())?;
+        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let result = engine.generate(request)?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert_eq!(result.token_ids.as_slice(), [0, 1, 2, 3]);
+        assert_eq!(&*result.text, "éENDTAIL");
+        assert!(
+            engine
+                .take_candidate_tree_block_traces()
+                .iter()
+                .all(|trace| trace.verification_rows == 7)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workflow-test-support")]
+#[test]
+fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selection_roll_back()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        WorkflowSelectionTestGate,
+        reasoning::{ReasoningBudget, ReasoningBudgetSpec},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let root = hosted_policy_parent_package()?;
+    install_tool_protocol_tokenizer(
+        &root,
+        &[(0, "content"), (1, "OPEN"), (2, "END"), (3, "TAIL")],
+    )?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for cancel in [false, true] {
+        let budget = ReasoningBudget::resolve(
+            &tokenizer,
+            ReasoningBudgetSpec {
+                start_sequences: vec![vec![1]],
+                initially_active: false,
+                end_sequences: vec![vec![2, 3]],
+                forced_tokens: vec![],
+                prefix_tokens: vec![1],
+                max_tokens: None,
+            },
+        )?;
+        let end = budget.control();
+        let generation = GenerationControl::new();
+        let cancellation = generation.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let observed = seen.clone();
+        let mut config = ort_config();
+        config.workflow_selection_test_gate =
+            Some(WorkflowSelectionTestGate::new(move |step, actual| {
+                if step == 0 && !observed.swap(true, Ordering::AcqRel) {
+                    assert!(
+                        actual.is_some(),
+                        "gate must observe the request's actual control after provider completion"
+                    );
+                    if cancel {
+                        assert!(cancellation.cancel());
+                    } else {
+                        end.request_end().expect("active reasoning authority");
+                    }
+                }
+            }));
+        let mut engine = Engine::from_dir(&root, config)?;
+        let mut request = greedy_request(3);
+        request.options.reasoning_budget = Some(budget);
+        request
+            .options
+            .logit_bias
+            .insert(0, onnx_genai_engine::logits::LogitBias::Add(1000.));
+        let mut delivered = Vec::new();
+        let result = engine.generate_with_control_callbacks(
+            request.clone(),
+            generation,
+            None,
+            Some(&mut |token: onnx_genai_engine::GenerateToken| {
+                delivered.push(token.token_id);
+                Ok(())
+            }),
+        );
+        assert!(
+            seen.load(Ordering::Acquire),
+            "actual target selection boundary must execute"
+        );
+        if cancel {
+            assert!(
+                result.is_err(),
+                "actual cancellation must abort before selection/commit"
+            );
+            assert!(
+                delivered.is_empty(),
+                "provisional output must not escape aborted transaction"
+            );
+            assert!(
+                engine.take_candidate_tree_block_traces().is_empty(),
+                "cancelled physical work must not create a committed trace"
+            );
+            request.options.reasoning_budget = None;
+            let retried = engine.generate(request)?;
+            assert_eq!(
+                retried.token_ids.as_slice(),
+                [0, 0, 0],
+                "same engine must refund/restore after aborted actual target"
+            );
+        } else {
+            let result = result?;
+            assert_eq!(result.token_ids.as_slice(), [2, 3, 0]);
+            assert_eq!(delivered, result.token_ids);
+            let traces = engine.take_candidate_tree_block_traces();
+            assert!(
+                !traces.is_empty(),
+                "successful live end must commit actual verification evidence"
+            );
+            assert!(traces.iter().all(|block| block.verification_rows > 0));
+        }
+    }
     Ok(())
 }

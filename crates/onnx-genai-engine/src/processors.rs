@@ -314,37 +314,18 @@ pub(crate) fn build_constraint(
         GenerateConstraint::Regex {
             pattern,
             prefix: plain,
-        } => {
-            if projection.is_some()
-                || decoder.is_some()
-                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
-            {
-                Box::new(crate::response_constraint::ContentConstraint::text(
-                    tokenizer,
-                    &crate::config::TextGrammar::Regex(pattern.clone()),
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            } else {
-                build_llguidance_constraint(LlguidanceInputs {
-                    kind: GrammarConstraintKind::Regex,
-                    grammar: pattern,
-                    prefix: plain,
-                    tokenizer,
-                    token_texts: &token_texts,
-                    eos_token_id: options.eos_token_id,
-                    endings: &terminal_token_ids(options),
-                    scope,
-                    max_history_tokens: options.max_new_tokens,
-                })?
-            }
-        }
+        } => Box::new(crate::response_constraint::ContentConstraint::text(
+            tokenizer,
+            &crate::config::TextGrammar::Regex(pattern.clone()),
+            kind(),
+            &prefix(plain),
+            max_bytes,
+            crate::response_constraint::ConstraintTokens::decoded(
+                endings(),
+                &options.effective_preserved_tokens(),
+                decoder.clone(),
+            ),
+        )?),
         GenerateConstraint::XmlToolCall {
             grammar,
             prefix: plain,
@@ -378,37 +359,56 @@ pub(crate) fn build_constraint(
         GenerateConstraint::Lark {
             grammar,
             prefix: plain,
-        } => {
-            if projection.is_some()
-                || decoder.is_some()
-                || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
+        } => match crate::response_constraint::ContentConstraint::text(
+            tokenizer,
+            &crate::config::TextGrammar::Lark(grammar.clone()),
+            kind(),
+            &prefix(plain),
+            max_bytes,
+            crate::response_constraint::ConstraintTokens::decoded(
+                endings(),
+                &options.effective_preserved_tokens(),
+                decoder.clone(),
+            ),
+        ) {
+            Ok(constraint) => Box::new(constraint),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::byte_grammar::ModelTokenDirectives>()
+                    .is_some() =>
             {
-                Box::new(crate::response_constraint::ContentConstraint::text(
-                    tokenizer,
-                    &crate::config::TextGrammar::Lark(grammar.clone()),
-                    kind(),
-                    &prefix(plain),
-                    max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                    ),
-                )?)
-            } else {
-                build_llguidance_constraint(LlguidanceInputs {
-                    kind: GrammarConstraintKind::Lark,
+                anyhow::ensure!(
+                    projection.is_none(),
+                    "Lark model-token terminals cannot be reinterpreted as projected response bytes; use textual grammar rules or a token-event-aware response projection executor"
+                );
+                let contract = crate::byte_stream::ByteStreamContract::resolve(
+                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
+                )?.context("Lark model-token terminals require an explicitly declared byte decoder with token-local text identity; declare supported byte decoding or use textual grammar rules")?;
+                contract.require_token_event_text_identity()?;
+                let mut bytes = contract.pieces;
+                for (id, token) in tokenizer.inner().get_added_tokens_decoder() {
+                    if token.special {
+                        bytes
+                            .get_mut(usize::try_from(id)?)
+                            .context("Lark special token is outside the declared byte vocabulary")?
+                            .insert(
+                                0,
+                                onnx_genai_llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER,
+                            );
+                    }
+                }
+                Box::new(LlguidanceConstraint::from_token_bytes(
+                    GrammarConstraintKind::Lark,
                     grammar,
-                    prefix: plain,
-                    tokenizer,
-                    token_texts: &token_texts,
-                    eos_token_id: options.eos_token_id,
-                    endings: &terminal_token_ids(options),
+                    bytes,
+                    &endings(),
+                    plain,
                     scope,
-                    max_history_tokens: options.max_new_tokens,
-                })?
+                    options.max_new_tokens,
+                )?)
             }
-        }
+            Err(error) => return Err(error),
+        },
     };
     Ok(CompiledConstraint {
         constraint: grammar,
@@ -714,81 +714,6 @@ pub(crate) fn push_unique_stop_sequence(
 ) {
     if !stop_sequences.contains(&stop) {
         stop_sequences.push(stop);
-    }
-}
-
-struct LlguidanceInputs<'a> {
-    kind: GrammarConstraintKind,
-    grammar: &'a str,
-    prefix: &'a str,
-    tokenizer: &'a Tokenizer,
-    token_texts: &'a [Option<String>],
-    eos_token_id: Option<TokenId>,
-    endings: &'a [TokenId],
-    scope: &'a crate::ProcessorAllocationScope,
-    max_history_tokens: usize,
-}
-fn build_llguidance_constraint(
-    inputs: LlguidanceInputs<'_>,
-) -> anyhow::Result<Box<dyn crate::logits::Constraint>> {
-    let LlguidanceInputs {
-        kind,
-        grammar,
-        prefix,
-        tokenizer,
-        token_texts,
-        eos_token_id,
-        endings,
-        scope,
-        max_history_tokens,
-    } = inputs;
-    if !prefix.is_empty() {
-        let ids = (0..token_texts.len())
-            .map(TokenId::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut bytes=crate::tokenization::token_pieces(tokenizer,&ids)
-            .context("prefilled grammar requires lossless tokenizer byte pieces; repair the package tokenizer decoder")?;
-        for (id, token) in tokenizer.inner().get_added_tokens_decoder() {
-            if token.special {
-                let piece = bytes
-                    .get_mut(usize::try_from(id)?)
-                    .context("special grammar token is outside the declared byte vocabulary")?;
-                piece.insert(
-                    0,
-                    onnx_genai_llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER,
-                );
-            }
-        }
-        return LlguidanceConstraint::from_token_bytes_with_prefix(
-            kind,
-            grammar,
-            bytes,
-            endings,
-            prefix,
-            scope,
-            max_history_tokens,
-        )
-        .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>);
-    }
-    match LlguidanceConstraint::from_hf_tokenizer(
-        kind,
-        grammar,
-        tokenizer.inner(),
-        token_texts.len(),
-        eos_token_id, scope, max_history_tokens) {
-        Ok(constraint) => Ok(Box::new(constraint)),
-        Err(hf_error) if hf_error.chain().any(|cause|cause.is::<onnx_runtime_memory_api::MemoryError>() || cause.is::<std::collections::TryReserveError>()) => Err(hf_error.context("admit llguidance request history before tokenizer fallback; release Host headroom or reduce max_new_tokens")),
-        Err(hf_error) => LlguidanceConstraint::from_token_texts(
-            kind,
-            grammar,
-            token_texts,
-            eos_token_id, scope, max_history_tokens)
-        .map(|constraint| Box::new(constraint) as Box<dyn crate::logits::Constraint>)
-        .with_context(|| {
-            format!(
-                "failed to initialize llguidance with HuggingFace tokenizer ({hf_error}) or decoded-token fallback"
-            )
-        }),
     }
 }
 
@@ -2488,7 +2413,11 @@ mod lark_prefill_tests {
             "/../../tests/fixtures/tiny-llm/tokenizer.json"
         )))
         .unwrap();
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]});
         value["added_tokens"] = serde_json::json!([{
+            "id":3,"content":"<eos>","single_word":false,"lstrip":false,
+            "rstrip":false,"normalized":false,"special":true
+        },{
             "id":31,"content":"tok31","single_word":false,"lstrip":false,
             "rstrip":false,"normalized":false,"special":true
         }]);
@@ -2525,6 +2454,8 @@ mod lark_prefill_tests {
                 .collect::<Vec<_>>(),
             [30, 31]
         );
+        assert_eq!(tokenizer.decode(&[4, 31, 5, 3]).unwrap(), "helloworld");
+        assert_eq!(tokenizer.decode(&[4, 30, 5, 3]).unwrap(), "hellotok30world");
         for token in [31, 30] {
             let mut logits = vec![0.0; 32];
             chain
@@ -2545,15 +2476,205 @@ mod lark_prefill_tests {
                 [5]
             );
         }
+        // Real model IDs and names must be classified before the unrelated
+        // 257-cell byte recognizer vocabulary is installed.
+        let mut high = value.clone();
+        for id in 32..1024 {
+            high["model"]["vocab"][format!("tok{id}")] = serde_json::json!(id);
+        }
+        high["model"]["vocab"]["<named-high>"] = serde_json::json!(1024);
+        high["added_tokens"].as_array_mut().unwrap().push(serde_json::json!({"id":1024,"content":"<named-high>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}));
+        let path = scratch.path().join("high.json");
+        std::fs::write(&path, serde_json::to_vec(&high).unwrap()).unwrap();
+        let high_tokenizer = Tokenizer::from_file(path).unwrap();
+        assert_eq!(high_tokenizer.contiguous_token_id_prefix_len(), 1025);
+        assert_eq!(
+            high_tokenizer.decode(&[4, 1024, 5, 3]).unwrap(),
+            "helloworld"
+        );
+        for reference in ["<[1024]>", "<named-high>"] {
+            let mut high_options = options.clone();
+            high_options.constraint = Some(GenerateConstraint::Lark {
+                grammar: format!("start: \"hello\" {reference} \"world\""),
+                prefix: "hello".into(),
+            });
+            let chain = build_processor_chain(
+                &high_options,
+                Some(&high_tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .unwrap();
+            for (history, expected) in [(vec![], 1024), (vec![1024], 5), (vec![1024, 5], 3)] {
+                let mut logits = vec![0.0; 1025];
+                chain
+                    .process(
+                        &mut logits,
+                        &ProcessorContext {
+                            generated_tokens: &history,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    logits
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(id, score)| score.is_finite().then_some(id))
+                        .collect::<Vec<_>>(),
+                    [expected],
+                    "{reference}, history={history:?}"
+                );
+            }
+        }
+        // Neither prefix cells nor the recognizer's private EOF may acquire
+        // model-token identity. Both are outside this actual 32-ID model.
+        for (stop_on_eos, prefix) in [(true, "hello"), (false, "")] {
+            let mut invalid = options.clone();
+            invalid.stop_on_eos = stop_on_eos;
+            invalid.constraint = Some(GenerateConstraint::Lark {
+                grammar: if prefix.is_empty() {
+                    "start: <[32]>".into()
+                } else {
+                    "start: <[32]> \"world\"".into()
+                },
+                prefix: prefix.into(),
+            });
+            let error = build_processor_chain(
+                &invalid,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .err()
+            .expect("recognizer-only cells must not be model terminals");
+            assert!(
+                format!("{error:#}").contains("32 actual model IDs"),
+                "{error:#}"
+            );
+        }
+        let mut ordinary_special = options.clone();
+        ordinary_special.stop_on_eos = false;
+        ordinary_special.constraint = Some(GenerateConstraint::Lark {
+            grammar: "start: \"hello\" <eos> \"world\"".into(),
+            prefix: "hello".into(),
+        });
+        let chain = build_processor_chain(
+            &ordinary_special,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+        for (history, expected) in [(vec![], 3), (vec![3], 5)] {
+            let mut logits = vec![0.0; 32];
+            chain
+                .process(
+                    &mut logits,
+                    &ProcessorContext {
+                        generated_tokens: &history,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, score)| score.is_finite().then_some(id))
+                    .collect::<Vec<_>>(),
+                [expected],
+                "ordinary named special history={history:?}"
+            );
+        }
+        assert_eq!(tokenizer.decode(&[4, 3, 5]).unwrap(), "helloworld");
+        for piece in ["<0xFF>", "<0xC3>"] {
+            let mut fallback = value.clone();
+            fallback["model"]["vocab"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tok30");
+            fallback["model"]["vocab"][piece] = serde_json::json!(30);
+            let path = scratch.path().join(if piece == "<0xFF>" {
+                "invalid.json"
+            } else {
+                "incomplete.json"
+            });
+            std::fs::write(&path, serde_json::to_vec(&fallback).unwrap()).unwrap();
+            let tokenizer = Tokenizer::from_file(path).unwrap();
+            // Independent canonical decoding really replaces the invalid or
+            // unfinished fallback run; raw FF/C3 bytes cannot stand in for it.
+            assert_eq!(tokenizer.decode(&[31, 30, 3]).unwrap(), "�");
+            assert_eq!(tokenizer.decode(&[31, 30, 5, 3]).unwrap(), "�world");
+            let mut options = options.clone();
+            options.constraint = Some(GenerateConstraint::Lark {
+                grammar: "start: <[31]> \"�\"".into(),
+                prefix: String::new(),
+            });
+            let error = build_processor_chain(
+                &options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            )
+            .err()
+            .expect("fallback replacement must not be presented as raw model bytes");
+            assert!(
+                error.chain().any(|cause| matches!(
+                    cause.downcast_ref::<crate::byte_stream::TokenEventTextIdentityUnavailable>(),
+                    Some(
+                        crate::byte_stream::TokenEventTextIdentityUnavailable::NonUtf8Piece {
+                            token_id: 30,
+                            ..
+                        }
+                    )
+                )),
+                "{piece}: {error:#}"
+            );
+        }
+        // Token-event identity is not permission to ignore contextual text
+        // transforms. The same grammar must refuse this different decoder.
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Strip","content":"h","start":1,"stop":0}]});
+        let path = scratch.path().join("contextual.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let contextual = Tokenizer::from_file(path).unwrap();
+        let error = build_processor_chain(
+            &options,
+            Some(&contextual),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .err()
+        .expect("contextual token-event/text composition needs its own executor");
+        assert!(
+            format!("{error:#}").contains("contextual Strip/Replace"),
+            "{error:#}"
+        );
     }
 
     #[test]
     fn lark_prefill_enters_the_existing_grammar_position_without_resampling_it() {
-        let tokenizer = Tokenizer::from_file(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
-        )
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        )))
         .unwrap();
+        // These existing grammar assertions describe concatenated text and a
+        // structural EOS. Declare that actual decoder contract rather than
+        // relying on WordLevel's implicit inter-token spaces or a printable
+        // ordinary <eos> vocabulary spelling.
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]});
+        value["added_tokens"] = serde_json::json!([{"id":3,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(path).unwrap();
+        assert_eq!(tokenizer.decode(&[4, 5, 3]).unwrap(), "helloworld");
         let options = |prefix: &str| GenerateOptions {
             constraint: Some(GenerateConstraint::Lark {
                 grammar: "start: \"hello\" \"world\"\n".into(),

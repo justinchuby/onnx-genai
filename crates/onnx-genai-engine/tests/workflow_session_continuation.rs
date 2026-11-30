@@ -44,7 +44,8 @@ fn authored_sampler_refuses_dynamic_temperature_before_admission() -> anyhow::Re
         onnx_genai_engine::package_execution_error(&error),
         Some(
             onnx_genai_engine::PackageExecutionError::RuntimeSamplingUnavailable {
-                field: "dynatemp_range".into()
+                field: "dynatemp_range".into(),
+                reason: onnx_genai_engine::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
             }
         )
     );
@@ -122,7 +123,8 @@ fn authored_sampler_refuses_order_and_sigma_before_admission() -> anyhow::Result
             onnx_genai_engine::package_execution_error(&error),
             Some(
                 onnx_genai_engine::PackageExecutionError::RuntimeSamplingUnavailable {
-                    field: field.into()
+                    field: field.into(),
+                    reason: onnx_genai_engine::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
                 }
             )
         );
