@@ -64,6 +64,13 @@ impl<'a> ProjectionScratch<'a> {
         std::mem::size_of_val(self.storage)
     }
 
+    /// Capacity alone cannot authorize an aligned native operation layout.
+    pub(super) fn fits(&self, layout: std::alloc::Layout) -> bool {
+        layout.size() <= self.capacity_bytes()
+            && (layout.size() == 0
+                || (self.storage.as_ptr() as usize).is_multiple_of(layout.align()))
+    }
+
     /// Lend an exact bounded byte prefix without reading or clearing backing.
     /// Arbitrary byte writes can invalidate every previous f32 initialization
     /// proof, so the next float borrow must initialize its prefix anew. The
@@ -659,6 +666,18 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_api::DevicePtrMut;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn operation_layout_checks_actual_pointer_alignment_and_complete_capacity() {
+        #[repr(align(64))]
+        struct Aligned([f32; 48]);
+        let mut backing = Aligned([0.; 48]);
+        let scratch = ProjectionScratch::test_binding(&mut backing.0[4..36]);
+        assert!(scratch.fits(std::alloc::Layout::from_size_align(128, 16).unwrap()));
+        assert!(!scratch.fits(std::alloc::Layout::from_size_align(64, 64).unwrap()));
+        assert!(!scratch.fits(std::alloc::Layout::from_size_align(132, 4).unwrap()));
+        assert!(scratch.fits(std::alloc::Layout::from_size_align(0, 64).unwrap()));
+    }
 
     #[test]
     fn serial_projection_layout_uses_maximum_complete_phase() {

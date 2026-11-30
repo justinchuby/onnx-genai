@@ -81,6 +81,11 @@ impl<const N: usize> WorkspaceLayout<N> {
         })
     }
 
+    /// Copy region specifications for another independently checked layout.
+    pub fn regions(&self) -> [Layout; N] {
+        self.regions
+    }
+
     pub fn bytes(&self) -> usize {
         self.layout.size()
     }
@@ -151,6 +156,23 @@ mod tests {
         assert_eq!(actual.offsets, offsets, "{regions:?}");
         assert_eq!(actual.regions, regions);
         assert_eq!(actual.layout, expected, "{regions:?}");
+    }
+
+    #[test]
+    fn composed_region_specs_recompute_offsets_without_mutating_original() {
+        let original =
+            WorkspaceLayout::new([Layout::array::<u8>(3).unwrap(), Layout::new::<u64>()]).unwrap();
+        let mut regions = original.regions();
+        regions[0] = Layout::from_size_align(17, 16).unwrap();
+        let expanded = WorkspaceLayout::new(regions).unwrap();
+        let mut backing = [0u128; 2];
+        let view = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 32);
+        let old = original.bind(Some(view)).unwrap();
+        let new = expanded.bind(Some(view)).unwrap();
+        assert_eq!(original.regions()[0].size(), 3);
+        assert_eq!((original.bytes(), expanded.bytes()), (16, 32));
+        assert_eq!(old[1].ptr().0 as usize - old[0].ptr().0 as usize, 8);
+        assert_eq!(new[1].ptr().0 as usize - new[0].ptr().0 as usize, 24);
     }
 
     #[test]

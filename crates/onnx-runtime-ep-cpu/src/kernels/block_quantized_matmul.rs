@@ -29,6 +29,8 @@ use rayon::prelude::*;
 use super::block_dequant::{decode_e2m1, decode_e8m0_scale};
 use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
+use super::matmul::dense_workspace;
+#[cfg(test)]
 use super::matmul::gemm;
 use super::packed_bytes::{PackedByteDigest, PackedByteSource};
 use super::packed_projection::{PackedProjectionPlan, validate_format};
@@ -209,7 +211,7 @@ impl BlockFormat {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct InputStaging {
     activation: usize,
     bias: usize,
@@ -239,19 +241,41 @@ enum DenseAdmission {
     },
 }
 struct PreparedProjection {
+    rows: usize,
+    packed_bytes: usize,
+    staging: InputStaging,
+    minimum: WorkspaceLayout<5>,
+    preferred: WorkspaceLayout<5>,
+    matrix: Option<dense_workspace::Plan>,
+    result_elements: usize,
     projection: PackedProjectionPlan,
-    requirement: WorkspaceRequirement,
     dense: DenseAdmission,
 }
 impl PreparedProjection {
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.minimum.bytes() as u64),
+            alignment: self.minimum.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+
+    fn layout(&self, workspace: Option<WorkspaceView>) -> WorkspaceLayout<5> {
+        if self.preferred.bind(workspace).is_ok() {
+            self.preferred
+        } else {
+            self.minimum
+        }
+    }
+
     fn preparation(&self) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
         Ok(match self.dense {
             DenseAdmission::Streamed => {
-                onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement)
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement())
             }
             DenseAdmission::Required { .. } => {
                 onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(
-                    onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement)?,
+                    onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement())?,
                 )
             }
         })
@@ -356,7 +380,9 @@ impl Kernel for BlockQuantizedMatMulKernel {
         if rows != 0 {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
-        let (_, requirement) = self.plan_workspace(rows, 0, InputStaging::default())?;
+        let requirement = self
+            .plan_workspace(rows, 0, InputStaging::default())?
+            .requirement();
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             requirement,
         ))
@@ -382,30 +408,52 @@ impl Kernel for BlockQuantizedMatMulKernel {
             .map(|v| ProjectionInput::new(OP, "bias", v))
             .transpose()?;
         let staging = InputStaging::for_sources(rows, &activation, bias.as_ref());
-        let (plan, requirement) = self.plan_workspace(rows, packed_bytes, staging)?;
-        let dense = if rows > 0 && self.arithmetic == ActivationArithmetic::Float32 {
-            let bytes = self.k.checked_mul(self.n).and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
-                .filter(|&bytes| bytes <= isize::MAX as usize)
-                .ok_or_else(|| error(format!("dense weight byte count exceeds addressability for K={}, N={}; reduce projection dimensions", self.k, self.n)))?;
-            if bytes > 0
-                && bytes <= self.weight_cache.byte_limit()
-                && requirement.capacity.minimum() > 0
-            {
-                DenseAdmission::Required {
+        let mut prepared = self.plan_workspace(rows, packed_bytes, staging)?;
+        let requirement = prepared.requirement();
+        let dense = if rows > 0
+            && self.arithmetic == ActivationArithmetic::Float32
+            && requirement.capacity.minimum() > 0
+        {
+            // Full expansion is optional: a valid compressed minimum must not
+            // become invalid merely because its f32 cache cannot be represented.
+            self.k
+                .checked_mul(self.n)
+                .and_then(|elements| std::alloc::Layout::array::<f32>(elements).ok())
+                .map(|layout| layout.size())
+                .filter(|&bytes| bytes > 0 && bytes <= self.weight_cache.byte_limit())
+                .map_or(DenseAdmission::Streamed, |bytes| DenseAdmission::Required {
                     bytes,
                     ticket: None,
-                }
-            } else {
-                DenseAdmission::Streamed
-            }
+                })
         } else {
             DenseAdmission::Streamed
         };
-        let prepared = PreparedProjection {
-            projection: plan,
-            requirement,
-            dense,
+        prepared.matrix = if matches!(dense, DenseAdmission::Required { .. }) {
+            Some(dense_workspace::Plan::tiered(
+                crate::backend::CpuBackend::auto_detect(),
+                rows,
+                self.k,
+                self.n,
+                dense_workspace::Scheduling::Parallel,
+            )?)
+        } else {
+            None
         };
+        prepared.preferred = prepared
+            .matrix
+            .as_ref()
+            .and_then(|matrix| {
+                let mut regions = prepared.minimum.regions();
+                let phase = matrix.region();
+                regions[0] = std::alloc::Layout::from_size_align(
+                    regions[0].size().max(phase.size()),
+                    regions[0].align().max(phase.align()),
+                )
+                .ok()?;
+                WorkspaceLayout::new(regions).ok()
+            })
+            .unwrap_or(prepared.minimum);
+        prepared.dense = dense;
         let preparation = prepared.preparation()?;
         *self.prepared_projection.borrow_mut() = Some(prepared);
         Ok(preparation)
@@ -475,7 +523,23 @@ impl Kernel for BlockQuantizedMatMulKernel {
                 "projection plan changed during Host admission; keep preparation and execution exclusive for one kernel",
             ));
         };
+        let funded = !matches!(preparation, WeightPreparation::Declined(_));
         *ticket = Some(preparation);
+        let preferred = prepared.as_ref().expect("plan was checked above");
+        if funded
+            && (preferred.preferred.bytes() > preferred.minimum.bytes()
+                || preferred.preferred.alignment() > preferred.minimum.alignment())
+        {
+            return Ok(HostAdmissionDecision::ReadyWithPreference(
+                onnx_runtime_ep_api::HostAdmissionRequirement::new(WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                        preferred.preferred.bytes() as u64,
+                    ),
+                    alignment: preferred.preferred.alignment(),
+                    ..preferred.requirement()
+                })?,
+            ));
+        }
         Ok(HostAdmissionDecision::Ready)
     }
 
@@ -585,17 +649,21 @@ impl BlockQuantizedMatMulKernel {
         rows: usize,
         packed_bytes: usize,
         staging: InputStaging,
-    ) -> Result<(PackedProjectionPlan, WorkspaceRequirement)> {
-        let plan = PackedProjectionPlan::for_current_pool(self.arithmetic);
-        let (layout, _) = self.execution_workspace_layout(rows, plan, packed_bytes, staging)?;
-        Ok((
-            plan,
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
-                alignment: layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
-        ))
+    ) -> Result<PreparedProjection> {
+        let projection = PackedProjectionPlan::for_current_pool(self.arithmetic);
+        let (minimum, result_elements) =
+            self.execution_workspace_layout(rows, projection, packed_bytes, staging)?;
+        Ok(PreparedProjection {
+            rows,
+            packed_bytes,
+            staging,
+            minimum,
+            preferred: minimum,
+            matrix: None,
+            result_elements,
+            projection,
+            dense: DenseAdmission::Streamed,
+        })
     }
 
     fn execution_workspace_layout(
@@ -721,8 +789,16 @@ impl BlockQuantizedMatMulKernel {
             .map(|v| ProjectionInput::new(OP, "bias", v))
             .transpose()?;
         let staging = InputStaging::for_sources(m, &activation_source, bias_source.as_ref());
-        let (layout, result_elements) =
-            self.execution_workspace_layout(m, plan, packed_bytes, staging)?;
+        if prepared.rows != m
+            || prepared.packed_bytes != packed_bytes
+            || prepared.staging != staging
+        {
+            return Err(error(
+                "prepared rows or input staging changed; prepare and admit the current A/packed_B/bias geometry before execution",
+            ));
+        }
+        let layout = prepared.layout(workspace);
+        let result_elements = prepared.result_elements;
         // SAFETY: the executor exclusively lends live Host storage for this
         // dispatch. Complete binding proves capacity, alignment and disjoint
         // regions before materializing any activation, bias or packed payload.
@@ -811,7 +887,8 @@ impl BlockQuantizedMatMulKernel {
         #[cfg(test)]
         BLOCK_QUANTIZED_MATMUL_DENSE_F32_TEST_HITS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        gemm(activations, weight_kn, result, m, self.k, self.n)?;
+        prepared.matrix.as_ref().ok_or_else(||error("admitted dense weights have no prepared matrix operation; prepare the complete projection before execution"))?
+            .run_available(activations,weight_kn,result,&mut scratch)?;
         if let Some(bias) = bias {
             for row in result.chunks_exact_mut(self.n) {
                 for (value, bias) in row.iter_mut().zip(bias) {

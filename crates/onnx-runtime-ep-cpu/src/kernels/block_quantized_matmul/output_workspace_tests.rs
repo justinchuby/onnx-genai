@@ -49,12 +49,32 @@ fn view(backing: &mut [u128]) -> WorkspaceView {
     )
 }
 
+fn dense_operation_prefix(k: &BlockQuantizedMatMulKernel, workspace: WorkspaceView) -> usize {
+    let prepared = k.prepared_projection.borrow();
+    let prepared = prepared.as_ref().unwrap();
+    let Some(matrix) = &prepared.matrix else {
+        return 0;
+    };
+    let region = prepared
+        .layout(Some(workspace))
+        .bind(Some(workspace))
+        .unwrap()[0];
+    let phase = matrix.region();
+    if phase.size() <= region.bytes()
+        && (phase.size() == 0 || (region.ptr().0 as usize).is_multiple_of(phase.align()))
+    {
+        phase.size()
+    } else {
+        0
+    }
+}
+
 fn check(y: &Owned) {
     assert_eq!(y.to_f32(), [127.5, 126.75, -126.5, -127.25]);
 }
 
 #[test]
-fn dense_hit_does_not_initialize_or_write_the_projection_region() {
+fn dense_hit_preserves_streamed_scratch_outside_operation_prefix() {
     let k = kernel(ActivationArithmetic::Float32, true);
     let f = fixture();
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
@@ -74,6 +94,7 @@ fn dense_hit_does_not_initialize_or_write_the_projection_region() {
     let mut y = Owned::f32(&[2, 2], &[37.; 4]);
     for call in 0..2 {
         prepare(&k, &inputs);
+        let operation_bytes = dense_operation_prefix(&k, view(&mut backing));
         let regions = layout.bind(Some(view(&mut backing))).unwrap();
         assert_ne!(
             regions[0].bytes(),
@@ -97,8 +118,8 @@ fn dense_hit_does_not_initialize_or_write_the_projection_region() {
             std::slice::from_raw_parts(regions[0].ptr().0.cast::<u8>(), regions[0].bytes())
         };
         assert!(
-            projection.iter().all(|&b| b == 0xa5),
-            "dense call {call} touched streamed scratch"
+            projection[operation_bytes..].iter().all(|&b| b == 0xa5),
+            "dense call {call} touched scratch outside its admitted NN prefix"
         );
     }
     let (hits, builds) = k.weight_cache.activity();
@@ -649,6 +670,11 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                     backing.fill(poison);
                     prepare(&k, &inputs);
                     let before = k.weight_cache.activity();
+                    let operation_bytes = if dense {
+                        dense_operation_prefix(&k, view(&mut backing))
+                    } else {
+                        0
+                    };
                     k.execute_admitted_with_workspace(
                         &inputs,
                         &mut [y.view_mut()],
@@ -664,14 +690,17 @@ fn input_conversion_regions_cover_dtype_strides_alignment_and_dirty_reuse() {
                         assert!(k.weight_cache.activity().0 > before.0);
                         let untouched = base.bind(Some(view(&mut backing))).unwrap()[0];
                         // SAFETY: backing was initialized to poison; the dense
-                        // hit must preserve every decode-scratch byte.
+                        // hit preserves bytes outside the borrowed NN operation prefix.
                         let bytes = unsafe {
                             std::slice::from_raw_parts(
                                 untouched.ptr().0.cast::<u8>(),
                                 untouched.bytes(),
                             )
                         };
-                        assert_eq!(bytes, vec![poison.to_ne_bytes()[0]; untouched.bytes()]);
+                        assert_eq!(
+                            &bytes[operation_bytes..],
+                            vec![poison.to_ne_bytes()[0]; untouched.bytes() - operation_bytes]
+                        );
                     }
                 }
             }
@@ -1021,8 +1050,8 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     assert_eq!(y.to_f32(), [32.; 4]);
     assert_eq!(k.weight_cache.stats(), (1, dense_bytes));
     assert_eq!(k.weight_cache.activity().1, 1);
-    // These counters cover the governed weight/workspace authority. Owning
-    // GEMM backend scratch is unchanged and is not attributed by this probe.
+    // These counters cover the governed weight/workspace authority. The fixed
+    // minimum fixture declines optional upgrades and exercises the valid fallback.
     let counts = (books.claims(), books.releases());
     for factor in 1..=4 {
         let x = Owned::f32(&[2, 32], &[factor as f32 / 4.; 64]);
@@ -1052,4 +1081,159 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit() {
+    use crate::kernels::testutil::RecordingGovernor;
+    use onnx_runtime_ep_api::{
+        ExecutionProvider, WorkspaceAdmissionRequest, WorkspaceTightFloor, WorkspaceUpgradeAttempts,
+    };
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+    };
+    let mut bytes = [1u8; 68];
+    for block in bytes.chunks_exact_mut(34) {
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    }
+    let packed = Owned::u8(&[2, 1, 34], &bytes);
+    let first = Owned::f32(&[2, 32], &[1.; 64]);
+    let inputs = [first.view(), packed.view()];
+    let sizing = kernel(ActivationArithmetic::Float32, true);
+    let minimum = prepare(&sizing, &inputs);
+    let preferred = sizing
+        .prepared_projection
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .preferred;
+    for roomy in [false, true] {
+        let budget =
+            minimum.capacity.minimum() + 256 + if roomy { preferred.bytes() as u64 } else { 0 };
+        let books = RecordingGovernor::new_host(budget);
+        let memory = books.weight_memory(HolderId::new(91));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
+        let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+        let cpu = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+        let mut k = kernel(ActivationArithmetic::Float32, true);
+        k.weight_cache = WeightCache::new(memory, 256);
+        let mut slot = Some(
+            cpu.allocate_workspace(minimum.capacity, minimum.alignment, minimum.role())
+                .unwrap(),
+        );
+        let service = cpu.synchronous_host_workspace().unwrap();
+        let mut attempts = WorkspaceUpgradeAttempts::default();
+        let mut warm_counts = None;
+        for factor in 1..=5 {
+            let x = Owned::f32(&[2, 32], &[factor as f32; 64]);
+            let inputs = [x.view(), packed.view()];
+            let facts = inputs
+                .iter()
+                .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                .collect::<Vec<_>>();
+            let preparation = k
+                .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
+                .unwrap();
+            let resolved = preparation
+                .resolve_execution(
+                    &k,
+                    &inputs,
+                    Some(service.execution_proof()),
+                    WorkspaceTightFloor::Known(minimum),
+                    |request| -> Result<_> {
+                        match request {
+                            WorkspaceAdmissionRequest::Fit(_) => {}
+                            WorkspaceAdmissionRequest::Upgrade { preferred, .. } => {
+                                attempts.try_upgrade(service, &mut slot, preferred)?;
+                            }
+                            WorkspaceAdmissionRequest::Tight(_) => {
+                                panic!("mandatory weights fit before optional packing")
+                            }
+                        }
+                        let owner = slot.as_mut().unwrap();
+                        Ok(Some(WorkspaceView::new(
+                            DevicePtrMut(owner.as_mut_ptr()),
+                            owner.len(),
+                        )))
+                    },
+                )
+                .unwrap();
+            let mut y = Owned::f32(&[2, 2], &[37.; 4]);
+            k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
+                .unwrap();
+            drop(resolved);
+            assert_eq!(y.to_f32(), [32. * factor as f32; 4]);
+            assert_eq!(k.weight_cache.stats(), (1, 256));
+            assert_eq!(k.weight_cache.activity().1, 1);
+            let owner = slot.as_ref().unwrap();
+            assert_eq!(books.used(Tier::Host), owner.len() as u64 + 256);
+            if roomy {
+                assert!(
+                    preferred
+                        .bind(Some(WorkspaceView::new(
+                            DevicePtrMut(owner.as_ptr().cast_mut()),
+                            owner.len()
+                        )))
+                        .is_ok()
+                );
+            }
+            let counts = (books.claims(), books.releases());
+            if let Some(warm) = warm_counts {
+                assert_eq!(
+                    counts, warm,
+                    "warm weights and optional refusal must not reissue quota"
+                );
+            } else {
+                warm_counts = Some(counts);
+            }
+        }
+        drop(k);
+        cpu.deallocate_workspace(slot.take().unwrap()).unwrap();
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn unaddressable_optional_dense_expansion_preserves_valid_streamed_metadata() {
+    let mut k = kernel(ActivationArithmetic::Float32, true);
+    k.n = isize::MAX as usize / 64;
+    assert!(std::alloc::Layout::array::<f32>(k.k * k.n).is_err());
+    assert!(std::alloc::Layout::array::<u8>(34 * k.n).is_ok());
+    assert!(std::alloc::Layout::array::<f32>(k.n).is_ok());
+    let a = Owned::f32(&[1, 32], &[1.; 32]);
+    // Descriptor-only preparation: no slice, identity digest, allocation or
+    // execution is permitted for this declared enormous packed bank.
+    let sentinel = [0u8; 34];
+    let shape = [k.n, 1, 34];
+    let packed = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(sentinel.as_ptr().cast()),
+        DataType::Uint8,
+        &shape,
+        &[34, 34, 1],
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let inputs = [a.view(), packed];
+    let facts = inputs
+        .iter()
+        .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+        .collect::<Vec<_>>();
+    let preparation = k
+        .workspace_requirement_for_execution(&inputs, &[], &facts, &[], None)
+        .unwrap();
+    let onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(requirement) = preparation else {
+        panic!("unrepresentable optional cache must not request Host weight admission")
+    };
+    assert!(requirement.capacity.minimum() > 0);
+    let prepared = k.prepared_projection.borrow();
+    let prepared = prepared.as_ref().unwrap();
+    assert!(matches!(prepared.dense, DenseAdmission::Streamed));
+    assert!(prepared.matrix.is_none());
+    assert_eq!(k.weight_cache.stats(), (0, 0));
 }

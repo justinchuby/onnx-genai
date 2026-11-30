@@ -482,10 +482,18 @@ every call; this is not a claim of zero allocation or measured latency cost.
 Real CPU pool tests cover historical-owner retirement, an admitted but unbuilt
 payload, abandonment, short-loan rejection, execution failure, cached numerical
 reuse and final retirement. The ORT private-Block test executes with CPU fallback
-disabled. These tests establish the resource flow, not throughput or RSS. GEMM's
-existing owning scratch paths are unchanged; consolidating those into the
-operation loan and measuring complete admission/execution cost remain separate
-work.
+disabled. These tests establish the resource flow, not throughput or RSS.
+Block's admitted dense path now calls the borrowed dense operation plan: its
+streamed projection and native NN scratch are mutually exclusive phases in the
+same first composite region. Output, packed-input and activation/bias staging
+remain disjoint live regions. Optional packing is requested only after a funded
+weight ticket/reader; a declined weight preparation does not request it. The
+minimum executes a portable dense fallback when native scratch cannot bind.
+If full dense-f32 expansion itself is unaddressable, only that optional cache
+candidate is declined; representable compressed storage/minimum planning remains
+streamed. Packed-input and mandatory composite geometry errors still propagate.
+External backend internals and other kernels' owning GEMM paths are not made
+governed by this change. Complete admission/execution latency remains unmeasured.
 
 ### Provider-owned cold replacement
 
@@ -7090,7 +7098,7 @@ owner, and retains the candidate if the old release is quarantined. Existing
 sufficient owners bypass admission; this proves no issuer callbacks on that path,
 not zero synchronization cost or a latency improvement. The synchronous Host EP
 service exposes the same optional upgrade using the shared managed-owner restore
-guard. It is not yet connected to optional NN operation workspace selection.
+guard. Block uses this service for optional NN operation workspace selection.
 
 The execution protocol now carries `ReadyWithPreference` only after required
 resource admission, then sends a distinct `Upgrade` owner operation. A fitting
@@ -7099,7 +7107,8 @@ plugin adapters retain minimum backing on refusal; Session declines optional
 replacement for borrowed child lanes and capture-pinned lanes. Its owner guard
 reconstructs physical metadata even when retirement reports an error after a
 candidate was installed. Protocol tests and real governed adapter fixtures cover
-success and refusal; ordinary Block NN preference activation remains unfinished.
+success and refusal. Ordinary Block advertises its checked dense NN preference
+after successful required weight admission.
 
 Refused upgrades now use caller-local `WorkspaceUpgradeAttempts`. It tracks the
 binding-issued physical owner identity and a nondominated frontier of refused
@@ -7118,5 +7127,9 @@ Unrelated capacity returns do not trigger immediate retries; this is best effort
 within a cold preparation epoch, not an availability notification protocol.
 Real unpinned CPU Session tests run 128 warm iterations with stable issuer counts,
 then release external pressure and explicitly prepare before a successful retry.
-This is callback evidence, not a latency or RSS measurement. Ordinary Block NN
-preference activation remains the next integration step.
+This is callback evidence, not a latency or RSS measurement. Ordinary Block now
+uses the same mechanism with one prepared minimum/preferred geometry. Layout
+selection checks the actual pointer and all regions before payload access;
+shared dense operation eligibility (including NBits) checks address alignment as
+well as capacity. Local CPU tests exercise numerical/cache/guard behavior;
+x86 packed execution requires its own runtime evidence beyond cross compilation.
