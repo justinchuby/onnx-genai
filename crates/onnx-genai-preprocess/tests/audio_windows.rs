@@ -139,6 +139,10 @@ fn fixed_feature_windows_follow_configured_hops_without_a_special_frame_count() 
     use std::num::NonZeroUsize;
     for (hop, frames) in [(53, 5), (64, 4), (97, 3)] {
         let extractor = LogMelExtractor::from_config(LogMelConfig {
+            window: onnx_genai_preprocess::audio::AnalysisWindow {
+                function: onnx_genai_preprocess::audio::WindowFunction::Hann,
+                sampling: onnx_genai_preprocess::audio::WindowSampling::Periodic,
+            },
             n_mels: 7,
             sample_rate: 8000,
             n_fft: 128,

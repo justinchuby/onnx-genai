@@ -57,11 +57,25 @@ fn reference(
                     }
                 }
                 let phase = std::f64::consts::TAU * offset as f64 / window as f64;
-                let coefficient = match window_kind {
-                    "hann" => 0.5 - 0.5 * phase.cos(),
-                    "hamming" => 0.54 - 0.46 * phase.cos(),
-                    "rectangular" => 1.0,
-                    _ => panic!("reference window must be explicit"),
+                let coefficient = if window == 1 {
+                    1.0
+                } else {
+                    match window_kind {
+                        "hann" => 0.5 - 0.5 * phase.cos(),
+                        "hann_symmetric" => {
+                            0.5 - 0.5
+                                * (std::f64::consts::TAU * offset as f64 / (window - 1) as f64)
+                                    .cos()
+                        }
+                        "hamming_symmetric" => {
+                            0.54 - 0.46
+                                * (std::f64::consts::TAU * offset as f64 / (window - 1) as f64)
+                                    .cos()
+                        }
+                        "hamming" => 0.54 - 0.46 * phase.cos(),
+                        "rectangular" => 1.0,
+                        _ => panic!("reference window must be explicit"),
+                    }
                 };
                 let value = f64::from(samples[source as usize]) * coefficient;
                 let phase = std::f64::consts::TAU * (bin * position) as f64 / fft as f64;
@@ -163,13 +177,13 @@ fn spectrum_geometry_modes_types_and_analysis_rate_fail_with_context() {
         (
             "window",
             json!("blackman"),
-            "window: hann, hamming or rectangular",
+            "window: hann, hann_symmetric, hamming, hamming_symmetric or rectangular",
         ),
         ("mode", json!(null), "mode: power or magnitude"),
         (
             "window",
             json!(null),
-            "window: hann, hamming or rectangular",
+            "window: hann, hann_symmetric, hamming, hamming_symmetric or rectangular",
         ),
         ("n_fft", json!(0), "n_fft"),
         ("hop_length", json!(null), "hop_length"),
@@ -324,5 +338,63 @@ fn magnitude_remains_finite_when_squared_power_would_overflow() {
             error.contains(mode) && error.contains("nonfinite") && error.contains("rescale"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn symmetric_sampling_matches_independent_dft_and_preserves_periodic_distinction() {
+    let samples = [0.25, -0.125, 0.5, -0.25, 0.125, 0.375, -0.5, 0.25, 0.125];
+    for (fft, hop, window) in [(3, 2, 3), (8, 3, 5), (12, 4, 10), (4, 1, 1), (4, 1, 2)] {
+        for kind in ["hann_symmetric", "hamming_symmetric"] {
+            for mode in ["power", "magnitude"] {
+                let mut transform = spectrum(fft, hop, window);
+                transform["window"] = json!(kind);
+                transform["mode"] = json!(mode);
+                let program =
+                    compile(json!([{"op":"decode"},transform]), features_output()).unwrap();
+                let result = program
+                    .run(
+                        &[&encoded(&samples)],
+                        onnx_genai_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result[0].shape,
+                    [1, (fft / 2 + 1) as i64, (samples.len() / hop) as i64]
+                );
+                let expected = reference(&samples, fft, hop, window, mode, kind);
+                for (actual, expected) in floats(&result[0]).iter().zip(expected) {
+                    assert!(
+                        (f64::from(*actual) - expected).abs() < 3e-5,
+                        "{kind} {mode} {fft}/{hop}/{window}: {actual} != {expected}"
+                    );
+                }
+                let periodic = reference(
+                    &samples,
+                    fft,
+                    hop,
+                    window,
+                    mode,
+                    kind.trim_end_matches("_symmetric"),
+                );
+                if window == 1 {
+                    assert!(
+                        floats(&result[0])
+                            .iter()
+                            .zip(periodic)
+                            .all(|(a, b)| (f64::from(*a) - b).abs() < 3e-5),
+                        "both singleton samplings are the unit window"
+                    );
+                } else {
+                    assert!(
+                        floats(&result[0])
+                            .iter()
+                            .zip(periodic)
+                            .any(|(a, b)| (f64::from(*a) - b).abs() > 1e-4),
+                        "sampling must not silently revert to periodic: {kind} {fft}/{window}"
+                    );
+                }
+            }
+        }
     }
 }
