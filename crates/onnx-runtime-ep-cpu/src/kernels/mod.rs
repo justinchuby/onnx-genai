@@ -1324,7 +1324,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     let _ = standalone;
     rec.register(
         OpKey::new("MatMul", "", 1),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(matmul::MatMulFactory::new(resources.clone())),
     );
     rec.register(
@@ -1439,7 +1439,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add.
     rec.register(
         OpKey::new("FusedMatMulBias", "com.microsoft", 1),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_matmul_bias::FusedMatMulBiasFactory::new(
             resources.clone(),
         )),
@@ -1450,7 +1450,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // + elementwise Relu.
     rec.register(
         OpKey::new("FusedGemm", "com.microsoft", 1),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_gemm::FusedGemmFactory::new(resources.clone())),
     );
     // The optimizer's SDPA-core fusion (MatMul(QKᵀ) → scale → [+mask] → Softmax
@@ -1460,7 +1460,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // extracted last-axis softmax helper.
     rec.register(
         OpKey::new("FusedAttention", "com.microsoft", 1),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_attention::FusedAttentionFactory),
     );
     rec.register(

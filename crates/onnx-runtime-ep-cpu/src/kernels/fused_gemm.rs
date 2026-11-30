@@ -20,6 +20,7 @@ use onnx_runtime_ir::Node;
 
 use super::add::broadcast_apply;
 use super::check_arity;
+use super::matmul::half_operation::{DecodeRoutes, OperationPlan};
 use super::matmul::{MatMulPrepack, matmul_dense_prepacked};
 use super::relu::relu_in_place;
 use crate::dtype::{round_projection_boundary, to_dense_f32_widen, write_dense_f32_narrow};
@@ -55,13 +56,17 @@ impl Kernel for FusedGemmKernel {
         inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
         outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(if super::matmul::wide::metadata_required(inputs, outputs) {
-            onnx_runtime_ep_api::WorkspacePreparation::Deferred
-        } else {
-            onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
-            )
-        })
+        Ok(
+            if super::matmul::wide::metadata_required(inputs, outputs)
+                || super::matmul::half_metadata(inputs)
+            {
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            } else {
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+                )
+            },
+        )
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -71,21 +76,24 @@ impl Kernel for FusedGemmKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        check_arity("FusedGemm", inputs, outputs, 3, 3, 1)?;
+        let requirement = if super::matmul::wide::required(inputs, outputs) {
+            super::matmul::wide::workspace(inputs, outputs, true)?
+        } else {
+            self.half_plan(inputs)?.requirement()
+        };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            super::matmul::wide::workspace(inputs, outputs, true)?,
+            requirement,
         ))
     }
+
     fn execute_with_workspace(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<()> {
-        check_arity("FusedGemm", inputs, outputs, 3, 3, 1)?;
-        if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("FusedGemm", inputs, outputs, true, workspace);
-        }
-        self.execute(inputs, outputs)
+        self.run(inputs, outputs, workspace)
     }
 
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
@@ -103,13 +111,48 @@ impl Kernel for FusedGemmKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+impl FusedGemmKernel {
+    fn half_plan(&self, inputs: &[TensorView]) -> Result<OperationPlan> {
+        if super::matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none() {
+            return Ok(OperationPlan::EMPTY);
+        }
+        let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
+        OperationPlan::projection(
+            &inputs[0],
+            &inputs[1],
+            &geom,
+            crate::backend::CpuBackend::auto_detect(),
+            DecodeRoutes::None,
+            false,
+        )
+    }
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
         check_arity("FusedGemm", inputs, outputs, 3, 3, 1)?;
         if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("FusedGemm", inputs, outputs, true, None);
+            return super::matmul::wide::matmul("FusedGemm", inputs, outputs, true, workspace);
         }
 
+        let half_plan = self.half_plan(inputs)?;
+        // SAFETY: exclusive complete operation workspace is lent by executor;
+        // all tile runs and worker callbacks join before this borrow retires.
+        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+
         // MatMul(A, B) into a dense buffer laid out over the output shape.
-        let mut out = matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack)?;
+        let mut out =
+            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, half_tile.as_mut())?;
         round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         // Broadcast-add the bias in place, matching a standalone `Add`.
         let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
@@ -122,16 +165,12 @@ impl Kernel for FusedGemmKernel {
         relu_in_place(&mut out);
         write_dense_f32_narrow("FusedGemm", &mut outputs[0], &out)
     }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
 
     #[test]
     fn fused_gemm_bf16_matches_widened_f32_reference() {
@@ -143,7 +182,7 @@ mod tests {
         let bias = Owned::f32(&[2], &bias_vals);
         let mut ref_out = Owned::zeros_f32(&[2, 2]);
         FusedGemmKernel::default()
-            .execute(
+            .execute_prepared(
                 &[a.view(), b.view(), bias.view()],
                 &mut [ref_out.view_mut()],
             )
@@ -154,7 +193,7 @@ mod tests {
         let bias = Owned::bf16(&[2], &bias_vals);
         let mut bf16_out = Owned::zeros(onnx_runtime_ir::DataType::BFloat16, &[2, 2]);
         FusedGemmKernel::default()
-            .execute(
+            .execute_prepared(
                 &[a.view(), b.view(), bias.view()],
                 &mut [bf16_out.view_mut()],
             )
@@ -181,7 +220,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[-60., 20.]);
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedGemmKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![0., 84., 79., 174.]);
     }
@@ -201,7 +240,7 @@ mod tests {
         // Reference: MatMul -> Add -> Relu.
         let mut mm = Owned::zeros_f32(&[2, 3]);
         MatMulKernel::default()
-            .execute(&[a.view(), b.view()], &mut [mm.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [mm.view_mut()])
             .unwrap();
         let mut biased = mm.to_f32();
         for row in 0..2 {
@@ -212,12 +251,12 @@ mod tests {
         let biased_owned = Owned::f32(&[2, 3], &biased);
         let mut expect = Owned::zeros_f32(&[2, 3]);
         ReluKernel::default()
-            .execute(&[biased_owned.view()], &mut [expect.view_mut()])
+            .execute_prepared(&[biased_owned.view()], &mut [expect.view_mut()])
             .unwrap();
 
         let mut out = Owned::zeros_f32(&[2, 3]);
         FusedGemmKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), expect.to_f32());
         // Sanity: the reference actually clamped at least one negative to 0.
@@ -232,7 +271,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[-5., 3.]);
         let mut out = Owned::zeros_f32(&[2, 2, 2]);
         FusedGemmKernel::default()
-            .execute(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         // A + [-5, 3] across last axis, then Relu:
         // [1-5, -2+3, -3-5, 4+3, 5-5, -6+3, -7-5, 8+3]
@@ -246,6 +285,7 @@ mod tests {
 mod mixed_projection_boundary_tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::PreparedTestKernel;
     #[test]
     fn standalone_mixed_projection_relu_retains_its_wide_expression() {
         let x = half::f16::from_bits(0x3555).to_f32();
@@ -257,7 +297,7 @@ mod mixed_projection_boundary_tests {
         let mut kernel = FusedGemmKernel::default();
         kernel.set_constant_inputs(&[false, true, true]);
         kernel
-            .execute(
+            .execute_prepared(
                 &[a.view(), weight.view(), bias.view()],
                 &mut [output.view_mut()],
             )

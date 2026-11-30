@@ -4141,3 +4141,52 @@ three 92-byte loans (276 bytes total); zero budget rejected all three without
 charging. Full x86 macOS CPU all-target strict cross-check and test-binary
 code generation/linking passed; AVX2 execution remains unverified locally.
 These are correctness, allocation and accounting checks, not latency evidence.
+
+### Blocked half-GEMM panels use an operation lane
+
+The blocked F16/BF16 implementation previously allocated A/B `Vec<f32>`
+panels inside each row callback. Its checked plan now retains the original
+conversion/microkernel selection, measured split predicate, MC/KC/NC blocking
+and row task grid. One serial slot, or the smaller of task count and current
+pool width, holds the live panels. A forced single-worker parallel iterator
+uses the serial slot too: Rayon can execute it on an external calling thread
+without a worker index. Empty M/N never queries or initializes Rayon; K=0
+still overwrites the output with positive zero.
+
+Each slot reserves `MC * min(K, 128)` A values and
+`min(K, 128) * min(N, 64)` B values. These kernels use dense pack prefixes, so
+fixed KC/NC padding does not inflate the bound. Storage stays
+`MaybeUninit<f32>` until the existing pack phase initializes precisely its
+used prefix on the worker. Only then is that prefix exposed as `f32` to the
+unchanged widening and microkernel routines. This preserves the old
+clear/resize work rather than adding a caller-thread whole-lane clear.
+Unused capacity is neither initialized nor read. All callbacks join before
+the bound lane can retire or the next serial batch can reuse it.
+
+Gemm nests this layout alongside its transpose lanes. MatMul and the fused
+projection/attention drivers receive a bound tile from an operation plan;
+production helpers no longer create their own half-panel owner. The shared
+tile classifier retains native BF16, GEBP and blocked-half priority. Native
+variants are wrapped in private route state so a caller cannot construct an
+executable ISA capability without runtime detection. Metadata explicitly
+defers same-half requirements to actual views and pool context. The CPU
+registrations declare metadata planning, ensuring the Session actually calls
+these hooks. F32/mixed preparation returns zero early instead of constructing
+another geometry or querying half-kernel ISA/configuration.
+
+A proved decode route needs no blocked-half lane. BNNS or optional packed
+preparation that may decline retains the complete fallback capacity. The
+fused Bias direct-F32 branch likewise needs no half lane; planning and launch
+share its output-aware eligibility rule. Y must not overlap A, B or bias. An
+aliasing bias uses staging so the complete bias remains readable until its
+epilogue finishes. FusedAttention lends the score Q/K tile its operation lane;
+its probabilities are F32, so the later probabilities/V product cannot take
+the same-half path. Sequential batches share one bound tile; no outer
+concurrent scheduling may share that mutable borrow.
+
+This is panel ownership, not a claim that every half-path payload is governed.
+Native BF16's B transpose and GEBP's widened/packed A and strip panels still
+have separate ownership work remaining. Output vectors and rank-dependent
+broadcast metadata are also separate. The current change introduces no
+panel-, tile- or batch-level quota protocol and makes no zero-latency-overhead,
+whole-operation allocation-free, total-RSS or NUMA-placement claim.
