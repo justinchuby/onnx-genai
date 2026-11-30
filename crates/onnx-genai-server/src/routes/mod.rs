@@ -432,6 +432,7 @@ pub(crate) struct ApiError {
     pub(crate) message: String,
     pub(crate) kind: &'static str,
     retry_after_secs: Option<u64>,
+    startup_context: bool,
 }
 
 struct PreparedGenerateRequest {
@@ -471,6 +472,20 @@ pub(crate) const CONFLICT_ERROR_KIND: &str = "conflict_error";
 pub(crate) const INVALID_REQUEST_ERROR_KIND: &str = "invalid_request_error";
 
 impl ApiError {
+    fn with_startup_constraint(
+        mut self,
+        selected: Option<&crate::OutputConstraintDefault>,
+    ) -> Self {
+        if self.startup_context {
+            return self;
+        }
+        if let Some(selected) = selected {
+            self.startup_context = true;
+            self.message = format!("{}; {}", self.message, selected.error_context());
+        }
+        self
+    }
+
     /// A request the loaded package cannot serve, and no retry will change.
     pub(crate) fn invalid_request(message: impl Into<String>) -> Self {
         Self {
@@ -478,6 +493,7 @@ impl ApiError {
             message: message.into(),
             kind: INVALID_REQUEST_ERROR_KIND,
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -487,6 +503,7 @@ impl ApiError {
             message: message.into(),
             kind: "server_error",
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -496,6 +513,7 @@ impl ApiError {
             message: message.into(),
             kind: "unavailable_error",
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -505,6 +523,7 @@ impl ApiError {
             message: message.into(),
             kind: "not_found_error",
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -514,6 +533,7 @@ impl ApiError {
             message: message.into(),
             kind: "permission_error",
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -525,6 +545,7 @@ impl ApiError {
             message: message.into(),
             kind: CONFLICT_ERROR_KIND,
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 
@@ -534,6 +555,7 @@ impl ApiError {
             message: message.into(),
             kind: "resource_limit_error",
             retry_after_secs: Some(OVERLOAD_RETRY_AFTER_SECS),
+            startup_context: false,
         }
     }
 
@@ -543,6 +565,7 @@ impl ApiError {
             message: message.into(),
             kind: "invalid_request_error",
             retry_after_secs: None,
+            startup_context: false,
         }
     }
 }
@@ -805,6 +828,7 @@ fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
             kind: "not_supported_error",
             message: format!("{error:#}"),
             retry_after_secs: None,
+            startup_context: false,
         }
     } else if error.is::<crate::registry::ModelDownloadPending>() {
         ApiError::unavailable(format!("{error:#}"))
@@ -909,6 +933,30 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod overload_tests {
+    #[test]
+    fn startup_constraint_context_preserves_error_class_and_retry_once() {
+        use super::*;
+        let owner = crate::OutputConstraintDefault::grammar("root ::= \"world\"".into())
+            .unwrap()
+            .with_file_origin("operator.lark".into());
+        for original in [
+            ApiError::too_many_requests("busy"),
+            ApiError::unavailable("not ready"),
+            ApiError::invalid_request("bad grammar"),
+        ] {
+            let expected = (original.status, original.kind, original.retry_after_secs);
+            let error = original
+                .with_startup_constraint(Some(&owner))
+                .with_startup_constraint(Some(&owner));
+            assert_eq!((error.status, error.kind, error.retry_after_secs), expected);
+            assert_eq!(
+                error.message.matches("selected startup constraint").count(),
+                1
+            );
+            assert!(error.message.contains("--grammar-file operator.lark"));
+        }
+    }
+
     use super::*;
     use axum::body::to_bytes;
 

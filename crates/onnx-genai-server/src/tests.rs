@@ -8177,6 +8177,321 @@ mod llama_compat {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
+    fn startup_constraint_fixture() -> tempfile::TempDir {
+        let scratch = tempfile::tempdir().unwrap();
+        let source =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        copy_tree(&source, scratch.path());
+        let path = scratch.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+        for (id, text) in [(5, "\"world\""), (6, "\"hello\""), (7, "{}")] {
+            let old = vocab
+                .iter()
+                .find(|(_, value)| value.as_u64() == Some(id))
+                .unwrap()
+                .0
+                .clone();
+            vocab.remove(&old);
+            vocab.insert(text.into(), json!(id));
+        }
+        // GBNF consumes actual bytes; declare the lossless decoder contract
+        // used by the dedicated gbnf_wire fixture rather than guessing pieces.
+        tokenizer["decoder"] = json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false});
+        std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        scratch
+    }
+
+    #[tokio::test]
+    async fn startup_schema_constrains_real_generation_and_explicit_requests_override_it() {
+        let scratch = startup_constraint_fixture();
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("startup-schema".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                output_constraint: Some(
+                    crate::OutputConstraintDefault::json_schema(r#"{"const":"world"}"#).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        let (status, props) = call(router.clone(), "GET", "/props", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{props}");
+        assert_eq!(
+            props["default_generation_settings"]["params"]["json_schema"],
+            json!({"const":"world"})
+        );
+        for (endpoint, payload, content_path) in [
+            (
+                "/v1/chat/completions",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+                "/choices/0/message/content",
+            ),
+            (
+                "/v1/completions",
+                json!({"prompt":"hello"}),
+                "/choices/0/text",
+            ),
+            ("/completion", json!({"prompt":"hello"}), "/content"),
+            (
+                "/v1/responses",
+                json!({"input":"hello"}),
+                "/output/0/content/0/text",
+            ),
+            (
+                "/v1/messages",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+                "/content/0/text",
+            ),
+        ] {
+            let mut body = payload;
+            body["max_tokens"] = json!(1);
+            body["temperature"] = json!(0);
+            body["logit_bias"] = json!({"5":1000,"6":2000,"3":3000,"7":4000});
+            let (status, result) = call(router.clone(), "POST", endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+            assert_eq!(
+                result.pointer(content_path),
+                Some(&json!("\"world\"")),
+                "{endpoint}: {result}"
+            );
+            body["json_schema"] = json!({"const":"hello"});
+            let (status, result) = call(router.clone(), "POST", endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+            assert_eq!(
+                result.pointer(content_path),
+                Some(&json!("\"hello\"")),
+                "{endpoint}: {result}"
+            );
+            body["json_schema"] = Value::Null;
+            let (status, result) = call(router.clone(), "POST", endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+            let expected = if matches!(endpoint, "/completion" | "/v1/completions") {
+                "{}"
+            } else {
+                "\"world\""
+            };
+            assert_eq!(
+                result.pointer(content_path),
+                Some(&json!(expected)),
+                "{endpoint}: {result}"
+            );
+            if matches!(endpoint, "/completion" | "/v1/completions") {
+                body.as_object_mut().unwrap().remove("json_schema");
+                for format in [
+                    json!({"type":"json_object"}),
+                    json!({"type":"json_schema","json_schema":{"name":"hello","schema":{"const":"hello"}}}),
+                ] {
+                    for grammar in [None, Some(json!(""))] {
+                        let mut formatted = body.clone();
+                        formatted["response_format"] = format.clone();
+                        if let Some(grammar) = grammar {
+                            formatted["grammar"] = grammar;
+                        }
+                        let (status, result) =
+                            call(router.clone(), "POST", endpoint, formatted).await;
+                        assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+                        assert_eq!(
+                            result.pointer(content_path),
+                            Some(&json!("\"world\"")),
+                            "{endpoint}: {result}"
+                        );
+                    }
+                }
+                for grammar in ["", r#"root ::= "{}""#] {
+                    body["grammar"] = json!(grammar);
+                    body["json_schema"] = json!(false);
+                    let (status, result) =
+                        call(router.clone(), "POST", endpoint, body.clone()).await;
+                    assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+                    let expected = if grammar.is_empty() {
+                        "\"world\""
+                    } else {
+                        "{}"
+                    };
+                    assert_eq!(
+                        result.pointer(content_path),
+                        Some(&json!(expected)),
+                        "{endpoint}: {result}"
+                    );
+                }
+                body.as_object_mut().unwrap().remove("grammar");
+            }
+            body.as_object_mut().unwrap().remove("json_schema");
+            body["stream"] = json!(true);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(endpoint)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let events = sse_json_events(&bytes);
+            assert!(
+                events.iter().all(|event| event.get("error").is_none()),
+                "{endpoint}: {events:?}"
+            );
+            let content = events
+                .iter()
+                .filter_map(|event| match endpoint {
+                    "/completion" => event["content"].as_str(),
+                    "/v1/completions" => event["choices"][0]["text"].as_str(),
+                    "/v1/chat/completions" => event["choices"][0]["delta"]["content"].as_str(),
+                    "/v1/responses" if event["type"] == "response.output_text.delta" => {
+                        event["delta"].as_str()
+                    }
+                    "/v1/messages" if event["type"] == "content_block_delta" => {
+                        event["delta"]["text"].as_str()
+                    }
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(content, "\"world\"", "{endpoint}: {events:?}");
+        }
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("without-startup-constraint".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        for (endpoint, content_path) in [
+            ("/completion", "/content"),
+            ("/v1/completions", "/choices/0/text"),
+        ] {
+            for (grammar, schema, expected) in [
+                (None, Value::Null, "{}"),
+                (Some(Value::Null), json!(false), "\"world\""),
+                (Some(json!("")), json!(false), "\"world\""),
+                (Some(json!(r#"root ::= "{}""#)), json!(false), "{}"),
+            ] {
+                let mut body = json!({"prompt":"hello","max_tokens":1,"temperature":0,"logit_bias":{"5":5000,"7":4000,"3":3000,"6":2000},"json_schema":schema});
+                if let Some(grammar) = grammar {
+                    body["grammar"] = grammar;
+                }
+                let (status, result) = call(router.clone(), "POST", endpoint, body).await;
+                assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+                assert_eq!(
+                    result.pointer(content_path),
+                    Some(&json!(expected)),
+                    "{endpoint}: {result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry()
+    {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct StartupCli {
+            #[command(flatten)]
+            serve: crate::ServeArgs,
+        }
+        let scratch = startup_constraint_fixture();
+        let grammar = scratch.path().join("bad-default.lark");
+        std::fs::write(&grammar, "%llguidance\nstart: ?").unwrap();
+        let cli = StartupCli::try_parse_from([
+            std::ffi::OsString::from("test"),
+            scratch.path().as_os_str().to_owned(),
+            "--grammar-file".into(),
+            grammar.as_os_str().to_owned(),
+        ])
+        .unwrap();
+        let constraint = crate::startup_constraint_arg::resolve(&cli.serve).unwrap();
+        let router = app(AppState::load_with_config(
+            scratch.path(),
+            Some("deferred-origin".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                output_constraint: constraint,
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        std::fs::remove_file(&grammar).unwrap();
+        for (endpoint, payload, content_path) in [
+            (
+                "/v1/chat/completions",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+                "/choices/0/message/content",
+            ),
+            (
+                "/v1/completions",
+                json!({"prompt":"hello"}),
+                "/choices/0/text",
+            ),
+            ("/completion", json!({"prompt":"hello"}), "/content"),
+            (
+                "/v1/responses",
+                json!({"input":"hello"}),
+                "/output/0/content/0/text",
+            ),
+            (
+                "/v1/messages",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+                "/content/0/text",
+            ),
+        ] {
+            let mut body = payload;
+            body["max_tokens"] = json!(1);
+            body["temperature"] = json!(0);
+            body["logit_bias"] = json!({"5":5000,"7":4000,"3":3000});
+            for stream in [false, true] {
+                body["stream"] = json!(stream);
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::post(endpoint)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+                assert!(
+                    response.headers()[header::CONTENT_TYPE]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("application/json"),
+                    "{endpoint}"
+                );
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("--grammar-file") && message.contains("bad-default.lark"),
+                    "{endpoint}: {error}"
+                );
+                assert_eq!(
+                    message.matches("selected startup constraint").count(),
+                    1,
+                    "{endpoint}: {error}"
+                );
+            }
+            body["stream"] = json!(false);
+            body["grammar"] = json!(r#"root ::= "{}""#);
+            let (status, result) = call(router.clone(), "POST", endpoint, body).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
+            assert_eq!(
+                result.pointer(content_path),
+                Some(&json!("{}")),
+                "{endpoint}: {result}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn model_props_source_path_is_independent_of_alias_and_router_selection() {
         let router = app(two_model_state());

@@ -2893,3 +2893,31 @@ readers, pre-route refusal, disconnect/retry, and offset-error refunds. Default 
 all 11 replay cases and the separate configuration guard. Server all-target Clippy with `-D warnings` also passed.
 Broader browser, device-state rollback and retention-pressure combinations
 remain tracked in the behavioral acceptance matrix.
+
+## Startup output constraints (b12853)
+
+The startup options `--grammar`, `--grammar-file`, `-j/--json-schema` and
+`-jf/--json-schema-file` select one validated operator default; the last option
+wins. Each JSON Schema occurrence is validated immediately, including values
+that a later option replaces. Grammar callbacks capture text; only the final
+selected GBNF grammar is compiled before binding. Each file occurrence captures
+bounded UTF-8 content once, so later modification or deletion cannot change the
+selected configuration. The immutable default and its source origin are shared
+across configuration clones. Vocabulary-dependent Lark compilation remains
+request-time; its errors retain the selected flag and file path, including
+before SSE begins. Request constraints use the existing compiler.
+
+Startup JSON Schema follows the b12853 chat fallback: active tools suppress the
+default, `tool_choice: none` permits it, and an explicitly present
+`response_format` opts out even when it is `null` or `text`. Startup USER grammar
+has separate inheritance: empty grammar and plain-text response formatting retain
+it. Native sampling retains the startup constraint on empty grammar, and an
+explicit native `json_schema: null` selects any JSON object. Raw
+`response_format` does not replace a selected native startup constraint. Responses and
+Anthropic adapters resolve defaults after translating their wire fields.
+
+The source-linked regression covers five generation protocols, opposing-logit
+schema selection, explicit overrides, native/chat null distinctions, buffered
+and SSE content, and `/props`. These links specify test behavior; only a fresh
+receipt for the tested revision establishes execution. They do not establish
+all model/template/tool combinations, installed frontend parity or GPU parity.

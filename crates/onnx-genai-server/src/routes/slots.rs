@@ -30,6 +30,7 @@ fn unsupported(message: impl Into<String>) -> ApiError {
         message: message.into(),
         kind: "not_supported_error",
         retry_after_secs: None,
+        startup_context: false,
     }
 }
 fn operation_error(error: anyhow::Error) -> ApiError {

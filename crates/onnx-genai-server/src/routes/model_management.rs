@@ -22,7 +22,7 @@ pub(crate) struct DeleteQuery {
     sidecar: Option<String>,
 }
 fn manager(state: &AppState) -> Result<&crate::model_management::ModelManager, ApiError> {
-    state.model_manager.as_ref().ok_or_else(||ApiError{status:StatusCode::FORBIDDEN,kind:"feature_disabled",message:"model downloads and deletion are disabled; start nxrt serve with --model-cache-dir <operator-owned-directory> to enable them".into(),retry_after_secs:None})
+    state.model_manager.as_ref().ok_or_else(||ApiError{status:StatusCode::FORBIDDEN,kind:"feature_disabled",message:"model downloads and deletion are disabled; start nxrt serve with --model-cache-dir <operator-owned-directory> to enable them".into(),retry_after_secs: None, startup_context: false})
 }
 pub(crate) async fn download(
     State(state): State<AppState>,

@@ -162,6 +162,18 @@ pub struct ServeArgs {
     /// Default model context cap (0 uses the model's declared limit).
     #[arg(long = "ctx-size", env = "LLAMA_ARG_CTX_SIZE")]
     pub ctx_size: Option<usize>,
+    /// Default GBNF or %llguidance grammar; a later output-constraint option wins.
+    #[arg(long, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
+    pub grammar: Option<crate::StartupGrammar>,
+    /// Read the default grammar from a UTF-8 file.
+    #[arg(long, value_parser = crate::startup_constraint_arg::GrammarFileParser, value_hint = clap::ValueHint::FilePath, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
+    pub grammar_file: Option<crate::StartupGrammar>,
+    /// Default JSON Schema document for requests without explicit output constraints.
+    #[arg(short = 'j', long, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
+    pub json_schema: Option<crate::StartupJsonSchema>,
+    /// Read the default JSON Schema from a UTF-8 file.
+    #[arg(long, value_parser = crate::startup_constraint_arg::JsonSchemaFileParser, value_hint = clap::ValueHint::FilePath, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
+    pub json_schema_file: Option<crate::StartupJsonSchema>,
     /// Default temperature, used only when a request omits sampling policy.
     #[arg(long, alias = "temp", env = "LLAMA_ARG_TEMP")]
     pub temperature: Option<f32>,
@@ -432,6 +444,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     }
 
     Ok(ServerConfig {
+        output_constraint: crate::startup_constraint_arg::resolve(args)?,
         api_keys: crate::ApiKeys::from_sources(&args.api_key, args.api_key_file.as_deref())?,
         cors: crate::CorsPolicy::new(
             &args.cors_origins,
@@ -581,6 +594,364 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[test]
+    fn startup_constraint_files_are_bounded_utf8_and_report_paths() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("schema.json");
+        let parse = |flag: &str| {
+            TestCli::try_parse_from([
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                flag.into(),
+                path.clone().into_os_string(),
+            ])
+        };
+        std::fs::write(&path, r#"{"const":"world"}"#).unwrap();
+        let args = parse("--json-schema-file").unwrap();
+        assert!(
+            server_config_from_args(&args.serve)
+                .unwrap()
+                .output_constraint
+                .is_some()
+        );
+        for (flag, contents, expected) in [
+            (
+                "--json-schema-file",
+                b"[]".as_slice(),
+                "startup JSON Schema",
+            ),
+            ("--json-schema-file", b"\xff".as_slice(), "UTF-8"),
+            ("--grammar-file", b"\xff".as_slice(), "UTF-8"),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let error = parse(flag).unwrap_err().to_string();
+            assert!(
+                error.contains(flag) && error.contains("schema.json") && error.contains(expected),
+                "{error}"
+            );
+        }
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(onnx_genai_engine::GenerateOptions::default().max_constraint_bytes as u64 + 1)
+            .unwrap();
+        for flag in ["--grammar-file", "--json-schema-file"] {
+            let error = parse(flag).unwrap_err().to_string();
+            assert!(
+                error.contains(flag) && error.contains("budget") && error.contains("schema.json"),
+                "{error}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        for flag in ["--grammar-file", "--json-schema-file"] {
+            let error = parse(flag).unwrap_err().to_string();
+            assert!(
+                error.contains(flag)
+                    && error.contains("cannot open")
+                    && error.contains("schema.json"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_schema_file_short_option_is_normalized_before_clap() {
+        use clap::CommandFactory;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("schema.json");
+        std::fs::write(&path, r#"{"const":"world"}"#).unwrap();
+        let args = crate::normalize_server_args(
+            &TestCli::command(),
+            [
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                "-jf".into(),
+                path.into_os_string(),
+            ],
+        )
+        .unwrap();
+        let cli = TestCli::try_parse_from(args).unwrap();
+        let constraint = server_config_from_args(&cli.serve)
+            .unwrap()
+            .output_constraint
+            .unwrap();
+        assert_eq!(
+            constraint.advertised_parameter(),
+            ("json_schema", serde_json::json!({"const":"world"}))
+        );
+    }
+
+    #[test]
+    fn startup_constraint_file_payload_is_captured_at_parse_without_reopening() {
+        let scratch = tempfile::tempdir().unwrap();
+        for (flag, original, replacement, field, expected) in [
+            (
+                "--grammar-file",
+                r#"root ::= "world""#,
+                r#"root ::= "changed""#,
+                "grammar",
+                serde_json::json!(r#"root ::= "world""#),
+            ),
+            (
+                "--json-schema-file",
+                r#"{"const":"world"}"#,
+                r#"{"const":"changed"}"#,
+                "json_schema",
+                serde_json::json!({"const":"world"}),
+            ),
+        ] {
+            let path = scratch.path().join("constraint.txt");
+            std::fs::write(&path, original).unwrap();
+            let args = TestCli::try_parse_from([
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                flag.into(),
+                path.clone().into_os_string(),
+            ])
+            .unwrap();
+            std::fs::write(&path, replacement).unwrap();
+            let first = server_config_from_args(&args.serve)
+                .unwrap()
+                .output_constraint
+                .unwrap();
+            assert_eq!(first.advertised_parameter(), (field, expected.clone()));
+            std::fs::remove_file(&path).unwrap();
+            let second = server_config_from_args(&args.serve)
+                .unwrap()
+                .output_constraint
+                .unwrap();
+            assert_eq!(second.advertised_parameter(), (field, expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_constraint_file_parser_preserves_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(std::ffi::OsString::from_vec(
+            b"constraint-\xff.json".to_vec(),
+        ));
+        // File systems such as APFS reject this filename before any file can
+        // exist. In all Unix environments the opaque OsStr must still reach
+        // our reader, producing its contextual file error rather than clap's
+        // UTF-8 argument rejection.
+        let parse = || {
+            TestCli::try_parse_from([
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                "--json-schema-file".into(),
+                path.clone().into_os_string(),
+            ])
+        };
+        let error = parse().unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        let message = error.to_string();
+        assert!(
+            message.contains("cannot open --json-schema-file"),
+            "{message}"
+        );
+        assert!(
+            message.contains(path.to_string_lossy().as_ref()),
+            "{message}"
+        );
+
+        // Linux file systems allow a real non-UTF8 filename. Exercise successful
+        // capture as well, without requiring APFS to accept an illegal name.
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&path, r#"{"const":"world"}"#).unwrap();
+            let args = parse().unwrap();
+            std::fs::remove_file(path).unwrap();
+            let constraint = server_config_from_args(&args.serve)
+                .unwrap()
+                .output_constraint
+                .unwrap();
+            assert_eq!(
+                constraint.advertised_parameter(),
+                ("json_schema", serde_json::json!({"const":"world"}))
+            );
+        }
+    }
+
+    #[test]
+    fn startup_invalid_occurrences_fail_before_later_overrides_in_every_position() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grammar = scratch.path().join("valid.gbnf");
+        let schema = scratch.path().join("valid.json");
+        let invalid_schema = scratch.path().join("invalid.json");
+        let missing = scratch.path().join("missing.gbnf");
+        let non_utf8 = scratch.path().join("non-utf8.gbnf");
+        let oversized = scratch.path().join("oversized.gbnf");
+        std::fs::write(&grammar, r#"root ::= "world""#).unwrap();
+        std::fs::write(&schema, r#"{"const":"world"}"#).unwrap();
+        std::fs::write(&invalid_schema, "{").unwrap();
+        std::fs::write(&non_utf8, b"\xff").unwrap();
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(onnx_genai_engine::GenerateOptions::default().max_constraint_bytes as u64 + 1)
+            .unwrap();
+        let valid = [
+            ("--grammar-file", grammar.into_os_string()),
+            ("--json-schema-file", schema.into_os_string()),
+        ];
+        for (flag, value, expected) in [
+            (
+                "--json-schema",
+                std::ffi::OsString::from("{"),
+                "startup JSON Schema",
+            ),
+            ("--grammar-file", missing.into_os_string(), "missing.gbnf"),
+            ("--grammar-file", non_utf8.into_os_string(), "non-utf8.gbnf"),
+            (
+                "--grammar-file",
+                oversized.into_os_string(),
+                "oversized.gbnf",
+            ),
+            (
+                "--json-schema-file",
+                invalid_schema.into_os_string(),
+                "invalid.json",
+            ),
+        ] {
+            for position in 0..=2 {
+                let mut options = valid.to_vec();
+                options.insert(position, (flag, value.clone()));
+                let mut argv = vec![std::ffi::OsString::from("test"), "model".into()];
+                for (flag, value) in options {
+                    argv.extend([flag.into(), value]);
+                }
+                let error = TestCli::try_parse_from(argv).unwrap_err().to_string();
+                assert!(
+                    error.contains(flag) && error.contains(expected),
+                    "invalid {flag} at {position}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is() {
+        let scratch = tempfile::tempdir().unwrap();
+        let malformed = scratch.path().join("malformed.gbnf");
+        let grammar = scratch.path().join("valid.gbnf");
+        let schema = scratch.path().join("valid.json");
+        std::fs::write(&malformed, "root ::= ?").unwrap();
+        std::fs::write(&grammar, r#"root ::= "world""#).unwrap();
+        std::fs::write(&schema, r#"{"const":"world"}"#).unwrap();
+        let earlier = [
+            ("--grammar", std::ffi::OsString::from("root ::= ?")),
+            ("--grammar-file", malformed.clone().into_os_string()),
+        ];
+        let winners = [
+            ("--grammar", std::ffi::OsString::from(r#"root ::= "world""#)),
+            ("--grammar-file", grammar.into_os_string()),
+            (
+                "--json-schema",
+                std::ffi::OsString::from(r#"{"const":"world"}"#),
+            ),
+            ("--json-schema-file", schema.into_os_string()),
+        ];
+        for first in &earlier {
+            for (last_index, last) in winners.iter().enumerate() {
+                let args = TestCli::try_parse_from([
+                    std::ffi::OsString::from("test"),
+                    "model".into(),
+                    first.0.into(),
+                    first.1.clone(),
+                    last.0.into(),
+                    last.1.clone(),
+                ])
+                .unwrap();
+                let constraint = server_config_from_args(&args.serve)
+                    .unwrap()
+                    .output_constraint
+                    .unwrap();
+                let expected = if last_index < 2 {
+                    ("grammar", serde_json::json!(r#"root ::= "world""#))
+                } else {
+                    ("json_schema", serde_json::json!({"const":"world"}))
+                };
+                assert_eq!(
+                    constraint.advertised_parameter(),
+                    expected,
+                    "{} then {}",
+                    first.0,
+                    last.0
+                );
+            }
+        }
+        for (flag, value) in earlier {
+            let args = TestCli::try_parse_from([
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                flag.into(),
+                value,
+            ])
+            .unwrap();
+            if flag == "--grammar-file" {
+                std::fs::remove_file(&malformed).unwrap();
+            }
+            let error = format!("{:#}", server_config_from_args(&args.serve).unwrap_err());
+            assert!(error.contains(flag) && error.contains("grammar"), "{error}");
+            if flag == "--grammar-file" {
+                assert!(
+                    error.contains("malformed.gbnf") && !error.contains("cannot open"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_output_constraint_last_option_wins_and_validates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grammars = [r#"root ::= "first""#, r#"root ::= "last""#];
+        let schemas = [r#"{"const":"first"}"#, r#"{"const":"last"}"#];
+        let mut options = Vec::new();
+        for index in 0..2 {
+            let grammar_file = scratch.path().join(format!("grammar-{index}.gbnf"));
+            let schema_file = scratch.path().join(format!("schema-{index}.json"));
+            std::fs::write(&grammar_file, grammars[index]).unwrap();
+            std::fs::write(&schema_file, schemas[index]).unwrap();
+            options.push([
+                ("--grammar", std::ffi::OsString::from(grammars[index])),
+                ("--grammar-file", grammar_file.into_os_string()),
+                ("--json-schema", std::ffi::OsString::from(schemas[index])),
+                ("--json-schema-file", schema_file.into_os_string()),
+            ]);
+        }
+        for first in &options[0] {
+            for (last_index, last) in options[1].iter().enumerate() {
+                let args = TestCli::try_parse_from([
+                    std::ffi::OsString::from("test"),
+                    "model".into(),
+                    first.0.into(),
+                    first.1.clone(),
+                    last.0.into(),
+                    last.1.clone(),
+                ])
+                .unwrap_or_else(|error| panic!("{} then {}: {error}", first.0, last.0));
+                let config = server_config_from_args(&args.serve).unwrap();
+                let constraint = config.output_constraint.unwrap();
+                let expected = if last_index < 2 {
+                    ("grammar", serde_json::json!(grammars[1]))
+                } else {
+                    ("json_schema", serde_json::json!({"const":"last"}))
+                };
+                assert_eq!(
+                    constraint.advertised_parameter(),
+                    expected,
+                    "{} then {}",
+                    first.0,
+                    last.0
+                );
+            }
+        }
+        let error = TestCli::try_parse_from(["test", "model", "--json-schema", "[]"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("startup JSON Schema"), "{error}");
     }
 
     #[test]

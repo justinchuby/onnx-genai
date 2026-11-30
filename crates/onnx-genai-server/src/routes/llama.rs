@@ -165,6 +165,10 @@ pub(crate) async fn props(
     {
         params.remove("samplers");
     }
+    if let Some(default) = &state.config.output_constraint {
+        let (field, value) = default.advertised_parameter();
+        properties["default_generation_settings"]["params"][field] = value;
+    }
     Ok(Json(properties))
 }
 
@@ -318,7 +322,7 @@ pub(crate) async fn post_props(State(state): State<AppState>) -> Result<Json<Val
             status: StatusCode::NOT_IMPLEMENTED,
             kind: "not_supported_error",
             message: "POST /props is disabled; start nxrt serve with --props to enable the upstream acknowledgement (no properties are changed)".into(),
-            retry_after_secs: None,
+            retry_after_secs: None, startup_context: false,
         });
     }
     Ok(Json(json!({"success": true})))

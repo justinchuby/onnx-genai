@@ -202,6 +202,9 @@ fn deserialize_minimum_indent<'de, D: Deserializer<'de>>(
 
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
+    /// Trusted HTTP-side owner, never accepted from or serialized to JSON.
+    #[serde(skip)]
+    pub(crate) startup_constraint: Option<crate::OutputConstraintDefault>,
     #[serde(
         rename = "n_indent",
         default,

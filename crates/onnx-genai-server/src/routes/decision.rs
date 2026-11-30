@@ -161,7 +161,7 @@ pub(crate) async fn decide(
     }
     let media_urls = state_media(&mut request)?;
     let handle = resolve_model(&state.registry, &request.model).await?;
-    let contract=handle.engine.decision.as_ref().ok_or_else(||ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:format!("model '{}' declares no decision profile; select a package with profiles.<name>.kind: decision and a calibrated probability workflow",handle.id),retry_after_secs:None})?;
+    let contract=handle.engine.decision.as_ref().ok_or_else(||ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:format!("model '{}' declares no decision profile; select a package with profiles.<name>.kind: decision and a calibrated probability workflow",handle.id),retry_after_secs: None, startup_context: false})?;
     if let Some(max) = contract.input_policy().max_questions
         && request.questions.len() > max.get()
     {
