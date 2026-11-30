@@ -72,7 +72,7 @@ these notices and make their modified covered files available under MPL-2.0.
 `onnx-genai-symphonia-isomp4` is a maintained MPL-2.0 derivative of
 `symphonia-format-isomp4` 0.6.1, copyright 2019–2026 The Project Symphonia Developers.
 It canonicalizes dOps identification fields and supplies bounded sample-exact
-single-edit Opus packet presentation. Original headers/license remain intact.
+finite unit-rate Opus edit presentation. Original headers/license remain intact.
 The exact upstream archive, SHA-256
 `0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3`,
 copied-file provenance and local change notes accompany the maintained source.

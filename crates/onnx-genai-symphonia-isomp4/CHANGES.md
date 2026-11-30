@@ -27,3 +27,13 @@
 - Idiomatic-only strict-lint cleanup: collapse nested conditions in atom-boundary,
   track frame-count, fragment/mvex and packet-dispatch checks into equivalent
   Rust 2024 let-chains. Evaluation order, budgets and control flow are unchanged.
+
+- Extend selected Opus presentation to finite sample-exact rate=1 edit lists,
+  including empty edits and arbitrary repeated/backward media ranges. Retain at
+  most 4096 descriptors per table; oversized unused tables remain legacy-neutral.
+  Expose a typed media/movie timeline and consuming PCM renderer with explicit
+  simultaneous input/output admission. Single-media-edit packet trims are unchanged.
+  General timelines preserve complete sequential decoder history and validate EOF
+  before assembly; nonunit rates/composition/fragment/live/random access still reject.
+- Add independent full-channel libopus cut/silence oracles, media/movie clock
+  conversion, output-expansion/metadata refusal, packet retry and Native workflow tests.

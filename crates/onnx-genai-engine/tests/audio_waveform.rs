@@ -347,7 +347,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
             Value::from_raw_bytes(bytes, &[count], DataType::Uint8).unwrap(),
         )
     };
-    let rejected = mp4_support::edit(&source, -1, 11520);
+    let rejected = mp4_support::edit(&source, -2, 11520);
     let error = engine
         .run_pipeline_outputs(request(rejected))
         .err()
@@ -357,16 +357,38 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         text.contains("MP4 Opus") && text.contains("component 'audio'"),
         "{text}"
     );
-    for source in [
-        mp4_support::edit(&source, 2520, 9120),
-        mp4_support::double_media_clock(&mp4_support::edit(&source, 2520, 9120)),
+    let mono = reference
+        .chunks_exact(2)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect::<Vec<_>>();
+    let mut edited = vec![0.0; 480];
+    edited.extend_from_slice(&mono[2400..4320]);
+    edited.extend_from_slice(&mono[..960]);
+    edited.resize(edited.len() + 240, 0.0);
+    edited.extend_from_slice(&mono[2400..4320]);
+    for (source, expected) in [
+        (
+            mp4_support::edit(&source, 2520, 9120),
+            mono[2400..].to_vec(),
+        ),
+        (
+            mp4_support::double_media_clock(&mp4_support::edit(&source, 2520, 9120)),
+            mono[2400..].to_vec(),
+        ),
+        (
+            mp4_support::edits(
+                &source,
+                &[(-1, 480), (2520, 1920), (120, 960), (-1, 240), (2520, 1920)],
+            ),
+            edited,
+        ),
+        (mp4_support::edits(&source, &[(-1, 960)]), vec![0.0; 960]),
     ] {
         let output = engine.run_pipeline_outputs(request(source)).unwrap();
         let raw = output.aggregate("audio.raw").unwrap();
-        assert_eq!(raw.shape(), [1, 9120]);
+        assert_eq!(raw.shape(), [1, expected.len() as i64]);
         let raw = raw.to_vec_f32().unwrap();
-        for (a, frame) in raw.iter().zip(reference[2400 * 2..].chunks_exact(2)) {
-            let expected = ((f64::from(frame[0]) + f64::from(frame[1])) / 2.0) as f32;
+        for (a, expected) in raw.iter().zip(&expected) {
             assert!((a - expected).abs() <= 1.0 / 32768.0);
         }
         let scaled = output

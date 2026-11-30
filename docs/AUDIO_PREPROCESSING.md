@@ -172,7 +172,7 @@ be supported. Chat `input_audio.format` is a nonempty descriptive label; bytes
 determine the actual format. Decoding preserves the source sample rate and uses
 the arithmetic channel mean; internal WAV transport uses float32.
 
-Admitted Ogg, WebM and bounded single-edit MP4 Opus use the published pure-Rust `symphonia-opus` 0.1.3 decoder with the
+Admitted Ogg, WebM and bounded finite-edit MP4 Opus use the published pure-Rust `symphonia-opus` 0.1.3 decoder with the
 same Symphonia content probe. This decoder is constructed only after the probe
 identifies an admitted container and Opus; it is never globally registered.
 Ogg retains its own clip-level contract below; WebM uses normalized packet trims.
@@ -235,15 +235,26 @@ same content probe, followed by explicit construction of its typed packet-budget
 reader. It converts bounded big-endian `dOps` fields into
 canonical little-endian `OpusHead`, with canonical channel routing and 48 kHz
 raw decoding. The selected default Opus track requires a complete nonfragmented
-file with exactly one positive-duration, nonempty, unit-rate edit. Movie/media
+file with an explicit finite edit list (at most 4096 entries), positive durations and unit rate. Movie/media
 clock conversions must be sample-exact at 48 kHz; no timestamp rounding is used.
-The edit determines the presented range. `dOps.PreSkip` is informative for whole
+Movie and media clocks resolve to distinct sample-exact axes. A media edit
+selects its source range; `media_time=-1` contributes digital silence. Repeated
+and backward edits preserve their listed order. The decoder always runs once
+from the beginning, so these edits do not require decoder seeks or resets.
+One nonempty media edit retains the existing packet-trim path. Multiple edits
+or any empty edit expose a typed `OpusTimeline`: packets carry complete media,
+EOF validates the full media inventory, then owned PCM is rendered into movie
+order. Raw-media backing plus the new output allocation must fit the caller's
+`max_decoded_bytes` before the output is allocated; decoder/staging PCM is dropped
+first. All discarded raw work is still charged. The edit metadata hard bound is
+independent of PCM and encoded-packet quotas; this is not process-wide accounting.
+The timeline determines the presented range. `dOps.PreSkip` is informative for whole
 playback and is not applied again as an Ogg-style skip. One normalized packet
 trim owner clips start and tail, validates raw TOC geometry and checks the
 complete declared frame count at EOF. All raw frames, including discarded
 priming/padding, consume the existing finite PCM budget.
 
-Multiple/empty/implicit-duration/dwell/non-unit-rate edits, composition offsets,
+Implicit-duration/dwell/non-unit-rate edits, composition offsets,
 fragmented/live MP4 and random-access pre-roll remain unsupported and reject
 explicitly. Unselected Opus timeline restrictions do not poison a legacy default
 AAC/ALAC track; their existing packet/seek behavior remains unchanged. Actual

@@ -50,14 +50,18 @@ pub fn edit(bytes: &[u8], start: i32, duration: u32) -> Vec<u8> {
 pub fn edit_v1(bytes: &[u8]) -> Vec<u8> {
     rewrite(bytes, b"elst", |p| {
         assert_eq!(p[0], 0);
-        let duration = u32::from_be_bytes(p[8..12].try_into().unwrap());
-        let start = i32::from_be_bytes(p[12..16].try_into().unwrap());
-        let rate = p[16..20].to_vec();
+        let original = p.clone();
+        let count = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
         p.truncate(8);
         p[0] = 1;
-        p.extend(u64::from(duration).to_be_bytes());
-        p.extend(i64::from(start).to_be_bytes());
-        p.extend(&rate);
+        for i in 0..count {
+            let offset = 8 + i * 12;
+            let duration = u32::from_be_bytes(original[offset..offset + 4].try_into().unwrap());
+            let start = i32::from_be_bytes(original[offset + 4..offset + 8].try_into().unwrap());
+            p.extend(u64::from(duration).to_be_bytes());
+            p.extend(i64::from(start).to_be_bytes());
+            p.extend(&original[offset + 8..offset + 12]);
+        }
     })
 }
 pub fn double_media_clock(bytes: &[u8]) -> Vec<u8> {
@@ -69,8 +73,15 @@ pub fn double_media_clock(bytes: &[u8]) -> Vec<u8> {
         }
     });
     let b = rewrite(&b, b"elst", |p| {
-        let v = i32::from_be_bytes(p[12..16].try_into().unwrap());
-        p[12..16].copy_from_slice(&(v * 2).to_be_bytes());
+        assert_eq!(p[0], 0);
+        let count = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let offset = 12 + i * 12;
+            let v = i32::from_be_bytes(p[offset..offset + 4].try_into().unwrap());
+            if v >= 0 {
+                p[offset..offset + 4].copy_from_slice(&(v * 2).to_be_bytes());
+            }
+        }
     });
     rewrite(&b, b"stts", |p| {
         let n = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
@@ -112,4 +123,51 @@ pub fn set_first_sample_size(payload: &mut [u8], size: u32) {
         "variable stsz requires its first entry"
     );
     payload[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
+}
+
+/// Complete finite v0 edit list over an unchanged media payload.
+pub fn edits(bytes: &[u8], rows: &[(i32, u32)]) -> Vec<u8> {
+    let result = rewrite(bytes, b"elst", |p| {
+        p.clear();
+        p.extend([0_u8; 4]);
+        p.extend(u32::try_from(rows.len()).unwrap().to_be_bytes());
+        for (start, duration) in rows {
+            p.extend(duration.to_be_bytes());
+            p.extend(start.to_be_bytes());
+            p.extend(1_i16.to_be_bytes());
+            p.extend(0_i16.to_be_bytes());
+        }
+    });
+    let duration: u32 = rows.iter().map(|(_, n)| *n).sum();
+    let result = rewrite(&result, b"mvhd", |p| {
+        p[16..20].copy_from_slice(&duration.to_be_bytes())
+    });
+    rewrite(&result, b"tkhd", |p| {
+        p[20..24].copy_from_slice(&duration.to_be_bytes())
+    })
+}
+
+/// Convert every finite edit duration from 48k movie ticks to milliseconds.
+pub fn finite_movie_milliseconds(bytes: &[u8]) -> Vec<u8> {
+    let b = rewrite(bytes, b"mvhd", |p| {
+        assert_eq!(u32::from_be_bytes(p[12..16].try_into().unwrap()), 48000);
+        p[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        let n = u32::from_be_bytes(p[16..20].try_into().unwrap());
+        assert_eq!(n % 48, 0);
+        p[16..20].copy_from_slice(&(n / 48).to_be_bytes());
+    });
+    let b = rewrite(&b, b"tkhd", |p| {
+        let n = u32::from_be_bytes(p[20..24].try_into().unwrap());
+        assert_eq!(n % 48, 0);
+        p[20..24].copy_from_slice(&(n / 48).to_be_bytes());
+    });
+    rewrite(&b, b"elst", |p| {
+        let count = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let offset = 8 + i * 12;
+            let n = u32::from_be_bytes(p[offset..offset + 4].try_into().unwrap());
+            assert_eq!(n % 48, 0);
+            p[offset..offset + 4].copy_from_slice(&(n / 48).to_be_bytes());
+        }
+    })
 }
