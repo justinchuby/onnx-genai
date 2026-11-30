@@ -800,10 +800,17 @@ jobs:
       #
       # Serialized for the reason the `CLI ORT` step was: several integration
       # tests select sessions through process-wide environment variables.
-      - name: Report disk usage before ORT-backed tests
+      # The completed CPU/MLAS tests and clippy configurations form a separate
+      # artifact cohort. A main run retained 67 GB here with only 19 GB free
+      # before linking the ORT integration binaries. Retire that cohort before
+      # compiling the next one, keeping line tables and every test enabled.
+      # This trades dependency rebuild time for bounded concurrent disk use.
+      - name: Retire completed build cohort before ORT-backed tests
         run: |
           df -h "$GITHUB_WORKSPACE"
           du -sh target
+          cargo clean --target-dir "$GITHUB_WORKSPACE/target"
+          df -h "$GITHUB_WORKSPACE"
       - name: Provision explicit ORT reference runtime
         shell: bash
         run: |

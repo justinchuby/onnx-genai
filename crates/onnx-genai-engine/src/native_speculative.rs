@@ -42,31 +42,72 @@ use crate::speculative::{
 use anyhow::Context;
 use onnx_genai_ort::Tokenizer;
 
-/// The response result cannot leave this owner until the matching physical
-/// whole-turn participant commits. All output payloads were prepared earlier.
-pub(crate) struct PreparedNativeBufferedGeneration {
+/// The driver still owns provisional proposer mutations until Engine admits
+/// the complete replacement history. This phase cannot publish output.
+pub(crate) struct PendingNativeBufferedGeneration {
+    output: NativeBufferedOutput,
+    execution: NativeSpeculativeExecution,
+    prompt_len: usize,
+}
+struct NativeBufferedOutput {
     result: GenerateResult,
     publications: crate::pipeline::PreparedNativePublications,
     authority: crate::engine::NativeTurnOutputAuthority,
     runtime: std::rc::Rc<crate::pipeline::WorkflowRuntime>,
 }
-impl PreparedNativeBufferedGeneration {
+/// All fallible map sealing completed before physical commit. Only the matching
+/// successful turn can turn this candidate into persistent session state.
+pub(crate) struct PreparedNativeBufferedGeneration {
+    output: NativeBufferedOutput,
+    map: Option<crate::speculative::ngram_map::publication::PreparedMapPublication>,
+}
+impl PendingNativeBufferedGeneration {
     pub(crate) fn result(&self) -> &GenerateResult {
-        &self.result
+        &self.output.result
     }
     pub(crate) fn result_mut(&mut self) -> &mut GenerateResult {
-        &mut self.result
+        &mut self.output.result
     }
+    pub(crate) fn prepare_history(
+        self,
+        history: &crate::TokenIds,
+    ) -> anyhow::Result<PreparedNativeBufferedGeneration> {
+        let expected = self
+            .prompt_len
+            .checked_add(self.output.result.token_ids.len())
+            .context("Native buffered history length overflow; reduce the prompt/output budget")?;
+        anyhow::ensure!(
+            history.len() == expected && history.ends_with(&self.output.result.token_ids),
+            "Native buffered replacement history does not match its admitted prompt length and generated token suffix; retain the exact history prepared for this response before committing"
+        );
+        let (_, checkpoint) = self.execution.seal_map(history.clone())?;
+        let map = checkpoint.map(|checkpoint| {
+            crate::speculative::ngram_map::publication::PreparedMapPublication::new(
+                checkpoint,
+                self.output.authority.clone(),
+            )
+        });
+        Ok(PreparedNativeBufferedGeneration {
+            output: self.output,
+            map,
+        })
+    }
+}
+impl PreparedNativeBufferedGeneration {
     pub(crate) fn complete(
         self,
         committed: crate::engine::NativeCommittedTurn,
-    ) -> anyhow::Result<GenerateResult> {
+    ) -> anyhow::Result<(
+        GenerateResult,
+        Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+    )> {
         anyhow::ensure!(
-            self.authority.matches(&committed),
+            self.output.authority.matches(&committed),
             "Native buffered output belongs to another physical turn; retain its admitted Native participant until successful completion"
         );
-        self.publications.publish(&self.runtime)?;
-        Ok(self.result)
+        let map = self.map.map(|map| map.commit(&committed)).transpose()?;
+        self.output.publications.publish(&self.output.runtime)?;
+        Ok((self.output.result, map))
     }
 }
 
@@ -138,10 +179,55 @@ impl NativeSpeculativeExecution {
             n_verify: 0,
         }
     }
+    pub(crate) fn ngram_map(
+        config: crate::NgramMapConfig,
+        width: usize,
+        scope: crate::ProcessorAllocationScope,
+        max_keys: usize,
+        history: crate::TokenIds,
+        prior: Option<&crate::speculative::ngram_map::checkpoint::MapCheckpoint>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            proposer: NativeProposer::NgramMap(
+                crate::speculative::ngram_map::proposer::NativeMapProposer::new(
+                    config, scope, max_keys, history, prior,
+                )?,
+            ),
+            draft_width: width.min(config.draft_width().get() + 1).max(1),
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        })
+    }
+
+    pub(crate) fn seal_map(
+        self,
+        history: crate::TokenIds,
+    ) -> anyhow::Result<(
+        Self,
+        Option<crate::speculative::ngram_map::checkpoint::MapCheckpoint>,
+    )> {
+        match self.proposer {
+            NativeProposer::NgramMap(map) => {
+                let (map, checkpoint) = map.seal(history)?;
+                Ok((
+                    Self {
+                        proposer: NativeProposer::NgramMap(map),
+                        ..self
+                    },
+                    Some(checkpoint),
+                ))
+            }
+            proposer => Ok((Self { proposer, ..self }, None)),
+        }
+    }
     pub(crate) fn event_bound(&self) -> anyhow::Result<usize> {
         self.draft_width
             .checked_add(1)
-            .context("ngram-simple batch width overflow; reduce size-m")
+            .context("Native speculative batch width overflow; reduce the configured draft width")
     }
 }
 
@@ -213,6 +299,7 @@ fn own_opaque_native_proposal(
 enum NativeProposer {
     PromptLookup(NgramProposer),
     NgramSimple(crate::speculative::NgramSimpleProposer),
+    NgramMap(crate::speculative::ngram_map::proposer::NativeMapProposer),
     /// MTP self-speculation: the generic [`MtpProposer`] (ORT MTP head +
     /// shared target embedding / LM head) proposes `guaranteed + K` tokens from
     /// the native target's last hidden state. `hidden_size` is the expected
@@ -424,7 +511,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     /// regime in which host-argmax acceptance reproduces greedy selection.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate(
-        &mut self,
+        self,
         prompt_tokens: &[TokenId],
         options: &GenerateOptions,
         chain: &ProcessorChain,
@@ -435,7 +522,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         stats: &mut SpeculativeStats,
         control: Option<&crate::GenerationControl>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-    ) -> anyhow::Result<PreparedNativeBufferedGeneration> {
+    ) -> anyhow::Result<PendingNativeBufferedGeneration> {
         authority.ensure_native(self.session)?;
         if prompt_tokens.is_empty() {
             anyhow::bail!("native speculative generation requires at least one prompt token");
@@ -462,7 +549,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_prepared(
-        &mut self,
+        mut self,
         prompt_tokens: &[TokenId],
         prefix: crate::decode_loop::PreparedPrompt,
         options: &GenerateOptions,
@@ -474,7 +561,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         stats: &mut SpeculativeStats,
         control: Option<&crate::GenerationControl>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-    ) -> anyhow::Result<PreparedNativeBufferedGeneration> {
+    ) -> anyhow::Result<PendingNativeBufferedGeneration> {
         authority.begin_staging(self.session)?;
         anyhow::ensure!(
             !prompt_tokens.is_empty() && prefix.tokens() < prompt_tokens.len(),
@@ -535,7 +622,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             options: options.clone(),
         });
         let mut host = NativeSpeculativeBlockHost {
-            driver: self,
+            driver: &mut self,
             block: &mut block,
             finished: None,
         };
@@ -581,11 +668,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
         result.and_then(|mut result| {
             result.timings = block.state.clock.snapshot();
             let publications = cursor.finish_native_publications(&runtime)?;
-            Ok(PreparedNativeBufferedGeneration {
-                result,
-                publications,
-                authority: authority.clone(),
-                runtime,
+            Ok(PendingNativeBufferedGeneration {
+                output: NativeBufferedOutput {
+                    result,
+                    publications,
+                    authority: authority.clone(),
+                    runtime,
+                },
+                execution: self.execution,
+                prompt_len: prompt_tokens.len(),
             })
         })
     }
@@ -669,6 +760,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
             )?;
             control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
         }
+        if let NativeProposer::NgramMap(map) = &mut self.execution.proposer {
+            map.prepare_quantum()?;
+        }
         let past = self.session.current_len();
         state
             .clock
@@ -725,11 +819,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .max_context
             .map(|limit| limit.saturating_sub(context_len))
             .unwrap_or(remaining_tokens);
-        let width = verification_width(
-            self.execution.draft_width,
-            remaining_tokens,
-            remaining_context,
-        );
+        let width = if matches!(self.execution.proposer, NativeProposer::NgramMap(_)) {
+            // Upstream's id_last is already counted as emitted when its map
+            // drafts. Here the guaranteed seed is still provisional. Reserve
+            // both that seed and the target bonus before copying candidates:
+            // seeded verify width = 1 + min(M, remaining - 2). Width one takes
+            // the ordinary greedy path without invoking the map draft callback.
+            verification_width(
+                self.execution.draft_width,
+                remaining_tokens.saturating_sub(1),
+                remaining_context.saturating_sub(1),
+            )
+            .max(1)
+        } else {
+            verification_width(
+                self.execution.draft_width,
+                remaining_tokens,
+                remaining_context,
+            )
+        };
         debug_assert!(width > 0);
 
         let context_tokens = crate::TokenIds::copy_from_slices(
@@ -789,6 +897,30 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         )?,
                         ProposalPrefix::GuaranteedSeed,
                     )
+                }
+            }
+            NativeProposer::NgramMap(map) => {
+                let guaranteed = sample_greedy(&base_logits);
+                // No speculative capacity means no upstream draft callback or
+                // feedback. The ordinary target step still emits its seed.
+                if width <= 1 {
+                    NativeProposal::owned(crate::TokenIds::empty(), ProposalPrefix::Speculative)
+                } else {
+                    let range = map.draft(&context_tokens, guaranteed)?;
+                    let count = range.len().min(width - 1);
+                    if count == 0 {
+                        NativeProposal::owned(crate::TokenIds::empty(), ProposalPrefix::Speculative)
+                    } else {
+                        NativeProposal::owned(
+                            crate::TokenIds::copy_from_slices(
+                                chain.allocation_scope().clone(),
+                                &[guaranteed],
+                                &context_tokens[range.start..range.start + count],
+                                crate::ProcessorAllocationRole::Scratch,
+                            )?,
+                            ProposalPrefix::GuaranteedSeed,
+                        )
+                    }
                 }
             }
             NativeProposer::Mtp {
@@ -951,6 +1083,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let bonus = target_tokens[accepted];
 
         let speculative_accepted = draft.prefix.speculative_accepted(accepted);
+        if let NativeProposer::NgramMap(map) = &mut self.execution.proposer {
+            let count = u16::try_from(speculative_accepted).context(
+                "verified n-gram map prefix exceeds uint16; retain its bounded draft width",
+            )?;
+            // This is the raw target-matched speculative prefix, excluding the
+            // guaranteed seed, before stop/EOS/output limits shorten delivery.
+            map.accept(count)?;
+        }
         stats.accepted_tokens += speculative_accepted;
         crate::execution_metrics::speculative_accepted(speculative_accepted);
         if speculative_accepted >= 2 {

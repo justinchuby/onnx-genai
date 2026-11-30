@@ -17,32 +17,40 @@ pub(crate) async fn responses(
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    let request = response_request(body, state.config.output_constraint.as_ref())?;
-    serve(state, headers, request, Protocol::Responses).await
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let request = response_request(body, handle.output_constraint.as_ref())?;
+    serve(state, headers, request, handle, Protocol::Responses).await
 }
 pub(crate) async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    let request = anthropic_request(body, state.config.output_constraint.as_ref())?;
-    serve(state, headers, request, Protocol::Anthropic).await
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let request = anthropic_request(body, handle.output_constraint.as_ref())?;
+    serve(state, headers, request, handle, Protocol::Anthropic).await
 }
 pub(crate) async fn responses_tokens(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
-    let request = response_request(body, state.config.output_constraint.as_ref())?;
-    super::llama::input_tokens(State(state), ApiJson(request)).await
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let request = response_request(body, handle.output_constraint.as_ref())?;
+    super::llama::validate_extensions(&request)?;
+    Ok(Json(
+        json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
+    ))
 }
 pub(crate) async fn messages_tokens(
     State(state): State<AppState>,
     ApiJson(mut body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
     body.entry("max_tokens").or_insert(json!(1));
-    let request = anthropic_request(body, state.config.output_constraint.as_ref())?;
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let request = anthropic_request(body, handle.output_constraint.as_ref())?;
+    super::llama::validate_extensions(&request)?;
     Ok(Json(
-        json!({"input_tokens": super::llama::count_input_tokens(&state, &request).await?}),
+        json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
     ))
 }
 
@@ -505,12 +513,14 @@ async fn serve(
     state: AppState,
     headers: HeaderMap,
     mut request: ChatCompletionRequest,
+    handle: Arc<ModelHandle>,
     protocol: Protocol,
 ) -> Result<Response, ApiError> {
     let streaming = request.stream;
     let ping = crate::SsePingInterval::resolve(&request, state.config.sse_ping_interval)?;
     request.stream_options.include_usage = true;
-    let response = super::completions::chat_completions_prepared(state, headers, request).await?;
+    let response =
+        super::completions::chat_completions_prepared(state, headers, request, handle).await?;
     if !streaming {
         let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
             .await

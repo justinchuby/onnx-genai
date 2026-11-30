@@ -117,11 +117,9 @@ fn parse(
     mut body: Map<String, Value>,
     infill: bool,
     config: &crate::ServerConfig,
+    default: Option<&crate::OutputConstraintDefault>,
 ) -> Result<NativeRequest, ApiError> {
-    let selected_default = crate::output_defaults::apply_completion_defaults(
-        &mut body,
-        config.output_constraint.as_ref(),
-    );
+    let selected_default = crate::output_defaults::apply_completion_defaults(&mut body, default);
     let result = (|| {
         let response_fields=Arc::new(ResponseFields(match body.remove("response_fields") {
         None=>Vec::new(),
@@ -342,6 +340,14 @@ impl NativeFinalMetadata {
                 onnx_genai_engine::logits::LogitBias::Ban => Value::Null,
             }})).collect::<Vec<_>>(),
         });
+        settings["speculative.types"] = json!(
+            options
+                .speculative_mode
+                .as_ref()
+                .map(crate::speculation::ResolvedSpeculation::from_mode)
+                .unwrap_or(handle.engine.speculation)
+                .type_name()
+        );
         if let Some(seed) = options.seed {
             settings["seed"] = json!(seed);
         }
@@ -402,7 +408,13 @@ pub(crate) async fn completions(
         super::prompt::PromptBatch::parse(prompt, state.config.max_completion_prompts)?;
     let prompts = rest.into_iter();
     body.insert("prompt".into(), first);
-    let first = parse(body, false, &state.config)?;
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let first = parse(
+        body,
+        false,
+        &state.config,
+        handle.output_constraint.as_ref(),
+    )?;
     let mut requests = Vec::with_capacity(prompts.len() + 1);
     for prompt in prompts {
         requests.push(NativeRequest {
@@ -420,7 +432,6 @@ pub(crate) async fn completions(
     validate_native_request(&first, &state.config)?;
     let ping = crate::SsePingInterval::resolve(&first.sampling, state.config.sse_ping_interval)?;
     // One batch retains one admitted package version across admin reloads.
-    let handle = resolve_model(&state.registry, &first.sampling.model).await?;
     let mut prepared = Vec::with_capacity(requests.len() + 1);
     prepared.push(prepare(&state, first, Arc::clone(&handle))?);
     for request in requests {
@@ -536,10 +547,10 @@ pub(crate) async fn infill(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    let request = parse(body, true, &state.config)?;
+    let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let request = parse(body, true, &state.config, handle.output_constraint.as_ref())?;
     validate_native_request(&request, &state.config)?;
     let ping = crate::SsePingInterval::resolve(&request.sampling, state.config.sse_ping_interval)?;
-    let handle = resolve_model(&state.registry, &request.sampling.model).await?;
     Ok(run(prepare(&state, request, handle)?, 0)
         .await?
         .response(ping))
@@ -1502,6 +1513,7 @@ mod json_schema_tests {
                     .clone(),
                 false,
                 &crate::ServerConfig::default(),
+                None,
             )
             .unwrap();
             assert_eq!(request.sampling.grammar.as_deref(), Some(grammar));
@@ -1518,6 +1530,7 @@ mod json_schema_tests {
                 .clone(),
             false,
             &crate::ServerConfig::default(),
+            None,
         )
         .unwrap();
         assert_eq!(

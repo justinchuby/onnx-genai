@@ -77,7 +77,7 @@ fn native_backend_rejects_unimplemented_speculation_but_allows_prompt_lookup() -
     assert!(
         error
             .to_string()
-            .contains("does not yet support per-request draft-model speculative decoding"),
+            .contains("does not support per-request draft-model speculative decoding"),
         "unexpected error: {error}"
     );
 
@@ -90,7 +90,7 @@ fn native_backend_rejects_unimplemented_speculation_but_allows_prompt_lookup() -
     assert!(
         error
             .to_string()
-            .contains("does not support the per-request num_speculative_tokens option"),
+            .contains("requires an implemented speculative_mode for num_speculative_tokens"),
         "unexpected error: {error}"
     );
     Ok(())

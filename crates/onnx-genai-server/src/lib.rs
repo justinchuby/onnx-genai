@@ -35,7 +35,8 @@ mod completion_control;
 mod output_defaults;
 pub use output_defaults::OutputConstraintDefault;
 mod startup_constraint_arg;
-pub use startup_constraint_arg::{StartupGrammar, StartupJsonSchema};
+mod startup_source_arg;
+pub use startup_constraint_arg::{StartupConstraintArgs, StartupGrammar, StartupJsonSchema};
 mod cors;
 pub use cors::{CorsConnectionInfo, CorsListeningAddress, CorsPolicy};
 mod driver;
@@ -62,6 +63,7 @@ pub mod runtime_args;
 mod session;
 mod slot_storage;
 mod slots;
+mod speculation;
 mod speech;
 mod sse;
 mod state;
@@ -321,5 +323,11 @@ pub(crate) async fn serve_listener(
     .await
 }
 
+#[cfg(all(test, feature = "native-backend"))]
+#[path = "../../../tests/fixtures/build_preset_native_decoder.rs"]
+pub(crate) mod preset_native_decoder;
+
 #[cfg(test)]
 mod tests;
+
+pub use startup_source_arg::StartupSourceArgs;

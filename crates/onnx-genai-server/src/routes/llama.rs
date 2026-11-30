@@ -77,13 +77,7 @@ pub(crate) async fn props(
         &SamplingOverrides::default(),
     );
     let modalities = handle.multimodal.as_ref();
-    let mut properties = json!({
-        "role": "model",
-        "model_alias": handle.id,
-        "model_path": handle.model_path.to_string_lossy(),
-        "default_generation_settings": {
-            "n_ctx": handle.model_max_context,
-            "params": {
+    let params = json!({
                 "n_predict": state.config.max_output_tokens,
                 "t_max_predict_ms": -1,
                 "n_indent": options.minimum_indent,
@@ -101,27 +95,14 @@ pub(crate) async fn props(
                 "dynatemp_range": 0.0, "dynatemp_exponent": 1.0,
                 "top_n_sigma": -1.0, "adaptive_target": -1.0, "adaptive_decay": 0.9,
                 "samplers": onnx_genai_engine::SamplerSequence::DEFAULT.iter().filter(|&&stage| stage != onnx_genai_engine::SamplerStage::TopA).collect::<Vec<_>>(),
+                "speculative.types": handle.engine.speculation.type_name(),
                 "backend_sampling": false, "timings_per_token": false,
                 "sse_ping_interval":state.config.sse_ping_interval.seconds(),
                 "stop": []
-            }
-        },
-        "modalities": {
-            "vision": modalities.is_some_and(|m| m.vision.is_some()),
-            "audio": handle.engine.transcription.is_some() || modalities.is_some_and(|m| m.audio.is_some()), "video": false
-        },
-        "chat_template": handle.chat_template.as_ref().map_or("", |t| t.source()),
-        "chat_template_caps": {},
-        // Upstream total_slots counts request-processing owners. Native cache
-        // state APIs have their own explicit endpoint_slots capability.
-        "total_slots": handle.engine.workers.len(),
-        "endpoint_slots": handle.engine.native_slots.iter().any(Option::is_some), "endpoint_props": state.config.endpoint_props,
-        "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
-        "ui": true, "ui_settings": {}, "is_sleeping": false,
-        "cors_proxy_enabled": false,
-        "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION")),
-        "nxrt_capabilities": {
+    });
+    let capabilities = json!({
             "parallel_policy": handle.engine.parallel_policy,
+            "speculation": handle.engine.speculation.properties(),
             "grammar_trigger_collations": [onnx_genai_engine::GrammarCollation::Libcxx,onnx_genai_engine::GrammarCollation::Libstdcxx],
             "server_tools": false,
             "model_management": state.model_manager.is_some(), "managed_model_formats": managed_model_formats(&state),
@@ -139,7 +120,30 @@ pub(crate) async fn props(
             "decision_spoken_instructions": handle.engine.decision.as_ref().is_some_and(|contract|contract.spoken_input().is_some()),
             "reranking": handle.engine.reranking.is_some(),
             "reranking_image_limits": handle.engine.reranking.as_ref().map(|contract|json!({"query":contract.query_images().len(),"document":contract.document_images().len()}))
-        }
+    });
+    let mut properties = json!({
+        "role": "model",
+        "model_alias": handle.id,
+        "model_path": handle.model_path.to_string_lossy(),
+        "default_generation_settings": {
+            "n_ctx": handle.model_max_context,
+            "params": params
+        },
+        "modalities": {
+            "vision": modalities.is_some_and(|m| m.vision.is_some()),
+            "audio": handle.engine.transcription.is_some() || modalities.is_some_and(|m| m.audio.is_some()), "video": false
+        },
+        "chat_template": handle.chat_template.as_ref().map_or("", |t| t.source()),
+        "chat_template_caps": {},
+        // Upstream total_slots counts request-processing owners. Native cache
+        // state APIs have their own explicit endpoint_slots capability.
+        "total_slots": handle.engine.workers.len(),
+        "endpoint_slots": handle.engine.native_slots.iter().any(Option::is_some), "endpoint_props": state.config.endpoint_props,
+        "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
+        "ui": true, "ui_settings": {}, "is_sleeping": false,
+        "cors_proxy_enabled": false,
+        "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION")),
+        "nxrt_capabilities": capabilities
     });
     let lora = match &handle.engine.adapters {
         Some(state) => state.list().map_err(crate::lora::api_error)?,
@@ -165,7 +169,7 @@ pub(crate) async fn props(
     {
         params.remove("samplers");
     }
-    if let Some(default) = &state.config.output_constraint {
+    if let Some(default) = &handle.output_constraint {
         let (field, value) = default.advertised_parameter();
         properties["default_generation_settings"]["params"][field] = value;
     }

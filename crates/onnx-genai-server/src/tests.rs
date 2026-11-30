@@ -3404,7 +3404,7 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
             engine_config: EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
             ..ServerConfig::default()
@@ -8242,6 +8242,219 @@ mod llama_compat {
         tokenizer["decoder"] = json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false});
         std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
         scratch
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_output_defaults_isolate_real_native_models_and_protocol_presence() {
+        let scratch = startup_constraint_fixture();
+        let parsed = crate::model_preset::ModelPresets::parse(
+            std::path::Path::new("two-model-policy.ini"),
+            br#"[*]
+grammar=root ::= "\"world\""
+[WORLD]
+json-schema={"const":"world"}
+[HELLO]
+grammar=root ::= "\"hello\""
+"#,
+        )
+        .unwrap();
+        let specs = ["WORLD", "HELLO"]
+            .into_iter()
+            .map(|id| crate::ModelSpec {
+                id: id.into(),
+                path: std::sync::Arc::from(scratch.path()),
+                package_variant: None,
+                eager: true,
+                warmup: false,
+                preset: Some(
+                    crate::ModelPresetRuntime::resolve(
+                        &parsed.layered(id, &Default::default()).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            })
+            .collect();
+        let router = app(AppState::load_from_specs(
+            specs,
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                // The actual resolved per-model policy must beat this fallback.
+                output_constraint: Some(
+                    crate::OutputConstraintDefault::json_schema(r#"{"const":"fallback"}"#).unwrap(),
+                ),
+                engine_config: onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        for (model, word) in [("WORLD", "world"), ("HELLO", "hello")] {
+            let (status, props) = call(
+                router.clone(),
+                "GET",
+                &format!("/props?model={model}"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{props}");
+            if model == "WORLD" {
+                assert_eq!(
+                    props["default_generation_settings"]["params"]["json_schema"],
+                    json!({"const":word})
+                );
+            } else {
+                assert_eq!(
+                    props["default_generation_settings"]["params"]["grammar"],
+                    json!(r#"root ::= "\"hello\"""#)
+                );
+            }
+            for (endpoint, payload, pointer) in [
+                ("/completion", json!({"prompt":"hello"}), "/content"),
+                (
+                    "/v1/completions",
+                    json!({"prompt":"hello"}),
+                    "/choices/0/text",
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({"messages":[{"role":"user","content":"hello"}]}),
+                    "/choices/0/message/content",
+                ),
+                (
+                    "/v1/responses",
+                    json!({"input":"hello"}),
+                    "/output/0/content/0/text",
+                ),
+                (
+                    "/v1/messages",
+                    json!({"messages":[{"role":"user","content":"hello"}]}),
+                    "/content/0/text",
+                ),
+            ] {
+                let mut body = payload;
+                body["model"] = json!(model);
+                body["max_tokens"] = json!(1);
+                body["temperature"] = json!(0);
+                body["logit_bias"] = json!({"5":1000,"6":2000,"3":3000,"7":4000});
+                let (status, result) = call(router.clone(), "POST", endpoint, body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{model}/{endpoint}: {result}");
+                assert_eq!(
+                    result.pointer(pointer),
+                    Some(&json!(format!("\"{word}\""))),
+                    "{model}/{endpoint}: {result}"
+                );
+                let mut override_body = body.clone();
+                override_body["json_schema"] =
+                    json!({"const":if word=="world"{"hello"}else{"world"}});
+                let (status, result) = call(router.clone(), "POST", endpoint, override_body).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(
+                    result.pointer(pointer),
+                    Some(&json!(format!(
+                        "\"{}\"",
+                        if word == "world" { "hello" } else { "world" }
+                    ))),
+                    "{result}"
+                );
+                let mut empty = body.clone();
+                empty["grammar"] = json!("");
+                let (status, result) = call(router.clone(), "POST", endpoint, empty).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                assert_eq!(
+                    result.pointer(pointer),
+                    Some(&json!(format!("\"{word}\""))),
+                    "{result}"
+                );
+                for (field, value) in [
+                    ("grammar", Value::Null),
+                    ("json_schema", Value::Null),
+                    ("response_format", json!({"type":"text"})),
+                ] {
+                    let mut controlled = body.clone();
+                    controlled[field] = value;
+                    let (status, result) = call(router.clone(), "POST", endpoint, controlled).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::OK,
+                        "{model}/{endpoint}/{field}: {result}"
+                    );
+                    let native = matches!(endpoint, "/completion" | "/v1/completions");
+                    let expected = if field == "json_schema" && native
+                        || field == "response_format" && !native && model == "WORLD"
+                    {
+                        "{}".to_owned()
+                    } else {
+                        format!("\"{word}\"")
+                    };
+                    assert_eq!(
+                        result.pointer(pointer),
+                        Some(&json!(expected)),
+                        "{model}/{endpoint}/{field}: {result}"
+                    );
+                }
+                let mut invalid = body.clone();
+                invalid["grammar"] = json!("root ::= ?");
+                invalid["stream"] = json!(true);
+                let (status, result) = call(router.clone(), "POST", endpoint, invalid).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {result}");
+                // A failed explicit override must not change either model's
+                // owner or poison the next real admitted streaming request.
+                body["stream"] = json!(true);
+                body["timings_per_token"] = json!(true);
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::post(endpoint)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let events = sse_json_events(&bytes);
+                assert!(
+                    events.iter().all(|e| e.get("error").is_none()),
+                    "{events:?}"
+                );
+                let content = events
+                    .iter()
+                    .filter_map(|e| match endpoint {
+                        "/completion" => e["content"].as_str(),
+                        "/v1/completions" => e["choices"][0]["text"].as_str(),
+                        "/v1/chat/completions" => e["choices"][0]["delta"]["content"].as_str(),
+                        "/v1/responses" if e["type"] == "response.output_text.delta" => {
+                            e["delta"].as_str()
+                        }
+                        "/v1/messages" if e["type"] == "content_block_delta" => {
+                            e["delta"]["text"].as_str()
+                        }
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert_eq!(
+                    content,
+                    format!("\"{word}\""),
+                    "{model}/{endpoint}: {events:?}"
+                );
+            }
+        }
+        for value in [json!(1), Value::Null, json!({})] {
+            let (status, result) = call(
+                router.clone(),
+                "POST",
+                "/v1/chat/completions",
+                json!({"model":value,"messages":[{"role":"user","content":"hello"}]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+            assert!(result.to_string().contains("model"));
+        }
     }
 
     #[tokio::test]

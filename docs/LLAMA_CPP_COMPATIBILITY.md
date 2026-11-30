@@ -615,17 +615,34 @@ is an object; multiple buffered results form an array. The default limit is 128
 prompts (`--max-completion-prompts`). Disconnects and stream failures prevent
 submission of later prompts. Native streams decode incrementally and verify the
 published prefix against the final model text.
-Server-side `--spec-type ngram-simple` selects pinned llama.cpp self-speculation
-without a new HTTP request field. `--spec-ngram-simple-size-n` and
-`--spec-ngram-simple-size-m` accept 1..=1024 (defaults 12 and 48).
-`--spec-ngram-simple-min-hits` accepts positive signed-32-bit values (default 1).
-The pinned simple proposer uses only N/M: min-hits is retained in the resolved
-configuration and announced at startup as having no effect on proposals. The
-compiled upstream oracle covers its minimum-history, reverse-search,
-position-zero sentinel and copied-length boundaries. Unknown strategies and
-strategy combinations are rejected. Parameters for an unselected strategy are
-rejected. `--spec-type none` also disables automatic canonical MTP loading;
-omitting the option preserves the model's existing metadata policy.
+Server-side `--spec-type ngram-simple`, `ngram-map-k` and `ngram-map-k4v`
+select pinned llama.cpp self-speculation without a new HTTP request field.
+Each strategy has `--spec-<strategy>-size-n`, `--spec-<strategy>-size-m` and
+`--spec-<strategy>-min-hits` parameters, with defaults 12, 48 and 1.
+N/M accept 1..=1024; min-hits accepts positive signed-32-bit values. Map
+min-hits retains the authored value and uses its unsigned-16-bit conversion,
+including wraparound (65536 becomes 0). Only map-k4v uses that threshold;
+map-k and simple retain it without changing proposals. Parameters are validated
+even when their strategy is unselected, and an unselected parameter does not
+activate speculation. Repeated scalar parameters use their last value.
+Unknown strategies and strategy combinations are rejected. `--spec-type none`
+also disables automatic canonical MTP loading; omitting the option preserves
+the model's existing metadata policy.
+
+The simple oracle covers minimum-history, reverse-search, position-zero sentinel
+and copied-length boundaries. The maintained map oracle covers both map kinds,
+state updates and draft/accept transitions against the pinned upstream C++
+implementation. Native map state belongs to the actual model/session and physical
+turn: publication requires its matching successful commit receipt. Reset clears
+the checkpoint, and unrelated sessions cannot publish or reuse it. History and
+map allocations share the request's explicit memory admission policy.
+
+`/props` reports the loaded strategy in
+`default_generation_settings.params["speculative.types"]` and its resolved
+parameters in `nxrt_capabilities.speculation`; native terminal
+`generation_settings["speculative.types"]` reports the selected configuration.
+These fields describe configuration rather than a promise that a particular
+request ran verification. Actual proposal/acceptance timings distinguish that.
 
 Eligible greedy Native requests use the same target verification/acceptance
 algorithm for buffered cold/named generation and streaming. Supported greedy

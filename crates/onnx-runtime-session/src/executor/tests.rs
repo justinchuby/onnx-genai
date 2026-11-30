@@ -15117,10 +15117,75 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
     assert_eq!(books.used(Tier::Host), 0);
 }
 
+// Query complete live geometry without admitting workspace or building derived
+// weights. Numeric fixture tensors own real, aligned Host input/output storage.
+fn cpu_fixture_workspace(
+    provider: &CpuExecutionProvider,
+    graph: &Graph,
+    node_id: NodeId,
+    inputs: &[&Tensor],
+    output_shape: &[usize],
+) -> WorkspaceRequirement {
+    let node = graph.node(node_id);
+    assert_eq!(node.inputs.len(), inputs.len());
+    let shapes = inputs
+        .iter()
+        .map(|tensor| tensor.shape.clone())
+        .collect::<Vec<_>>();
+    let strides = shapes
+        .iter()
+        .map(|shape| compute_contiguous_strides(shape).unwrap())
+        .collect::<Vec<_>>();
+    let views = inputs
+        .iter()
+        .zip(&strides)
+        .map(|(tensor, strides)| {
+            TensorView::new(
+                DevicePtr(tensor.device_ptr()),
+                tensor.dtype,
+                &tensor.shape,
+                strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let metadata = views
+        .iter()
+        .map(|view| TensorMetadata::new(view.dtype, view.shape, true))
+        .collect::<Vec<_>>();
+    let dtype = graph.value(node.outputs[0].unwrap()).dtype;
+    let mut storage =
+        vec![0u128; (output_shape.iter().product::<usize>() * dtype.byte_size()).div_ceil(16)];
+    let output_strides = compute_contiguous_strides(output_shape).unwrap();
+    let output = TensorMut::new(
+        DevicePtrMut(storage.as_mut_ptr().cast()),
+        dtype,
+        output_shape,
+        &output_strides,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let output_metadata = [OutputMetadata::from_view(&output)];
+    let mut kernel = provider
+        .get_kernel(node, &shapes, effective_opset(graph, node))
+        .unwrap();
+    kernel.set_constant_inputs(
+        &node
+            .inputs
+            .iter()
+            .map(|input| input.is_some_and(|id| graph.initializers.contains_key(&id)))
+            .collect::<Vec<_>>(),
+    );
+    kernel
+        .workspace_requirement_for_execution(&views, &[output], &metadata, &output_metadata, None)
+        .unwrap()
+        .require_ready()
+        .expect("these fixture kernels must resolve their live workspace without admission")
+}
+
 #[test]
 fn sequential_nbits_half_activations_share_one_funded_peak() {
-    // First node: 128 activation + 64 output + 64 columns + 2*64 decoder.
-    // The second node's 160-byte bound reuses this 384-byte serial peak.
+    // The same two-thread context determines sizing and execution, including
+    // architecture-dependent native matrix packing.
     rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
@@ -15134,23 +15199,6 @@ fn check_sequential_nbits_funded_peak() {
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
         ProcessMemoryManager,
     };
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-        DeviceKey::HOST,
-        0,
-        384,
-        0,
-    )));
-    let manager = ProcessMemoryManager::new().unwrap();
-    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
-    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
-        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
-            .unwrap(),
-        Default::default(),
-    )
-    .unwrap()
-    .with_workspace_pool(pool.clone())
-    .unwrap();
-    let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut graph = Graph::new();
     graph.opset_imports.insert("com.microsoft".into(), 1);
     let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 16]));
@@ -15180,8 +15228,6 @@ fn check_sequential_nbits_funded_peak() {
         }
         graph.insert_node(node);
     }
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), provider, None).unwrap();
     let a = Tensor::from_raw(
         DataType::Float16,
         vec![2, 16],
@@ -15203,6 +15249,41 @@ fn check_sequential_nbits_funded_peak() {
     )
     .unwrap();
     let inputs = [("a", &a), ("b", &b), ("c", &c), ("s", &s), ("t", &t)];
+    let sizing = CpuExecutionProvider::new();
+    let intermediate = Tensor::from_raw(DataType::Float16, vec![2, 8], &[0; 32]).unwrap();
+    let mut peak = WorkspaceRequirement::NONE;
+    for requirement in [
+        cpu_fixture_workspace(&sizing, &graph, NodeId(0), &[&a, &b, &s], &[2, 8]),
+        cpu_fixture_workspace(
+            &sizing,
+            &graph,
+            NodeId(1),
+            &[&intermediate, &c, &t],
+            &[2, 2],
+        ),
+    ] {
+        super::bindings::merge_workspace_peak(&mut peak, requirement);
+    }
+    assert!(peak.capacity.minimum() > 0);
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        peak.capacity.minimum(),
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
+            .unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), provider.clone(), None).unwrap();
     let mut identity = None;
     for _ in 0..8 {
         let report = executor
@@ -15224,10 +15305,29 @@ fn check_sequential_nbits_funded_peak() {
             *identity.get_or_insert(allocations[0].identity),
             allocations[0].identity
         );
-        assert_eq!(books.used(Tier::Host), 384);
-        assert_eq!(manager.process_used(Tier::Host), 384);
+        assert_eq!(books.used(Tier::Host), peak.capacity.minimum());
+        assert_eq!(manager.process_used(Tier::Host), peak.capacity.minimum());
     }
-    pool.trim_idle(384).unwrap();
+    // A second simultaneous owner must not fit the exact serial-peak budget.
+    let held = provider
+        .allocate_workspace(
+            onnx_runtime_ep_api::CapacityRange::exact(peak.capacity.minimum()),
+            peak.alignment,
+            peak.role(),
+        )
+        .unwrap();
+    assert!(
+        provider
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(peak.capacity.minimum()),
+                peak.alignment,
+                peak.role()
+            )
+            .is_err()
+    );
+    assert_eq!(books.used(Tier::Host), peak.capacity.minimum());
+    provider.deallocate_workspace(held).unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     let report = executor
         .prepare_with_device_bindings(&inputs, &mut [])
@@ -15243,7 +15343,7 @@ fn check_sequential_nbits_funded_peak() {
     );
     executor.run(&inputs).unwrap();
     drop(executor);
-    pool.trim_idle(384).unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
@@ -16410,9 +16510,10 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
 
 #[test]
 fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions() {
-    use onnx_runtime_memory_api::{MemoryError, MemoryRole, Tier};
+    use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
     use onnx_runtime_memory_governor::{
-        HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
+        MemoryGovernor, MemoryLease, ProcessMemoryManager,
     };
     struct FixedBooks(LedgerGovernor);
     impl MemoryGovernor for FixedBooks {
@@ -16427,6 +16528,15 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
             holder: HolderId,
         ) -> std::result::Result<MemoryLease, MemoryError> {
             self.0.reserve(tier, bytes, role, holder)
+        }
+        fn try_reserve_range(
+            &self,
+            tier: Tier,
+            capacity: onnx_runtime_memory_governor::CapacityRange,
+            role: MemoryRole,
+            holder: HolderId,
+        ) -> std::result::Result<Option<MemoryLease>, MemoryError> {
+            self.0.try_reserve_range(tier, capacity, role, holder)
         }
         fn used(&self, tier: Tier) -> u64 {
             self.0.used(tier)
@@ -16494,22 +16604,61 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                     == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate;
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let retains_transpose = false;
-            let books = FixedBooks(LedgerGovernor::new(LeaseLedger::new(
-                0,
-                if weight_dtype == DataType::Float64 {
-                    0
-                } else if retains_transpose {
-                    192
+            let weight_budget = if weight_dtype == DataType::Float64 {
+                0
+            } else if retains_transpose {
+                192
+            } else {
+                96
+            };
+            let weight = Tensor::from_raw(
+                weight_dtype,
+                vec![3, 2],
+                &if weight_dtype == DataType::Float64 {
+                    [0.5f64.to_le_bytes(); 6].concat()
                 } else {
-                    96
+                    [half::bf16::from_f32(0.5).to_le_bytes(); 6].concat()
                 },
-                0,
+            )
+            .unwrap();
+            let sizing = CpuExecutionProvider::new();
+            let mut workspace = WorkspaceRequirement::NONE;
+            for m in [3, 1, 5, 2, 4, 1] {
+                let input = Tensor::from_raw(
+                    activation_dtype,
+                    vec![m, 3],
+                    &if activation_dtype == DataType::Float64 {
+                        vec![0.25f64.to_le_bytes(); m * 3].concat()
+                    } else {
+                        vec![0.25f32.to_le_bytes(); m * 3].concat()
+                    },
+                )
+                .unwrap();
+                super::bindings::merge_workspace_peak(
+                    &mut workspace,
+                    cpu_fixture_workspace(&sizing, &graph, NodeId(0), &[&input, &weight], &[m, 2]),
+                );
+            }
+            let books = Arc::new(FixedBooks(LedgerGovernor::new(
+                LeaseLedger::new_for_device(
+                    DeviceKey::HOST,
+                    0,
+                    weight_budget + workspace.capacity.preferred(),
+                    0,
+                ),
             )));
-            let memory =
-                onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&books, HolderId::new(13))
-                    .unwrap();
+            let manager = ProcessMemoryManager::new().unwrap();
+            let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let memory = onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
+                books.as_ref(),
+                HolderId::new(13),
+            )
+            .unwrap();
             let resources =
-                onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default()).unwrap();
+                onnx_runtime_ep_cpu::CpuMemoryResources::new(memory, Default::default())
+                    .unwrap()
+                    .with_workspace_pool(pool.clone())
+                    .unwrap();
             let cpu: Arc<dyn ExecutionProvider> =
                 Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
             let mut executor = Executor::build(
@@ -16535,6 +16684,13 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                     },
                 )
                 .unwrap();
+                let live = cpu_fixture_workspace(
+                    &sizing,
+                    &executor.graph,
+                    NodeId(0),
+                    &[&input, &weight],
+                    &[m, 2],
+                );
                 let outputs = executor.run(&[("a", &input)]).unwrap();
                 assert_eq!(outputs.len(), nodes);
                 for output in &outputs {
@@ -16548,6 +16704,14 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                         }
                     );
                 }
+                drop(outputs);
+                assert_eq!(
+                    manager.process_used(Tier::Host),
+                    live.capacity.preferred(),
+                    "the selected workspace phase must be physically funded independently of retained weights"
+                );
+                pool.trim_idle(u64::MAX).unwrap();
+                assert_eq!(manager.process_used(Tier::Host), 0);
                 assert_eq!(
                     books.used(Tier::Host),
                     resident_expected,
@@ -16570,6 +16734,8 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
             )
             .unwrap();
             assert_eq!(peer.run(&[("a", &input)]).unwrap().len(), nodes);
+            pool.trim_idle(u64::MAX).unwrap();
+            assert_eq!(manager.process_used(Tier::Host), 0);
             assert_eq!(
                 books.used(Tier::Host),
                 resident_expected + expected,

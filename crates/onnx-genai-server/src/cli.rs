@@ -6,7 +6,8 @@
 
 use std::{net::SocketAddr, path::PathBuf};
 
-use clap::{ArgGroup, Args};
+use crate::StartupSourceArgs;
+use clap::Args;
 use onnx_genai_engine::KvDType;
 
 use crate::types::ReasoningEffort;
@@ -70,6 +71,15 @@ impl ServeInvocation {
                 },
             );
         }
+        for (key, value) in crate::startup_constraint_arg::invocation_values(&args) {
+            options.insert(
+                key.into(),
+                PresetValue {
+                    value,
+                    origin: OptionOrigin::CommandLine,
+                },
+            );
+        }
         Ok(Self { args, options })
     }
 }
@@ -80,17 +90,10 @@ fn parse_cli_bool(value: &str) -> Result<bool, String> {
 
 /// Flags for the OpenAI-compatible HTTP server.
 #[derive(Debug, Args)]
-#[command(group(
-    ArgGroup::new("model_source")
-        .args(["model", "models_dir", "models_config", "hf_repo"])
-))]
-#[command(group(
-    ArgGroup::new("startup_source")
-        .required(true)
-        .multiple(true)
-        .args(["model", "models_dir", "models_config", "model_cache_dir", "hf_repo", "models_preset"])
-))]
 pub struct ServeArgs {
+    /// Owned source selection, preserving omitted values during incremental updates.
+    #[command(flatten)]
+    pub source: StartupSourceArgs,
     /// API keys as comma-separated CSV; repeat the option to add keys.
     #[arg(long, env = "LLAMA_API_KEY", hide_env_values = true)]
     pub api_key: Vec<String>,
@@ -118,35 +121,12 @@ pub struct ServeArgs {
     #[arg(long, env = "LLAMA_ARG_NO_CORS_CREDENTIALS", action = clap::ArgAction::SetTrue, overrides_with = "cors_credentials")]
     pub no_cors_credentials: bool,
 
-    /// Single-model mode: path to a model directory containing the ONNX model
-    /// and tokenizer, given positionally as every other subcommand takes it.
-    /// Mutually exclusive with --models-dir and --models-config.
-    /// Falls back to ONNX_GENAI_MODEL.
-    #[arg(value_name = "MODEL", env = "ONNX_GENAI_MODEL", group = "model_source")]
-    pub model: Option<PathBuf>,
-
     /// Model id reported by /v1/models (single-model mode only).
     /// Defaults to the model directory name.
     /// Rejected when --models-dir or --models-config is used.
     #[arg(long)]
     pub model_id: Option<String>,
 
-    /// Multi-model mode: parent directory whose immediate subdirectories are each
-    /// treated as one model (id = directory name, eager = true).
-    /// Mutually exclusive with --model and --models-config.
-    /// Falls back to ONNX_GENAI_MODELS_DIR.
-    #[arg(long, env = "ONNX_GENAI_MODELS_DIR", group = "model_source")]
-    pub models_dir: Option<PathBuf>,
-
-    /// Multi-model mode: path to a TOML or JSON config file declaring the model list.
-    /// Mutually exclusive with the positional MODEL and --models-dir.
-    /// Falls back to ONNX_GENAI_MODELS_CONFIG.
-    #[arg(long, env = "ONNX_GENAI_MODELS_CONFIG", group = "model_source")]
-    pub models_config: Option<PathBuf>,
-
-    /// Download a pinned Hub source before binding HTTP. Requires --model-cache-dir.
-    #[arg(long, env = "LLAMA_ARG_HF_REPO", group = "model_source")]
-    pub hf_repo: Option<String>,
     /// Exact repository-relative file; overrides filename quant selection, never graph metadata.
     #[arg(long, env = "LLAMA_ARG_HF_FILE")]
     pub hf_file: Option<String>,
@@ -156,24 +136,12 @@ pub struct ServeArgs {
     /// Disable automatic projector downloads.
     #[arg(long, alias = "no-mmproj-auto", action = clap::ArgAction::SetTrue, overrides_with = "mmproj_auto")]
     pub no_mmproj: bool,
-    /// Router model presets in llama-server INI syntax (paths use server CWD).
-    #[arg(long, env = "LLAMA_ARG_MODELS_PRESET", conflicts_with = "hf_repo")]
-    pub models_preset: Option<PathBuf>,
     /// Default model context cap (0 uses the model's declared limit).
     #[arg(long = "ctx-size", env = "LLAMA_ARG_CTX_SIZE")]
     pub ctx_size: Option<usize>,
-    /// Default GBNF or %llguidance grammar; a later output-constraint option wins.
-    #[arg(long, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
-    pub grammar: Option<crate::StartupGrammar>,
-    /// Read the default grammar from a UTF-8 file.
-    #[arg(long, value_parser = crate::startup_constraint_arg::GrammarFileParser, value_hint = clap::ValueHint::FilePath, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
-    pub grammar_file: Option<crate::StartupGrammar>,
-    /// Default JSON Schema document for requests without explicit output constraints.
-    #[arg(short = 'j', long, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
-    pub json_schema: Option<crate::StartupJsonSchema>,
-    /// Read the default JSON Schema from a UTF-8 file.
-    #[arg(long, value_parser = crate::startup_constraint_arg::JsonSchemaFileParser, value_hint = clap::ValueHint::FilePath, overrides_with_all = ["grammar", "grammar_file", "json_schema", "json_schema_file"])]
-    pub json_schema_file: Option<crate::StartupJsonSchema>,
+    /// Captured output callbacks; direct CLI and preset child order differ.
+    #[command(flatten)]
+    pub output: crate::StartupConstraintArgs,
     /// Default temperature, used only when a request omits sampling policy.
     #[arg(long, alias = "temp", env = "LLAMA_ARG_TEMP")]
     pub temperature: Option<f32>,
@@ -193,10 +161,6 @@ pub struct ServeArgs {
     #[arg(long, env = "LLAMA_ARG_JINJA", action = clap::ArgAction::Set, value_parser = parse_cli_bool, num_args = 0..=1, default_missing_value = "true")]
     pub jinja: Option<bool>,
 
-    /// Operator-owned directory enabling background Hub package downloads and deletion.
-    /// May be used alone to start an empty model catalog, or alongside configured models.
-    #[arg(long, env = "NXRT_MODEL_CACHE_DIR")]
-    pub model_cache_dir: Option<PathBuf>,
     /// Total managed-cache byte bound, including incomplete downloads and manifests.
     #[arg(long, default_value = "68719476736")]
     pub model_cache_max_bytes: std::num::NonZeroU64,
@@ -419,11 +383,30 @@ pub struct ServeArgs {
     pub cpu: CpuArgs,
 }
 
+fn startup_output_mode(args: &ServeArgs) -> crate::startup_source::StartupOutputMode {
+    if args.source.models_preset.is_some()
+        || args.source.models_dir.is_some()
+        || args.source.models_config.is_some()
+        || (args.source.model.is_none() && args.source.hf_repo.is_none())
+    {
+        crate::startup_source::StartupOutputMode::Router
+    } else {
+        crate::startup_source::StartupOutputMode::Direct(args.output.selected_callback())
+    }
+}
+
 fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     let mut engine_config = args.engine.to_config()?;
     if let onnx_genai_engine::SpeculativeMode::NgramSimple(config) = engine_config.speculative_mode
     {
         eprintln!("{}", config.compatibility_diagnostic());
+    } else if let onnx_genai_engine::SpeculativeMode::NgramMap(config) =
+        engine_config.speculative_mode
+    {
+        eprintln!(
+            "{}; Native greedy verification requires per-position logits; processed, constrained and logprob requests use ordinary selection",
+            config.compatibility_diagnostic()
+        );
     } else if matches!(
         args.engine.spec_type,
         Some(crate::runtime_args::SpeculationType::None)
@@ -444,7 +427,17 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     }
 
     Ok(ServerConfig {
-        output_constraint: crate::startup_constraint_arg::resolve(args)?,
+        // Preset/Hub declarations resolve the retained child callback keys
+        // after cascading; a shadowed CLI grammar must not compile first.
+        output_constraint: if matches!(
+            startup_output_mode(args),
+            crate::startup_source::StartupOutputMode::Router
+        ) || args.source.hf_repo.is_some()
+        {
+            None
+        } else {
+            crate::startup_constraint_arg::resolve(args)?
+        },
         api_keys: crate::ApiKeys::from_sources(&args.api_key, args.api_key_file.as_deref())?,
         cors: crate::CorsPolicy::new(
             &args.cors_origins,
@@ -464,7 +457,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         endpoint_props: args.props,
         endpoint_metrics: args.metrics && !args.no_metrics,
         execution_metrics: std::sync::Arc::new(Default::default()),
-        model_cache_dir: args.model_cache_dir.clone(),
+        model_cache_dir: args.source.model_cache_dir.clone(),
         model_cache_max_bytes: args.model_cache_max_bytes,
         model_cache_max_files: args.model_cache_max_files,
         model_cache_max_models: args.model_cache_max_models,
@@ -521,14 +514,15 @@ pub(crate) async fn prepare_serve(
     let ServeInvocation { mut args, options } = invocation;
     anyhow::ensure!(
         args.hf_file.is_none()
-            || args.hf_repo.is_some()
-            || args.models_preset.is_some()
-            || args.model_cache_dir.is_some(),
+            || args.source.hf_repo.is_some()
+            || args.source.models_preset.is_some()
+            || args.source.model_cache_dir.is_some(),
         "--hf-file requires --hf-repo, --models-preset or a managed --model-cache-dir router source; select a repository-backed source instead of applying it to a local path"
     );
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     let server_config = server_config_from_args(&args)?;
-    let model_path = args.model.take();
+    let output_mode = startup_output_mode(&args);
+    let model_path = args.source.model.take();
     let alias = args.model_id.clone();
 
     // Build the model spec list from whichever source flag was provided.
@@ -542,7 +536,7 @@ pub(crate) async fn prepare_serve(
                 .to_string()
         });
         vec![ModelSpec {
-            preset: Some(crate::ModelPresetRuntime::resolve(&options)?),
+            preset: None,
             package_variant: None,
             id: model_id,
             path: model_path.into(),
@@ -550,7 +544,7 @@ pub(crate) async fn prepare_serve(
             warmup: false,
         }]
     } else {
-        if args.model_id.is_some() && args.hf_repo.is_none() {
+        if args.model_id.is_some() && args.source.hf_repo.is_none() {
             anyhow::bail!(
                 "What: --model-id was given alongside a multi-model source. \
                  Why: --models-dir and --models-config name every model themselves, \
@@ -558,9 +552,9 @@ pub(crate) async fn prepare_serve(
                  How: drop --model-id, or serve one model with --model."
             );
         }
-        if let Some(models_dir) = args.models_dir {
+        if let Some(models_dir) = args.source.models_dir {
             from_models_dir(&models_dir)?
-        } else if let Some(config_path) = args.models_config {
+        } else if let Some(config_path) = args.source.models_config {
             ModelsConfig::from_file(&config_path)?.models
         } else {
             Vec::new() // Explicit cache-only startup; the required startup_source group admits it.
@@ -571,10 +565,11 @@ pub(crate) async fn prepare_serve(
         specs,
         server_config,
         crate::startup_source::StartupSources {
-            hf_repo: args.hf_repo,
+            hf_repo: args.source.hf_repo,
             hf_file: args.hf_file,
             alias,
-            preset_path: args.models_preset,
+            preset_path: args.source.models_preset,
+            output_mode,
             #[cfg(test)]
             hub: None,
         },
@@ -594,6 +589,852 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[test]
+    fn preset_cli_update_preserves_absent_callbacks_and_tracks_new_direct_winner() {
+        assert_eq!(
+            TestCli::try_parse_from(["test"]).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            TestCli::try_parse_from(["test", "model", "--models-dir", "other"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let grammar = r#"root ::= "world""#;
+        let schema = r#"{"const":"world"}"#;
+        for (flag, file, text, field, expected) in [
+            (
+                "--grammar",
+                false,
+                grammar,
+                "grammar",
+                serde_json::json!(grammar),
+            ),
+            (
+                "--grammar-file",
+                true,
+                grammar,
+                "grammar",
+                serde_json::json!(grammar),
+            ),
+            (
+                "--json-schema",
+                false,
+                schema,
+                "json_schema",
+                serde_json::json!({"const":"world"}),
+            ),
+            (
+                "--json-schema-file",
+                true,
+                schema,
+                "json_schema",
+                serde_json::json!({"const":"world"}),
+            ),
+        ] {
+            let path = dir.path().join(flag.trim_start_matches('-'));
+            if file {
+                std::fs::write(&path, text).unwrap();
+            }
+            let value = if file {
+                path.as_os_str().to_owned()
+            } else {
+                text.into()
+            };
+            let mut parsed = TestCli::try_parse_from([
+                std::ffi::OsString::from("test"),
+                "model".into(),
+                flag.into(),
+                value,
+            ])
+            .unwrap();
+            if file {
+                std::fs::remove_file(&path).unwrap();
+            }
+            parsed.try_update_from(["test", "--parallel", "2"]).unwrap();
+            assert_eq!(
+                parsed.serve.source.model.as_deref(),
+                Some(std::path::Path::new("model"))
+            );
+            assert!(
+                parsed
+                    .try_update_from(["test", "replacement", "--models-dir", "other"])
+                    .is_err()
+            );
+            parsed.try_update_from(["test", "replacement"]).unwrap();
+            assert_eq!(
+                parsed.serve.source.model.as_deref(),
+                Some(std::path::Path::new("replacement"))
+            );
+            let owner = server_config_from_args(&parsed.serve)
+                .unwrap()
+                .output_constraint
+                .unwrap();
+            assert_eq!(owner.advertised_parameter(), (field, expected.clone()));
+            parsed
+                .try_update_from(["test", "--grammar", r#"root ::= "hello""#])
+                .unwrap();
+            let direct = server_config_from_args(&parsed.serve)
+                .unwrap()
+                .output_constraint
+                .unwrap();
+            assert_eq!(
+                direct.advertised_parameter(),
+                ("grammar", serde_json::json!(r#"root ::= "hello""#))
+            );
+            let options = crate::startup_constraint_arg::invocation_values(&parsed.serve)
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.into(),
+                        crate::model_preset::PresetValue {
+                            value,
+                            origin: crate::model_preset::OptionOrigin::CommandLine,
+                        },
+                    )
+                })
+                .collect();
+            let child = crate::ModelPresetRuntime::resolve(&options)
+                .unwrap()
+                .output_constraint
+                .resolve()
+                .unwrap()
+                .unwrap();
+            let expected = if flag == "--grammar" {
+                ("grammar", serde_json::json!(r#"root ::= "hello""#))
+            } else {
+                (field, expected)
+            };
+            assert_eq!(child.advertised_parameter(), expected, "{flag}");
+        }
+        let mut source = TestCli::try_parse_from([
+            "test",
+            "local",
+            "--model-cache-dir",
+            "cache",
+            "--grammar",
+            r#"root ::= "world""#,
+        ])
+        .unwrap();
+        source
+            .try_update_from(["test", "--hf-repo", "owner/repo"])
+            .unwrap();
+        assert!(source.serve.source.model.is_none());
+        assert_eq!(source.serve.source.hf_repo.as_deref(), Some("owner/repo"));
+        assert_eq!(
+            source.serve.source.model_cache_dir.as_deref(),
+            Some(std::path::Path::new("cache"))
+        );
+        source
+            .try_update_from(["test", "--hf-file", "model.onnx"])
+            .unwrap();
+        assert_eq!(source.serve.source.hf_repo.as_deref(), Some("owner/repo"));
+        assert_eq!(source.serve.hf_file.as_deref(), Some("model.onnx"));
+        assert!(
+            source
+                .try_update_from([
+                    "test",
+                    "--hf-repo",
+                    "other/repo",
+                    "--models-preset",
+                    "invalid.ini"
+                ])
+                .is_err()
+        );
+        assert_eq!(source.serve.source.hf_repo.as_deref(), Some("owner/repo"));
+        assert!(source.serve.source.models_preset.is_none());
+        source
+            .try_update_from(["test", "--models-preset", "router.ini"])
+            .unwrap();
+        assert!(source.serve.source.hf_repo.is_none());
+        assert_eq!(
+            source.serve.source.models_preset.as_deref(),
+            Some(std::path::Path::new("router.ini"))
+        );
+        source
+            .try_update_from(["test", "--hf-repo", "final/repo"])
+            .unwrap();
+        assert!(source.serve.source.models_preset.is_none());
+        source.try_update_from(["test", "replacement"]).unwrap();
+        assert!(source.serve.source.hf_repo.is_none());
+        assert_eq!(
+            source.serve.source.model.as_deref(),
+            Some(std::path::Path::new("replacement"))
+        );
+        assert_eq!(
+            crate::startup_constraint_arg::resolve(&source.serve)
+                .unwrap()
+                .unwrap()
+                .advertised_parameter(),
+            ("grammar", serde_json::json!(r#"root ::= "world""#))
+        );
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_cli_empty_schema_keeps_raw_scalar_and_chat_object_semantics() {
+        use clap::{CommandFactory, FromArgMatches};
+        use tower::ServiceExt;
+        let fixture = crate::preset_native_decoder::build();
+        let scratch = tempfile::tempdir().unwrap();
+        let preset = scratch.path().join("empty-schema.ini");
+        std::fs::write(&preset, format!("[*]\nbackend=native\ndevice=cpu\njson-schema={{}}\n[served]\nmodel={}\nload-on-startup=true\n",fixture.path().display())).unwrap();
+        for (router_preset, strategy) in [false, true].into_iter().flat_map(|preset| {
+            ["none", "ngram-map-k", "ngram-map-k4v"].map(|strategy| (preset, strategy))
+        }) {
+            let mut argv = vec![std::ffi::OsString::from("test")];
+            if router_preset {
+                argv.extend(["--models-preset".into(), preset.as_os_str().to_owned()]);
+            } else {
+                argv.extend([
+                    fixture.path().as_os_str().to_owned(),
+                    "--model-id".into(),
+                    "served".into(),
+                    "--backend".into(),
+                    "native".into(),
+                    "--device".into(),
+                    "cpu".into(),
+                    "--json-schema".into(),
+                    "{}".into(),
+                ]);
+            }
+            argv.extend([
+                "--parallel".into(),
+                "1".into(),
+                "--spec-type".into(),
+                strategy.into(),
+            ]);
+            let matches = TestCli::command().try_get_matches_from(argv).unwrap();
+            let invocation = ServeInvocation::from_matches(
+                TestCli::from_arg_matches(&matches).unwrap().serve,
+                &matches,
+            )
+            .unwrap();
+            let (_, state) = prepare_serve(invocation).await.unwrap();
+            let handle = state.registry.lookup_loaded("served").unwrap().unwrap();
+            assert_eq!(
+                handle
+                    .output_constraint
+                    .as_ref()
+                    .unwrap()
+                    .advertised_parameter(),
+                ("json_schema", serde_json::json!({}))
+            );
+            let router = crate::app(state);
+            let props = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/props?model=served")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(props.status(), axum::http::StatusCode::OK);
+            let props: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(props.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                props["default_generation_settings"]["params"]["json_schema"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                props["default_generation_settings"]["params"]["speculative.types"],
+                serde_json::json!(strategy),
+                "preset={router_preset}, strategy={strategy}: {props}"
+            );
+            for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
+                for stream in [false, true] {
+                    for explicit in [
+                        None,
+                        Some(serde_json::json!({})),
+                        Some(serde_json::json!({"type":"object"})),
+                    ] {
+                        let chat = path == "/v1/chat/completions";
+                        let expected = if chat || explicit.is_some() {
+                            "{}"
+                        } else {
+                            "7"
+                        };
+                        // Raw hello is even more likely than either JSON
+                        // candidate: both contracts must actually mask it.
+                        let mut body = serde_json::json!({"model":"served","max_tokens":1,"temperature":0,"stream":stream,"logit_bias":{"0":-1000,"1":-1000,"2":-1000,"3":-1000,"4":1100,"16":1000,"17":900}});
+                        if chat {
+                            body["messages"] =
+                                serde_json::json!([{"role":"user","content":"hello"}]);
+                        } else {
+                            body["prompt"] = serde_json::json!([0]);
+                        }
+                        if let Some(schema) = explicit {
+                            body["json_schema"] = schema;
+                        }
+                        let response = router
+                            .clone()
+                            .oneshot(
+                                axum::http::Request::post(path)
+                                    .header("content-type", "application/json")
+                                    .body(axum::body::Body::from(body.to_string()))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            response.status(),
+                            axum::http::StatusCode::OK,
+                            "{router_preset}/{path}/{stream}/{body}"
+                        );
+                        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        let content = if stream {
+                            let text = std::str::from_utf8(&bytes).unwrap();
+                            let mut result = String::new();
+                            for line in text.lines().filter_map(|line| line.strip_prefix("data: "))
+                            {
+                                if line == "[DONE]" {
+                                    continue;
+                                }
+                                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                                assert!(event.get("error").is_none(), "{event}");
+                                assert!(
+                                    event["timings"]["draft_n"].is_null(),
+                                    "{strategy}: {event}"
+                                );
+                                assert!(
+                                    event["timings"]["draft_n_accepted"].is_null(),
+                                    "{strategy}: {event}"
+                                );
+                                let part = if path == "/completion" {
+                                    event["content"].as_str()
+                                } else if chat {
+                                    event["choices"][0]["delta"]["content"].as_str()
+                                } else {
+                                    event["choices"][0]["text"].as_str()
+                                };
+                                if let Some(part) = part {
+                                    result.push_str(part);
+                                }
+                            }
+                            result
+                        } else {
+                            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(value.get("error").is_none(), "{value}");
+                            assert!(value["timings"]["draft_n"].is_null(), "{strategy}: {value}");
+                            assert!(
+                                value["timings"]["draft_n_accepted"].is_null(),
+                                "{strategy}: {value}"
+                            );
+                            if path == "/completion" {
+                                value["content"].as_str().unwrap().to_owned()
+                            } else if chat {
+                                value["choices"][0]["message"]["content"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned()
+                            } else {
+                                value["choices"][0]["text"].as_str().unwrap().to_owned()
+                            }
+                        };
+                        assert_eq!(content, expected, "{router_preset}/{path}/{stream}/{body}");
+                        let actual: serde_json::Value = serde_json::from_str(&content).unwrap();
+                        if expected == "7" {
+                            assert_eq!(actual, serde_json::json!(7));
+                        } else {
+                            assert!(actual.is_object());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn preset_cli_distinct_callback_keys_keep_child_order_and_direct_last_winner() {
+        use clap::{CommandFactory, FromArgMatches};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for word in ["first", "last"] {
+            let grammar = format!("root ::= \"{word}\"");
+            let schema = format!(r#"{{"const":"{word}"}}"#);
+            let gf = dir.path().join(format!("{word}.gbnf"));
+            let jf = dir.path().join(format!("{word}.json"));
+            std::fs::write(&gf, &grammar).unwrap();
+            std::fs::write(&jf, &schema).unwrap();
+            rows.push([
+                (
+                    grammar.clone().into(),
+                    ("grammar", serde_json::json!(grammar)),
+                ),
+                (gf.into_os_string(), ("grammar", serde_json::json!(grammar))),
+                (
+                    schema.into(),
+                    ("json_schema", serde_json::json!({"const":word})),
+                ),
+                (
+                    jf.into_os_string(),
+                    ("json_schema", serde_json::json!({"const":word})),
+                ),
+            ]);
+        }
+        let flags = [
+            "--grammar",
+            "--grammar-file",
+            "--json-schema",
+            "--json-schema-file",
+        ];
+        for left in 0..4 {
+            for right in 0..4 {
+                let matches = TestCli::command()
+                    .try_get_matches_from([
+                        std::ffi::OsString::from("test"),
+                        "model".into(),
+                        flags[left].into(),
+                        rows[0][left].0.clone(),
+                        flags[right].into(),
+                        rows[1][right].0.clone(),
+                    ])
+                    .unwrap();
+                let invocation = ServeInvocation::from_matches(
+                    TestCli::from_arg_matches(&matches).unwrap().serve,
+                    &matches,
+                )
+                .unwrap();
+                let direct = server_config_from_args(&invocation.args)
+                    .unwrap()
+                    .output_constraint
+                    .unwrap();
+                assert_eq!(&direct.advertised_parameter(), &rows[1][right].1);
+                let policy = crate::ModelPresetRuntime::resolve(&invocation.options).unwrap();
+                let child = policy.output_constraint.resolve().unwrap().unwrap();
+                let expected = if right >= left {
+                    &rows[1][right].1
+                } else {
+                    &rows[0][left].1
+                };
+                assert_eq!(
+                    &child.advertised_parameter(),
+                    expected,
+                    "left{left}/right{right}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_cli_schema_then_bad_grammar_differs_from_direct_startup() {
+        use clap::{CommandFactory, FromArgMatches};
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("native-policy.ini");
+        let authored = crate::preset_native_decoder::build();
+        let model = authored.path().to_path_buf();
+        std::fs::write(
+            &ini,
+            format!(
+                "[*]\nbackend=native\ndevice=cpu\n[served]\nload-on-startup=true\nmodel={}\n",
+                model.display()
+            ),
+        )
+        .unwrap();
+        let matches = TestCli::command()
+            .try_get_matches_from([
+                std::ffi::OsString::from("test"),
+                "--models-preset".into(),
+                ini.as_os_str().to_owned(),
+                "--parallel".into(),
+                "1".into(),
+                "--json-schema".into(),
+                "{}".into(),
+                "--grammar".into(),
+                "root ::= ?".into(),
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let direct_error = crate::startup_constraint_arg::resolve(&invocation.args).unwrap_err();
+        assert!(format!("{direct_error:#}").contains("grammar"));
+        let (_, state) = prepare_serve(invocation).await.unwrap();
+        let handle = state.registry.lookup_loaded("served").unwrap().unwrap();
+        // Keep the authored sampler schema; chat applies its separate
+        // empty-object normalization when lowering a selected owner.
+        assert_eq!(
+            handle
+                .output_constraint
+                .as_ref()
+                .unwrap()
+                .advertised_parameter(),
+            ("json_schema", serde_json::json!({}))
+        );
+        assert!(
+            handle
+                .output_constraint
+                .as_ref()
+                .unwrap()
+                .error_context()
+                .contains("json-schema")
+        );
+        // The same retained key set in a standalone model is not a router
+        // child: argv's last grammar must win in the actual loaded handle.
+        let matches = TestCli::command()
+            .try_get_matches_from([
+                std::ffi::OsString::from("test"),
+                model.as_os_str().to_owned(),
+                "--model-id".into(),
+                "direct".into(),
+                "--backend".into(),
+                "native".into(),
+                "--device".into(),
+                "cpu".into(),
+                "--parallel".into(),
+                "1".into(),
+                "--json-schema".into(),
+                "{}".into(),
+                "--grammar".into(),
+                r#"root ::= "world""#.into(),
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let (_, direct) = prepare_serve(invocation).await.unwrap();
+        let handle = direct.registry.lookup_loaded("direct").unwrap().unwrap();
+        assert_eq!(
+            handle
+                .output_constraint
+                .as_ref()
+                .unwrap()
+                .advertised_parameter(),
+            ("grammar", serde_json::json!(r#"root ::= "world""#))
+        );
+        use tower::ServiceExt;
+        let response = crate::app(direct)
+            .oneshot(
+                axum::http::Request::post("/completion")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"prompt":[0],"n_predict":1,"return_tokens":true,"logit_bias":{"0":-1000,"1":-1000,"2":-1000,"3":-1000,"4":1000}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["tokens"], serde_json::json!([5]));
+        assert_eq!(output["content"], "world", "{output}");
+        // A readable but malformed earlier file must not be compiled as a
+        // temporary child-map winner before the real direct argv selection.
+        let malformed = dir.path().join("shadowed-malformed.gbnf");
+        std::fs::write(&malformed, "root ::= ?").unwrap();
+        let matches = TestCli::command()
+            .try_get_matches_from([
+                std::ffi::OsString::from("test"),
+                model.as_os_str().to_owned(),
+                "--model-id".into(),
+                "direct".into(),
+                "--backend".into(),
+                "native".into(),
+                "--device".into(),
+                "cpu".into(),
+                "--parallel".into(),
+                "1".into(),
+                "--grammar-file".into(),
+                malformed.as_os_str().to_owned(),
+                "--grammar".into(),
+                r#"root ::= "world""#.into(),
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let (_, direct) = prepare_serve(invocation).await.unwrap();
+        let handle = direct.registry.lookup_loaded("direct").unwrap().unwrap();
+        assert_eq!(
+            handle
+                .output_constraint
+                .as_ref()
+                .unwrap()
+                .advertised_parameter(),
+            ("grammar", serde_json::json!(r#"root ::= "world""#))
+        );
+        let response = crate::app(direct)
+            .oneshot(
+                axum::http::Request::post("/completion")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"prompt":[0],"n_predict":1,"return_tokens":true,"logit_bias":{"0":-1000,"1":-1000,"2":-1000,"3":-1000,"4":1000}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["tokens"], serde_json::json!([5]));
+        assert_eq!(output["content"], "world", "{output}");
+        let matches = TestCli::command()
+            .try_get_matches_from([
+                std::ffi::OsString::from("test"),
+                model.as_os_str().to_owned(),
+                "--backend".into(),
+                "native".into(),
+                "--device".into(),
+                "cpu".into(),
+                "--parallel".into(),
+                "1".into(),
+                "--grammar".into(),
+                r#"root ::= "world""#.into(),
+                "--grammar-file".into(),
+                malformed.as_os_str().to_owned(),
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let error = match prepare_serve(invocation).await {
+            Err(error) => format!("{error:#}"),
+            Ok(_) => panic!("final malformed grammar file must reject before serving"),
+        };
+        assert!(
+            error.contains("shadowed-malformed.gbnf") && error.contains("grammar-file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn preset_cli_file_callback_plan_keeps_captured_payload_after_path_removal() {
+        use clap::{CommandFactory, FromArgMatches};
+        let scratch = tempfile::tempdir().unwrap();
+        for (flag, key, name, text, field, expected) in [
+            (
+                "--grammar-file",
+                "grammar-file",
+                "captured.gbnf",
+                r#"root ::= "world""#,
+                "grammar",
+                serde_json::json!(r#"root ::= "world""#),
+            ),
+            (
+                "--json-schema-file",
+                "json-schema-file",
+                "captured.json",
+                r#"{"const":"world"}"#,
+                "json_schema",
+                serde_json::json!({"const":"world"}),
+            ),
+        ] {
+            let path = scratch.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let matches = TestCli::command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("test"),
+                    "model".into(),
+                    flag.into(),
+                    path.as_os_str().to_owned(),
+                ])
+                .unwrap();
+            let invocation = ServeInvocation::from_matches(
+                TestCli::from_arg_matches(&matches).unwrap().serve,
+                &matches,
+            )
+            .unwrap();
+            assert_eq!(invocation.options[key].value.as_str(), "");
+            std::fs::remove_file(&path).unwrap();
+            let policy = crate::ModelPresetRuntime::resolve(&invocation.options).unwrap();
+            let owner = policy.output_constraint.resolve().unwrap().unwrap();
+            assert_eq!(owner.advertised_parameter(), (field, expected));
+            assert!(
+                owner.error_context().contains(name)
+                    && owner.error_context().contains("CommandLine")
+            );
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_unselected_catalog_callbacks_allow_named_overrides_and_reject_real_inheritors()
+    {
+        use clap::{CommandFactory, FromArgMatches};
+        let scratch = tempfile::tempdir().unwrap();
+        let ini = scratch.path().join("catalog-policy.ini");
+        let schema = scratch.path().join("selected.json");
+        std::fs::write(&schema, "{}").unwrap();
+        let missing = scratch.path().join("missing.json");
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        for (key, bad, good) in [
+            ("json-schema", "{?".to_owned(), "{}".to_owned()),
+            (
+                "json-schema-file",
+                missing.display().to_string(),
+                schema.display().to_string(),
+            ),
+        ] {
+            std::fs::write(&ini,format!("[*]\nbackend=native\ndevice=cpu\n{key}={bad}\n[served]\nload-on-startup=true\nmodel={}\n{key}={good}\n",model.display())).unwrap();
+            let matches = TestCli::command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("test"),
+                    "--models-preset".into(),
+                    ini.as_os_str().to_owned(),
+                    "--parallel".into(),
+                    "1".into(),
+                ])
+                .unwrap();
+            let invocation = ServeInvocation::from_matches(
+                TestCli::from_arg_matches(&matches).unwrap().serve,
+                &matches,
+            )
+            .unwrap();
+            let (_, state) = prepare_serve(invocation).await.unwrap();
+            let selected = state.registry.lookup_loaded("served").unwrap().unwrap();
+            assert_eq!(
+                selected
+                    .output_constraint
+                    .as_ref()
+                    .unwrap()
+                    .advertised_parameter(),
+                ("json_schema", serde_json::json!({}))
+            );
+            state
+                .registry
+                .register_startup_preset(
+                    ModelSpec {
+                        id: "inheritor".into(),
+                        path: std::sync::Arc::from(model.as_path()),
+                        package_variant: None,
+                        eager: false,
+                        warmup: false,
+                        preset: None,
+                    },
+                    None,
+                    false,
+                )
+                .unwrap();
+            let error = match state.registry.load("inheritor").await {
+                Ok(_) => panic!("an actual inheritor must execute and reject the invalid callback"),
+                Err(error) => error,
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("catalog-policy.ini") && message.contains(key),
+                "{message}"
+            );
+            assert!(state.registry.lookup_loaded("inheritor").unwrap().is_none());
+            if key == "json-schema-file" {
+                // No successful capture existed: repairing the referenced file
+                // permits retry against the same pending catalog owner.
+                std::fs::write(&missing, "{}").unwrap();
+            } else {
+                let parsed = crate::model_preset::ModelPresets::from_file(&ini).unwrap();
+                let replacement = crate::ModelPresetRuntime::resolve(
+                    &parsed.layered("served", &Default::default()).unwrap(),
+                )
+                .unwrap();
+                state.registry.set_startup_defaults(replacement).unwrap();
+            }
+            let retried = state.registry.load("inheritor").await.unwrap();
+            assert_eq!(
+                retried
+                    .output_constraint
+                    .as_ref()
+                    .unwrap()
+                    .advertised_parameter(),
+                ("json_schema", serde_json::json!({}))
+            );
+            assert_eq!(
+                selected
+                    .output_constraint
+                    .as_ref()
+                    .unwrap()
+                    .advertised_parameter(),
+                ("json_schema", serde_json::json!({}))
+            );
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn preset_cli_shadowed_bad_grammar_uses_child_schema_but_final_bad_winner_refuses() {
+        use clap::{CommandFactory, FromArgMatches};
+        let scratch = tempfile::tempdir().unwrap();
+        let ini = scratch.path().join("policy.ini");
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        for schema in [true, false] {
+            std::fs::write(
+                &ini,
+                format!(
+                    "[*]\nbackend=native\ndevice=cpu\n{}[served]\nload-on-startup=true\nmodel={}\n",
+                    if schema { "json-schema={}\n" } else { "" },
+                    model.display()
+                ),
+            )
+            .unwrap();
+            let matches = TestCli::command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("test"),
+                    "--models-preset".into(),
+                    ini.as_os_str().to_owned(),
+                    "--parallel".into(),
+                    "1".into(),
+                    "--grammar".into(),
+                    "root ::= ?".into(),
+                ])
+                .unwrap();
+            let invocation = ServeInvocation::from_matches(
+                TestCli::from_arg_matches(&matches).unwrap().serve,
+                &matches,
+            )
+            .unwrap();
+            match prepare_serve(invocation).await {
+                Ok((_, state)) if schema => {
+                    let handle = state.registry.lookup_loaded("served").unwrap().unwrap();
+                    assert_eq!(
+                        handle
+                            .output_constraint
+                            .as_ref()
+                            .unwrap()
+                            .advertised_parameter(),
+                        ("json_schema", serde_json::json!({}))
+                    );
+                    assert!(
+                        handle
+                            .output_constraint
+                            .as_ref()
+                            .unwrap()
+                            .error_context()
+                            .contains("policy.ini")
+                    );
+                }
+                Err(error) if !schema => {
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains("grammar") && message.contains("CommandLine"),
+                        "{message}"
+                    );
+                }
+                _ => panic!("preset final callback selection did not determine startup success"),
+            }
+        }
     }
 
     #[test]
@@ -982,7 +1823,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            invocation.args.hf_repo.as_deref(),
+            invocation.args.source.hf_repo.as_deref(),
             Some("owner/repo:Q4_K_M")
         );
         assert_eq!(
@@ -1014,7 +1855,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            invocation.args.hf_repo.as_deref(),
+            invocation.args.source.hf_repo.as_deref(),
             Some("owner/environment")
         );
         assert_eq!(invocation.args.hf_file.as_deref(), Some("dir/Env.gguf"));
@@ -1426,7 +2267,7 @@ mod tests {
     fn the_model_is_given_positionally_like_every_other_subcommand() {
         let mut args = TestCli::parse_from(["test", "model-dir"]).serve;
 
-        assert_eq!(args.model.take(), Some(PathBuf::from("model-dir")));
+        assert_eq!(args.source.model.take(), Some(PathBuf::from("model-dir")));
     }
 
     /// A single-model server serves one model. A second path is a typo or a

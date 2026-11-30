@@ -5,24 +5,29 @@
 
 use serde_json::{Map, Value};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OutputConstraintDefault(std::sync::Arc<ResolvedConstraint>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ResolvedConstraint {
-    value: Constraint,
+    value: std::sync::Arc<Constraint>,
     origin: ConstraintOrigin,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum ConstraintOrigin {
+    Preset {
+        key: String,
+        origin: crate::model_preset::OptionOrigin,
+        file: Option<std::path::PathBuf>,
+    },
     GrammarArgument,
     SchemaArgument,
     GrammarFile(std::path::PathBuf),
     SchemaFile(std::path::PathBuf),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Constraint {
     Grammar(String),
     JsonSchema(Value),
@@ -61,7 +66,7 @@ impl OutputConstraintDefault {
             serde_json::from_value(serde_json::json!({"messages":[],"grammar":grammar}))?;
         request.validate_grammar().context("invalid startup grammar; correct --grammar or --grammar-file before starting the server")?;
         Ok(Self(std::sync::Arc::new(ResolvedConstraint {
-            value: Constraint::Grammar(grammar),
+            value: std::sync::Arc::new(Constraint::Grammar(grammar)),
             origin: ConstraintOrigin::GrammarArgument,
         })))
     }
@@ -75,29 +80,55 @@ impl OutputConstraintDefault {
         );
         let document: crate::types::JsonSchemaDocument = serde_json::from_str(schema)
             .context("invalid startup JSON Schema; supply an object or boolean using --json-schema or --json-schema-file")?;
-        let schema = document.resolved_value();
+        let schema = document.into_raw_value();
         anyhow::ensure!(
             onnx_genai_engine::byte_grammar::json_schema_is_satisfiable(&schema)
                 .context("cannot compile startup JSON Schema; supply a supported schema using --json-schema or --json-schema-file")?,
             "startup JSON Schema has no valid output; supply a satisfiable schema using --json-schema or --json-schema-file"
         );
         Ok(Self(std::sync::Arc::new(ResolvedConstraint {
-            value: Constraint::JsonSchema(schema),
+            value: std::sync::Arc::new(Constraint::JsonSchema(schema)),
             origin: ConstraintOrigin::SchemaArgument,
         })))
     }
 
     pub(crate) fn with_file_origin(mut self, path: std::path::PathBuf) -> Self {
         let resolved = std::sync::Arc::make_mut(&mut self.0);
-        resolved.origin = match &resolved.value {
+        resolved.origin = match &*resolved.value {
             Constraint::Grammar(_) => ConstraintOrigin::GrammarFile(path),
             Constraint::JsonSchema(_) => ConstraintOrigin::SchemaFile(path),
         };
         self
     }
 
+    pub(crate) fn with_preset_origin(
+        mut self,
+        key: &str,
+        origin: crate::model_preset::OptionOrigin,
+    ) -> Self {
+        let resolved = std::sync::Arc::make_mut(&mut self.0);
+        let file = match &resolved.origin {
+            ConstraintOrigin::GrammarFile(path) | ConstraintOrigin::SchemaFile(path) => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        resolved.origin = ConstraintOrigin::Preset {
+            key: key.into(),
+            origin,
+            file,
+        };
+        self
+    }
+
     pub(crate) fn error_context(&self) -> String {
         let source = match &self.0.origin {
+            ConstraintOrigin::Preset { key, origin, file } => format!(
+                "preset {key} from {origin:?}{}",
+                file.as_ref()
+                    .map(|p| format!("; constraint file {}", p.display()))
+                    .unwrap_or_default()
+            ),
             ConstraintOrigin::GrammarArgument => "--grammar".to_owned(),
             ConstraintOrigin::SchemaArgument => "--json-schema".to_owned(),
             ConstraintOrigin::GrammarFile(path) => format!("--grammar-file {}", path.display()),
@@ -106,8 +137,15 @@ impl OutputConstraintDefault {
         format!("selected startup constraint from {source}")
     }
 
+    pub(crate) fn retained_payload_bytes(&self) -> anyhow::Result<usize> {
+        match &*self.0.value {
+            Constraint::Grammar(text) => Ok(text.len()),
+            Constraint::JsonSchema(value) => Ok(serde_json::to_vec(value)?.len()),
+        }
+    }
+
     pub(crate) fn advertised_parameter(&self) -> (&'static str, Value) {
-        match &self.0.value {
+        match &*self.0.value {
             Constraint::Grammar(grammar) => ("grammar", Value::String(grammar.clone())),
             Constraint::JsonSchema(schema) => ("json_schema", schema.clone()),
         }
@@ -121,7 +159,16 @@ impl OutputConstraintDefault {
         // Keep the pre-existing raw extension when no operator default exists;
         // inheriting an operator default follows the native field selection.
         body.remove("response_format");
-        self.insert(body);
+        // The native startup sampler compiles {} as any JSON value. The
+        // shared wire DTO deliberately resolves an explicit empty document to
+        // an object; use the standard equivalent true schema only for this
+        // selected startup owner, retaining its authored {} in /props.
+        match &*self.0.value {
+            Constraint::JsonSchema(Value::Object(schema)) if schema.is_empty() => {
+                body.insert("json_schema".into(), Value::Bool(true));
+            }
+            _ => self.insert(body),
+        }
         Some(self.clone())
     }
 
@@ -154,7 +201,7 @@ impl OutputConstraintDefault {
         // A template output format overrides a USER grammar. Plain text and
         // null do not replace that grammar. A startup schema, by contrast,
         // falls back only when response_format is absent (upstream b12853).
-        let overridden = match &self.0.value {
+        let overridden = match &*self.0.value {
             Constraint::Grammar(_) => has_json_response_format(body),
             Constraint::JsonSchema(_) => body.contains_key("response_format"),
         };
@@ -184,6 +231,55 @@ fn has_json_response_format(body: &Map<String, Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn startup_empty_schema_preserves_raw_any_and_chat_object_contracts() {
+        let owner = OutputConstraintDefault::json_schema("{}").unwrap();
+        assert_eq!(owner.advertised_parameter(), ("json_schema", json!({})));
+        let mut native = Map::new();
+        assert!(apply_completion_defaults(&mut native, Some(&owner)).is_some());
+        assert_eq!(native["json_schema"], json!(true));
+        let mut chat = Map::new();
+        assert!(owner.apply_chat(&mut chat).is_some());
+        assert_eq!(chat["json_schema"], json!({}));
+        let projected: crate::types::JsonSchemaDocument =
+            serde_json::from_value(chat["json_schema"].clone()).unwrap();
+        assert_eq!(projected.resolved_value(), json!({"type":"object"}));
+        for schema in [json!({}), json!({"type":"object"})] {
+            let mut explicit = json!({"json_schema":schema}).as_object().unwrap().clone();
+            assert!(apply_completion_defaults(&mut explicit, Some(&owner)).is_none());
+            let document: crate::types::JsonSchemaDocument =
+                serde_json::from_value(explicit["json_schema"].clone()).unwrap();
+            assert_eq!(document.resolved_value(), json!({"type":"object"}));
+        }
+        let typed = OutputConstraintDefault::json_schema(r#"{"type":"object"}"#).unwrap();
+        let mut native = Map::new();
+        assert!(apply_completion_defaults(&mut native, Some(&typed)).is_some());
+        assert_eq!(native["json_schema"], json!({"type":"object"}));
+    }
+
+    #[test]
+    fn startup_default_model_origins_share_payload_backing() {
+        use crate::model_preset::OptionOrigin;
+        for owner in [
+            OutputConstraintDefault::grammar("root ::= \"world\"".into()).unwrap(),
+            OutputConstraintDefault::json_schema(r#"{"const":"world"}"#).unwrap(),
+        ] {
+            let first = owner
+                .clone()
+                .with_preset_origin("constraint", OptionOrigin::Catalog { id: "first".into() });
+            let second = owner.clone().with_preset_origin(
+                "constraint",
+                OptionOrigin::Catalog {
+                    id: "second".into(),
+                },
+            );
+            assert!(std::sync::Arc::ptr_eq(&owner.0.value, &first.0.value));
+            assert!(std::sync::Arc::ptr_eq(&first.0.value, &second.0.value));
+            assert!(first.error_context().contains("first"));
+            assert!(second.error_context().contains("second"));
+        }
+    }
 
     #[test]
     fn startup_native_response_format_does_not_override_selected_operator_constraint() {

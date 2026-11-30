@@ -1008,7 +1008,15 @@ pub(crate) fn build_handle_with_authorities(
         .and_then(|preset| preset.template.as_ref())
         .map(|source| source.read())
         .transpose()?;
+    let output_constraint = spec
+        .preset
+        .as_ref()
+        .map(|preset| preset.output_constraint.resolve())
+        .transpose()?
+        .flatten()
+        .or_else(|| config.output_constraint.clone());
     let mut handle = build_selected_handle(spec, &selected_config, authorities)?;
+    handle.output_constraint = output_constraint;
     if let Some(preset) = &spec.preset {
         if let Some(context) = preset.context {
             handle.model_max_context = Some(context);
