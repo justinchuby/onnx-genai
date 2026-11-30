@@ -108,11 +108,12 @@ pub use engine::{
     MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory, NgramSimpleConfig,
     OrtEngineWorkerFactory, OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest,
     PrefillResult, PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
-    SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionCheckpoint,
-    SessionForkError, SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan,
-    SessionId, SessionPosition, SessionPrefillCarry, SpeculativeMode, TokenLogprob, ToolCallPolicy,
-    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
-    parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
+    RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
+    ScheduledGenerateArrival, SessionCheckpoint, SessionForkError, SessionForkParticipant,
+    SessionForkParticipantKind, SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry,
+    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
+    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
+    parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{
@@ -279,3 +280,9 @@ pub use token_batch::{
 #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
 #[doc(hidden)]
 pub use config::{NativeStreamTestCancellation, NativeStreamTestGate};
+#[cfg(feature = "workflow-test-support")]
+#[doc(hidden)]
+pub use config::{
+    WorkflowProviderTestExecution, WorkflowProviderTestObserver, WorkflowSelectionTestCancellation,
+    WorkflowSelectionTestGate,
+};

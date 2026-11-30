@@ -67,6 +67,8 @@ name = "native_cuda_default_off_state_capture_gpu"
 required-features = ["native-cuda"]
 
 [features]
+# Deterministic observation of actual interpreted/speculative selection; no output substitution.
+workflow-test-support = []
 default = ["cuda-13000", "native-backend"]
 # Test-only fault injection for transaction publication regression tests in
 # dependent crates. It is deliberately off every production feature path.

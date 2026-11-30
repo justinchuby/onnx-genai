@@ -1,6 +1,6 @@
 //! Reversible byte-oriented grammar recognition for projected response text.
 use anyhow::{Context, ensure};
-use onnx_genai_llguidance::api::TopLevelGrammar;
+use onnx_genai_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use onnx_genai_llguidance::earley::{BiasComputer, ParserRecognizer};
 use onnx_genai_llguidance::toktrie::{
     ApproximateTokEnv, InferenceCapabilities, SimpleVob, TokEnv, TokRxInfo, TokTrie,
@@ -58,6 +58,26 @@ pub fn json_schema_is_satisfiable(schema: &serde_json::Value) -> anyhow::Result<
 pub(crate) struct GrammarByteBudgetExceeded {
     limit: usize,
     offset: usize,
+}
+
+/// The compiled language explicitly consumes model-token events, which a
+/// byte-only cursor cannot substitute with vocabulary spellings.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "projected byte grammar contains model-token references or ranges; use a token-event grammar executor or textual literals instead of token-ID directives"
+)]
+pub(crate) struct ModelTokenDirectives;
+
+fn require_byte_lexemes(
+    lexemes: &onnx_genai_llguidance::earley::lexerspec::LexerSpec,
+) -> anyhow::Result<()> {
+    if !lexemes
+        .token_range_lexemes(&lexemes.lexeme_set(|_| true))
+        .is_empty()
+    {
+        return Err(ModelTokenDirectives.into());
+    }
+    Ok(())
 }
 
 /// A request-local compiled grammar recognizer independent of model token IDs.
@@ -256,8 +276,8 @@ impl GrammarByteCursor {
     /// Compile one schema with an explicit bound on committed and candidate bytes.
     pub fn json_schema(schema: &serde_json::Value, max_bytes: usize) -> anyhow::Result<Self> {
         Self::compile(
-            TopLevelGrammar::from_json_schema(schema.clone()),
-            max_bytes,
+            GrammarInit::Serialized(TopLevelGrammar::from_json_schema(schema.clone())),
+            Self::byte_limit(max_bytes)?,
             "JSON Schema",
         )
     }
@@ -265,8 +285,8 @@ impl GrammarByteCursor {
     /// Compile a text regular expression independently of model vocabulary IDs.
     pub fn regex(pattern: &str, max_bytes: usize) -> anyhow::Result<Self> {
         Self::compile(
-            TopLevelGrammar::from_regex(pattern),
-            max_bytes,
+            GrammarInit::Serialized(TopLevelGrammar::from_regex(pattern)),
+            Self::byte_limit(max_bytes)?,
             "regular expression",
         )
     }
@@ -274,17 +294,30 @@ impl GrammarByteCursor {
     /// Compile a text Lark grammar. Model-token directives cannot be evaluated
     /// as byte IDs and are rejected from the compiled grammar, including nested rules.
     pub fn lark(grammar: &str, max_bytes: usize) -> anyhow::Result<Self> {
+        let max_bytes = Self::byte_limit(max_bytes)?;
+        // Classify the parsed language before binding a vocabulary. A byte
+        // environment cannot validate real model IDs or named special tokens.
+        let (grammar, lexemes) =
+            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                GrammarInit::Serialized(TopLevelGrammar::from_lark(grammar.to_owned()))
+                    .to_internal(None, ParserLimits::default())
+            }))
+            .context("parse Lark grammar before binding its actual token vocabulary")?;
+        require_byte_lexemes(&lexemes)?;
         Self::compile(
-            TopLevelGrammar::from_lark(grammar.to_owned()),
+            GrammarInit::Internal(grammar, lexemes),
             max_bytes,
             "Lark grammar",
         )
     }
 
-    fn compile(grammar: TopLevelGrammar, max_bytes: usize, kind: &str) -> anyhow::Result<Self> {
-        let max_bytes = NonZeroUsize::new(max_bytes).context(
+    fn byte_limit(max_bytes: usize) -> anyhow::Result<NonZeroUsize> {
+        NonZeroUsize::new(max_bytes).context(
             "grammar byte cursor max_bytes must be positive; configure a nonzero response budget",
-        )?;
+        )
+    }
+
+    fn compile(grammar: GrammarInit, max_bytes: NonZeroUsize, kind: &str) -> anyhow::Result<Self> {
         // Each real token is one byte. 0xff can never occur in valid UTF-8 and
         // is rejected before recognition; its empty cell is never consumed.
         let mut pieces = (0..u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
@@ -308,7 +341,7 @@ impl GrammarByteCursor {
             .context("initialize byte grammar factory")?;
         let parser =
             onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                factory.create_parser(grammar)
+                factory.create_parser_from_init_default(grammar)
             }))
             .with_context(|| {
                 format!(
@@ -317,12 +350,7 @@ impl GrammarByteCursor {
             })?;
         let compiled = parser.parser.grammar();
         let lexemes = compiled.lexer_spec();
-        ensure!(
-            lexemes
-                .token_range_lexemes(&lexemes.lexeme_set(|_| true))
-                .is_empty(),
-            "projected byte grammar contains model-token references or ranges; use textual literals instead of token-ID directives"
-        );
+        require_byte_lexemes(lexemes)?;
         ensure!(
             !lexemes.has_max_tokens && !lexemes.has_temperature && !lexemes.has_stop,
             "projected byte grammar contains token limits, temperature or hidden stop directives; use request-level sampling/stops and textual grammar rules"

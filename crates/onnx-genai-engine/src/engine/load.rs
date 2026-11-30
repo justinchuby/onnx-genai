@@ -209,6 +209,8 @@ impl OrtEngineWorkerFactory {
             speculative_mode: SpeculativeMode::None,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
@@ -630,6 +632,8 @@ impl Engine {
             "native_state_files requires a runtime-owned Native decoder; this package executes through interpreted workflow state, whose portable snapshot participant is not implemented"
         );
 
+        #[cfg(feature = "workflow-test-support")]
+        let workflow_selection_test_gate = config.workflow_selection_test_gate.clone();
         let (runtime, governor) = match provider {
             Some(provider) => {
                 crate::pipeline::WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
@@ -645,7 +649,14 @@ impl Engine {
                 session_options,
             )?,
         };
-        Self::from_workflow(runtime, governor)
+        let engine = Self::from_workflow(runtime, governor)?;
+        #[cfg(feature = "workflow-test-support")]
+        let engine = {
+            let mut engine = engine;
+            engine.workflow_selection_test_gate = workflow_selection_test_gate;
+            engine
+        };
+        Ok(engine)
     }
 
     fn from_dir_impl(
@@ -995,6 +1006,8 @@ impl Engine {
             speculative_mode,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: config.native_stream_test_gate.clone(),
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: config.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
@@ -1753,6 +1766,8 @@ impl Engine {
             speculative_mode,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: config.native_stream_test_gate.clone(),
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: config.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,

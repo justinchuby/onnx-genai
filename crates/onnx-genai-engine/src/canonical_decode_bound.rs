@@ -229,9 +229,8 @@ fn payload_bounds(
     let mut raw_bytes = 0;
     for &id in ids {
         record_bound_lookup();
-        if let Some(token) = tokenizer.inner().id_to_token(id) {
-            raw_bytes = add(raw_bytes, token.len())?;
-        }
+        let token = tokenizer.inner().id_to_token(id).with_context(|| format!("generated token {id} is absent from the tokenizer; provide vocabulary-valid output IDs and the matching tokenizer before publishing generation"))?;
+        raw_bytes = add(raw_bytes, token.len())?;
     }
     drop(lookup);
     totals_bounds(tokenizer, raw_bytes, ids.len())

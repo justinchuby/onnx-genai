@@ -6,6 +6,25 @@
 //! apart to answer with the right status, and matching on prose to do it is a
 //! guess that goes stale the first time a message is reworded.
 
+/// Proven reason a requested Rust selection control cannot run on this profile.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeSamplingUnavailableReason {
+    #[error(
+        "this graph owns its sampler and declares no runtime logits/selection boundary; author an explicit onnx-genai.token-policy binding or omit the control"
+    )]
+    GraphOwnedSampler,
+    #[error(
+        "the package declares no tokenizer for grammar/reasoning history; export its tokenizer and exact byte protocol before requesting the control"
+    )]
+    MissingTokenizer,
+    #[error("speculative sampling has no admitted actual probability distribution: {reason}")]
+    SpeculativeDistribution { reason: String },
+    #[error(
+        "the selected graph placement exposes no Host logits boundary for Rust processors; explicitly place the selection boundary on Host or select a proven implementation, without an implicit device transfer"
+    )]
+    NoHostLogitsBoundary,
+}
+
 /// A request the loaded package cannot serve as asked.
 ///
 /// Every variant is the caller and the package disagreeing, never the server
@@ -17,10 +36,11 @@ pub enum PackageExecutionError {
         "prompt-only prefill is unavailable: {reason}. Select a standalone runtime-owned autoregressive decoder or export an explicit prefill operation; this runtime will not skip authored workflow steps or generate a token as a substitute"
     )]
     PrefillUnavailable { reason: String },
-    #[error(
-        "{field} requires a runtime-owned token-policy executor; this authored workflow sampler declares no input contract for that control. Select a package with runtime-owned sampling or omit {field}"
-    )]
-    RuntimeSamplingUnavailable { field: String },
+    #[error("{field} requires a runtime-owned token-policy executor: {reason}")]
+    RuntimeSamplingUnavailable {
+        field: String,
+        reason: RuntimeSamplingUnavailableReason,
+    },
     #[error(
         "native prompt replacement would overwrite committed decoder state, but this backend cannot capture a complete atomic-turn checkpoint. Append beyond the cached prefix, reset this session explicitly, or select a backend with complete state snapshots; the request was refused before mutation"
     )]

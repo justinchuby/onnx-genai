@@ -957,9 +957,91 @@ impl NativeStreamTestCancellation {
     }
 }
 
+/// Dependent-crate test observation after actual interpreted provider output
+/// is available and before canonical selection. It never substitutes logits,
+/// tokens, physical execution or commit. Entirely absent from production builds.
+#[cfg(feature = "workflow-test-support")]
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct WorkflowSelectionTestGate(
+    std::sync::Arc<dyn Fn(usize, Option<WorkflowSelectionTestCancellation>) + Send + Sync>,
+);
+#[cfg(feature = "workflow-test-support")]
+impl WorkflowSelectionTestGate {
+    pub fn new(
+        gate: impl Fn(usize, Option<WorkflowSelectionTestCancellation>) + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(gate))
+    }
+    pub(crate) fn before_selection(
+        &self,
+        step: usize,
+        control: Option<crate::pipeline::GenerationControl>,
+    ) {
+        (self.0)(step, control.map(WorkflowSelectionTestCancellation));
+    }
+}
+#[cfg(feature = "workflow-test-support")]
+impl std::fmt::Debug for WorkflowSelectionTestGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkflowSelectionTestGate")
+    }
+}
+
+/// Read-only probe of the actual provisional workflow request's cancellation.
+/// Its boundary differs from the direct Native committed-batch observation.
+#[cfg(feature = "workflow-test-support")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct WorkflowSelectionTestCancellation(crate::pipeline::GenerationControl);
+#[cfg(feature = "workflow-test-support")]
+impl WorkflowSelectionTestCancellation {
+    pub fn observe(&self) -> anyhow::Result<bool> {
+        self.0
+            .observe(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)
+    }
+}
+
+/// Actual invocation inputs captured at a successful provider boundary. This
+/// test-only observation cannot replace inputs, outputs or selection.
+#[cfg(feature = "workflow-test-support")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct WorkflowProviderTestExecution {
+    pub component: String,
+    pub input_shapes: std::collections::BTreeMap<String, Vec<i64>>,
+}
+#[cfg(feature = "workflow-test-support")]
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct WorkflowProviderTestObserver(
+    std::sync::Arc<dyn Fn(WorkflowProviderTestExecution) + Send + Sync>,
+);
+#[cfg(feature = "workflow-test-support")]
+impl WorkflowProviderTestObserver {
+    pub fn new(observer: impl Fn(WorkflowProviderTestExecution) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(observer))
+    }
+    pub(crate) fn completed(&self, event: WorkflowProviderTestExecution) {
+        (self.0)(event);
+    }
+}
+#[cfg(feature = "workflow-test-support")]
+impl std::fmt::Debug for WorkflowProviderTestObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkflowProviderTestObserver")
+    }
+}
+
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub workflow_selection_test_gate: Option<WorkflowSelectionTestGate>,
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub workflow_provider_test_observer: Option<WorkflowProviderTestObserver>,
     #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
     #[doc(hidden)]
     pub native_stream_test_gate: Option<NativeStreamTestGate>,
@@ -1054,6 +1136,10 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_provider_test_observer: None,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
             decode_backend: EngineDecodeBackend::Native,

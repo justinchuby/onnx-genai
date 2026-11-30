@@ -558,6 +558,25 @@ impl ForwardObservation {
         }
     }
 }
+/// Captures the collector before an interpreted pass begins. Deferred coverage
+/// failures must not attach to a different collector after callbacks or drops.
+pub(crate) struct WorkflowCoverageObservation(Option<Arc<ExecutionMetrics>>);
+impl WorkflowCoverageObservation {
+    pub(crate) fn capture() -> Self {
+        Self(CONTEXT.with(|context| {
+            context
+                .borrow()
+                .as_ref()
+                .map(|context| Arc::clone(&context.metrics))
+        }))
+    }
+    pub(crate) fn incomplete(&self) {
+        if let Some(metrics) = &self.0 {
+            add(&mut lock(&metrics.state).incomplete_observations, 1);
+        }
+    }
+}
+
 /// The operation's declared workflow has no instrumented logical decoder
 /// boundary. Keep execution honest rather than filling compatibility counters
 /// with an unrelated graph/component or request count.

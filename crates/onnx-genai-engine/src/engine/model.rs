@@ -22,6 +22,8 @@ pub(crate) const MISSING_ORT_SESSION: &str = "ORT backend must own a decoder ses
 /// which kind of package they loaded, which is what the old
 /// `Engine` / `PipelineEngine` split forced them to do.
 pub struct Engine {
+    #[cfg(feature = "workflow-test-support")]
+    pub(crate) workflow_selection_test_gate: Option<crate::config::WorkflowSelectionTestGate>,
     #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
     pub(crate) native_stream_test_gate: Option<crate::config::NativeStreamTestGate>,
 
@@ -179,6 +181,8 @@ impl Engine {
         Ok(Engine {
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(workflow),
             decode_backend,

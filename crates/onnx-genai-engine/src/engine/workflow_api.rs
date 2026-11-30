@@ -343,9 +343,6 @@ impl Engine {
         mut on_admitted: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        if !self.holds_decode_core() {
-            crate::execution_metrics::uncovered_operation();
-        }
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.request.options)?;
         anyhow::ensure!(
@@ -393,26 +390,6 @@ impl Engine {
                 ),
             };
         }
-        let options = &request.request.options;
-        let unsupported = if options.sampler_order.is_some() {
-            Some("samplers")
-        } else if !options.greedy && options.top_n_sigma > 0.0 {
-            Some("top_n_sigma")
-        } else if !options.greedy
-            && options
-                .dynamic_temperature
-                .is_some_and(|config| config.range > 0.0)
-        {
-            Some("dynatemp_range")
-        } else {
-            None
-        };
-        if let Some(field) = unsupported {
-            return Err(super::PackageExecutionError::RuntimeSamplingUnavailable {
-                field: field.into(),
-            }
-            .into());
-        }
         // Everything that reaches here runs the declared workflow: a
         // no-decode-core prompt, and any request carrying tensors or component
         // overrides. All of it still shares this runtime's scheduler, and —
@@ -449,11 +426,14 @@ impl Engine {
         )?;
         let mut request = request;
         request.request.options.max_new_tokens = max_new_tokens;
-        self.apply_eos_defaults(&mut request.request.options)?;
-        if let Some(on_admitted) = on_admitted.as_mut() {
-            on_admitted();
-        }
-        let result = self.run_declared_workflow_generation(request, callback);
+        let result = (|| {
+            self.apply_eos_defaults(&mut request.request.options)?;
+            let prepared = self.prepare_declared_workflow_generation(request)?;
+            if let Some(on_admitted) = on_admitted.as_mut() {
+                on_admitted();
+            }
+            self.run_declared_workflow_generation(prepared, callback)
+        })();
         self.scheduler.complete(scheduler_session_id);
         let mut result = result?;
         result.budget_cap = budget_cap;
@@ -468,11 +448,10 @@ impl Engine {
     /// package whose components the interpreter invokes — the alternative was
     /// refusing the request and telling the caller to tokenize, which is the
     /// runtime declining to do the one thing it has the tokenizer for.
-    fn run_declared_workflow_generation(
-        &mut self,
+    fn prepare_declared_workflow_generation(
+        &self,
         request: PipelineGenerateRequest,
-        callback: Option<&mut GenerateTokenCallback<'_>>,
-    ) -> anyhow::Result<GenerateResult> {
+    ) -> anyhow::Result<crate::pipeline::token_policy::PreparedWorkflowGeneration> {
         let allocation_scope = self.processor_allocation_scope()?;
         let runtime = &*self.workflow;
         let mut request = request;
@@ -494,36 +473,34 @@ impl Engine {
             )?;
         }
 
-        let mut observer =
+        let observer =
             self.tool_call_observer(&request.tool_call_policy, &request.request.options)?;
-        if runtime.candidate_tree_diagnostic().is_some() {
-            return runtime.run_candidate_tree_generation(
-                &options,
-                request,
-                tokenizer,
-                observer.as_mut(),
-                callback,
-                allocation_scope,
-            );
-        }
-        if runtime.dflash_diagnostic().is_some() {
-            return runtime.run_dflash_generation(
-                &options,
-                request,
-                tokenizer,
-                observer.as_mut(),
-                callback,
-                allocation_scope,
-            );
-        }
-        crate::pipeline::generation::run_declared_generation(
+        let prepared = crate::pipeline::token_policy::prepare_workflow_generation(
             runtime,
             tokenizer,
             request,
-            None,
-            observer.as_mut(),
-            callback,
+            observer,
             allocation_scope,
+        )?;
+        #[cfg(feature = "workflow-test-support")]
+        let prepared = {
+            let mut prepared = prepared;
+            prepared.install_test_gate(self.workflow_selection_test_gate.clone());
+            prepared
+        };
+        Ok(prepared)
+    }
+
+    fn run_declared_workflow_generation(
+        &mut self,
+        prepared: crate::pipeline::token_policy::PreparedWorkflowGeneration,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        crate::pipeline::token_policy::run_prepared_workflow_generation(
+            &self.workflow,
+            self.workflow.package_tokenizer(),
+            prepared,
+            callback,
         )
     }
 

@@ -34,6 +34,7 @@ mod audio;
 mod batching;
 mod device_ops;
 mod execution_admission;
+mod execution_observation;
 pub(crate) mod generation;
 mod islands;
 #[cfg(feature = "native-backend")]
@@ -43,6 +44,7 @@ mod row_state;
 mod runtime_state;
 pub mod speculative;
 mod stream_control;
+pub(crate) mod token_policy;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
@@ -819,6 +821,8 @@ impl WorkflowRuntime {
         Ok(Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 package_root,
+                #[cfg(feature = "workflow-test-support")]
+                provider_test_observer: None,
                 workflow,
                 compiled_workflow,
                 row_wise_outputs,
@@ -1254,6 +1258,8 @@ impl WorkflowRuntime {
             Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     package_root: directory.root.clone(),
+                    #[cfg(feature = "workflow-test-support")]
+                    provider_test_observer: config.workflow_provider_test_observer.clone(),
                     workflow,
                     compiled_workflow,
                     row_wise_outputs,
