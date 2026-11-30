@@ -197,10 +197,26 @@ mod linked {
             ));
         }
         let mut output = vec![f32::NAN; expected.len()];
+        let metadata: Vec<_> = inputs
+            .iter()
+            .map(|v| onnx_runtime_ep_api::TensorMetadata::new(v.dtype, v.shape, true))
+            .collect();
+        let req = kernel
+            .workspace_requirement(&metadata, &[])
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+        let workspace = (!backing.is_empty()).then(|| {
+            onnx_runtime_ep_api::WorkspaceView::new(
+                DevicePtrMut(backing.as_mut_ptr().cast()),
+                backing.len() * 16,
+            )
+        });
         for _ in 0..2 {
             output.fill(f32::NAN);
             kernel
-                .execute(
+                .execute_with_workspace(
                     &inputs,
                     &mut [TensorMut::new(
                         DevicePtrMut(output.as_mut_ptr().cast()),
@@ -209,6 +225,7 @@ mod linked {
                         &sy,
                         DeviceId::cpu(),
                     )],
+                    workspace,
                 )
                 .unwrap();
             assert_eq!(output.len(), expected.len());

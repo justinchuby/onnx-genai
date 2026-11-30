@@ -7,6 +7,9 @@ use super::check_arity;
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 use crate::strided::numel;
 
+#[path = "conv_workspace.rs"]
+mod workspace;
+
 const OP: &str = "Conv";
 
 // ─── Dispatch reachability counters ─────────────────────────────────────────
@@ -62,6 +65,7 @@ pub struct ConvKernel {
 
 /// Factory-resolved physical geometry. Logical rank-3 I/O remains NCL, while
 /// every production compute route receives fixed NCHW geometry.
+#[derive(Clone, Copy)]
 struct Conv2dGeometry {
     x: [usize; 4],
     w: [usize; 4],
@@ -284,8 +288,8 @@ impl KernelFactory for ConvFactory {
     }
 }
 
-impl Kernel for ConvKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+impl ConvKernel {
+    fn validate_views(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
         check_arity(OP, inputs, outputs, 2, 3, 1)?;
         let dtype = outputs[0].dtype;
         if !matches!(
@@ -323,6 +327,30 @@ impl Kernel for ConvKernel {
             )));
         }
 
+        Ok(())
+    }
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        self.validate_views(inputs, outputs)?;
+        let plan = workspace::Plan::new(self)?;
+        if matches!(plan, workspace::Plan::Empty) {
+            for (index, input) in inputs.iter().enumerate() {
+                crate::dtype::validate_f32_widen_input(OP,input).map_err(|error| EpError::KernelFailed(format!("Conv input {index} descriptor is invalid even with empty output: {error}; bind valid host-accessible X/W/B views")))?;
+            }
+            write_dense_f32_narrow(OP, &mut outputs[0], &[])?;
+            record_conv_metrics(inputs, outputs, self);
+            return Ok(());
+        }
+        // Bind the complete reachable fallback before reading any payload.
+        // A successful BNNS attempt need not initialize either scratch region.
+        let mut bound = match &plan {
+            workspace::Plan::Gemm { matrix, .. } => Some(unsafe { matrix.bind(workspace) }?),
+            _ => None,
+        };
         let x = to_dense_f32_widen(OP, &inputs[0])?;
         let weights = to_dense_f32_widen(OP, &inputs[1])?;
         let bias = inputs
@@ -330,35 +358,28 @@ impl Kernel for ConvKernel {
             .map(|value| to_dense_f32_widen(OP, value))
             .transpose()?;
 
-        let eff_x_shape = &self.geometry.x;
-        let eff_w_shape = &self.geometry.w;
-        let eff_out_shape = &self.geometry.output;
-        let eff_strides = &self.geometry.strides;
-        let eff_dilations = &self.geometry.dilations;
-        let eff_pads = &self.geometry.pads;
-
         // Try Tier 1 (BNNS) for undilated convolutions, unless the pointwise
         // guard below says BNNS would lose. See skip_bnns_for_pointwise_1x1.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let skip_bnns = skip_bnns_for_pointwise_1x1(eff_w_shape, eff_out_shape);
-
-            if self.group == 1
-                && eff_dilations.iter().all(|&d| d == 1)
-                && !skip_bnns
-                && let Some(result) = bnns::bnns_conv_execute(
-                    &x,
-                    &weights,
-                    bias.as_deref(),
-                    eff_x_shape,
-                    eff_w_shape,
-                    eff_out_shape,
-                    eff_strides,
-                    eff_pads,
-                    1,
-                    self.relu,
-                )
-            {
+            if matches!(
+                &plan,
+                workspace::Plan::Gemm {
+                    bnns: workspace::BnnsAttempt::Eligible,
+                    ..
+                }
+            ) && let Some(result) = bnns::bnns_conv_execute(
+                &x,
+                &weights,
+                bias.as_deref(),
+                &self.geometry.x,
+                &self.geometry.w,
+                &self.geometry.output,
+                &self.geometry.strides,
+                &self.geometry.pads,
+                1,
+                self.relu,
+            ) {
                 CONV_BNNS_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
                 APPLE_CONV_LAST_DISPATCH.with(|route| route.set(Some(AppleConvDispatch::Bnns)));
@@ -374,22 +395,18 @@ impl Kernel for ConvKernel {
         // (M=1, K=kernel_size per group), so the im2col expansion costs more in
         // memory traffic than it saves in arithmetic density.
         #[cfg(target_arch = "aarch64")]
-        if self.group > 1
-            && eff_w_shape[1] == 1
-            && self.group == eff_x_shape[1]
-            && eff_w_shape[0] == eff_x_shape[1]
-        {
+        if matches!(plan, workspace::Plan::Depthwise) {
             CONV_NEON_DEPTHWISE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let result = neon_depthwise::depthwise_conv_execute(
                 &x,
                 &weights,
                 bias.as_deref(),
-                eff_x_shape,
-                eff_w_shape,
-                eff_out_shape,
-                eff_strides,
-                eff_dilations,
-                eff_pads,
+                &self.geometry.x,
+                &self.geometry.w,
+                &self.geometry.output,
+                &self.geometry.strides,
+                &self.geometry.dilations,
+                &self.geometry.pads,
                 self.relu,
             );
             write_dense_f32_narrow(OP, &mut outputs[0], &result)?;
@@ -409,31 +426,71 @@ impl Kernel for ConvKernel {
         // not exist there is nothing to bypass, and counting there would
         // report a bypass that never happened.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if skip_bnns_for_pointwise_1x1(eff_w_shape, eff_out_shape) {
+        if matches!(
+            &plan,
+            workspace::Plan::Gemm {
+                bnns: workspace::BnnsAttempt::PointwiseBypass,
+                ..
+            }
+        ) {
             CONV_POINTWISE_GEMM_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(test)]
             APPLE_CONV_LAST_DISPATCH
                 .with(|route| route.set(Some(AppleConvDispatch::PointwiseGemm)));
         }
         let output = convolution_gemm_execute(
-            &x,
-            &weights,
-            bias.as_deref(),
-            eff_x_shape,
-            eff_w_shape,
-            eff_out_shape,
-            self.group,
-            eff_strides,
-            eff_dilations,
-            eff_pads,
-            self.relu,
+            &x,&weights,bias.as_deref(),self.relu,
+            bound.as_mut().ok_or_else(|| EpError::KernelFailed("Conv GEMM fallback has no prepared operation capability; prepare and bind its im2col/packing workspace before execution".into()))?,
         )?;
 
         write_dense_f32_narrow(OP, &mut outputs[0], &output)?;
         record_conv_metrics(inputs, outputs, self);
         Ok(())
     }
+}
 
+impl Kernel for ConvKernel {
+    fn workspace_requirement(
+        &self,
+        _inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        // Factory-fixed geometry bounds every signature. Live contracts are
+        // validated before binding or accessing any tensor payload.
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+            workspace::Plan::new(self)?.requirement(),
+        ))
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        self.validate_views(inputs, outputs)?;
+        // The caller's matching metadata/context signature already carries
+        // this factory-fixed bound. Execution still binds its complete plan.
+        let requirement = match cached {
+            Some(onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement)) => requirement,
+            _ => workspace::Plan::new(self)?.requirement(),
+        };
+        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+            requirement,
+        ))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        self.run(inputs, outputs, workspace)
+    }
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
     }
@@ -478,11 +535,14 @@ fn skip_bnns_for_pointwise_1x1(w_shape: &[usize], out_shape: &[usize]) -> bool {
 }
 
 fn record_conv_metrics(inputs: &[TensorView], outputs: &mut [TensorMut], kernel: &ConvKernel) {
-    let output_channels = kernel.w_shape[0];
-    let output_spatial_size = numel(&kernel.output_shape[2..]);
-    let channels_per_group = kernel.x_shape[1] / kernel.group;
-    let kernel_size = numel(&kernel.w_shape[2..]);
     crate::trace::record_kernel_metrics(inputs, outputs, || {
+        if kernel.output_shape.contains(&0) {
+            return 0;
+        }
+        let output_channels = kernel.w_shape[0];
+        let output_spatial_size = numel(&kernel.output_shape[2..]);
+        let channels_per_group = kernel.x_shape[1] / kernel.group;
+        let kernel_size = numel(&kernel.w_shape[2..]);
         (kernel.x_shape[0] as u64)
             .saturating_mul(output_channels as u64)
             .saturating_mul(output_spatial_size as u64)
@@ -750,46 +810,38 @@ fn convolution_gemm_execute(
     x: &[f32],
     weights: &[f32],
     bias: Option<&[f32]>,
-    x_shape: &[usize],
-    w_shape: &[usize],
-    out_shape: &[usize],
-    group: usize,
-    strides: &[usize],
-    dilations: &[usize],
-    pads: &[usize],
     relu: bool,
+    execution: &mut workspace::BoundGemm<'_, '_>,
 ) -> Result<Vec<f32>> {
-    let (batch, ic, ih, iw) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
-    let (oc, kh, kw) = (w_shape[0], w_shape[2], w_shape[3]);
-    let (oh, ow) = (out_shape[2], out_shape[3]);
-    let ic_per_group = ic / group;
-    let oc_per_group = oc / group;
-    // Per-group GEMM: M = oc_per_group, K = ic_per_group * kH * kW, N = oH * oW
-    let m = oc_per_group;
-    let k = ic_per_group * kh * kw;
-    let n = oh * ow;
-    if batch == 0 || n == 0 || m == 0 {
+    let plan = execution.plan();
+    if plan.output_len == 0 {
         return Ok(vec![]);
     }
-    let is_1x1 = kh == 1
-        && kw == 1
-        && strides.iter().all(|&s| s == 1)
-        && dilations.iter().all(|&d| d == 1)
-        && pads.iter().all(|&p| p == 0);
-    // This source is the production Conv without MLAS. With MLAS it is
-    // compiled only as conv_native for explicit same-binary research: force
-    // Generic here so an environment override cannot turn its GEMM into MLAS.
-    // BNNS and direct NEON remain independent native convolution routes.
-    #[cfg(not(feature = "mlas"))]
-    let backend = crate::backend::CpuBackend::auto_detect();
-    #[cfg(feature = "mlas")]
-    let backend = crate::backend::CpuBackend::Generic;
-    let mut output = vec![0.0f32; batch * oc * n];
-    let mut col = if is_1x1 {
-        Vec::new()
-    } else {
-        vec![0.0f32; k * n]
-    };
+    let g = plan.geometry;
+    let group = plan.group;
+    if x.len() != plan.input_len
+        || weights.len() != plan.weight_len
+        || bias.is_some_and(|v| v.len() != g.w[0])
+    {
+        return Err(EpError::KernelFailed(format!(
+            "Conv GEMM prepared X/W/B lengths ({}/{}/{:?}) do not match geometry X={:?}, W={:?}; preserve the complete prepared tensors",
+            x.len(),
+            weights.len(),
+            bias.map(<[f32]>::len),
+            g.x,
+            g.w
+        )));
+    }
+    let (batch, ic, ih, iw) = (g.x[0], g.x[1], g.x[2], g.x[3]);
+    let (oc, kh, kw) = (g.w[0], g.w[2], g.w[3]);
+    let (oh, ow) = (g.output[2], g.output[3]);
+    let (m, k, n) = (plan.m, plan.k, plan.n);
+    let (strides, dilations, pads) = (&g.strides, &g.dilations, &g.pads);
+    let ic_per_group = ic / group;
+    let oc_per_group = m;
+    let is_1x1 = plan.pointwise;
+    let (plan, col, phase) = execution.parts();
+    let mut output = vec![0.0f32; plan.output_len];
     for b in 0..batch {
         for g in 0..group {
             let x_offset = b * ic * ih * iw + g * ic_per_group * ih * iw;
@@ -799,7 +851,9 @@ fn convolution_gemm_execute(
             let o_offset = b * oc * n + g * oc_per_group * n;
             let o_group = &mut output[o_offset..][..oc_per_group * n];
             if is_1x1 {
-                super::matmul::gemm_with_backend(backend, w_group, x_group, o_group, m, k, n)?;
+                if k != 0 {
+                    phase.run_f32(w_group, x_group, o_group)?;
+                }
             } else {
                 im2col(
                     x_group,
@@ -813,9 +867,11 @@ fn convolution_gemm_execute(
                     pads,
                     oh,
                     ow,
-                    &mut col,
+                    col,
                 );
-                super::matmul::gemm_with_backend(backend, w_group, &col, o_group, m, k, n)?;
+                if k != 0 {
+                    phase.run_f32(w_group, col, o_group)?;
+                }
             }
             if let Some(bias) = bias {
                 for oc_idx in 0..m {
@@ -1226,9 +1282,78 @@ fn scalar_ref_execute(
 }
 
 #[cfg(test)]
+struct GemmFixture {
+    plan: workspace::GemmPlan,
+    backing: Vec<u128>,
+}
+#[cfg(test)]
+impl GemmFixture {
+    fn new(
+        x_shape: &[usize],
+        w_shape: &[usize],
+        out_shape: &[usize],
+        group: usize,
+        strides: &[usize],
+        dilations: &[usize],
+        pads: &[usize],
+    ) -> Result<Self> {
+        let g = Conv2dGeometry {
+            x: x_shape.try_into().expect("fixture NCHW"),
+            w: w_shape.try_into().expect("fixture OIHW"),
+            output: out_shape.try_into().expect("fixture NCHW output"),
+            strides: strides.try_into().unwrap(),
+            dilations: dilations.try_into().unwrap(),
+            pads: pads.try_into().unwrap(),
+        };
+        let plan = workspace::GemmPlan::new(&g, group)?;
+        let backing = vec![0u128; (plan.requirement().capacity.preferred() as usize).div_ceil(16)];
+        Ok(Self { plan, backing })
+    }
+    fn run(
+        &mut self,
+        x: &[f32],
+        weights: &[f32],
+        bias: Option<&[f32]>,
+        relu: bool,
+    ) -> Result<Vec<f32>> {
+        let lane = (!self.backing.is_empty()).then(|| {
+            onnx_runtime_ep_api::WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(self.backing.as_mut_ptr().cast()),
+                self.backing.len() * 16,
+            )
+        });
+        // SAFETY: this fixture's exclusive backing outlives all joined helpers.
+        let mut bound = unsafe { self.plan.bind(lane) }?;
+        convolution_gemm_execute(x, weights, bias, relu, &mut bound)
+    }
+}
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn convolution_gemm_fixture(
+    x: &[f32],
+    weights: &[f32],
+    bias: Option<&[f32]>,
+    x_shape: &[usize],
+    w_shape: &[usize],
+    out_shape: &[usize],
+    group: usize,
+    strides: &[usize],
+    dilations: &[usize],
+    pads: &[usize],
+    relu: bool,
+) -> Result<Vec<f32>> {
+    GemmFixture::new(x_shape, w_shape, out_shape, group, strides, dilations, pads)?
+        .run(x, weights, bias, relu)
+}
+
+#[cfg(test)]
+#[path = "conv_workspace_tests.rs"]
+mod workspace_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testutil::Owned;
+    use crate::kernels::testutil::{Owned, PreparedTestKernel};
     use onnx_runtime_ir::NodeId;
     use std::sync::atomic::Ordering;
 
@@ -1256,7 +1381,9 @@ mod tests {
         if let Some(bias) = &bias {
             inputs.push(bias.view());
         }
-        kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+        kernel
+            .execute_prepared(&inputs, &mut [output.view_mut()])
+            .unwrap();
         output.to_f32()
     }
 
@@ -1404,7 +1531,7 @@ mod tests {
                             .collect();
                         for bias in [None, Some(b.as_slice())] {
                             for relu in [false, true] {
-                                let actual = convolution_gemm_execute(
+                                let actual = convolution_gemm_fixture(
                                     &x, &w, bias, &x_shape, &w_shape, &out_shape, group, &strides,
                                     &dilations, &pads, relu,
                                 )
@@ -1565,7 +1692,7 @@ mod tests {
         let bias = Owned::bf16(&[1], &[1.]);
         let mut output = Owned::zeros(DataType::BFloat16, &[1, 1, 2, 2]);
         kernel
-            .execute(&[x.view(), w.view(), bias.view()], &mut [output.view_mut()])
+            .execute_prepared(&[x.view(), w.view(), bias.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_bf16_as_f32(), vec![3., 5., 7., 9.]);
     }
@@ -2654,6 +2781,16 @@ mod tests {
             let bias: Vec<f32> = (0..oc).map(|i| i as f32 * 0.01).collect();
 
             // Warmup both
+            let mut gemm_fixture = super::GemmFixture::new(
+                &x_shape,
+                &w_shape,
+                &out_shape,
+                1,
+                &strides,
+                &[1, 1],
+                &pads,
+            )
+            .unwrap();
             for _ in 0..warmup {
                 let _ = super::bnns::bnns_conv_execute(
                     &x,
@@ -2667,19 +2804,7 @@ mod tests {
                     1,
                     false,
                 );
-                let _ = super::convolution_gemm_execute(
-                    &x,
-                    &weights,
-                    Some(&bias),
-                    &x_shape,
-                    &w_shape,
-                    &out_shape,
-                    1,
-                    &strides,
-                    &[1, 1],
-                    &pads,
-                    false,
-                );
+                let _ = gemm_fixture.run(&x, &weights, Some(&bias), false);
             }
 
             // Interleaved measurement
@@ -2702,19 +2827,7 @@ mod tests {
                 bnns_us.push(t0.elapsed().as_micros() as f64);
 
                 let t1 = Instant::now();
-                let _ = super::convolution_gemm_execute(
-                    &x,
-                    &weights,
-                    Some(&bias),
-                    &x_shape,
-                    &w_shape,
-                    &out_shape,
-                    1,
-                    &strides,
-                    &[1, 1],
-                    &pads,
-                    false,
-                );
+                let _ = gemm_fixture.run(&x, &weights, Some(&bias), false);
                 gemm_us.push(t1.elapsed().as_micros() as f64);
             }
             bnns_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -2743,6 +2856,16 @@ mod tests {
             let x = vec![1.0f32; 16];
             let w = vec![0.01f32; 16];
             let bias = vec![0.0f32; 4];
+            let mut gemm_fixture = super::GemmFixture::new(
+                &x_shape,
+                &w_shape,
+                &out_shape,
+                1,
+                &strides,
+                &[1, 1],
+                &pads,
+            )
+            .unwrap();
             for _ in 0..warmup {
                 let _ = super::bnns::bnns_conv_execute(
                     &x,
@@ -2756,19 +2879,7 @@ mod tests {
                     1,
                     false,
                 );
-                let _ = super::convolution_gemm_execute(
-                    &x,
-                    &w,
-                    Some(&bias),
-                    &x_shape,
-                    &w_shape,
-                    &out_shape,
-                    1,
-                    &strides,
-                    &[1, 1],
-                    &pads,
-                    false,
-                );
+                let _ = gemm_fixture.run(&x, &w, Some(&bias), false);
             }
             let mut bnns_us = Vec::with_capacity(iters);
             let mut gemm_us = Vec::with_capacity(iters);
@@ -2788,19 +2899,7 @@ mod tests {
                 );
                 bnns_us.push(t0.elapsed().as_micros() as f64);
                 let t1 = Instant::now();
-                let _ = super::convolution_gemm_execute(
-                    &x,
-                    &w,
-                    Some(&bias),
-                    &x_shape,
-                    &w_shape,
-                    &out_shape,
-                    1,
-                    &strides,
-                    &[1, 1],
-                    &pads,
-                    false,
-                );
+                let _ = gemm_fixture.run(&x, &w, Some(&bias), false);
                 gemm_us.push(t1.elapsed().as_micros() as f64);
             }
             bnns_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -2839,7 +2938,7 @@ mod tests {
         let bias_owned = Owned::f32(&[2], &bias);
         let mut output = Owned::zeros_f32(&[1, 2, 2, 2]);
         kernel
-            .execute(
+            .execute_prepared(
                 &[x_owned.view(), w_owned.view(), bias_owned.view()],
                 &mut [output.view_mut()],
             )

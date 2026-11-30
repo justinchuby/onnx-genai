@@ -163,7 +163,7 @@ for index, (cell, port, axis) in enumerate(state_items):
     state["management"] = "runtime"
     state["contract"] = tensor_contract(value)
     state["recurrence"] = {"kind": "bounded", "axis": axis, "max": "package.sequence_capacity"}
-init_model = helper.make_model(helper.make_graph(init_nodes, "empty_declared_kv", [helper.make_tensor_value_info("tokens", onnx.TensorProto.INT64, [d.dim_value if d.HasField("dim_value") else d.dim_param for d in sequence_dims])], init_outputs, init_constants), opset_imports=[helper.make_opsetid("", 17)])
+init_model = helper.make_model(helper.make_graph(init_nodes, "empty_declared_kv", [helper.make_tensor_value_info("tokens", onnx.TensorProto.INT64, [d.dim_value if d.HasField("dim_value") else d.dim_param for d in sequence_dims])], init_outputs, init_constants), opset_imports=[helper.make_opsetid("", 24)])
 
 # Each decoder invocation uses its actual current tokens and past extent.
 past_cell, past_port, past_axis = state_items[0]
@@ -192,7 +192,7 @@ context_nodes = [
 ]
 context_in = {"tokens": tensor_contract(model_inputs[sequence_port]), "past": tensor_contract(model_inputs[past_port["input"]])}
 context_out = {"attention_mask": {"dtype": "int64", "shape": [batch_symbol, "context"], "batch_layout": layout}, "position_ids": tensor_contract(model_inputs[position_port])}
-context_model = helper.make_model(helper.make_graph(context_nodes, "declared_sequence_inputs", [helper.make_tensor_value_info("tokens", onnx.TensorProto.INT64, context_in["tokens"]["shape"]), helper.make_tensor_value_info("past", onnx.TensorProto.FLOAT, context_in["past"]["shape"])], [helper.make_tensor_value_info(name, onnx.TensorProto.INT64, contract["shape"]) for name, contract in context_out.items()], context_constants), opset_imports=[helper.make_opsetid("", 17)])
+context_model = helper.make_model(helper.make_graph(context_nodes, "declared_sequence_inputs", [helper.make_tensor_value_info("tokens", onnx.TensorProto.INT64, context_in["tokens"]["shape"]), helper.make_tensor_value_info("past", onnx.TensorProto.FLOAT, context_in["past"]["shape"])], [helper.make_tensor_value_info(name, onnx.TensorProto.INT64, contract["shape"]) for name, contract in context_out.items()], context_constants), opset_imports=[helper.make_opsetid("", 24)])
 for name, authored in [("kv_initializer", init_model), ("sequence_inputs", context_model)]:
     onnx.checker.check_model(authored)
     (out / "policies").mkdir(exist_ok=True)

@@ -212,6 +212,17 @@ can include unused fallback storage; it is not touched bytes, allocation traffic
 RSS or a latency measurement. These structural changes add no per-panel or
 per-batch admission, but do not establish zero planning overhead.
 
+Native CPU Conv uses one metadata-planned operation lane: required im2col
+storage and optional native NN packing occupy disjoint regions and are reused
+across serial batches and groups. Pointwise convolution borrows its input instead
+of funding im2col. Empty output and terminal NEON depthwise routes need no matrix
+lane. A fallible BNNS attempt reserves its complete fallback first, but successful
+BNNS execution leaves that fallback storage untouched. An offer that cannot fund
+the complete packing preference uses the required im2col lane with Generic GEMM.
+Output staging, input widening, BNNS internals and production MLAS Conv storage
+remain independent; this does not establish zero total allocations or latency
+improvement. Warm reuse adds no issuer request or return per batch or group.
+
 CPU routed-MoE derives an optional tile preference from actual row layout, capped
 at 256 KiB above its original minimum. Cold native admission can now fund a tile;
 minimum-only budgets remain valid and warm minimum-fit lanes never grow just to

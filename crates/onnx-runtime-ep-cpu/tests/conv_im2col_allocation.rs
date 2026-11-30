@@ -1,4 +1,4 @@
-//! Actual native Conv execute allocation counts on serial ARM64 geometry.
+//! Actual native Conv execute allocation counts with a caller-owned operation lane.
 //! MLAS builds select a different Conv implementation and are deliberately excluded.
 #![cfg(all(target_arch = "aarch64", feature = "ops-cnn", not(feature = "mlas")))]
 
@@ -118,9 +118,16 @@ fn native_conv_im2col_buffer_is_optional_and_reused_across_batches_and_groups() 
                     let kernel = ConvFactory
                         .create(&node, &[x_shape.to_vec(), w_shape.to_vec()])
                         .unwrap();
+                    let metadata = [
+                        onnx_runtime_ep_api::TensorMetadata::new(DataType::Float32,&x_shape,true),
+                        onnx_runtime_ep_api::TensorMetadata::new(DataType::Float32,&w_shape,true),
+                    ];
+                    let req=kernel.workspace_requirement(&metadata,&[]).unwrap().require_ready().unwrap();
+                    let mut backing=vec![0u128;(req.capacity.preferred() as usize).div_ceil(16)];
+                    let workspace=(!backing.is_empty()).then(||onnx_runtime_ep_api::WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()),backing.len()*16));
                     let mut run = || {
                         kernel
-                            .execute(
+                            .execute_with_workspace(
                                 &[
                                     TensorView::new(
                                         DevicePtr(x.as_ptr().cast()),
@@ -144,15 +151,16 @@ fn native_conv_im2col_buffer_is_optional_and_reused_across_batches_and_groups() 
                                     &ys,
                                     DeviceId::cpu(),
                                 )],
+                                workspace,
                             )
                             .unwrap()
                     };
-                    run(); // Exclude one-time runtime initialization, not a scratch cache.
+                    run(); // Exclude runtime initialization; the explicit operation owner is reused.
                     let (total, cols) = observed(col_bytes, &mut run);
                     assert!(y.iter().all(|&v| v == (2 * kh * kw) as f32));
                     assert_eq!(
                         cols,
-                        usize::from(batch != 0 && !pointwise),
+                        0,
                         "group={group} pointwise={pointwise} batch={batch} total={total}"
                     );
                     if batch != 0 {

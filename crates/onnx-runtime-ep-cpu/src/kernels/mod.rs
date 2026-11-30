@@ -1067,12 +1067,20 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
     registry.register_through(
         OpKey::new("Conv", "", 1),
         onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET - 1,
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        if cfg!(feature = "mlas") {
+            onnx_runtime_ep_api::WorkspacePlanning::None
+        } else {
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata
+        },
         Box::new(conv::ConvFactory),
     );
     registry.register(
         OpKey::new("Conv", "", onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        if cfg!(feature = "mlas") {
+            onnx_runtime_ep_api::WorkspacePlanning::None
+        } else {
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata
+        },
         Box::new(conv::ConvFactory),
     );
     registry.register(
