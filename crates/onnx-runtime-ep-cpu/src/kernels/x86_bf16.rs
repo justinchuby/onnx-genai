@@ -26,8 +26,11 @@
 //! the tile; K tails (K not a multiple of 32) use a masked epi16 load. Rayon
 //! parallelizes over disjoint row blocks of C.
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use rayon::prelude::*;
+#[cfg(any(target_arch = "x86_64", test))]
+#[path = "x86_bf16/workspace.rs"]
+mod workspace;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use workspace::{BoundPlan, Plan};
 
 /// Whether the running CPU can execute the native bf16 GEMM. Requires
 /// `avx512_bf16` (the `_mm512_dpbf16_ps` dot product), `avx512bw` (masked
@@ -57,58 +60,6 @@ const NR: usize = 4;
 /// Row-block granularity for Rayon; each block owns a disjoint C row range.
 #[cfg(target_arch = "x86_64")]
 const MC: usize = 64;
-
-/// Compute `c[m,n] = a[m,k] @ b[k,n]` natively in bf16 (overwrite), accumulating
-/// in f32 via `_mm512_dpbf16_ps`. `a`/`b` are raw bf16 bit patterns.
-///
-/// The caller MUST have confirmed [`native_available`]; `a.len() == m*k`,
-/// `b.len() == k*n`, `c.len() == m*n`.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn gemm(a: &[u16], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
-    debug_assert_eq!(a.len(), m * k);
-    debug_assert_eq!(b.len(), k * n);
-    debug_assert_eq!(c.len(), m * n);
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        for v in c.iter_mut() {
-            *v = 0.0;
-        }
-        return;
-    }
-
-    // Transpose B into k-contiguous panels so `_mm512_dpbf16_ps` reduces along
-    // the unit-stride axis: b_t[j*k + p] = b[p*n + j].
-    let b_t = transpose_b(b, k, n);
-
-    // Parallelize over disjoint row blocks of C. Each block reads shared,
-    // immutable A/B_t and writes its own C rows, so there is no aliasing.
-    c.par_chunks_mut(MC * n)
-        .enumerate()
-        .for_each(|(blk, c_blk)| {
-            let i0 = blk * MC;
-            let rows = c_blk.len() / n;
-            let a_blk = &a[i0 * k..i0 * k + rows * k];
-            // SAFETY: `native_available()` (the caller's precondition) confirmed
-            // avx512bf16 + avx512bw + avx512f, which every intrinsic used below
-            // requires. The slice lengths satisfy the microkernel's index bounds.
-            unsafe { gemm_block(a_blk, &b_t, c_blk, rows, k, n) };
-        });
-}
-
-/// Transpose `b[k,n]` (row-major) into `b_t[n,k]` (row-major), preserving the
-/// bf16 bit patterns. Parallelized over destination rows (columns of B).
-#[cfg(target_arch = "x86_64")]
-fn transpose_b(b: &[u16], k: usize, n: usize) -> Vec<u16> {
-    let mut b_t = vec![0u16; n * k];
-    b_t.par_chunks_mut(k).enumerate().for_each(|(j, dst)| {
-        for (p, d) in dst.iter_mut().enumerate() {
-            *d = b[p * n + j];
-        }
-    });
-    b_t
-}
 
 /// Compute one row block: `c[rows,n] = a[rows,k] @ b_t[n,k]^T` (overwrite),
 /// register-tiling `MR×NR` dot products.

@@ -1,6 +1,6 @@
 //! Shared half-tile classification for workspace planning and execution.
-//! Native BF16/GEBP keep their existing implementations; only blocked-half
-//! panels borrow this lane. Their own temporary payloads need separate plans.
+//! Blocked-half panels and the native BF16 B transpose borrow this lane.
+//! GEBP retains its current temporary payloads until its phase plan is bound.
 use super::*;
 use onnx_runtime_ep_api::WorkspaceView;
 use std::alloc::Layout;
@@ -47,7 +47,7 @@ enum TileRoute {
         plan: half_gemm::Plan,
     },
     #[cfg(target_arch = "x86_64")]
-    NativeBf16 { m: usize, k: usize, n: usize },
+    NativeBf16 { plan: x86_bf16::Plan },
     #[cfg(target_arch = "x86_64")]
     Gebp {
         format: HalfFormat,
@@ -76,7 +76,9 @@ impl TileRoute {
         // Preserve the original priority and short-circuited config queries.
         #[cfg(target_arch = "x86_64")]
         if format == HalfFormat::Bf16 && x86_bf16::native_available() {
-            return Ok(Self::NativeBf16 { m, k, n });
+            return Ok(Self::NativeBf16 {
+                plan: x86_bf16::Plan::new(m, k, n)?,
+            });
         }
         #[cfg(target_arch = "x86_64")]
         if half_prefill_gebp_selected(format, m, k, n) && half_prefill_gebp_enabled() {
@@ -91,7 +93,9 @@ impl TileRoute {
         match self {
             Self::Blocked { plan, .. } => plan.allocation_layout(),
             #[cfg(target_arch = "x86_64")]
-            _ => Layout::new::<()>(),
+            Self::NativeBf16 { plan } => plan.allocation_layout(),
+            #[cfg(target_arch = "x86_64")]
+            Self::Gebp { .. } => Layout::new::<()>(),
         }
     }
     /// # Safety
@@ -108,12 +112,10 @@ impl TileRoute {
                 })
             }
             #[cfg(target_arch = "x86_64")]
-            Self::NativeBf16 { m, k, n } => {
-                require_empty_lane(region)?;
+            Self::NativeBf16 { plan } => {
+                // SAFETY: caller lends the complete exclusive Host transpose lane.
                 Ok(BoundRoute::NativeBf16 {
-                    m: *m,
-                    k: *k,
-                    n: *n,
+                    bound: unsafe { plan.bind(region) }?,
                 })
             }
             #[cfg(target_arch = "x86_64")]
@@ -149,7 +151,7 @@ enum BoundRoute<'p, 's> {
         bound: half_gemm::BoundPlan<'p, 's>,
     },
     #[cfg(target_arch = "x86_64")]
-    NativeBf16 { m: usize, k: usize, n: usize },
+    NativeBf16 { bound: x86_bf16::BoundPlan<'p, 's> },
     #[cfg(target_arch = "x86_64")]
     Gebp {
         format: HalfFormat,
@@ -163,10 +165,11 @@ impl BoundRoute<'_, '_> {
         match self {
             Self::Blocked { format, bound } => bound.run_dense(*format, a, b, c),
             #[cfg(target_arch = "x86_64")]
-            Self::NativeBf16 { m, k, n } => {
-                validate_native_slices(*m, *k, *n, a, b, c)?;
+            Self::NativeBf16 { bound } => {
+                // SAFETY: this private route is constructed only after the
+                // native BF16/BW/F feature check in TileRoute::new.
+                unsafe { bound.run(a, b, c) }?;
                 count_half_native_bf16();
-                x86_bf16::gemm(a, b, c, *m, *k, *n);
                 Ok(())
             }
             #[cfg(target_arch = "x86_64")]
