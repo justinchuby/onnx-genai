@@ -1,0 +1,179 @@
+{
+  "scope": "Contextual Regex and maintained-fork foundation; not completion of broader compatibility goal",
+  "runtime_source": {
+    "head": "26995cda0fe391e15759557c762454e1c8fbaa0d",
+    "tree": "8c9fcd13a17aff637f40f68f084ac93abce83e3b",
+    "typed_inventory_entries": 8896,
+    "snapshot": {
+      "path": "/private/tmp/nxrt-contextual-regex-final-union-r81b-snapshot.json",
+      "sha256": "66df14b1ee4795c0a30347f5791ce94d8681e0b8d80138e07a36741e27128a69"
+    }
+  },
+  "integration": {
+    "main": "783d3566862d9f88afa14668f23a970e7a18c3cb",
+    "protected_checkpoint": "5f41be72b9397541e160f9f6bcd074058e74d769",
+    "projection": {
+      "path": "/private/tmp/nxrt-contextual-regex-main783-source-projection.json",
+      "sha256": "c4cdcc073454ded3851fdb5299026e2d64cdd7adec2c432e7223e6cda7b6d63e"
+    },
+    "canonical": {
+      "main_entries": 580,
+      "preserved_exact": 578,
+      "intentional_upgrades": [
+        "literal_http_preflight",
+        "probability_context_revision"
+      ],
+      "new_entries": 21,
+      "total": 601,
+      "endpoint_method_path_identities": 55,
+      "categories": 9
+    }
+  },
+  "runtime": {
+    "core": {
+      "path": "/private/tmp/nxrt-contextual-regex-final-union-r81b-receipt.json",
+      "sha256": "90034efd59ae4682e49412669c1fd665912daa7fde76e9d076967e8cf44500f2",
+      "steps": 32,
+      "cohorts": 13,
+      "passed": 2384,
+      "failed": 0,
+      "ignored": {
+        "engine-lib": [
+          "engine::tests::fim_generation_runs_with_fim_capable_model"
+        ],
+        "server-lib": [
+          "tests::audio_endpoints_route_through_tiny_whisper_pipeline",
+          "tests::vision_request_routes_through_tiny_vlm_pipeline"
+        ]
+      }
+    },
+    "workflow": {
+      "path": "/private/tmp/nxrt-contextual-regex-final-union-r81c-receipt.json",
+      "sha256": "af71094c9e1a22752d93a26fc19771b65f16de97722a8f24c1dd71167e830b65",
+      "steps": 10,
+      "cohorts": 5,
+      "passed": 24,
+      "failed": 0,
+      "ignored": 0
+    },
+    "combined": {
+      "passed": 2408,
+      "failed": 0,
+      "existing_ignored": 3
+    }
+  },
+  "official_browser": {
+    "path": "/private/tmp/nxrt-contextual-regex-browser-r82-receipt.json",
+    "sha256": "8157ed48382f31cce84f2f64893f022a4ef6454a5269fe07d536a80a44bfd727",
+    "steps": 8,
+    "drivers": [
+      "audio",
+      "chat-reload-replay-stop",
+      "auth",
+      "ordered-images",
+      "mixed-image-audio",
+      "separate-origin",
+      "exact-cors"
+    ],
+    "binary": {
+      "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/onnx-genai",
+      "sha256": "23542942dbd9d816efb4a2ef1be39d1589576fb919e47889ed7f682c5e9d50ee"
+    },
+    "scope": "Pinned officialUI918fe468dbaae80bcdaf975c1b368023f2578ead Chrome; WAV/MP3 original uploads; Ogg UI-transcoded WAV; not all-browser/model-quality/GPU proof"
+  },
+  "standard_artifacts": {
+    "joint_proof": {
+      "path": "/private/tmp/nxrt-contextual-regex-artifact-r83-standard-combined-proof.json",
+      "sha256": "db0f74e700226969ae9c65655fe8276cc80c17295994bfce67d0a14393ce95d6"
+    },
+    "pipeline_steps": 37,
+    "prefix_successes": 36,
+    "actual_completion_successes": 1,
+    "additional_fresh_crate_checks": 4,
+    "completion": {
+      "path": "/private/tmp/nxrt-contextual-regex-artifact-r83c-receipt.json",
+      "sha256": "3e0af4f88a636f7f31fad9319dcd27c6fc04ea8705f6187ace5c75a467ee8c4e"
+    },
+    "original_red_receipts": [
+      {
+        "path": "/private/tmp/nxrt-contextual-regex-artifact-r83-receipt.json",
+        "sha256": "99d3a70722b261692faece3db8b2dc695806f5a4633397ba189eba09727305f6"
+      },
+      {
+        "path": "/private/tmp/nxrt-contextual-regex-artifact-r83b-receipt.json",
+        "sha256": "16857ea93837e7281012a948e74a79646ab3b0e991993a80ec985e8758e8fe0b"
+      }
+    ],
+    "qualification": "R83 precompile4GiB guard; R83b final sandbox localhost-bind refusal. Retained artifacts first SHA-bound at R83b admission, not retroactively attributed to R83."
+  },
+  "free_threaded_artifacts": {
+    "path": "/private/tmp/nxrt-contextual-regex-artifact-ft-r84-receipt.json",
+    "sha256": "5b17e9a67f558710e6eb39da4df67fb9fad5524fb86acf41758c5d458beb6b08",
+    "steps": 20,
+    "interpreter": {
+      "path": "/private/tmp/nxrt-python3152t-stable-preparation/installation/python/bin/python3.15t",
+      "sha256": "0e7bfc3905900d5d2970a446915820a710e651e25542a7cecec71d3b273a7c32"
+    },
+    "wheels": {
+      "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "51cc220b0c88f69108ac0602fd92d49c48db852432367c64d7f9288c5f4378ad",
+      "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai_server-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "eb6769b84b11950b39dcf1d2a7f19c96892cf228e1a65c8964c56b52ad672175"
+    },
+    "scope": "CPython3.15.2t final/macOSarm64/cp315-abi3.abi3t dev; imported both modules with GIL disabled; installed Native baseline/Regex/CLIHTTP"
+  },
+  "artifact_sha256_observed_at_finalization": {
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-tokenizers-0.1.0-dev.6.crate": "0ac9702999a09499d1354ce08f94ddd23bc9ccb2094edb0c7afd23ed1545b2a3",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-fancy-regex-0.1.0-dev.6.crate": "955551add17bea624e666c54b4cb1e1b175a8936f9232dd091b5e2d78d602c6b",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-regex-automata-0.1.0-dev.6.crate": "e8d0b578b24e47ce13bc45e1148ea0cb5c050d89de7e77b51780b080e68d13ae",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-toktrie-hf-tokenizers-0.1.0-dev.6.crate": "c63b30b85823a894fbe727ae7919fa05d2066b9e34162d1a08194a397a3745b4",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai-0.1.0.dev6.tar.gz": "52c064bdb65c74f5b783f046184689c982eb3839d7b3e8404473b5cc0b8a9a3c",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai_server-0.1.0.dev6.tar.gz": "4d4231860125debedda2d79c77646925646940cac5f5c461a9ea9a883516fa65",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai_server-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "1cf5c6b888e691a76ea9715298be0d3a9ef6b0bd0b430fd78bf163d8deea30f1",
+    "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "9cd086f0c88a2db9549b3a5ab9dd760a7e505144627b0fc2f2ea5992d4bc3457",
+    "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "51cc220b0c88f69108ac0602fd92d49c48db852432367c64d7f9288c5f4378ad",
+    "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai_server-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "eb6769b84b11950b39dcf1d2a7f19c96892cf228e1a65c8964c56b52ad672175"
+  },
+  "preserved_materials": {
+    "legacy_archive": {
+      "path": "/private/tmp/nxrt-contextual-regex-20261129/docs/validation/2026-11-29-contextual-regex-foundation/validation-materials.tar.gz",
+      "sha256": "ee47d319c2f1f807c0b8756e6443ebbec4c7d8e24f154c7550709923b1101e27",
+      "bytes": 1830613
+    },
+    "final_index": {
+      "path": "/private/tmp/nxrt-contextual-regex-final-materials-20261130/final-materials-index.json",
+      "sha256": "2aa1e88bb9a8197d893af97312550fabfc31b9218d1a468658ac2897cf1ecff2"
+    },
+    "archive_count": 19,
+    "member_index_shards": 3,
+    "preserved_members": 9191,
+    "unmaterialized_historical_helpers": 0,
+    "max_published_file_bytes": 2000000
+  },
+  "compiler_witnesses": {
+    "path": "/private/tmp/nxrt-contextual-regex-final-compiler-witness-audit.json",
+    "sha256": "a62f7346c2b80a7625e8838320033ef3435c6f640bd4bac183577ff4dd537980",
+    "preserved_bindings": 90,
+    "distinct_preserved_paths": 17,
+    "mutable_original_mismatches_at_final_audit": 5,
+    "initial_location_audit": {
+      "path": "/private/tmp/nxrt-contextual-regex-final-agent-compiler-output-location-audit.json",
+      "sha256": "0b635f9dd899b5ddd00099a78863dc5c29e8f3438d65a7ed757963cabf074010"
+    }
+  },
+  "metadata_followup": {
+    "allowed_directory": "docs/validation/2026-11-29-contextual-regex-foundation/",
+    "contract": "Every typed source input outside this validation directory must remain byte/mode/symlink/gitlink-equivalent to the exact runtime acceptance snapshot. Current evidence metadata is a later separate commit, not an execution-time source identity."
+  },
+  "historical_qualifications": [
+    "R72/R73/R76/R78 old source guard omitted two tracked Gemma graph inputs.",
+    "R79 inherited descriptive scope strings remain inaccurate and unchanged; actual19steps/8cohorts/44pass and8896Git-tree proof are preserved separately.",
+    "R81 external single-line parser failure remains failed; only verified same-source successful commands were reused by R81b.",
+    "Closed test EXEs/incremental were precisely retired with locked double closure probes and preserved source/log/depfile/SHA provenance; no claim retired EXE bytes remain physically present."
+  ],
+  "remaining_unproven": [
+    "General nonregular pending-VM/cut/recursive frontier and unit-event decoder chains",
+    "Arbitrary finite/unlimited/live/model/device/control cross-products",
+    "Static compiler/model-load transient peaks, remaining decoder/projection scratch ownership and RSS",
+    "Active cancellation or byte-exact KV restoration from the one-token LoRA witness",
+    "Release/LTO, other platforms and broad full-size model-quality/GPU acceptance"
+  ]
+}
