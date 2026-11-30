@@ -105,7 +105,11 @@
         "generic_metrics_cancel_http",
         "generic_metrics_recurrent_actual",
         "generic_metrics_stateless_actual",
-        "generic_metrics_target_row_taint"
+        "generic_metrics_target_row_taint",
+        "jinja_replace_count",
+        "jinja_replace_arguments",
+        "jinja_replace_bool",
+        "jinja_replace_filter"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -7435,6 +7439,50 @@
       "test": "actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact",
       "execution_contract": "Real finite edit tables over original encoded MP4; source definition until fresh execution",
       "assertions": "4096 explicit empty edits render exact silence; invalid later media/rate/implicit duration and v1 overflow refuse with indexed errors, then valid same-input retry remains exact.",
+      "source_markers": []
+    },
+    "jinja_replace_count": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_count_matches_python_for_positional_and_keyword_calls",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser, arbitrary-template parity or global memory-ownership claim.",
+      "assertions": "Production ChatTemplate renderer matches independent Python literal expectations for positional/keyword zero, omitted/positive/negative/large count, empty old and Unicode character boundaries.",
+      "source_markers": []
+    },
+    "jinja_replace_arguments": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_rejects_duplicate_unknown_and_noninteger_counts",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser, arbitrary-template parity or global memory-ownership claim.",
+      "assertions": "Production method rejects duplicate/unknown/None/noninteger counts including whole-valued floats; both method/filter reject positive and negative signed-64-bit overflow with count/range context. Positional-only method old/new misuse refuses; unrelated pycompat upper remains usable.",
+      "source_markers": []
+    },
+    "jinja_replace_bool": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_accepts_boolean_count_as_python_integer",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser or arbitrary-template parity claim.",
+      "assertions": "Actual production render accepts true/false as Python integer counts in positional and keyword method calls.",
+      "source_markers": []
+    },
+    "jinja_replace_filter": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "jinja_replace_filter_count_preserves_defaults_conversions_and_unicode",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser or arbitrary-template parity claim.",
+      "assertions": "Actual production filter renders positional/keyword zero, positive/negative, None, bool and empty-old Unicode outputs; preserves omitted-count numeric stringify and safe-input behavior; rejects integral/fractional floats.",
       "source_markers": []
     }
   },

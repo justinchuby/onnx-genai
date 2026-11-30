@@ -298,6 +298,18 @@ no-template fallback. `/props` reports an explicit tool source as
 `chat_template_tool_use`; that source does not create tool execution capability
 without a registered model protocol.
 
+The production renderer supports Python `str.replace(old, new, count)` and
+`str.replace(old, new, count=...)`: zero preserves the input, omitted or negative
+counts replace every occurrence, and positive counts replace at most that many.
+The standard `|replace(old, new, count)` filter also accepts a positional or
+keyword count; unlike the string method, filter `count=None` means all occurrences.
+Both accept bool as Python integer counts and reject floats, including `0.0`.
+Counts outside the signed 64-bit range report an explicit count-range error.
+Empty `old` inserts at Unicode character boundaries. Method `old` and `new` remain
+positional-only; duplicate or invalid count arguments report a rendering error.
+This covers llama.cpp b12864's zero-count fix without claiming arbitrary Jinja
+language parity.
+
 Explicit continuation accepts `true`, `"content"` or `"reasoning_content"` and
 suppresses `add_generation_prompt` even when that flag is true/default, matching
 upstream. The selected final assistant text must be nonempty. A template probe
