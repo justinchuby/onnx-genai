@@ -808,13 +808,7 @@ impl Executor {
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> Result<CollectedWorkspaceRequirements> {
         let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
-        // Track one peak per lifetime class: session-persistent and step-scoped
-        // scratch live in separate executor slots, so a single peak cannot stand
-        // in for both when a graph mixes governed ops (e.g. QMoE + Attention).
-        let mut peak_persistent = WorkspaceRequirement::NONE;
-        let mut peak_step = WorkspaceRequirement::NONE;
-        let mut pending = Vec::new();
-        let mut retirement = WorkspaceRetirementPlan::default();
+        let mut site_results = Vec::new();
         let mut validity = WorkspaceCollectionBuilder::default();
 
         for pi in 0..self.plan.len() {
@@ -823,32 +817,14 @@ impl Executor {
             }
             let node_id = self.plan[pi].node_id;
             let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node_id);
-            match self.collect_workspace_site(
+            site_results.push(self.collect_workspace_site(
                 pi,
                 bindings.site,
                 &bindings,
                 external,
                 workspace_context,
                 &mut validity,
-            )? {
-                WorkspaceSitePreparation::Ready {
-                    requirement,
-                    exact_shape,
-                } => {
-                    retirement.record(&[], node_id, exact_shape.then_some(requirement));
-                    if !requirement.capacity.is_empty() {
-                        let peak = match requirement.lifetime {
-                            WorkspaceLifetime::SessionPersistent => &mut peak_persistent,
-                            WorkspaceLifetime::StepScoped => &mut peak_step,
-                        };
-                        merge_workspace_peak(peak, requirement);
-                    }
-                }
-                WorkspaceSitePreparation::Deferred(mut reasons) => {
-                    retirement.record(&[], node_id, None);
-                    pending.append(&mut reasons);
-                }
-            }
+            )?);
         }
         let child_graphs = self
             .graph
@@ -862,26 +838,21 @@ impl Executor {
             })
             .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
-        let mut collected = CollectedWorkspaceRequirements {
-            dependencies: WorkspaceDependencyIndex::default(),
-            validity: validity.finish()?,
-            persistent: peak_persistent,
-            step: peak_step,
-            pending,
-            retirement,
-        };
         for (scope, child) in child_graphs {
             self.collect_nested_workspace_requirement(
                 child,
                 symbols,
                 &scope,
                 &reads,
-                &mut collected,
+                &mut site_results,
             )?;
         }
 
-        collected.dependencies = reads.into_inner().finish();
-        Ok(collected)
+        CollectedWorkspaceRequirements::from_sites(
+            reads.into_inner().finish(),
+            validity.finish()?,
+            site_results,
+        )
     }
 
     /// Plan exactly one metadata site. Reservation and retirement consume the
@@ -1051,7 +1022,11 @@ impl Executor {
         };
         Ok(WorkspaceSitePreparation::Ready {
             requirement,
-            exact_shape: !bounded_shape,
+            evidence: if bounded_shape {
+                WorkspaceBoundEvidence::Bounded
+            } else {
+                WorkspaceBoundEvidence::Exact
+            },
         })
     }
 
@@ -1177,7 +1152,7 @@ impl Executor {
         symbols: &HashMap<SymbolId, usize>,
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
         reads: &std::cell::RefCell<WorkspaceDependencyRecorder>,
-        collected: &mut CollectedWorkspaceRequirements,
+        site_results: &mut Vec<WorkspaceSitePreparation>,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -1205,8 +1180,7 @@ impl Executor {
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
-                collected.retirement.record(scope, node_id, None);
-                collected.pending.push(PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type)));
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type))]));
                 continue;
             };
             let mut kernel = if graph_kernel {
@@ -1264,34 +1238,23 @@ impl Executor {
             let requirement = match kernel.workspace_requirement(&metadata, &output_metadata)? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    collected.retirement.record(scope, node_id, None);
-                    collected.pending.push(PendingWorkspaceSite::node(
-                        scope,
-                        node.id,
-                        format!(
-                            "('{}::{}') requires live tensor bindings or runtime values",
-                            node.domain, node.op_type
+                    site_results.push(WorkspaceSitePreparation::Deferred(vec![
+                        PendingWorkspaceSite::node(
+                            scope,
+                            node.id,
+                            format!(
+                                "('{}::{}') requires live tensor bindings or runtime values",
+                                node.domain, node.op_type
+                            ),
                         ),
-                    ));
+                    ]));
                     continue;
                 }
             };
-            // This query used a temporary compiled instance, not the child's
-            // execution cache. Preserve its estimate without granting retirement
-            // across an unproven recompile; the child's live hook still admits
-            // the actual workspace before execution.
-            collected.retirement.record(scope, node_id, None);
-            collected
-                .retirement
-                .record(scope, node_id, Some(requirement));
-            if requirement.capacity.is_empty() {
-                continue;
-            }
-            let peak = match requirement.lifetime {
-                WorkspaceLifetime::SessionPersistent => &mut collected.persistent,
-                WorkspaceLifetime::StepScoped => &mut collected.step,
-            };
-            merge_workspace_peak(peak, requirement);
+            site_results.push(WorkspaceSitePreparation::Ready {
+                requirement,
+                evidence: WorkspaceBoundEvidence::Temporary,
+            });
         }
         for ((node_id, attribute), child) in &graph.subgraphs {
             if claims.contains(*node_id) {
@@ -1304,7 +1267,7 @@ impl Executor {
                 symbols,
                 &child_scope,
                 reads,
-                collected,
+                site_results,
             )?;
         }
         Ok(())

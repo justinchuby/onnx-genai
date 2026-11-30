@@ -526,6 +526,19 @@ context query. This classification neither issues quota calls nor scans graph
 nodes. It currently gates reuse of the existing proof; dirty result patches,
 subscription membership updates and incremental peak summaries remain unfinished.
 It does not yet refresh the selected sites automatically.
+
+Each registered site now retains one canonical preparation result. One checked
+constructor derives reservation peaks, retirement minima and a pending-site
+index from those results. Exact and bounded root results require a retained
+compiled-instance membership; bounded shapes contribute only reservation
+estimates. Temporary nested results preserve the existing Fit estimate while
+withholding retirement. Temporary results cannot be installed as root evidence.
+The constructor rejects mismatched site/result counts or invalid instance proof
+instead of silently dropping entries during aggregation. Deferred reasons remain
+owned by the site result once; reports borrow them through the pending index,
+preserving traversal order and diagnostic text. The current constructor still
+performs a cold full summary; this is storage for later transactional patches,
+not an incremental summary update or an inference prepass.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. A

@@ -593,3 +593,128 @@ fn replacing_one_membership_preserves_other_sites_and_never_revives_invalid_scop
         _ => panic!("replacement alone cannot publish a scope that lost an active proof"),
     }
 }
+
+#[test]
+fn site_summary_preserves_evidence_minima_preferences_and_borrowed_reasons() {
+    let observed = Arc::new(Observations::default());
+    let mut exact = requirement(16);
+    exact.capacity = onnx_runtime_ep_api::CapacityRange::new(16, 128).unwrap();
+    let mut bounded = requirement(128);
+    bounded.capacity = onnx_runtime_ep_api::CapacityRange::new(128, 512).unwrap();
+    bounded.alignment = 64;
+    let mut temporary = requirement(8);
+    temporary.capacity = onnx_runtime_ep_api::CapacityRange::new(8, 1024).unwrap();
+    temporary.alignment = 32;
+    let exact_kernel = entry(WorkspacePreparation::Ready(exact), &observed);
+    let bounded_kernel = entry(WorkspacePreparation::Ready(bounded), &observed);
+    let mut recorder = WorkspaceDependencyRecorder::default();
+    let exact_site = recorder.begin_site(&[], NodeId(0));
+    let bounded_site = recorder.begin_site(&[], NodeId(1));
+    let nested = [(NodeId(0), onnx_runtime_ir::GraphAttribute::from("nested"))];
+    recorder.begin_site(&nested, NodeId(0));
+    let deferred_site = recorder.begin_site(&[], NodeId(2));
+    let mut builder = WorkspaceCollectionBuilder::default();
+    for (kernel, site) in [(&exact_kernel, exact_site), (&bounded_kernel, bounded_site)] {
+        kernel
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                site,
+                &mut builder,
+            )
+            .unwrap();
+    }
+    let collected = CollectedWorkspaceRequirements::from_sites(
+        recorder.finish(),
+        builder.finish().unwrap(),
+        vec![
+            WorkspaceSitePreparation::Ready {
+                requirement: exact,
+                evidence: WorkspaceBoundEvidence::Exact,
+            },
+            WorkspaceSitePreparation::Ready {
+                requirement: bounded,
+                evidence: WorkspaceBoundEvidence::Bounded,
+            },
+            WorkspaceSitePreparation::Ready {
+                requirement: temporary,
+                evidence: WorkspaceBoundEvidence::Temporary,
+            },
+            WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+                &[],
+                NodeId(2),
+                "requires a live scalar binding".into(),
+            )]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        collected.step.capacity,
+        onnx_runtime_ep_api::CapacityRange::new(128, 1024).unwrap()
+    );
+    assert_eq!(collected.step.alignment, 64);
+    let onnx_runtime_ep_api::WorkspaceTightFloor::Retained(floor) = collected
+        .retirement
+        .floor_for_root(NodeId(2), WorkspaceLifetime::StepScoped)
+    else {
+        panic!("a nested temporary estimate cannot authorize retirement")
+    };
+    assert_eq!(
+        floor.capacity,
+        onnx_runtime_ep_api::CapacityRange::exact(16)
+    );
+    assert_eq!(
+        floor.alignment, 32,
+        "bounded geometry cannot become a mandatory floor"
+    );
+    let WorkspaceSitePreparation::Deferred(reasons) =
+        collected.site_preparation(deferred_site).unwrap()
+    else {
+        panic!("expected retained deferred result")
+    };
+    assert!(
+        std::ptr::eq(collected.pending().next().unwrap(), &reasons[0]),
+        "reports borrow the canonical reason rather than cloning it"
+    );
+    let report = collected.report();
+    assert!(
+        matches!(report, WorkspacePreparationReport::Deferred { known, pending } if known.step().capacity == collected.step.capacity && pending == ["node #2 requires a live scalar binding"])
+    );
+}
+
+#[test]
+fn site_summary_rejects_missing_results_or_missing_instance_membership() {
+    for evidence in [
+        None,
+        Some(WorkspaceBoundEvidence::Exact),
+        Some(WorkspaceBoundEvidence::Bounded),
+        Some(WorkspaceBoundEvidence::Temporary),
+    ] {
+        let mut recorder = WorkspaceDependencyRecorder::default();
+        recorder.begin_site(&[], NodeId(7));
+        let results = evidence
+            .map(|evidence| {
+                vec![WorkspaceSitePreparation::Ready {
+                    requirement: requirement(64),
+                    evidence,
+                }]
+            })
+            .unwrap_or_default();
+        let error = match CollectedWorkspaceRequirements::from_sites(
+            recorder.finish(),
+            WorkspaceCollectionBuilder::default().finish().unwrap(),
+            results,
+        ) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("incomplete or unbound results cannot publish a summary"),
+        };
+        match evidence {
+            None => assert!(error.contains("registered 1 sites but produced 0 results")),
+            Some(WorkspaceBoundEvidence::Temporary) => {
+                assert!(error.contains("outside a nested scope"))
+            }
+            Some(_) => assert!(error.contains("no compiled-instance membership")),
+        }
+    }
+}

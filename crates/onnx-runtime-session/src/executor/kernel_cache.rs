@@ -852,6 +852,9 @@ impl WorkspaceCollectionValidity {
     pub(super) fn is_current(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
     }
+    pub(super) fn covers_site(&self, site: WorkspaceSiteId) -> bool {
+        self._members.get(site.index()).is_some_and(Option::is_some)
+    }
 }
 
 /// Membership changes only while building cold metadata, before publication.

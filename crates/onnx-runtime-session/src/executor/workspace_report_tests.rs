@@ -379,7 +379,7 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
         .unwrap();
     assert_eq!(collected.step.capacity.minimum(), 24);
     assert_eq!(collected.persistent.capacity.minimum(), 0);
-    assert_eq!(collected.pending.len(), 1);
+    assert_eq!(collected.pending().count(), 1);
     let onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor) = collected
         .retirement
         .floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped)
@@ -400,7 +400,7 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
             .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
         onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
     ));
-    let pending = collected.pending.into_iter().next().unwrap();
+    let pending = collected.pending().next().unwrap();
     assert_eq!(pending.site.node, NodeId(1));
     assert!(pending.site.scope.is_empty());
     assert!(
@@ -450,7 +450,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     let collected = executor
         .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
         .unwrap();
-    assert_eq!(collected.pending.len(), 2);
+    assert_eq!(collected.pending().count(), 2);
     assert!(matches!(
         collected
             .retirement
@@ -458,13 +458,11 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
         onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
     ));
     let root = collected
-        .pending
-        .iter()
+        .pending()
         .find(|p| p.site.scope.is_empty())
         .unwrap();
     let nested = collected
-        .pending
-        .iter()
+        .pending()
         .find(|p| !p.site.scope.is_empty())
         .unwrap();
     assert_eq!(root.site.node, nested.site.node);
@@ -474,8 +472,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
         [(NodeId(0), onnx_runtime_ir::GraphAttribute::from("nested"))]
     );
     let reasons = collected
-        .pending
-        .iter()
+        .pending()
         .map(PendingWorkspaceSite::describe)
         .collect::<Vec<_>>();
     assert!(
@@ -557,7 +554,10 @@ fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_b
     assert!(!error.to_string().is_empty());
     let previous = executor.workspace_collection_memo.as_ref().unwrap();
     assert_eq!(previous.collected.step.capacity.minimum(), 72);
-    assert_eq!(previous.collected.pending[0].site.node, NodeId(1));
+    assert_eq!(
+        previous.collected.pending().next().unwrap().site.node,
+        NodeId(1)
+    );
     assert_deferred_collection(&executor);
     let retry = executor
         .prepare_with_device_bindings(&[("input", &input)], &mut [])
@@ -744,8 +744,11 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
             .collect_workspace_requirements(&HashMap::new(), &external, context)
             .unwrap();
         assert_eq!(collected.dependencies.binding(rows).unwrap(), None);
-        assert_eq!(collected.pending.len(), 1);
-        assert_eq!(!collected.pending[0].site.scope.is_empty(), nested);
+        assert_eq!(collected.pending().count(), 1);
+        assert_eq!(
+            !collected.pending().next().unwrap().site.scope.is_empty(),
+            nested
+        );
         executor.publish_workspace_collection(&external, context, collected);
         assert!(executor.workspace_collection_matches(&HashMap::new(), &external, context));
         let symbols = HashMap::from([(rows, 3)]);
@@ -771,7 +774,7 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
             .unwrap()
             .unwrap();
         assert_eq!(collected.dependencies.binding(rows).unwrap(), Some(3));
-        assert!(collected.pending.is_empty());
+        assert!(collected.pending().next().is_none());
         assert_eq!(collected.step.capacity.minimum(), 24);
         assert_eq!(
             books.used(Tier::Host),
@@ -811,7 +814,7 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
         .unwrap();
     assert_eq!(collected.step.capacity.minimum(), 64);
     assert_eq!(
-        collected.pending.len(),
+        collected.pending().count(),
         1,
         "the root remains deferred; the nested estimate is usable for reservation"
     );
@@ -1024,7 +1027,7 @@ fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
     let collected = executor
         .collect_workspace_requirements(&symbols, &external, context)
         .unwrap();
-    assert!(collected.pending.is_empty());
+    assert!(collected.pending().next().is_none());
     executor.publish_workspace_collection(&external, context, collected);
     assert!(executor.workspace_collection_matches(&symbols, &external, context));
     let facts = executor.kernel_shape_facts.clone();

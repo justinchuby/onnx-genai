@@ -1090,45 +1090,144 @@ impl WorkspaceRetirementPlan {
     }
 }
 
-/// One site's metadata facts, without ownership or scope-wide permission.
-/// A bounded Ready result can reserve backing but cannot certify retirement.
+/// Provenance determines whether a reservation estimate is also an exact
+/// shared-lane retirement certificate. A temporary instance never supplies one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceBoundEvidence {
+    Exact,
+    Bounded,
+    Temporary,
+}
+
+/// Canonical facts for one registered metadata site. Deferred reasons belong
+/// here once; reports and scope summaries borrow them rather than copying them.
 pub(super) enum WorkspaceSitePreparation {
     Ready {
         requirement: WorkspaceRequirement,
-        exact_shape: bool,
+        evidence: WorkspaceBoundEvidence,
     },
     Deferred(Vec<PendingWorkspaceSite>),
 }
 
-/// One canonical metadata collection shared by reservation/reporting and, next,
-/// execution-scope admission. Collecting does not publish a memo or own backing.
+/// Per-site facts plus derived summaries, without backing or admission ownership.
 pub(super) struct CollectedWorkspaceRequirements {
-    /// Actual resolver reads, including symbols that were absent.
     pub(super) dependencies: WorkspaceDependencyIndex,
     pub(super) validity: WorkspaceCollectionValidity,
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
-    pub(super) pending: Vec<PendingWorkspaceSite>,
     pub(super) retirement: WorkspaceRetirementPlan,
+    site_results: Vec<WorkspaceSitePreparation>,
+    pending_sites: Vec<WorkspaceSiteId>,
 }
-
 impl CollectedWorkspaceRequirements {
+    pub(super) fn from_sites(
+        dependencies: WorkspaceDependencyIndex,
+        validity: WorkspaceCollectionValidity,
+        site_results: Vec<WorkspaceSitePreparation>,
+    ) -> Result<Self> {
+        if dependencies.sites.len() != site_results.len() {
+            return Err(SessionError::Internal(format!(
+                "workspace metadata collection registered {} sites but produced {} results; every registered workspace site must produce exactly one result before publication",
+                dependencies.sites.len(),
+                site_results.len()
+            )));
+        }
+        if !validity.is_current() {
+            return Err(SessionError::Internal("workspace collection was invalidated before summary construction; retry preparation with stable compiled bindings".into()));
+        }
+        let mut persistent = WorkspaceRequirement::NONE;
+        let mut step = WorkspaceRequirement::NONE;
+        let mut retirement = WorkspaceRetirementPlan::default();
+        let mut pending_sites = Vec::new();
+        for (index, (site, result)) in dependencies.sites.iter().zip(&site_results).enumerate() {
+            match result {
+                WorkspaceSitePreparation::Ready {
+                    requirement,
+                    evidence,
+                } => {
+                    if *evidence == WorkspaceBoundEvidence::Temporary {
+                        if site.scope.is_empty() {
+                            return Err(SessionError::Internal(format!(
+                                "workspace site #{} uses a temporary-instance estimate outside a nested scope; collect root metadata through its retained compiled entry",
+                                site.node.0
+                            )));
+                        }
+                    } else if !validity.covers_site(WorkspaceSiteId(index)) {
+                        return Err(SessionError::Internal(format!(
+                            "workspace site #{} in scope {:?} has no compiled-instance membership for its metadata result; collect through its retained compiled entry before publishing the summary",
+                            site.node.0, site.scope
+                        )));
+                    }
+                    match evidence {
+                        WorkspaceBoundEvidence::Exact => {
+                            retirement.record(&site.scope, site.node, Some(*requirement))
+                        }
+                        WorkspaceBoundEvidence::Bounded => {
+                            retirement.record(&site.scope, site.node, None)
+                        }
+                        WorkspaceBoundEvidence::Temporary => {
+                            retirement.record(&site.scope, site.node, None);
+                            retirement.record(&site.scope, site.node, Some(*requirement));
+                        }
+                    }
+                    if !requirement.capacity.is_empty() {
+                        let peak = match requirement.lifetime {
+                            WorkspaceLifetime::SessionPersistent => &mut persistent,
+                            WorkspaceLifetime::StepScoped => &mut step,
+                        };
+                        super::bindings::merge_workspace_peak(peak, *requirement);
+                    }
+                }
+                WorkspaceSitePreparation::Deferred(_) => {
+                    retirement.record(&site.scope, site.node, None);
+                    pending_sites.push(WorkspaceSiteId(index));
+                }
+            }
+        }
+        Ok(Self {
+            dependencies,
+            validity,
+            persistent,
+            step,
+            retirement,
+            site_results,
+            pending_sites,
+        })
+    }
+
     pub(super) fn current_retirement(&self) -> Option<&WorkspaceRetirementPlan> {
         self.validity.is_current().then_some(&self.retirement)
     }
 
+    pub(super) fn site_preparation(
+        &self,
+        site: WorkspaceSiteId,
+    ) -> Option<&WorkspaceSitePreparation> {
+        self.site_results.get(site.index())
+    }
+
+    pub(super) fn pending(&self) -> impl Iterator<Item = &PendingWorkspaceSite> {
+        self.pending_sites.iter().flat_map(|site| {
+            match self
+                .site_preparation(*site)
+                .expect("pending sites belong to this collection")
+            {
+                WorkspaceSitePreparation::Deferred(reasons) => reasons.as_slice(),
+                WorkspaceSitePreparation::Ready { .. } => {
+                    unreachable!("pending index only names Deferred results")
+                }
+            }
+        })
+    }
+
     pub(super) fn report(&self) -> WorkspacePreparationReport {
         let known = WorkspaceBounds::from_requirements([self.persistent, self.step]);
-        if self.pending.is_empty() {
+        if self.pending_sites.is_empty() {
             WorkspacePreparationReport::Complete(known)
         } else {
             WorkspacePreparationReport::Deferred {
                 known,
-                pending: self
-                    .pending
-                    .iter()
-                    .map(PendingWorkspaceSite::describe)
-                    .collect(),
+                pending: self.pending().map(PendingWorkspaceSite::describe).collect(),
             }
         }
     }
