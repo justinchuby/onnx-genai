@@ -483,8 +483,15 @@ these same facts for reservation peaks and retirement minima. This is preparatio
 for incremental refresh; the extracted function does not itself add Run-time
 collection. Dependency tracking must follow actual resolver reads, including
 missing symbol bindings, output metadata, shape-derived integer expressions and
-any growing-symbol maximum used for a bounded fallback. Watching only declared
-input dimensions would miss those dependencies.
+any growing-symbol maximum used for a bounded fallback. Collection now records
+those symbol reads through the existing recursive resolver and the common substitution rule. Signatures retain both bound values
+and missing bindings; unrelated symbol changes can hit the existing metadata
+memo. KV-capacity fallback records all participants in its maximum, including
+missing ones. Output and nested-site metadata use the same reader. This records
+metadata only during collection; validation compares the stored reads without
+creating a new dependency map. Provider context, external bindings, configuration
+and kernel-cache invalidation still apply. Per-site dirty refresh and narrowing
+kernel-instance invalidation remain unfinished.
 
 The Block execution plan owns the reader/ticket/refusal. Execution consumes it
 instead of admitting weights again, and builds payloads only after complete

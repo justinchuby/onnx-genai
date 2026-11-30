@@ -945,6 +945,8 @@ pub(super) enum WorkspaceSitePreparation {
 /// One canonical metadata collection shared by reservation/reporting and, next,
 /// execution-scope admission. Collecting does not publish a memo or own backing.
 pub(super) struct CollectedWorkspaceRequirements {
+    /// Actual resolver reads, including symbols that were absent.
+    pub(super) symbols: HashMap<SymbolId, Option<usize>>,
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
     pub(super) pending: Vec<PendingWorkspaceSite>,
@@ -978,7 +980,6 @@ impl CollectedWorkspaceRequirements {
 pub(super) struct WorkspaceCollectionMemo {
     pub(super) context: onnx_runtime_ep_api::WorkspaceContextKey,
     pub(super) output_bindings: WorkspaceOutputBindings,
-    pub(super) symbols: HashMap<SymbolId, usize>,
     pub(super) growing_symbols: HashSet<SymbolId>,
     pub(super) artifacts: ExecutorArtifactConfig,
     pub(super) kernel_misses: u64,

@@ -338,8 +338,13 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
             .is_err()
     );
     assert_eq!(
-        executor.workspace_collection_memo.as_ref().unwrap().symbols[&rows],
-        1,
+        executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .symbols[&rows],
+        Some(1),
         "failed reservation must not publish the oversized signature"
     );
     executor
@@ -655,4 +660,108 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
     drop(executor);
     drop(base);
     pool.trim_idle(256).unwrap();
+}
+
+#[test]
+fn collection_memo_ignores_symbols_that_no_workspace_resolver_read() {
+    let (mut executor, ep, _books, pool, manager) = mixed_report_fixture();
+    assert!(matches!(
+        executor.prepare_with_device_bindings(&[], &mut []).unwrap(),
+        WorkspacePreparationReport::Deferred { .. }
+    ));
+    let context = executor.ep.workspace_preparation_context().read();
+    let before = ep.plans.lock().unwrap().len();
+    assert!(
+        executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .symbols
+            .is_empty()
+    );
+    for extent in [1, 2, 64, 1024] {
+        let symbols = HashMap::from([(SymbolId(u32::MAX), extent)]);
+        assert!(executor.workspace_collection_matches(
+            &symbols,
+            &ExternalBindings::default(),
+            context
+        ));
+        assert!(
+            executor
+                .workspace_collection_candidate(&symbols, &ExternalBindings::default(), context)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(ep.plans.lock().unwrap().len(), before);
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
+    for nested in [false, true] {
+        let (base, ep, books, pool, manager) = mixed_report_fixture();
+        drop(base);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let rows = graph.create_symbol(None);
+        let mut site = if nested { Graph::new() } else { graph.clone() };
+        site.opset_imports.insert(String::new(), 17);
+        let input = site.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
+        site.add_input(input);
+        let output = site.create_named_value("output", DataType::Float32, static_shape([3]));
+        site.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "OutputWorkspaceProbe",
+            vec![Some(input)],
+            vec![output],
+        );
+        node.attributes
+            .insert("workspace_known".into(), Attribute::Int(1));
+        site.insert_node(node);
+        if nested {
+            let output =
+                graph.create_named_value("root_output", DataType::Float32, static_shape([1]));
+            graph.add_output(output);
+            let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![output]);
+            node.attributes
+                .insert("workspace_known".into(), Attribute::Int(1));
+            graph.insert_node(node);
+            graph.subgraphs.insert((NodeId(0), "nested".into()), site);
+        } else {
+            graph = site;
+        }
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let external = ExternalBindings::default();
+        let context = executor.ep.workspace_preparation_context().read();
+        let collected = executor
+            .collect_workspace_requirements(&HashMap::new(), &external, context)
+            .unwrap();
+        assert_eq!(collected.symbols[&rows], None);
+        assert_eq!(collected.pending.len(), 1);
+        assert_eq!(!collected.pending[0].site.scope.is_empty(), nested);
+        executor.publish_workspace_collection(&external, context, collected);
+        assert!(executor.workspace_collection_matches(&HashMap::new(), &external, context));
+        let symbols = HashMap::from([(rows, 3)]);
+        assert!(!executor.workspace_collection_matches(&symbols, &external, context));
+        let collected = executor
+            .workspace_collection_candidate(&symbols, &external, context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(collected.symbols[&rows], Some(3));
+        assert!(collected.pending.is_empty());
+        assert_eq!(collected.step.capacity.minimum(), 24);
+        assert_eq!(
+            books.used(Tier::Host),
+            0,
+            "metadata refresh does not admit physical backing"
+        );
+        drop(executor);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
 }

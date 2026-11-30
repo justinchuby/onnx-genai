@@ -221,6 +221,35 @@ pub(super) fn merge_workspace_peak(
     peak.alignment = alignment;
 }
 
+/// Symbol reads follow the existing resolver, including failed substitutions.
+/// Ordinary callers use the map directly; collection records only cold metadata
+/// dependencies, never tensor payloads or ownership proofs.
+pub(super) trait WorkspaceSymbolBindings {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize>;
+
+    fn resolve_shape(&self, shape: &[Dim]) -> Option<Vec<usize>> {
+        super::geometry::substitute_with(shape, |symbol| self.get_binding(symbol))
+    }
+}
+
+impl WorkspaceSymbolBindings for HashMap<SymbolId, usize> {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize> {
+        self.get(symbol).copied()
+    }
+}
+
+struct RecordedWorkspaceSymbols<'a> {
+    values: &'a HashMap<SymbolId, usize>,
+    reads: &'a std::cell::RefCell<HashMap<SymbolId, Option<usize>>>,
+}
+impl WorkspaceSymbolBindings for RecordedWorkspaceSymbols<'_> {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize> {
+        let value = self.values.get(symbol).copied();
+        self.reads.borrow_mut().insert(*symbol, value);
+        value
+    }
+}
+
 impl Executor {
     fn constant_i64_values(&self, value: ValueId) -> Option<Vec<i64>> {
         if let Some(WeightRef::Inline(tensor)) = self.graph.initializers.get(&value) {
@@ -280,7 +309,7 @@ impl Executor {
     fn exact_runtime_i64_vector(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         depth: usize,
     ) -> Option<Vec<i64>> {
         if depth >= 16 {
@@ -361,14 +390,14 @@ impl Executor {
     fn exact_runtime_value_shape(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         depth: usize,
     ) -> Option<Vec<usize>> {
         if let Some(shape) = self
             .value_shapes
             .get(&value)
             .and_then(Option::as_ref)
-            .and_then(|shape| substitute(shape, symbols))
+            .and_then(|shape| symbols.resolve_shape(shape))
         {
             return Some(shape);
         }
@@ -550,7 +579,7 @@ impl Executor {
     fn planned_axis_upper_bound(
         &self,
         symbol: SymbolId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
     ) -> Option<AxisBound> {
         let declared_max = self
             .graph
@@ -561,7 +590,7 @@ impl Executor {
             && let Some(capacity) = self
                 .capture_growing_symbols
                 .iter()
-                .filter_map(|growing| symbols.get(growing).copied())
+                .filter_map(|growing| symbols.get_binding(growing))
                 .max()
         {
             return Some(AxisBound::KvCapacity(
@@ -580,7 +609,7 @@ impl Executor {
     pub(super) fn resolve_planned_workspace_input_shape(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         node_id: NodeId,
         node: &Node,
         index: usize,
@@ -600,7 +629,7 @@ impl Executor {
             match dim {
                 Dim::Static(n) => dims.push(*n),
                 Dim::Symbolic(symbol) => {
-                    if let Some(&bound) = symbols.get(symbol) {
+                    if let Some(bound) = symbols.get_binding(symbol) {
                         dims.push(bound);
                     } else if let Some(axis_bound) = self.planned_axis_upper_bound(*symbol, symbols)
                     {
@@ -669,7 +698,7 @@ impl Executor {
         self.persistent_workspace_upgrades.reset();
         self.step_workspace_upgrades.reset();
         if let Some(collected) = candidate {
-            self.publish_workspace_collection(&symbols, &external, workspace_context, collected);
+            self.publish_workspace_collection(&external, workspace_context, collected);
         }
         Ok(self
             .workspace_collection_memo
@@ -704,7 +733,11 @@ impl Executor {
         self.overridable_inputs.is_empty()
             && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
                 memo.context == workspace_context
-                    && &memo.symbols == symbols
+                    && memo
+                        .collected
+                        .symbols
+                        .iter()
+                        .all(|(symbol, previous)| symbols.get(symbol).copied() == *previous)
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.artifact_config
@@ -716,7 +749,6 @@ impl Executor {
 
     pub(super) fn publish_workspace_collection(
         &mut self,
-        symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         collected: CollectedWorkspaceRequirements,
@@ -724,7 +756,6 @@ impl Executor {
         let stats = self.cache.stats();
         self.workspace_collection_memo = Some(WorkspaceCollectionMemo {
             context,
-            symbols: symbols.clone(),
             output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
             artifacts: self.artifact_config,
@@ -740,6 +771,11 @@ impl Executor {
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> Result<CollectedWorkspaceRequirements> {
+        let reads = std::cell::RefCell::new(HashMap::new());
+        let symbols = &RecordedWorkspaceSymbols {
+            values: symbols,
+            reads: &reads,
+        };
         // Track one peak per lifetime class: session-persistent and step-scoped
         // scratch live in separate executor slots, so a single peak cannot stand
         // in for both when a graph mixes governed ops (e.g. QMoE + Attention).
@@ -786,6 +822,7 @@ impl Executor {
             .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
         let mut collected = CollectedWorkspaceRequirements {
+            symbols: HashMap::new(),
             persistent: peak_persistent,
             step: peak_step,
             pending,
@@ -795,6 +832,7 @@ impl Executor {
             self.collect_nested_workspace_requirement(child, symbols, &scope, &mut collected)?;
         }
 
+        collected.symbols = reads.into_inner();
         Ok(collected)
     }
 
@@ -804,7 +842,7 @@ impl Executor {
     fn collect_workspace_site(
         &mut self,
         pi: usize,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> Result<WorkspaceSitePreparation> {
@@ -1080,7 +1118,7 @@ impl Executor {
     fn collect_nested_workspace_requirement(
         &self,
         graph: &Graph,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
         collected: &mut CollectedWorkspaceRequirements,
     ) -> Result<()> {
@@ -1105,7 +1143,7 @@ impl Executor {
                     Some(value) => graph
                         .value(*value)
                         .tensor_shape()
-                        .and_then(|shape| substitute(shape, symbols)),
+                        .and_then(|shape| symbols.resolve_shape(shape)),
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
@@ -2226,7 +2264,7 @@ mod planned_workspace_node_tests {
 fn workspace_output_metadata(
     graph: &Graph,
     node: &Node,
-    symbols: &HashMap<SymbolId, usize>,
+    symbols: &impl WorkspaceSymbolBindings,
     external: Option<&ExternalBindings>,
 ) -> SmallVec<[OutputMetadata<'static>; 8]> {
     node.outputs
@@ -2239,7 +2277,7 @@ fn workspace_output_metadata(
             let spec = graph.value(*value);
             match spec
                 .tensor_shape()
-                .and_then(|shape| substitute(shape, symbols))
+                .and_then(|shape| symbols.resolve_shape(shape))
             {
                 None => match external.and_then(|external| external.outputs.get(value)) {
                     // An exact binding fixes every valid output view. A logical
@@ -2373,6 +2411,169 @@ mod binding_capacity_shape_tests {
                 "model-compatible",
             ] {
                 assert!(text.contains(detail), "{text}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_symbol_dependency_tests {
+    use super::*;
+    use onnx_runtime_ir::static_shape;
+
+    fn executor() -> Executor {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+        Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn shape_expression_reads_follow_the_resolver_and_watch_missing_bindings() {
+        let mut exec = executor();
+        let rows = exec.graph.create_symbol(None);
+        let unknown = exec.graph.create_symbol(None);
+        let unrelated = exec.graph.create_symbol(None);
+        let data =
+            exec.graph
+                .create_named_value("data", DataType::Float32, vec![Dim::Symbolic(rows)]);
+        let ends = exec
+            .graph
+            .create_named_value("ends", DataType::Int64, static_shape([1]));
+        exec.graph
+            .insert_node(Node::new(NodeId(1), "Shape", vec![Some(data)], vec![ends]));
+        let starts = exec
+            .graph
+            .create_named_value("starts", DataType::Int64, static_shape([1]));
+        let mut constant = Node::new(NodeId(2), "Constant", vec![], vec![starts]);
+        constant
+            .attributes
+            .insert("value_ints".into(), Attribute::Ints(vec![0]));
+        exec.graph.insert_node(constant);
+        let sliced = exec.graph.create_named_value(
+            "sliced",
+            DataType::Float32,
+            vec![Dim::Symbolic(unknown)],
+        );
+        exec.graph.insert_node(Node::new(
+            NodeId(3),
+            "Slice",
+            vec![Some(data), Some(starts), Some(ends)],
+            vec![sliced],
+        ));
+        for value in [data, sliced] {
+            exec.value_shapes
+                .insert(value, exec.graph.value(value).tensor_shape().cloned());
+        }
+        for count in [8, 5] {
+            let values = HashMap::from([(rows, count), (unrelated, 1024)]);
+            let reads = std::cell::RefCell::new(HashMap::new());
+            let symbols = RecordedWorkspaceSymbols {
+                values: &values,
+                reads: &reads,
+            };
+            assert_eq!(
+                exec.exact_runtime_value_shape(sliced, &symbols, 0),
+                Some(vec![count])
+            );
+            assert_eq!(
+                *reads.borrow(),
+                HashMap::from([(unknown, None), (rows, Some(count))])
+            );
+        }
+        let values = HashMap::from([(rows, 5), (unknown, 9)]);
+        let reads = std::cell::RefCell::new(HashMap::new());
+        let symbols = RecordedWorkspaceSymbols {
+            values: &values,
+            reads: &reads,
+        };
+        assert_eq!(
+            exec.exact_runtime_value_shape(sliced, &symbols, 0),
+            Some(vec![9])
+        );
+        assert_eq!(*reads.borrow(), HashMap::from([(unknown, Some(9))]));
+    }
+
+    #[test]
+    fn bounded_kv_fallback_watches_every_participant_but_exact_shapes_do_not() {
+        let mut exec = executor();
+        let axis = exec.graph.create_symbol(None);
+        let first = exec.graph.create_symbol(None);
+        let second = exec.graph.create_symbol(None);
+        exec.capture_growing_symbols.extend([axis, first, second]);
+        let input =
+            exec.graph
+                .create_named_value("bounded", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        exec.value_shapes
+            .insert(input, exec.graph.value(input).tensor_shape().cloned());
+        let node = Node::new(NodeId(10), "Identity", vec![Some(input)], vec![]);
+        for capacity in [128, 192] {
+            let values = HashMap::from([(first, 64), (second, capacity)]);
+            let reads = std::cell::RefCell::new(HashMap::new());
+            let symbols = RecordedWorkspaceSymbols {
+                values: &values,
+                reads: &reads,
+            };
+            assert!(
+                matches!(exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
+            );
+            assert_eq!(
+                *reads.borrow(),
+                HashMap::from([(axis, None), (first, Some(64)), (second, Some(capacity))])
+            );
+        }
+        let values = HashMap::from([(axis, 7), (first, 64), (second, 192)]);
+        let reads = std::cell::RefCell::new(HashMap::new());
+        let symbols = RecordedWorkspaceSymbols {
+            values: &values,
+            reads: &reads,
+        };
+        assert_eq!(
+            exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0)
+                .unwrap(),
+            PlannedInputShape::Exact(vec![7])
+        );
+        assert_eq!(*reads.borrow(), HashMap::from([(axis, Some(7))]));
+    }
+
+    #[test]
+    fn unresolved_output_symbols_are_dependencies_even_without_formal_inputs() {
+        let mut graph = Graph::new();
+        let axis = graph.create_symbol(None);
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        let node = Node::new(NodeId(0), "Identity", vec![], vec![output]);
+        for extent in [None, Some(3)] {
+            let values = extent
+                .map(|n| HashMap::from([(axis, n)]))
+                .unwrap_or_default();
+            let reads = std::cell::RefCell::new(HashMap::new());
+            let symbols = RecordedWorkspaceSymbols {
+                values: &values,
+                reads: &reads,
+            };
+            let metadata = workspace_output_metadata(&graph, &node, &symbols, None);
+            assert_eq!(*reads.borrow(), HashMap::from([(axis, extent)]));
+            match extent {
+                None => assert!(matches!(metadata[0], OutputMetadata::Unresolved { .. })),
+                Some(n) => assert!(
+                    matches!(&metadata[0], OutputMetadata::Tensor { shape, .. } if shape.as_ref() == [n])
+                ),
             }
         }
     }
