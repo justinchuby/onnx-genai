@@ -446,6 +446,284 @@ once, and cache entries are published only after every builder succeeds. The
 its result to private warm cache-hit metadata, not routing, numerical compute,
 whole-kernel allocations or inference throughput.
 
+### Synchronous Host derived-weight admission
+
+`BlockQuantizedMatMul` separates physical workspace ownership from derived-weight
+payload construction. Live preparation declares an exact, positive Host minimum
+when a dense projection is eligible. The caller uses `resolve_execution` with
+its explicit synchronous Host service and retains `ResolvedWorkspace` through
+validation and execution. Q8 arithmetic, empty work, zero dense bytes and
+cache-ineligible projections retain their ordinary Ready preparation.
+
+The physical loan is established before the weight cache returns a retained
+reader, an owned cold build ticket, or a per-dispatch refusal. Only a capacity
+refusal with an offered `tight_target` permits one exact physical replacement
+and retry. That target combines the kernel minimum with the caller's proven
+shared-lane floor; preferred bytes and historical retained peaks are excluded.
+Unknown downstream requirements never authorize retirement. Eager can certify
+its single-kernel scope. Native Session currently uses a validated existing
+metadata collection. A partial collection preserves its known minima as a
+`Retained` floor: these bytes participate in Fit but cannot authorize retirement.
+Control-flow loans carry separate persistent and step floors alongside their
+replacement policy. Nested executors combine known minima and alignment while
+always withholding retirement permission; an unknown enclosing scope cannot be
+certified by a child's local collection. This passes two small values through
+existing scope entry without graph traversal or allocation on dispatch.
+
+A real If test removes the prepared physical owner, then verifies that the child
+restores the enclosing 64-byte minimum before requesting its 160-byte weight
+payload, although its own minimum is only 8 bytes. Eligible root Runs now
+refresh dependency-aware metadata as described below; stable hits do not add a
+whole-graph collection prepass.
+The ORT bridge currently supplies an unresolved floor.
+
+Root collection delegates each metadata node to one `collect_workspace_site`
+implementation. Its result keeps bounded Ready metadata separate from exact
+shape evidence and preserves each Deferred reason. Scope aggregation consumes
+these same facts for reservation peaks and retirement minima. This is preparation
+for incremental refresh; the extracted function does not itself add Run-time
+collection. Dependency tracking must follow actual resolver reads, including
+missing symbol bindings, output metadata, shape-derived integer expressions and
+any growing-symbol maximum used for a bounded fallback. Collection now records
+those symbol reads through the existing recursive resolver and the common substitution rule. Signatures retain both bound values
+and missing bindings; unrelated symbol changes can hit the existing metadata
+memo. KV-capacity fallback records all participants in its maximum, including
+missing ones. Output and nested-site metadata use the same reader. This records
+metadata only during collection; validation compares the stored reads without
+creating a new dependency map. Provider context, external bindings and
+configuration still guard reuse. Relevant compiled instances subscribe weakly to a collection's
+validity flag. Destruction and mutable reconfiguration invalidate that flag;
+a same-key recompile cannot reuse the old proof. Changing only the metadata key
+on the same fixed instance transfers its subscriptions. Validity checks read one
+atomic flag rather than polling every compiled site or global cache miss/eviction
+counts. Retirement and child-scope inheritance recheck it at use, so invalidation
+during a Run also revokes permission. Both use sites also compare the current
+provider workspace context against the collected context.
+Cold registration prunes abandoned subscriptions and deduplicates the current
+site membership. Each compiled entry weakly observes a per-site ownership token, held by
+the cold builder and then its published validity. Replacing a site's
+token revokes its old instance's membership: delayed destruction cannot invalidate
+the replacement, while other sites still served by the old instance remain
+protected. Builder finalization rejects an instance invalidation that occurred
+during collection rather than publishing that candidate. Abandoning a candidate
+drops its own tokens and preserves the prior published collection.
+
+Full cold construction gives each candidate its own flag and tokens. A token
+tied to one flag cannot be moved into a different scope flag. Root patches use
+a stable-scope commit protocol to preserve unchanged memberships. Peak decreases
+and invalidated instance scopes can still require full scans; the complete
+producer is not unconditionally O(dirty).
+The common single subscription stays inline. These witnesses retain
+neither kernels nor their resources and issue no quota calls. Shape-fact updates
+continue to clear the scope memo.
+
+Collection also builds a symbol-to-site reverse index from these same resolver
+reads. Site identities include the nested scope, so equal node IDs in different
+graphs remain distinct. Run uses a reusable refresh frontier instead of a validity
+boolean: configuration/lifecycle changes require a rebuild; changed watched
+bindings select and deduplicate exactly their consumers. Unchanged bindings do
+not allocate a dirty list; once capacity is established, the list is reused.
+A Run without a collection keeps the prior fast path and skips the extra provider
+context query. This classification neither issues quota calls nor scans graph
+nodes. It gates reuse of the existing proof and selects root patches during
+explicit preparation and eligible root Runs.
+
+Each registered site now retains one canonical preparation result. One checked
+constructor derives reservation peaks, retirement minima and a pending-site
+index from those results. Exact and bounded root results require a retained
+compiled-instance membership; bounded shapes contribute only reservation
+estimates. Temporary nested results preserve the existing Fit estimate while
+withholding retirement. Temporary results cannot be installed as root evidence.
+The constructor rejects mismatched site/result counts or invalid instance proof
+instead of silently dropping entries during aggregation. Deferred reasons remain
+owned by the site result once; reports borrow them through the pending index,
+preserving traversal order and diagnostic text. The current constructor still
+performs a cold full summary. Both cold construction and staged root patches
+use the same contribution classification; collection is not an inference prepass.
+
+Explicit prepare now stages root-only symbol changes as per-site patches. Only
+affected roots resolve metadata or obtain new instance subscriptions; unchanged
+sites retain their results and memberships. One temporary Arc to the existing
+metadata collection permits staging without copying its result tree. After
+physical reservation succeeds, commit checks the base/context/configuration,
+requires unique metadata ownership, revalidates compiled instances and prepares
+weak subscriptions before changing the authoritative data. A failed reservation,
+retained historical snapshot or interrupted subscription phase leaves the old
+metadata unchanged. Genuine kernel eviction during staging still invalidates
+its old proof; rollback must not resurrect a retired instance.
+
+Commit replaces the selected results/dependency edges and memberships together,
+then re-enables the stable validity flag. This also handles delayed destruction
+of prior variants. The 65-node regression changes one root repeatedly and checks
+one metadata-cache lookup, no re-registration of the other 64 memberships,
+actual variant eviction, peak decreases and failed physical admission rollback.
+Cold registration now retains each root's actual plan position separately from
+its dense workspace SiteId, so metadata-free nodes cannot shift the lookup. A
+patch directly checks that position against the registered node. The dependency
+index stores forward read edges alongside reverse consumers; commit only visits
+old symbols of affected sites. Shared symbols are filtered once per batch, and
+new consumer lists merge as a batch rather than repeatedly shifting arrays.
+Unrelated symbol entries are not scanned during edge replacement. Root/nested
+identity and origin must match before a patch can commit. The implementation
+updates summaries from changed contributions when each replaced maximum is
+covered by new contributions. Minimum, preferred capacity and alignment are
+checked independently for reservation and retirement, in both lifetimes. A
+possible peak decrease or a per-site uncertainty/Deferred change falls back to
+a full fold over borrowed results. The fast path reuses the pending-site index
+without cloning it; replaced canonical results supply current diagnostic text.
+Unchanged membership validation skips scanning while the scope flag is current;
+an invalid flag requires validation at both staging and commit. These checks
+do not issue quota calls. The 65-node regression also verifies zero full-summary
+visits for covered growth and a full fold for decreases; this is a traversal
+measurement, not a latency or RSS benchmark. Nested changes and context/configuration changes still use full cold
+collection; temporary nested estimates never gain retirement permission.
+Workspace collections distinguish `ReservationBounds` from `ExecutionExact` in
+the memo identity. Explicit prepare may use configured/KV ceilings for unresolved
+axes. Automatic Run stops at Deferred immediately when exact metadata cannot
+be resolved, before reading upper-bound dependencies or compiling an estimated
+specialization. It never reuses a reservation memo as an execution memo. Full
+and patch construction reject bounded Ready evidence under ExecutionExact.
+Nested execution sites keep their full scope identity but stay Deferred until
+an actual selected child executor binds its own formals/captures; automatic
+collection does not construct temporary kernels for unselected branches.
+Reservation-only nested estimates remain available to explicit prepare.
+
+A singleton-variant regression uses a real data-dependent Compress output,
+configured max 4096 and a backend that accepts actual lengths but rejects that
+estimate. Repeated Runs and actual shape changes do not construct bound variants;
+changing an unrelated capacity does not enter the dependency index or refresh
+its memo. Explicit prepare still attempts its bound, and a failed attempt leaves
+the execution memo unchanged. Another If regression adds a Metadata root leaf
+and an unselected branch whose kernel factory would fail, ensuring this root
+producer also avoids unselected-child construction.
+
+Eager Runs with synchronous Host workspace support now publish metadata
+without requiring explicit prepare. The build-time root Metadata-site gate keeps
+graphs without such sites off the additional context path. Pinned/captured
+execution and overridable initializer inputs do not automatically
+collect; the latter still lacks a reusable override-fact certificate. After
+initial compilation, collection runs before artifact-use acquisition. A new
+candidate can register producers, so finalization is checked again before use.
+Stable metadata hits neither query kernel workspace metadata nor finalize again.
+Collection publishes no physical ownership and reserves no preferred workspace;
+HostAdmission still establishes the minimum before weights and upgrades only
+after weight funding. Automatic refresh preserves optional-refusal history.
+Dirty selection reuses the frontier's Vec, including ordinary error returns;
+publication alone restores current status. Actual context/instance checks remain
+at dispatch and child inheritance. Dynamic block-shape tests exercise Run-only
+root patches; cold admission tests compare explicit preparation with no prepare,
+retain later-site minima, reject unknown successors and check warm quota/query
+stability. These counters do not establish inference latency or RSS gains.
+
+Nested collection currently queries temporary compiled kernels. Their estimates
+remain available for reservation and Fit, but their destruction withholds shared
+lane retirement permission even when their metadata query returned Ready. The actually selected child executor now also collects metadata after binding
+formal/captured inputs, using its own retained compiled entries. Its local
+summary protects later child minima before cold weight admission. Borrowed-scope
+combination still downgrades to Retained, so a resolved child cannot authorize
+retiring an unknown parent lane. These local certificates do not certify the
+parent graph or an unselected branch. An actual If regression checks that an
+8-byte parent lane grows to the later child minimum of 64 before the first
+160-byte weight request, while a 128-byte parent lane under a 256-byte budget
+refuses those weights without Tight. Warm child Runs query no additional
+metadata or quota.
+
+Actual Loop and Scan regressions additionally execute both legacy QMoE and
+BlockMoE bodies. Loop checks two successive applications; Scan uses two distinct
+input slices and verifies their output order. They exceed the child signature
+LRU capacity, retain an old metadata Arc, and verify that eviction revokes its
+flag without retaining the kernel. Revisiting the evicted shape rebuilds its
+plan; a recent shape remains cached. Separate tests keep one signature plan and
+switch Rayon widths 1 → 2 → 1: each transition queries metadata once, the old
+context is rejected, and warm Runs query none. Warm physical allocation
+identities stay unchanged. With an explicit 64-KiB dense retention ceiling,
+BlockMoE adds no warm quota callbacks. Inline legacy QMoE instead has a measured
+control count of eight transient claims and returns over four two-step Runs.
+Previously it needed 16: governed uncached serial execution now reuses one
+complete expert allowance and backing across its selected expert groups within
+each invocation. It requests nothing ahead of the first load; declines retain
+per-expert retry order until the first success. The allowance remains held
+between groups and ends with the invocation, so competing requests cannot take
+it during that interval. Fixed source geometry and a compute-only borrow keep
+that allowance out of retained state. Single-group, zero-payload and ungoverned
+cases keep their previous handling. The same window retains the original
+mmap/offload bookkeeping when used there; uncached sources do not gain fake
+cache operations or residency statistics. Source/read/refill failure, compute
+error and panic keep the payload/grant destruction order. Tests exercise both
+source modes across quantization widths and gates, refusal-then-success, backing
+address reuse and injected failures. The mmap offload retention path still does
+not accept inline banks; an expert-cache ceiling alone does not change that
+eligibility. This is not a default-QMoE zero-callback claim. Both cases release
+issuer/process usage to zero at teardown.
+
+A separate [M1 Max single-thread Session comparison](../benchmarks/2026-11-30-m1max-qmoe-uncached-window/README.md)
+measured a four-group paired CPU reduction of about 0.521 µs (about 2.5% of its
+baseline arm median) under predeclared controls and a same-binary null. The
+one-group control was unresolved. This is a small uncached QMoE fixture result,
+not full-model throughput, CUDA performance or a measurement of quota cost alone.
+
+These are local child-cache proofs. They do not certify every future signature
+or unselected branch for the parent graph. Promoting them into parent retirement
+certificates still requires that broader identity/lifecycle proof; matching a
+shape/key across recompilation is insufficient under the fixed-kernel workspace
+contract.
+
+The Block execution plan owns the reader/ticket/refusal. Execution consumes it
+instead of admitting weights again, and builds payloads only after complete
+input and workspace binding checks. Dropping an abandoned guard or failing
+execution returns the unused ticket. Repreparation drops old ownership before
+another cold request; a fill ticket is not reentrant on its cache. Refusals are
+not permanent negative-cache entries.
+
+The canonical typed builder uses the ticket's admitted sizes, validates exact
+payload/allocation sizes, and publishes only after the whole group succeeds.
+Cold tickets are boxed to keep their owned key metadata out of warm inline
+state. Hits and refusals do not construct that box. A transient source that
+builds on every call can therefore pay an additional metadata allocation on
+every call; this is not a claim of zero allocation or measured latency cost.
+
+Real CPU pool tests cover historical-owner retirement, an admitted but unbuilt
+payload, abandonment, short-loan rejection, execution failure, cached numerical
+reuse and final retirement. The ORT private-Block test executes with CPU fallback
+disabled. These tests establish the resource flow, not throughput or RSS.
+Block's admitted dense path now calls the borrowed dense operation plan: its
+streamed projection and native NN scratch are mutually exclusive phases in the
+same first composite region. Output, packed-input and activation/bias staging
+remain disjoint live regions. Optional packing is requested only after a funded
+weight ticket/reader; a declined weight preparation does not request it. The
+minimum executes a portable dense fallback when native scratch cannot bind.
+If full dense-f32 expansion itself is unaddressable, only that optional cache
+candidate is declined; representable compressed storage/minimum planning remains
+streamed. Packed-input and mandatory composite geometry errors still propagate.
+External backend internals and other kernels' owning GEMM paths are not made
+governed by this change. Complete admission/execution latency remains unmeasured.
+
+### Node-owned Block derived weights
+
+`BlockQuantizedMatMul` binds one `Arc<BlockNodeState>` through the existing
+node-run-state callback. It owns the dense cache and constant-source identity
+memo together; shape-specific matrix plans, workspace layouts and admission
+tickets remain in each kernel. This survives complete retirement of compiled
+shape variants, without a global or cross-Session cache and without cloning a
+second accounting authority. Idle payloads remain eligible for ordinary
+source-domain pressure reclaim.
+
+Binding checks K/N, storage format, arithmetic, cache limit and the exact
+DerivedWeightMemory source (including its holder/domain), rather than merely
+comparing authority identities. A live projection plan forbids rebinding.
+Mutable packed inputs remain transient and never become constant by sharing
+node state. Integer-Q8 and disabled-cache kernels do not bind this state.
+
+The real Session fixture first reproduced 1820 decoded bytes growing to 3640
+on its second activation shape. It now retains one payload per node across
+shape changes and complete compiled-variant retirement, keeps peer Sessions
+independent, validates mutable weights changing at the same input address, and returns all charges after
+owner teardown and workspace trim. Kernel fixtures also verify that a new
+shape reuses the constant digest and does not share a live execution plan.
+These are resource/correctness results, not model throughput or RSS claims.
+
+### Provider-owned cold replacement
+
 Cold replacement borrows the caller's `Option<WorkspaceAllocation>`. The option
 retains the original owner until the provider actually takes it for retirement.
 CUDA rejects real stream capture before release-barrier waiting, growth grants,
@@ -7030,3 +7308,55 @@ admission; the capability must not be inferred from a device/vendor identity.
 This synchronous bridge does not replace the ticketed host arbitration protocol,
 merge independent Host/Device ledgers, fund unregistered allocations under the
 process quota, or authorize revoking live holder leases.
+
+### Optional Host workspace upgrades
+
+The governor's `try_allocate_host_workspace` uses non-reclaiming range admission,
+including exact requests. Unsupported range admission or insufficient capacity
+returns no candidate; it never falls through to mandatory pressure. A known
+`BackingAllocationRefused` also declines after provisional grants are refunded.
+Ambiguous allocator failures, context failures, malformed ownership and retirement
+failures remain errors with their typed causes.
+
+`HostWorkspacePool::try_upgrade` retains the mandatory owner while admitting the
+complete candidate, so both owners must fit simultaneously. It preserves existing
+capacity and alignment, installs the candidate before physically retiring the old
+owner, and retains the candidate if the old release is quarantined. Existing
+sufficient owners bypass admission; this proves no issuer callbacks on that path,
+not zero synchronization cost or a latency improvement. The synchronous Host EP
+service exposes the same optional upgrade using the shared managed-owner restore
+guard. Block uses this service for optional NN operation workspace selection.
+
+The execution protocol now carries `ReadyWithPreference` only after required
+resource admission, then sends a distinct `Upgrade` owner operation. A fitting
+actual pointer/layout skips that operation entirely. Native Session, eager and
+plugin adapters retain minimum backing on refusal; Session declines optional
+replacement for borrowed child lanes and capture-pinned lanes. Its owner guard
+reconstructs physical metadata even when retirement reports an error after a
+candidate was installed. Protocol tests and real governed adapter fixtures cover
+success and refusal. Ordinary Block advertises its checked dense NN preference
+after successful required weight admission.
+
+Refused upgrades now use caller-local `WorkspaceUpgradeAttempts`. It tracks the
+binding-issued physical owner identity and a nondominated frontier of refused
+layouts. The same or more demanding layout skips the resource service; smaller
+or incomparable layouts may try. The frontier is bounded by power-of-two
+alignments, rather than the number of operators or tokens. Context/ownership
+errors remain errors and never enter the refusal frontier.
+
+Session keeps this metadata in Executor, independently of the allocation wrapper:
+normal CPU Run teardown may return the buffer to its pool and later recreate a
+wrapper for the same physical owner. Eager keeps it in PreparedKernel and plugin
+in WorkspaceLane, separately for each workspace lifetime. A changed owner resets
+the state. Successful explicit Session preparation also re-arms it, including a
+metadata memo hit. New eager prepared kernels and new plugin lanes start fresh.
+Unrelated capacity returns do not trigger immediate retries; this is best effort
+within a cold preparation epoch, not an availability notification protocol.
+Real unpinned CPU Session tests run 128 warm iterations with stable issuer counts,
+then release external pressure and explicitly prepare before a successful retry.
+This is callback evidence, not a latency or RSS measurement. Ordinary Block now
+uses the same mechanism with one prepared minimum/preferred geometry. Layout
+selection checks the actual pointer and all regions before payload access;
+shared dense operation eligibility (including NBits) checks address alignment as
+well as capacity. Local CPU tests exercise numerical/cache/guard behavior;
+x86 packed execution requires its own runtime evidence beyond cross compilation.

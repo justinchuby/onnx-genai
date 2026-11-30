@@ -355,11 +355,20 @@ pub(super) fn effective_opset(graph: &Graph, node: &Node) -> u64 {
 /// Substitute concrete symbol bindings into a (possibly symbolic) shape.
 /// Returns `None` if any dim is a symbol with no binding.
 pub(super) fn substitute(shape: &Shape, bindings: &HashMap<SymbolId, usize>) -> Option<Vec<usize>> {
+    substitute_with(shape, |symbol| bindings.get(symbol).copied())
+}
+
+/// The same substitution rule with an observable binding source. Workspace
+/// collection uses this to record reads without maintaining a second resolver.
+pub(super) fn substitute_with(
+    shape: &[Dim],
+    mut binding: impl FnMut(&SymbolId) -> Option<usize>,
+) -> Option<Vec<usize>> {
     shape
         .iter()
-        .map(|d| match d {
+        .map(|dim| match dim {
             Dim::Static(n) => Some(*n),
-            Dim::Symbolic(s) => bindings.get(s).copied(),
+            Dim::Symbolic(symbol) => binding(symbol),
         })
         .collect()
 }

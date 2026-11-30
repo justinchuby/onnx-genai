@@ -113,22 +113,37 @@ same predeclared 10% scalar, 5% repetition and own-arm-spread/sign attribution
 rules. Preserve every observation, source identity and before/after host snapshot.
 No allocator/retention/worker/cache policy changes belong in this cohort.
 
-`--qmoe-transient=1` and `--qmoe-transient=4` time a single real mmap QMoE
-Session from the checked-in four-token/four-expert fixture. They require
-`ONNX_GENAI_WEIGHT_OFFLOAD=1` and `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` in the
-process environment. The first case selects one expert (unchanged-path control);
-the second selects four. TSV k/n mean selected experts/tokens in this protocol.
+`--qmoe-transient=1` and `--qmoe-transient=4` time a real QMoE Session
+from the checked-in four-token/four-expert fixture. Also explicitly select
+`--qmoe-source=mmap` with `ONNX_GENAI_WEIGHT_OFFLOAD=1`, or
+`--qmoe-source=inline` with `ONNX_GENAI_WEIGHT_OFFLOAD=0`. Both require
+`ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0`. Inline mode converts the same fixture
+bytes into immutable inline banks before constructing the timed session; it
+exercises the uncached transient path rather than mmap offload bookkeeping.
+The first expert case selects one group (non-window control); the second selects
+four. TSV k/n mean selected experts/tokens. Timed labels distinguish
+`qmoe_serial_run_and_output_drop` (mmap) from
+`qmoe_inline_run_and_output_drop` (inline); the case contract also records source.
 Each invocation includes Session run, decoding, computation and output drop.
-Mapping, immutable inputs, authority creation and warmup are outside timing.
-A separate inline-weight resident run verifies the arithmetic; the emitted
-output bits must also agree across implementation builds.
+Mapping, source conversion, immutable inputs, authority creation and warmup are
+outside timing. A resident run with unlimited headroom provides reference bits;
+in inline mode this is the same storage/arithmetic path, not an independent
+arithmetic oracle. Emitted output bits must also agree across implementation builds.
 
 The timed governor is the production LedgerGovernor, without observer atomics.
 The pool's discovered retained physical workspace is funded alongside exactly
 one complete 2,048-byte expert payload. Constant source/shape and stable pool
-owners/charges are checked outside timing, as are route counts, source traffic,
-zero retained cache and the single-payload residency bound. Teardown must return
-all observed charges. These fixture measurements do not establish model
-throughput or removal of decoded Vec allocation. Use distinct verified parent
-and candidate executables, two repetitions per sample, scalar brackets and the
-same eight-position paired protocol; retain all samples and unresolved results.
+owners/charges are checked outside timing. Mmap mode additionally checks route
+counts, source traffic, zero retained cache and the single-payload residency
+bound. Inline mode instead rejects any change to offload traffic/cache/residency
+bookkeeping (excluding independent OS process counters). These metrics do not
+observe every inline payload: source eligibility and callback counts require
+separate behavior tests. Teardown must return all observed charges.
+
+For a quick validation, build `workspace_loan` and run its executable with
+`--smoke --qmoe-transient=4 --qmoe-source=inline` under the matching environment.
+Smoke is not timing evidence. These fixture measurements do not establish full
+model throughput or isolate quota/Mutex costs from decoded backing reuse. Use
+identical harness bytes in distinct verified parent and candidate builds,
+two repetitions per sample, scalar brackets and the same eight-position paired
+protocol; retain all samples and unresolved results.

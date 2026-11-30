@@ -59,9 +59,15 @@ impl<'a> PreparedKernel<'a> {
                 &output_metadata,
                 Some(cached),
             )
-            .expect("benchmark execution preparation must succeed")
-            .require_ready()
-            .expect("benchmark requires a complete plan without bound workspace refinement");
+            .expect("benchmark execution preparation must succeed");
+        // Size storage without claiming that resource admission has happened.
+        let req = match req {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(req)
+            | onnx_runtime_ep_api::WorkspaceExecutionPreparation::Bind(req) => req,
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => {
+                minimum.requirement()
+            }
+        };
         assert!(
             req.alignment.is_power_of_two() && req.alignment <= std::mem::align_of::<u128>(),
             "benchmark workspace alignment {} must be a power of two within the u128 scratch alignment {}; use a valid suitably aligned owner",
@@ -118,36 +124,51 @@ impl<'a> PreparedKernel<'a> {
         // Execution plans are dispatch-local and may be consumed by launch.
         // Cache only metadata preparation; current views decide address/value
         // refinements again, even after a failed execution.
-        let req = self
-            .kernel
-            .workspace_requirement_for_execution(
-                inputs,
-                outputs,
-                &self.metadata,
-                &self.output_metadata,
-                Some(self.cached),
-            )?
-            .require_ready()?;
-        let capacity = std::mem::size_of_val(self.scratch.as_slice());
-        if req.capacity.minimum() > capacity as u64
-            || !req.alignment.is_power_of_two()
-            || req.alignment > std::mem::align_of::<u128>()
-        {
-            return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
-                "benchmark execution refinement needs {} bytes aligned to {}, but its fixed scratch owner has {capacity} bytes aligned to {}; construct PreparedKernel for the current bindings or use a dynamically admitted executor",
-                req.capacity.minimum(),
-                req.alignment,
-                std::mem::align_of::<u128>()
-            )));
-        }
-        let workspace = (capacity != 0).then(|| {
-            onnx_runtime_ep_api::WorkspaceView::new(
-                DevicePtrMut(self.scratch.as_mut_ptr().cast()),
-                capacity,
-            )
-        });
+        let preparation = self.kernel.workspace_requirement_for_execution(
+            inputs,
+            outputs,
+            &self.metadata,
+            &self.output_metadata,
+            Some(self.cached),
+        )?;
+        let host = if matches!(
+            preparation,
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+        ) {
+            self._provider
+                .synchronous_host_workspace()
+                .map(|service| service.execution_proof())
+        } else {
+            None
+        };
+        let scratch = &mut self.scratch;
+        let resolved = preparation.resolve_execution(
+            self.kernel.as_ref(), inputs, host,
+            // This benchmark owns fixed Vec storage, not a governed replacement
+            // service. It cannot authorize a physical tight retry.
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            |request| {
+                if let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { .. } = request {
+                    return Ok(Some(onnx_runtime_ep_api::WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),std::mem::size_of_val(scratch.as_slice()))));
+                }
+                let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(req) = request else {
+                    return Err(onnx_runtime_ep_api::EpError::KernelFailed(
+                        "fixed benchmark scratch cannot retire and replace governed Host backing; use an admitted executor for tight-replacement measurements".into()));
+                };
+                let capacity = std::mem::size_of_val(scratch.as_slice());
+                if req.capacity.minimum() > capacity as u64
+                    || !req.alignment.is_power_of_two()
+                    || req.alignment > std::mem::align_of::<u128>() {
+                    return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                        "benchmark execution refinement needs {} bytes aligned to {}, but its fixed scratch owner has {capacity} bytes aligned to {}; construct PreparedKernel for the current bindings or use a dynamically admitted executor",
+                        req.capacity.minimum(), req.alignment, std::mem::align_of::<u128>())));
+                }
+                Ok((capacity != 0).then(|| onnx_runtime_ep_api::WorkspaceView::new(
+                    DevicePtrMut(scratch.as_mut_ptr().cast()), capacity)))
+            },
+        )?;
         self.kernel
-            .execute_with_workspace(inputs, outputs, workspace)
+            .execute_with_workspace(inputs, outputs, resolved.view())
     }
 }
 

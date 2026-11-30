@@ -2586,11 +2586,11 @@ unsafe fn stage_host_boundary_inputs(
 /// # Safety
 /// `api`, `ctx` and placement references must be live for this call. The caller
 /// retains exclusive lane access through every kernel use of the returned view.
-unsafe fn prepare_workspace(
+unsafe fn prepare_workspace<'k>(
     api: &ort::OrtApi,
     ctx: *mut ort::OrtKernelContext,
     placement: PlacementSources<'_>,
-    kernel: &dyn Kernel,
+    kernel: &'k dyn Kernel,
     workspace: (
         &WorkspacePlanCache,
         &mut crate::workspace::WorkspaceLane,
@@ -2598,7 +2598,7 @@ unsafe fn prepare_workspace(
     ),
     operands: (&[TensorView<'_>], &[OutputMetadata<'_>], &[TensorMut<'_>]),
     node_label: impl std::fmt::Display + Copy,
-) -> Result<Option<WorkspaceView>, String> {
+) -> Result<onnx_runtime_ep_api::ResolvedWorkspace<'k>, String> {
     let (plans, lane, context) = workspace;
     let (inputs, outputs, output_views) = operands;
     let preparation: WorkspacePreparation =
@@ -2622,12 +2622,43 @@ unsafe fn prepare_workspace(
         .map_err(|cause| {
             format!("{node_label}: execution-time workspace planning failed: {cause}")
         })?;
+    let host = if matches!(
+        execution_preparation,
+        onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+    ) {
+        lane.host_admission_proof()
+    } else {
+        None
+    };
     execution_preparation
-        .resolve::<onnx_runtime_ep_api::EpError>(kernel, |requirement| {
-            prepare_workspace_requirement(api, ctx, placement, lane, requirement, node_label)
+        .resolve_execution::<onnx_runtime_ep_api::EpError>(
+            kernel,
+            inputs,
+            host,
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            |request| {
+                match request {
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => {
+                        prepare_workspace_requirement(
+                            api,
+                            ctx,
+                            placement,
+                            lane,
+                            requirement,
+                            node_label,
+                        )
+                    }
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
+                        lane.replace_tight(minimum).map(Some)
+                    }
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade {
+                        minimum,
+                        preferred,
+                    } => lane.try_upgrade(minimum, preferred).map(Some),
+                }
                 .map_err(onnx_runtime_ep_api::EpError::KernelFailed)
-        })
-        .map(|(_, view)| view)
+            },
+        )
         .map_err(|cause| format!("{node_label}: workspace binding failed: {cause}"))
 }
 
@@ -3212,7 +3243,7 @@ unsafe extern "C" fn compute_execute(
                                 &kernel_inputs,
                                 &requested_outputs,
                                 &entry.output_dtypes,
-                                workspace,
+                                workspace.view(),
                                 &format!("Compute: node {node_idx}"),
                             ) {
                                 Ok(outputs) => outputs,
@@ -3366,7 +3397,7 @@ unsafe extern "C" fn compute_execute(
                             if let Err(error) = entry.kernel.materialize_kernel_sized_device(
                                 &kernel_inputs,
                                 &mut output_views,
-                                workspace,
+                                workspace.view(),
                             ) {
                                 return fail_status(&format!(
                                     "Compute: device kernel-sized materialization failed: {error}"
@@ -3462,7 +3493,7 @@ unsafe extern "C" fn compute_execute(
                             &requested_outputs,
                             &entry.output_dtypes,
                             &format!("Compute: node {node_idx}"),
-                            workspace,
+                            workspace.view(),
                         ) {
                             Ok(outputs) => outputs,
                             Err(error) => return fail_status(&error),
@@ -3934,7 +3965,7 @@ unsafe extern "C" fn compute_execute(
                     if let Err(e) = entry.kernel.execute_with_workspace(
                         &kernel_inputs,
                         all_output_views,
-                        workspace,
+                        workspace.view(),
                     ) {
                         return fail_status(&format!("Compute: kernel execution failed: {e}"));
                     }
@@ -4097,7 +4128,7 @@ unsafe extern "C" fn compute_execute(
                             kernel_inputs,
                             &requested_outputs,
                             &entry.output_dtypes,
-                            workspace,
+                            workspace.view(),
                             "Compute: node 0",
                         ) {
                             Ok(outputs) => outputs,
@@ -4143,7 +4174,7 @@ unsafe extern "C" fn compute_execute(
                         if let Err(error) = entry.kernel.materialize_kernel_sized_device(
                             kernel_inputs,
                             &mut output_views,
-                            workspace,
+                            workspace.view(),
                         ) {
                             return fail_status(&format!(
                                 "Compute: device kernel-sized materialization failed: {error}"
@@ -4198,7 +4229,7 @@ unsafe extern "C" fn compute_execute(
                         &requested_outputs,
                         &entry.output_dtypes,
                         "Compute: node 0",
-                        workspace,
+                        workspace.view(),
                     ) {
                         Ok(outputs) => outputs,
                         Err(error) => return fail_status(&error),
@@ -4438,11 +4469,11 @@ unsafe extern "C" fn compute_execute(
                 };
                 lookup2_probe.end();
                 let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                if let Err(e) =
-                    entry
-                        .kernel
-                        .execute_with_workspace(kernel_inputs, output_views, workspace)
-                {
+                if let Err(e) = entry.kernel.execute_with_workspace(
+                    kernel_inputs,
+                    output_views,
+                    workspace.view(),
+                ) {
                     return fail_status(&format!("Compute: kernel execution failed: {e}"));
                 }
                 kernel_probe.end();

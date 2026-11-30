@@ -1,0 +1,23 @@
+kind	case	k	n	sample	calls	wall_ns	cpu_ns
+oracle	4	[1057423195, 3204906843, 0, 1051983653, 3209330441, 3199467301, 1043595045, 1061846793, 3207855909, 0, 1057423195, 3213295451, 3191078693, 1049034587, 1065811803, 3199467301, 0, 3197108048, 1045954297, 1037565689, 3188719440, 3193437945, 1045954297, 0, 3188719440, 1050804027, 1041235792, 3180330832, 3198287675, 1049624400, 0, 3193437945, 1059192636, 1037565690, 3189899068, 3206676284, 1045954298, 0, 3201826554, 1050804028, 1042415420, 3193437946, 3198287676, 1050804028, 0, 3193437946, 1056112346, 1045954298, 1060372262, 1078624011, 3224633126, 0, 1074200413, 3230072669, 3207855910, 1065811805, 1082589021, 3216244518, 0, 1077149478, 3221684061, 3213295453, 1068760870, 1074200413]
+case	qmoe_serial	4	4	workspace=1320	payload=2048	owners=[AllocationIdentity { binding: BindingIdentity { id: BindingId(opaque(3, 4)), generation: BindingGeneration(5), device: DeviceKey { tier: Host, index: 0 }, mechanism: MechanismIdentity(opaque(3, 3)), provider_context: ProviderContextIdentity(opaque(3, 2)), authority: AuthorityIdentity(opaque(3, 1)) }, generation: AllocationGeneration(6) }]	source=inline
+sample	qmoe_scalar_control	4	4	0	1260000	15.940	15.943
+sample	qmoe_inline_run_and_output_drop	4	4	0	960	21123.047	21122.917
+sample	qmoe_inline_run_and_output_drop	4	4	0	960	21338.151	21339.583
+sample	qmoe_scalar_control	4	4	0	1260000	15.878	15.879
+sample	qmoe_scalar_control	4	4	1	1280000	15.814	15.814
+sample	qmoe_inline_run_and_output_drop	4	4	1	960	21015.885	21015.625
+sample	qmoe_inline_run_and_output_drop	4	4	1	960	21371.398	21370.833
+sample	qmoe_scalar_control	4	4	1	1260000	15.903	15.904
+sample	qmoe_scalar_control	4	4	2	1280000	15.825	15.825
+sample	qmoe_inline_run_and_output_drop	4	4	2	960	21012.586	21012.500
+sample	qmoe_inline_run_and_output_drop	4	4	2	960	21336.285	21337.500
+sample	qmoe_scalar_control	4	4	2	1260000	15.934	15.934
+sample	qmoe_scalar_control	4	4	3	1260000	15.890	15.890
+sample	qmoe_inline_run_and_output_drop	4	4	3	960	21134.766	21135.417
+sample	qmoe_inline_run_and_output_drop	4	4	3	960	21418.316	21418.750
+sample	qmoe_scalar_control	4	4	3	1260000	15.922	15.922
+sample	qmoe_scalar_control	4	4	4	1280000	15.836	15.836
+sample	qmoe_inline_run_and_output_drop	4	4	4	960	20996.701	20995.833
+sample	qmoe_inline_run_and_output_drop	4	4	4	960	21336.719	21336.458
+sample	qmoe_scalar_control	4	4	4	1260000	15.914	15.914

@@ -100,7 +100,7 @@ impl Plan {
         c: &mut [f32],
         scratch: &mut ProjectionScratch<'_>,
     ) -> Result<()> {
-        if self.region().size() <= scratch.capacity_bytes() {
+        if scratch.fits(self.region()) {
             self.run(a, b, c, scratch)
         } else {
             self.validate(a, b, c)?;

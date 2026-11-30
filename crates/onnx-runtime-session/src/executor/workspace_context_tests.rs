@@ -2,6 +2,7 @@ use super::*;
 use onnx_runtime_ep_api::{DeviceBuffer, WorkspaceAllocation};
 
 struct ContextCountingCpu {
+    host_probe: Option<Arc<HostAdmissionProbeState>>,
     cpu: CpuExecutionProvider,
     metadata_queries: Arc<AtomicUsize>,
     workspace_calls: Arc<WorkspaceCallCounts>,
@@ -59,6 +60,18 @@ impl Kernel for ContextCountingKernel {
         self.inner
             .workspace_requirement_for_execution(i, o, m, om, cached)
     }
+    fn prepare_host_workspace_admission(
+        &self,
+        inputs: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        self.inner
+            .prepare_host_workspace_admission(inputs, offer, attempt)
+    }
+    fn discard_host_workspace_admission(&self) {
+        self.inner.discard_host_workspace_admission();
+    }
     fn execute_with_workspace(
         &self,
         i: &[TensorView],
@@ -66,6 +79,46 @@ impl Kernel for ContextCountingKernel {
         w: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> onnx_runtime_ep_api::Result<()> {
         self.inner.execute_with_workspace(i, o, w)
+    }
+}
+impl onnx_runtime_ep_api::SynchronousHostWorkspace for ContextCountingCpu {
+    fn try_upgrade(
+        &self,
+        current: &mut Option<WorkspaceAllocation>,
+        preferred: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> onnx_runtime_ep_api::Result<bool> {
+        if let Some(state) = &self.host_probe {
+            state.upgrade_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.cpu
+            .synchronous_host_workspace()
+            .expect("CPU has explicit Host workspace support")
+            .try_upgrade(current, preferred, alignment, role)
+    }
+    fn replace_tight(
+        &self,
+        old: &mut Option<WorkspaceAllocation>,
+        minimum: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
+        let bytes = usize::try_from(minimum).map_err(|_| {
+            EpError::KernelFailed(
+                "test workspace minimum exceeds usize; reduce its fixture dimensions".into(),
+            )
+        })?;
+        self.workspace_calls
+            .checkouts
+            .fetch_add(1, Ordering::Relaxed);
+        self.workspace_calls
+            .last_request_bytes
+            .store(bytes, Ordering::Relaxed);
+        self.cpu
+            .synchronous_host_workspace()
+            .expect("CPU has explicit Host workspace support")
+            .replace_tight(old, minimum, alignment, role)
     }
 }
 impl ExecutionProvider for ContextCountingCpu {
@@ -84,6 +137,9 @@ impl ExecutionProvider for ContextCountingCpu {
     fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
         self.cpu.shutdown()
     }
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        self.cpu.supports_overridable_initializer_inputs()
+    }
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         self.cpu.workspace_preparation_context()
     }
@@ -95,6 +151,14 @@ impl ExecutionProvider for ContextCountingCpu {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
+        if self.host_probe.is_some() && n.op_type == "Identity" {
+            return KernelMatch::Supported {
+                workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+                cost: Cost::ZERO,
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous(); n.output_values().count()],
+            };
+        }
         self.cpu.supports_op(n, v, s, d, l)
     }
     fn get_kernel(
@@ -104,7 +168,26 @@ impl ExecutionProvider for ContextCountingCpu {
         v: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         Ok(Box::new(ContextCountingKernel {
-            inner: self.cpu.get_kernel(n, s, v)?,
+            inner: if let Some(state) = &self.host_probe
+                && n.op_type == "Identity"
+            {
+                state.compiled_shapes.lock().unwrap().push(s[0].clone());
+                if state
+                    .max_compile_elements
+                    .is_some_and(|max| s[0].iter().product::<usize>() > max)
+                {
+                    return Err(EpError::KernelFailed(format!(
+                        "probe input shape {:?} exceeds supported compiled element limit {:?}; use actual runtime dimensions",
+                        s[0], state.max_compile_elements
+                    )));
+                }
+                Box::new(HostAdmissionProbeKernel {
+                    state: state.clone(),
+                    cold_site: n.id == NodeId(0),
+                })
+            } else {
+                self.cpu.get_kernel(n, s, v)?
+            },
             metadata_queries: self.metadata_queries.clone(),
             workspace_calls: self.workspace_calls.clone(),
         }))
@@ -114,6 +197,11 @@ impl ExecutionProvider for ContextCountingCpu {
     }
     fn deallocate(&self, b: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
         self.cpu.deallocate(b)
+    }
+    fn synchronous_host_workspace(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {
+        Some(self)
     }
     fn allocate_workspace(
         &self,
@@ -348,6 +436,7 @@ fn check_live_context(
 ) {
     let calls = Arc::new(WorkspaceCallCounts::default());
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
         metadata_queries: Arc::default(),
         workspace_calls: calls.clone(),
@@ -377,10 +466,7 @@ fn check_live_context(
                 report,
                 crate::WorkspacePreparationReport::Deferred { .. }
             ));
-            assert!(
-                executor.workspace_preparation_memo.is_none(),
-                "unknown layout demand must not become a complete metadata bound"
-            );
+            assert_deferred_collection(executor);
             let before = calls.snapshot();
             let mut requirement = None;
             for iteration in 1..=2 {
@@ -447,6 +533,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     let calls = Arc::new(WorkspaceCallCounts::default());
     let metadata_queries = Arc::new(AtomicUsize::new(0));
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
         metadata_queries: metadata_queries.clone(),
         workspace_calls: calls.clone(),
@@ -566,6 +653,7 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
     let metadata_queries = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(WorkspaceCallCounts::default());
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
         metadata_queries: metadata_queries.clone(),
         workspace_calls: calls.clone(),
@@ -643,6 +731,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
             let calls = Arc::new(WorkspaceCallCounts::default());
             let metadata_queries = Arc::new(AtomicUsize::new(0));
             let ep = Arc::new(ContextCountingCpu {
+                host_probe: None,
                 cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
                 metadata_queries: metadata_queries.clone(),
                 workspace_calls: calls.clone(),
@@ -744,6 +833,7 @@ fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() 
             .unwrap();
         let calls = Arc::new(WorkspaceCallCounts::default());
         let provider = ContextCountingCpu {
+            host_probe: None,
             cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
             metadata_queries: Arc::new(AtomicUsize::new(0)),
             workspace_calls: calls.clone(),
@@ -789,4 +879,1702 @@ fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() 
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
+}
+
+#[test]
+fn partial_collection_memo_skips_deferred_queries_until_execution_context_changes() {
+    let queries = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(WorkspaceCallCounts::default());
+    let provider = Arc::new(ContextCountingCpu {
+        host_probe: None,
+        cpu: CpuExecutionProvider::new(),
+        metadata_queries: queries.clone(),
+        workspace_calls: calls.clone(),
+    });
+    let mut executor = Executor::build(
+        block_context_graph(false),
+        Arc::new(WeightStore::new()),
+        provider,
+        None,
+    )
+    .unwrap();
+    let x = Tensor::from_f32(&[3, 32], &[1.; 96]).unwrap();
+    let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
+    let inputs = [("x", &x), ("router", &router)];
+    assert!(
+        executor
+            .prepare_with_device_bindings(&inputs, &mut [])
+            .unwrap()
+            .require_complete()
+            .is_err()
+    );
+    assert_deferred_collection(&executor);
+    let cold = queries.load(Ordering::Relaxed);
+    assert!(cold > 0);
+    for _ in 0..32 {
+        assert!(
+            executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap()
+                .require_complete()
+                .is_err()
+        );
+        assert_deferred_collection(&executor);
+    }
+    assert_eq!(
+        queries.load(Ordering::Relaxed),
+        cold,
+        "a Partial collection is reusable metadata, not a request to repeat every Deferred query"
+    );
+    assert_eq!(calls.checkouts.load(Ordering::Relaxed), 0);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            assert!(
+                executor
+                    .prepare_with_device_bindings(&inputs, &mut [])
+                    .unwrap()
+                    .require_complete()
+                    .is_err()
+            );
+        });
+    assert!(
+        queries.load(Ordering::Relaxed) > cold,
+        "changed execution context must invalidate Partial just as it invalidates Complete metadata"
+    );
+    assert_deferred_collection(&executor);
+}
+
+struct HostAdmissionProbeState {
+    max_compile_elements: Option<usize>,
+    compiled_shapes: std::sync::Mutex<Vec<Vec<usize>>>,
+    unknown_later: bool,
+    preference: Option<u64>,
+    upgrade_calls: AtomicUsize,
+    executed_bytes: std::sync::Mutex<Vec<usize>>,
+    books: Arc<WorkspaceCountingAuthority>,
+    pending: std::sync::Mutex<Option<onnx_runtime_memory_governor::MemoryLease>>,
+    cached: std::sync::Mutex<Option<HostAdmissionProbeWeights>>,
+    offers: std::sync::Mutex<Vec<(usize, Option<u64>)>>,
+}
+struct HostAdmissionProbeWeights {
+    payload: Vec<f32>,
+    _lease: onnx_runtime_memory_governor::MemoryLease,
+}
+struct HostAdmissionProbeKernel {
+    state: Arc<HostAdmissionProbeState>,
+    cold_site: bool,
+}
+impl HostAdmissionProbeKernel {
+    fn ready_decision(
+        &self,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionDecision, HostAdmissionRequirement};
+        Ok(match self.state.preference {
+            Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
+                HostAdmissionRequirement::new(WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+                    ..self.requirement()
+                })?,
+            ),
+            None => HostAdmissionDecision::Ready,
+        })
+    }
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(if self.cold_site {
+                8
+            } else {
+                64
+            }),
+            alignment: 16,
+            lifetime: WorkspaceLifetime::StepScoped,
+        }
+    }
+}
+impl Kernel for HostAdmissionProbeKernel {
+    fn workspace_requirement(
+        &self,
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if self.cold_site || self.state.unknown_later {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(self.requirement())
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        _: &[TensorView],
+        _: &[TensorMut],
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+        _: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(if self.cold_site {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(
+                onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement())?,
+            )
+        } else {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement())
+        })
+    }
+    fn prepare_host_workspace_admission(
+        &self,
+        _: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionAttempt, HostAdmissionDecision};
+        self.state.offers.lock().unwrap().push((
+            offer.bytes(),
+            offer
+                .tight_target()
+                .map(|t| t.requirement().capacity.minimum()),
+        ));
+        if self.state.cached.lock().unwrap().is_some() {
+            return self.ready_decision();
+        }
+        assert!(self.state.pending.lock().unwrap().is_none());
+        match self.state.books.reserve(
+            Tier::Host,
+            160,
+            MemoryRole::Weights,
+            onnx_runtime_memory_governor::HolderId::new(91),
+        ) {
+            Ok(lease) => {
+                *self.state.pending.lock().unwrap() = Some(lease);
+                self.ready_decision()
+            }
+            Err(
+                onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+                | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+            ) if attempt == HostAdmissionAttempt::CurrentOwner
+                && offer.tight_target().is_some() =>
+            {
+                Ok(HostAdmissionDecision::RetryTightMinimum)
+            }
+            Err(error) => Err(EpError::Memory(error)),
+        }
+    }
+    fn discard_host_workspace_admission(&self) {
+        drop(self.state.pending.lock().unwrap().take());
+    }
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
+        panic!("Session must dispatch the workspace-aware probe")
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let workspace = workspace.expect("probe requires real workspace backing");
+        self.state
+            .executed_bytes
+            .lock()
+            .unwrap()
+            .push(workspace.bytes());
+        assert!(workspace.bytes() as u64 >= self.requirement().capacity.minimum());
+        assert_eq!(inputs[0].shape.len(), 1);
+        assert_eq!(inputs[0].shape, outputs[0].shape);
+        let increment = if self.cold_site {
+            if self.state.cached.lock().unwrap().is_none() {
+                let lease = self
+                    .state
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("payload must be funded first");
+                let mut payload = Vec::new();
+                payload.try_reserve_exact(40).map_err(|e| {
+                    EpError::KernelFailed(format!("Host probe weights allocation failed: {e}"))
+                })?;
+                payload.resize(40, 1f32);
+                assert_eq!(payload.capacity() * std::mem::size_of::<f32>(), 160);
+                *self.state.cached.lock().unwrap() = Some(HostAdmissionProbeWeights {
+                    payload,
+                    _lease: lease,
+                });
+            }
+            self.state
+                .cached
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .payload
+                .iter()
+                .sum::<f32>()
+                / 40.
+        } else {
+            1.
+        };
+        for index in 0..inputs[0].shape[0] {
+            // Session validates these contiguous Float32 views against their owned backing.
+            unsafe {
+                outputs[0]
+                    .data_ptr_mut::<f32>()
+                    .add(index)
+                    .write(inputs[0].data_ptr::<f32>().add(index).read() + increment);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for (later_node, unknown_later, explicit_prepare) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                256,
+                0,
+            )),
+            claims: AtomicUsize::new(0),
+            returns: AtomicUsize::new(0),
+        })));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
+            unknown_later,
+            preference: None,
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let calls = Arc::new(WorkspaceCallCounts::default());
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: calls.clone(),
+        });
+        // A completed earlier workload leaves a physically funded oversized slot.
+        let history = ep
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(128),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        ep.deallocate_workspace(history).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 128);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        let mut value = input;
+        for id in 0..if later_node { 2 } else { 1 } {
+            let output =
+                graph.create_named_value(format!("out_{id}"), DataType::Float32, static_shape([4]));
+            graph.insert_node(Node::new(
+                NodeId(id),
+                "Identity",
+                vec![Some(value)],
+                vec![output],
+            ));
+            value = output;
+        }
+        graph.add_output(value);
+        let metadata_queries = ep.metadata_queries.clone();
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        if explicit_prepare {
+            let report = executor
+                .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                .unwrap();
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+        } else {
+            assert!(executor.workspace_collection_memo.is_none());
+        }
+        if unknown_later {
+            let error = executor.run(&[("input", &input)]).unwrap_err();
+            assert!(error.to_string().contains("160"), "{error}");
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(128, None)],
+                "another unresolved site cannot authorize retirement of the shared lane"
+            );
+            assert_eq!(manager.process_used(Tier::Host), 128);
+            assert_eq!(books.used(Tier::Host), 128);
+            assert!(state.pending.lock().unwrap().is_none());
+            assert!(state.cached.lock().unwrap().is_none());
+            drop(executor);
+            drop(state);
+            pool.trim_idle(u64::MAX).unwrap();
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            continue;
+        }
+        let output = executor.run(&[("input", &input)]).unwrap();
+        let increment: f32 = if later_node { 2. } else { 1. };
+        assert_eq!(
+            output[0].as_bytes(),
+            [
+                1. + increment,
+                2. + increment,
+                3. + increment,
+                4. + increment
+            ]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+        );
+        drop(output);
+        let target = if later_node { 64 } else { 8 };
+        assert_eq!(
+            *state.offers.lock().unwrap(),
+            [(128, Some(target)), (target as usize, None)]
+        );
+        assert_eq!(books.used(Tier::Host), target + 160);
+        assert_eq!(manager.process_used(Tier::Host), target);
+        assert!(state.pending.lock().unwrap().is_none());
+        let queries = metadata_queries.load(Ordering::Relaxed);
+        let callbacks = books.callbacks();
+        let workspace_calls = calls.snapshot();
+        for round in 0..16 {
+            let input = Tensor::from_f32(&[4], &[round as f32; 4]).unwrap();
+            let output = executor.run(&[("input", &input)]).unwrap();
+            assert_eq!(
+                output[0].as_bytes(),
+                (round as f32 + increment).to_le_bytes().repeat(4)
+            );
+        }
+        assert_eq!(
+            books.callbacks(),
+            callbacks,
+            "warm execution must not negotiate or return weight/workspace quota"
+        );
+        assert_eq!(
+            calls.snapshot().0 - workspace_calls.0,
+            16,
+            "each Run checks out one pooled lane; later nodes must fit without another checkout"
+        );
+        assert_eq!(
+            metadata_queries.load(Ordering::Relaxed),
+            queries,
+            "warm automatic metadata hits must not re-query kernels"
+        );
+        assert_deferred_collection(&executor);
+        drop(executor);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for (budget, borrowed, pressure_bytes) in [
+        (256, None, 0),
+        (512, None, 0),
+        (512, None, 200),
+        (512, Some(WorkspaceReplacement::Allowed), 0),
+        (512, Some(WorkspaceReplacement::CapturePinned), 0),
+    ] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )),
+            claims: AtomicUsize::new(0),
+            returns: AtomicUsize::new(0),
+        })));
+        let mut pressure = (pressure_bytes != 0).then(|| {
+            books
+                .reserve(
+                    Tier::Host,
+                    pressure_bytes,
+                    MemoryRole::Weights,
+                    HolderId::new(92),
+                )
+                .unwrap()
+        });
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
+            unknown_later: false,
+            preference: Some(128),
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let ep: Arc<dyn ExecutionProvider> = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        let middle = graph.create_named_value("middle", DataType::Float32, static_shape([4]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![middle],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(middle)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        let mut parent_step = None;
+        let output_bytes = if let Some(replacement) = borrowed {
+            let mut allocation = ep
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    16,
+                    MemoryRole::Workspace { step_scoped: true },
+                )
+                .unwrap();
+            let identity = allocation.managed_owner().unwrap().identity();
+            // SAFETY: exclusive completed Host backing, 64 bytes fully owned here.
+            unsafe {
+                allocation.as_mut_ptr().cast::<u8>().write_bytes(0x3c, 64);
+            }
+            parent_step = Some(PreparedWorkspace::from_buffer(allocation));
+            let mut persistent = None;
+            let mut completion = WorkspaceCompletion::Pending;
+            let owned = HashMap::new();
+            let scoped = HashMap::new();
+            let source = ExternalBindings::default();
+            let scope = ChildCaptureScope {
+                owned: &owned,
+                scoped: &scoped,
+                source: &source,
+            };
+            let result = {
+                let mut loan = ChildWorkspaceLoan::new(
+                    &mut executor,
+                    ParentWorkspaces {
+                        floors: Default::default(),
+                        persistent: &mut persistent,
+                        step: &mut parent_step,
+                        completion: &mut completion,
+                        replacement,
+                        provider: &ep,
+                    },
+                )
+                .unwrap();
+                loan.run(&[("input", &input)], &scope).unwrap()[0]
+                    .as_ref()
+                    .unwrap()
+                    .as_tensor()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            };
+            let parent = parent_step.as_ref().unwrap();
+            assert_eq!(
+                parent.buffer.managed_owner().unwrap().identity(),
+                identity,
+                "child optional upgrade must not replace the parent's owner even with ample quota"
+            );
+            // SAFETY: the real loan ended; the same live owner is back in the parent slot.
+            assert!(
+                unsafe { std::slice::from_raw_parts(parent.buffer.as_ptr().cast::<u8>(), 64) }
+                    .iter()
+                    .all(|byte| *byte == 0x3c)
+            );
+            assert!(executor.workspaces.active().unwrap().is_empty());
+            assert!(executor.parent_workspace_policy.is_none());
+            result
+        } else {
+            let report = executor
+                .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                .unwrap();
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+            executor.run(&[("input", &input)]).unwrap()[0]
+                .as_bytes()
+                .to_vec()
+        };
+        assert_eq!(
+            output_bytes,
+            [3f32, 4., 5., 6.]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let bytes = if budget == 256 || borrowed.is_some() || pressure_bytes != 0 {
+            64
+        } else {
+            128
+        };
+        assert_eq!(
+            *state.executed_bytes.lock().unwrap(),
+            [bytes, bytes],
+            "both cold site and later site retain the complete execution scope"
+        );
+        assert_eq!(books.used(Tier::Host), bytes as u64 + 160 + pressure_bytes);
+        assert_eq!(manager.process_used(Tier::Host), bytes as u64);
+        assert!(state.pending.lock().unwrap().is_none());
+        if borrowed.is_none() {
+            assert!(
+                !executor.pin_workspace_lane,
+                "exercise ordinary unpinned CPU pool recycling"
+            );
+            let callbacks = books.callbacks();
+            let calls = state.upgrade_calls.load(Ordering::Relaxed);
+            assert_eq!(calls, 1);
+            for _ in 0..128 {
+                assert_eq!(
+                    executor.run(&[("input", &input)]).unwrap()[0].as_bytes(),
+                    [3f32, 4., 5., 6.]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                state.upgrade_calls.load(Ordering::Relaxed),
+                calls,
+                "stable refusal must not reach the provider each token"
+            );
+            assert_eq!(
+                books.callbacks(),
+                callbacks,
+                "stable runs must not negotiate or return any weight/workspace quota"
+            );
+            if pressure.take().is_some() {
+                let report = executor
+                    .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                    .unwrap();
+                assert!(matches!(
+                    report,
+                    WorkspacePreparationReport::Deferred { .. }
+                ));
+                drop(executor.run(&[("input", &input)]).unwrap());
+                assert_eq!(
+                    state.upgrade_calls.load(Ordering::Relaxed),
+                    calls + 1,
+                    "explicit preparation re-arms the same owner's optional negotiation"
+                );
+                assert_eq!(manager.process_used(Tier::Host), 128);
+                assert_eq!(books.used(Tier::Host), 288);
+            }
+        } else {
+            assert_eq!(state.upgrade_calls.load(Ordering::Relaxed), 0);
+        }
+        drop(pressure);
+        if let Some(parent) = parent_step.take() {
+            ep.deallocate_workspace(parent.buffer).unwrap();
+        }
+        drop(executor);
+        drop(ep);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            256,
+            0,
+        )),
+        claims: AtomicUsize::new(0),
+        returns: AtomicUsize::new(0),
+    })));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+            .unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let state = Arc::new(HostAdmissionProbeState {
+        max_compile_elements: None,
+        compiled_shapes: Default::default(),
+        unknown_later: false,
+        preference: None,
+        upgrade_calls: Default::default(),
+        executed_bytes: Default::default(),
+        books: books.clone(),
+        pending: Default::default(),
+        cached: Default::default(),
+        offers: Default::default(),
+    });
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: Some(state.clone()),
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        metadata_queries: Default::default(),
+        workspace_calls: Default::default(),
+    });
+    let mut body = Graph::new();
+    body.opset_imports.insert(String::new(), 17);
+    let capture = body.create_named_value("input", DataType::Float32, static_shape([4]));
+    let output = body.create_named_value("body_output", DataType::Float32, static_shape([4]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(capture)],
+        vec![output],
+    ));
+    body.add_output(output);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let middle = graph.create_named_value("middle", DataType::Float32, static_shape([4]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![middle],
+    ));
+    graph
+        .subgraphs
+        .insert((NodeId(0), "then_branch".into()), body.clone());
+    graph
+        .subgraphs
+        .insert((NodeId(0), "else_branch".into()), body);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(middle)],
+        vec![output],
+    ));
+    graph.add_output(output);
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let inputs = [("input", &input), ("condition", &condition)];
+    let report = executor
+        .prepare_with_device_bindings(&inputs, &mut [])
+        .unwrap();
+    assert!(matches!(
+        report,
+        WorkspacePreparationReport::Deferred { .. }
+    ));
+    assert_eq!(report.known().step().capacity.minimum(), 64);
+    // Metadata survives genuine physical retirement; no owner remains to hide
+    // an omitted enclosing lower bound when the child first fits its lane.
+    executor.release_workspaces().unwrap();
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let output = executor.run(&inputs).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [3f32, 4., 5., 6.]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    drop(output);
+    assert_eq!(
+        *state.offers.lock().unwrap(),
+        [(64, None)],
+        "the child minimum is 8, but its enclosing known 64 must be physically restored before weights are funded"
+    );
+    assert_eq!(*state.executed_bytes.lock().unwrap(), [64, 64]);
+    assert_eq!(books.used(Tier::Host), 224);
+    assert_deferred_collection(&executor);
+    drop(executor);
+    drop(state);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare() {
+    for overridable_weight in [false, true] {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: None,
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: queries.clone(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = block_context_graph(false);
+        let rows = graph.create_symbol(None);
+        for name in ["x", "router", "y"] {
+            let value = graph
+                .values
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some(name))
+                .map(|(id, _)| id)
+                .unwrap();
+            graph.value_mut(value).shape[0] = Dim::Symbolic(rows);
+        }
+        if overridable_weight {
+            let weight = graph
+                .values
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some("w1"))
+                .map(|(id, _)| id)
+                .unwrap();
+            graph.add_input(weight);
+        }
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut pointer = None;
+        let mut previous = None;
+        let mut previous_queries = 0;
+        for count in [1, 2, 2, 3, 1, 1] {
+            let x = Tensor::from_f32(&[count, 32], &vec![1.; count * 32]).unwrap();
+            let router = Tensor::from_f32(&[count, 4], &vec![0.; count * 4]).unwrap();
+            let visits = workspace_summary_visits_for_test();
+            let output = executor.run(&[("x", &x), ("router", &router)]).unwrap();
+            assert_eq!(output[0].to_vec_f32(), vec![32.; count * 64]);
+            if overridable_weight {
+                assert!(
+                    executor.workspace_collection_memo.is_none(),
+                    "mutable initializer inputs must not trigger repeated cold collections"
+                );
+            } else {
+                let memo = executor.workspace_collection_memo.as_ref().unwrap();
+                assert_eq!(
+                    *pointer.get_or_insert(Arc::as_ptr(memo)),
+                    Arc::as_ptr(memo),
+                    "dynamic roots patch the existing metadata collection"
+                );
+                assert_eq!(memo.collected.dependencies.binding(rows), Some(Some(count)));
+                assert!(executor.workspace_refresh.is_current());
+                if previous.is_some() {
+                    assert_eq!(
+                        workspace_summary_visits_for_test(),
+                        visits,
+                        "Deferred block metadata retains its summary without a full fold"
+                    );
+                }
+            }
+            let current_queries = queries.load(Ordering::Relaxed);
+            if previous == Some(count) {
+                assert_eq!(
+                    current_queries, previous_queries,
+                    "unchanged Runs reuse compiled metadata"
+                );
+            }
+            previous = Some(count);
+            previous_queries = current_queries;
+        }
+    }
+}
+
+#[test]
+fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_parent() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for initial_bytes in [8, 128] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                256,
+                0,
+            )),
+            claims: Default::default(),
+            returns: Default::default(),
+        })));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
+            unknown_later: false,
+            preference: None,
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let queries = Arc::new(AtomicUsize::new(0));
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: queries.clone(),
+            workspace_calls: Default::default(),
+        });
+        let mut body = Graph::new();
+        let captured = body.create_named_value("input", DataType::Float32, static_shape([4]));
+        let middle = body.create_named_value("middle", DataType::Float32, static_shape([4]));
+        let result = body.create_named_value("result", DataType::Float32, static_shape([4]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(captured)],
+            vec![middle],
+        ));
+        body.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(middle)],
+            vec![result],
+        ));
+        body.add_output(result);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        graph.add_input(condition);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![output],
+        ));
+        graph
+            .subgraphs
+            .insert((NodeId(0), "then_branch".into()), body.clone());
+        graph
+            .subgraphs
+            .insert((NodeId(0), "else_branch".into()), body);
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        assert!(
+            !executor.has_workspace_metadata,
+            "the enclosing If has no leaf metadata site"
+        );
+        let allocation = ep
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(initial_bytes),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        executor.workspaces.active_mut().step = Some(PreparedWorkspace::from_buffer(allocation));
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+        let inputs = [("input", &input), ("condition", &condition)];
+        let result = executor.run(&inputs);
+        assert!(
+            executor.workspace_collection_memo.is_none(),
+            "child facts do not certify the enclosing graph"
+        );
+        assert_eq!(
+            executor.subgraph_execs.len(),
+            1,
+            "the unselected branch is never built or queried"
+        );
+        let child = &executor.subgraph_execs[&(NodeId(0), "then_branch".into())].compiled[0].exec;
+        assert!(
+            child.workspace_collection_memo.is_some(),
+            "proof belongs to the actually selected child executor cache"
+        );
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "only the selected child's two compiled kernels are queried"
+        );
+        if initial_bytes == 128 {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("160"), "{error}");
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(128, None)],
+                "an unknown parent cannot grant Tight even when the child resolves its own scope"
+            );
+            assert!(state.cached.lock().unwrap().is_none());
+        } else {
+            assert_eq!(result.unwrap()[0].to_vec_f32(), [3., 4., 5., 6.]);
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(64, None)],
+                "later-child minimum is restored before the first cold weight request"
+            );
+            let callbacks = books.callbacks();
+            for _ in 0..8 {
+                assert_eq!(
+                    executor.run(&inputs).unwrap()[0].to_vec_f32(),
+                    [3., 4., 5., 6.]
+                );
+            }
+            assert_eq!(queries.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                books.callbacks(),
+                callbacks,
+                "warm child metadata and loans do not negotiate quota"
+            );
+        }
+        drop(executor);
+        drop(ep);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ControlFlowMoEKind {
+    QMoE,
+    Block,
+}
+impl ControlFlowMoEKind {
+    fn width(self) -> usize {
+        match self {
+            Self::QMoE => 16,
+            Self::Block => 32,
+        }
+    }
+    fn factor(self) -> f32 {
+        match self {
+            Self::QMoE => 512.,
+            Self::Block => 2048.,
+        }
+    }
+    fn assert_warm_callbacks(self, before: (usize, usize), after: (usize, usize)) {
+        // Inline legacy QMoE reuses one governed transient allowance for
+        // its two serial experts in each of two steps in four warm Runs.
+        // Its offload cache only accepts eligible mapped banks. BlockMoE's
+        // immutable inline banks use the dense retention cache instead.
+        let transient = match self {
+            Self::QMoE => 2 * 4,
+            Self::Block => 0,
+        };
+        assert_eq!(
+            after,
+            (before.0 + transient, before.1 + transient),
+            "{self:?}"
+        );
+    }
+}
+
+fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph {
+    let mut body = match kind {
+        ControlFlowMoEKind::QMoE => qmoe_context_graph(),
+        ControlFlowMoEKind::Block => block_context_graph(true),
+    };
+    let [x, router, y] = ["x", "router", "y"].map(|name| {
+        body.values
+            .iter()
+            .find(|(_, value)| value.name.as_deref() == Some(name))
+            .unwrap()
+            .0
+    });
+    let body_rows = body.create_symbol(None);
+    for value in [x, router, y] {
+        body.value_mut(value).shape[0] = Dim::Symbolic(body_rows);
+    }
+    if op == "Loop" {
+        let iteration = body.create_named_value("iteration", DataType::Int64, static_shape([]));
+        let condition = body.create_named_value("continue", DataType::Bool, static_shape([]));
+        body.inputs = vec![iteration, condition, x, router];
+        body.outputs = vec![condition, y, router];
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports = body.opset_imports.clone();
+    graph.opset_imports.insert(String::new(), 24);
+    let rows = graph.create_symbol(None);
+    let shape = |width| {
+        if op == "Loop" {
+            vec![Dim::Symbolic(rows), Dim::Static(width)]
+        } else {
+            vec![Dim::Static(2), Dim::Symbolic(rows), Dim::Static(width)]
+        }
+    };
+    let input = graph.create_named_value("input", DataType::Float32, shape(kind.width()));
+    let router_input = graph.create_named_value("router", DataType::Float32, shape(4));
+    graph.add_input(input);
+    graph.add_input(router_input);
+    let output = graph.create_named_value("output", DataType::Float32, shape(kind.width()));
+    graph.add_output(output);
+    let mut inputs = Vec::new();
+    let mut outputs = vec![output];
+    if op == "Loop" {
+        for (name, dtype, bytes) in [
+            ("trip_count", DataType::Int64, 2i64.to_le_bytes().to_vec()),
+            ("condition", DataType::Bool, vec![1]),
+        ] {
+            let value = graph.create_named_value(name, dtype, static_shape([]));
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(dtype, vec![], bytes).into(),
+                ),
+            );
+            inputs.push(Some(value));
+        }
+        outputs.push(graph.create_named_value("final_router", DataType::Float32, shape(4)));
+    }
+    inputs.extend([Some(input), Some(router_input)]);
+    let mut node = Node::new(NodeId(0), op, inputs, outputs);
+    if op == "Scan" {
+        node.attributes
+            .insert("num_scan_inputs".into(), Attribute::Int(2));
+        node.attributes
+            .insert("scan_input_axes".into(), Attribute::Ints(vec![0, 0]));
+        node.attributes
+            .insert("scan_output_axes".into(), Attribute::Ints(vec![0]));
+    }
+    graph.insert_node(node);
+    graph.subgraphs.insert((NodeId(0), "body".into()), body);
+    graph
+}
+
+type ControlFlowWorkspaceFixture = (
+    Executor,
+    Arc<AtomicUsize>,
+    Arc<WorkspaceCountingAuthority>,
+    onnx_runtime_memory_governor::HostWorkspacePool,
+    onnx_runtime_memory_governor::ProcessMemoryManager,
+);
+fn moe_control_flow_workspace_fixture(
+    op: &str,
+    kind: ControlFlowMoEKind,
+) -> ControlFlowWorkspaceFixture {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            1024 * 1024,
+            0,
+        )),
+        claims: Default::default(),
+        returns: Default::default(),
+    })));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+            .unwrap(),
+        onnx_runtime_ep_cpu::CpuWeightCacheLimits {
+            dense_bytes: 64 * 1024,
+            expert_bytes: 0,
+        },
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        metadata_queries: queries.clone(),
+        workspace_calls: Default::default(),
+    });
+    let executor = Executor::build(
+        moe_control_flow_workspace_graph(op, kind),
+        Arc::new(WeightStore::new()),
+        ep,
+        None,
+    )
+    .unwrap();
+    (executor, queries, books, pool, manager)
+}
+fn run_moe_control_flow_workspace(
+    executor: &mut Executor,
+    op: &str,
+    rows: usize,
+    kind: ControlFlowMoEKind,
+) {
+    let steps = if op == "Scan" { 2 } else { 1 };
+    let mut values = vec![1.; steps * rows * kind.width()];
+    if op == "Scan" {
+        values[rows * kind.width()..].fill(2.);
+    }
+    let input_shape = if op == "Scan" {
+        vec![steps, rows, kind.width()]
+    } else {
+        vec![rows, kind.width()]
+    };
+    let router_shape = if op == "Scan" {
+        vec![steps, rows, 4]
+    } else {
+        vec![rows, 4]
+    };
+    let input = Tensor::from_f32(&input_shape, &values).unwrap();
+    let router = Tensor::from_f32(&router_shape, &vec![0.; steps * rows * 4]).unwrap();
+    let output = executor
+        .run(&[("input", &input), ("router", &router)])
+        .unwrap();
+    let expected = if op == "Scan" {
+        [
+            vec![kind.factor(); rows * kind.width()],
+            vec![2. * kind.factor(); rows * kind.width()],
+        ]
+        .concat()
+    } else {
+        vec![kind.factor() * kind.factor(); rows * kind.width()]
+    };
+    assert_eq!(output[0].shape.as_slice(), input_shape.as_slice());
+    assert_eq!(output[0].to_vec_f32(), expected);
+}
+
+#[test]
+fn loop_and_scan_workspace_metadata_follows_actual_child_signature_eviction() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (op, kind) in ["Loop", "Scan"]
+        .into_iter()
+        .flat_map(|op| [ControlFlowMoEKind::QMoE, ControlFlowMoEKind::Block].map(|kind| (op, kind)))
+    {
+        let (mut executor, queries, books, pool, manager) =
+            moe_control_flow_workspace_fixture(op, kind);
+        let mut first = None;
+        one.install(|| {
+            for rows in 1..=CHILD_EXECUTOR_CACHE_CAPACITY + 1 {
+                run_moe_control_flow_workspace(&mut executor, op, rows, kind);
+                let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+                assert_eq!(child.stats().builds, rows as u64);
+                assert_eq!(
+                    child.stats().runs,
+                    (2 * rows) as u64,
+                    "both actual iterations/slices must execute"
+                );
+                let memo = child
+                    .compiled
+                    .last()
+                    .unwrap()
+                    .exec
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap();
+                if first.is_none() {
+                    first = Some(Arc::clone(memo));
+                }
+                assert!(memo.collected.validity.is_current());
+            }
+            let old = first.as_ref().unwrap();
+            let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+            assert_eq!(child.compiled.len(), CHILD_EXECUTOR_CACHE_CAPACITY);
+            assert!(!child.compiled.iter().any(|plan| {
+                plan.signature
+                    .iter()
+                    .any(|input| input.shape == [1, kind.width()])
+            }));
+            assert!(
+                !old.collected.validity.is_current(),
+                "retaining metadata must not retain an evicted child kernel or its proof"
+            );
+            run_moe_control_flow_workspace(&mut executor, op, 1, kind);
+            let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+            assert_eq!(
+                child.stats().builds,
+                (CHILD_EXECUTOR_CACHE_CAPACITY + 2) as u64
+            );
+            assert!(!Arc::ptr_eq(
+                old,
+                child
+                    .compiled
+                    .last()
+                    .unwrap()
+                    .exec
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap()
+            ));
+            run_moe_control_flow_workspace(
+                &mut executor,
+                op,
+                CHILD_EXECUTOR_CACHE_CAPACITY + 1,
+                kind,
+            );
+            let callbacks = books.callbacks();
+            let count = queries.load(Ordering::Relaxed);
+            let identities = manager
+                .snapshot()
+                .unwrap()
+                .allocations
+                .iter()
+                .map(|owner| owner.identity)
+                .collect::<Vec<_>>();
+            for _ in 0..4 {
+                run_moe_control_flow_workspace(
+                    &mut executor,
+                    op,
+                    CHILD_EXECUTOR_CACHE_CAPACITY + 1,
+                    kind,
+                );
+            }
+            assert_eq!(queries.load(Ordering::Relaxed), count);
+            kind.assert_warm_callbacks(callbacks, books.callbacks());
+            assert_eq!(
+                manager
+                    .snapshot()
+                    .unwrap()
+                    .allocations
+                    .iter()
+                    .map(|owner| owner.identity)
+                    .collect::<Vec<_>>(),
+                identities
+            );
+            assert_eq!(
+                executor.subgraph_execs[&(NodeId(0), "body".into())]
+                    .stats()
+                    .builds,
+                (CHILD_EXECUTOR_CACHE_CAPACITY + 2) as u64
+            );
+        });
+        drop(executor);
+        drop(first);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn loop_and_scan_workspace_metadata_rechecks_actual_child_execution_context() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let two = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for (op, kind) in ["Loop", "Scan"]
+        .into_iter()
+        .flat_map(|op| [ControlFlowMoEKind::QMoE, ControlFlowMoEKind::Block].map(|kind| (op, kind)))
+    {
+        let (mut executor, queries, books, pool, manager) =
+            moe_control_flow_workspace_fixture(op, kind);
+        let mut previous: Option<Arc<WorkspaceCollectionMemo>> = None;
+        for target in [&one, &two, &one] {
+            target.install(|| {
+                let before = queries.load(Ordering::Relaxed);
+                run_moe_control_flow_workspace(&mut executor, op, 2, kind);
+                assert_eq!(
+                    queries.load(Ordering::Relaxed),
+                    before + 1,
+                    "each context transition queries once, not once per iteration"
+                );
+                let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+                assert_eq!(
+                    child.stats().builds,
+                    1,
+                    "context invalidation must not masquerade as signature eviction"
+                );
+                let exec = &child.compiled.last().unwrap().exec;
+                let context = exec.ep.workspace_preparation_context().read();
+                if let Some(old) = &previous {
+                    assert!(
+                        old.current_retirement(context).is_none(),
+                        "same shapes cannot reuse a certificate from another execution context"
+                    );
+                }
+                previous = Some(Arc::clone(exec.workspace_collection_memo.as_ref().unwrap()));
+                let callbacks = books.callbacks();
+                let count = queries.load(Ordering::Relaxed);
+                for _ in 0..4 {
+                    run_moe_control_flow_workspace(&mut executor, op, 2, kind);
+                }
+                assert_eq!(queries.load(Ordering::Relaxed), count);
+                kind.assert_warm_callbacks(callbacks, books.callbacks());
+            });
+        }
+        drop(executor);
+        drop(previous);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    for reject_bound in [true, false] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                1024,
+                0,
+            )),
+            claims: Default::default(),
+            returns: Default::default(),
+        })));
+        let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: reject_bound.then_some(32),
+            compiled_shapes: Default::default(),
+            unknown_later: false,
+            preference: None,
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books,
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let dynamic = graph.create_symbol(Some("actual_selected_count".into()));
+        graph.symbol_constraints.get_mut(&dynamic).unwrap().max = Some(4096);
+        let capacity = graph.create_symbol(Some("unrelated_capacity".into()));
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([8]));
+        let unused =
+            graph.create_named_value("capacity", DataType::Float32, vec![Dim::Symbolic(capacity)]);
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([8]));
+        graph.add_input(condition);
+        let unique =
+            graph.create_named_value("selected", DataType::Float32, vec![Dim::Symbolic(dynamic)]);
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(dynamic)]);
+        graph.add_input(input);
+        graph.add_input(unused);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Compress",
+            vec![Some(input), Some(condition)],
+            vec![unique],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(unique)],
+            vec![output],
+        ));
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        executor.capture_growing_symbols.extend([dynamic, capacity]);
+        let input = Tensor::from_f32(&[8], &[1., 2., 3., 4., 1., 2., 3., 4.]).unwrap();
+        let cap = Tensor::from_f32(&[2], &[0.; 2]).unwrap();
+        let condition =
+            Tensor::from_raw(DataType::Bool, vec![8], &[1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+        let inputs = [
+            ("input", &input),
+            ("capacity", &cap),
+            ("condition", &condition),
+        ];
+        if !reject_bound {
+            let report = executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap();
+            assert!(report.known().step().capacity.minimum() >= 64);
+            assert_eq!(*state.compiled_shapes.lock().unwrap(), [vec![4096]]);
+            assert_eq!(
+                executor
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap()
+                    .collected
+                    .policy,
+                WorkspaceCollectionPolicy::ReservationBounds
+            );
+        }
+        assert_eq!(
+            executor.run(&inputs).unwrap()[0].to_vec_f32(),
+            [2., 3., 4., 5.]
+        );
+        let memo = Arc::clone(executor.workspace_collection_memo.as_ref().unwrap());
+        assert_eq!(
+            memo.collected.policy,
+            WorkspaceCollectionPolicy::ExecutionExact
+        );
+        assert_eq!(
+            memo.collected.dependencies.binding(capacity),
+            None,
+            "execution must stop before reading unrelated capacity maxima"
+        );
+        assert_eq!(
+            *state.compiled_shapes.lock().unwrap(),
+            if reject_bound {
+                vec![vec![4]]
+            } else {
+                vec![vec![4096], vec![4]]
+            }
+        );
+        for length in [3, 2, 4, 2] {
+            let cap = Tensor::from_f32(&[length], &vec![0.; length]).unwrap();
+            assert_eq!(
+                executor
+                    .run(&[
+                        ("input", &input),
+                        ("capacity", &cap),
+                        ("condition", &condition)
+                    ])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                [2., 3., 4., 5.]
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "unrelated capacity changes must not refresh exact-only metadata"
+            );
+        }
+        for selected in [2, 3, 4] {
+            let mut mask = [0u8; 8];
+            mask[..selected].fill(1);
+            let condition = Tensor::from_raw(DataType::Bool, vec![8], &mask).unwrap();
+            assert_eq!(
+                executor
+                    .run(&[
+                        ("input", &input),
+                        ("capacity", &cap),
+                        ("condition", &condition)
+                    ])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                (1..=selected).map(|x| x as f32 + 1.).collect::<Vec<_>>()
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "actual specialization churn does not rebuild unknown-site collection metadata"
+            );
+        }
+        assert_eq!(
+            state
+                .compiled_shapes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|shape| **shape == [4096])
+                .count(),
+            usize::from(!reject_bound)
+        );
+        if reject_bound {
+            let error = executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("compiled element limit"),
+                "{error}"
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "failed reservation planning preserves the execution memo"
+            );
+        }
+        if std::env::var("ONNX_RUNTIME_KERNEL_CACHE_VARIANTS_PER_NODE").as_deref() == Ok("1") {
+            assert_eq!(
+                executor
+                    .cache
+                    .entries
+                    .keys()
+                    .filter(|key| key.node == 1)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )),
+        claims: Default::default(),
+        returns: Default::default(),
+    })));
+    let state = Arc::new(HostAdmissionProbeState {
+        max_compile_elements: Some(32),
+        compiled_shapes: Default::default(),
+        unknown_later: false,
+        preference: None,
+        upgrade_calls: Default::default(),
+        executed_bytes: Default::default(),
+        books: books.clone(),
+        pending: Default::default(),
+        cached: Default::default(),
+        offers: Default::default(),
+    });
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: Some(state.clone()),
+        cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        metadata_queries: Default::default(),
+        workspace_calls: Default::default(),
+    });
+    let mut yes = Graph::new();
+    let captured = yes.create_named_value("input", DataType::Float32, static_shape([4]));
+    let output = yes.create_named_value("then_output", DataType::Float32, static_shape([4]));
+    yes.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(captured)],
+        vec![output],
+    ));
+    yes.add_output(output);
+    let mut no = Graph::new();
+    let bank = no.create_named_value("bank", DataType::Float32, static_shape([64]));
+    no.set_initializer(
+        bank,
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![64],
+                1f32.to_le_bytes().repeat(64),
+            )
+            .into(),
+        ),
+    );
+    let output = no.create_named_value("else_output", DataType::Float32, static_shape([64]));
+    no.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(bank)],
+        vec![output],
+    ));
+    no.add_output(output);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let output_size = graph.create_symbol(None);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![Dim::Symbolic(output_size)],
+    );
+    let auxiliary = graph.create_named_value("auxiliary", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    graph.add_input(condition);
+    graph.add_output(output);
+    graph.add_output(auxiliary);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(input)],
+        vec![auxiliary],
+    ));
+    graph
+        .subgraphs
+        .insert((NodeId(0), "then_branch".into()), yes);
+    graph
+        .subgraphs
+        .insert((NodeId(0), "else_branch".into()), no);
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    assert!(
+        executor.has_workspace_metadata,
+        "the auxiliary root leaf must enable automatic collection"
+    );
+    let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    for _ in 0..4 {
+        let output = executor
+            .run(&[("input", &input), ("condition", &condition)])
+            .unwrap();
+        assert_eq!(output[0].to_vec_f32(), [2., 3., 4., 5.]);
+        assert_eq!(output[1].to_vec_f32(), [2., 3., 4., 5.]);
+        let memo = executor.workspace_collection_memo.as_ref().unwrap();
+        assert_eq!(
+            memo.collected.policy,
+            WorkspaceCollectionPolicy::ExecutionExact
+        );
+        let descriptions = memo
+            .collected
+            .pending()
+            .map(PendingWorkspaceSite::describe)
+            .collect::<Vec<_>>();
+        assert!(descriptions.iter().any(|text| text.contains("then_branch")));
+        assert!(descriptions.iter().any(|text| text.contains("else_branch")));
+        assert_eq!(executor.subgraph_execs.len(), 1);
+    }
+    assert_eq!(
+        *state.compiled_shapes.lock().unwrap(),
+        [vec![4], vec![4]],
+        "neither a temporary child nor the unselected 64-element kernel may be constructed"
+    );
+    drop(executor);
+    drop(ep);
+    drop(state);
+    assert_eq!(books.used(Tier::Host), 0);
 }

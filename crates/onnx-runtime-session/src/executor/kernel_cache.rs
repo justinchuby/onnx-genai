@@ -1,6 +1,6 @@
 use super::*;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Global counters for kernel pre-binding path reachability.
 /// Incremented on the pre-bound fast path; read by tests to prove the path fires.
@@ -838,8 +838,193 @@ pub struct CacheStats {
 /// pointer, execution plan, workspace owner or admission proof enters this memo.
 /// Boxing the cold memo keeps entries without workspace metadata compact.
 pub(super) struct CachedKernel {
-    pub(super) kernel: Box<dyn Kernel>,
+    kernel: Box<dyn Kernel>,
     workspace: std::cell::RefCell<Option<Box<KernelWorkspaceMemo>>>,
+}
+
+/// Shared readers observe one validity flag. Membership changes require a
+/// uniquely owned metadata transaction; no token retains kernels or resources.
+pub(super) struct WorkspaceCollectionValidity {
+    flag: Arc<AtomicBool>,
+    _members: Vec<Option<Arc<WorkspaceKernelMembership>>>,
+}
+impl WorkspaceCollectionValidity {
+    pub(super) fn is_current(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+    pub(super) fn covers_site(&self, site: WorkspaceSiteId) -> bool {
+        self._members
+            .get(site.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|member| member.alive.load(Ordering::Relaxed))
+    }
+}
+
+impl WorkspaceCollectionValidity {
+    /// Prepare only weak subscriptions. Until commit, old site tokens/data stay
+    /// authoritative; dropping this patch revokes every staged subscription.
+    pub(super) fn prepare_patch(
+        &self,
+        updates: &[WorkspaceSiteUpdate],
+        cache: &KernelCache,
+        candidate: &Self,
+    ) -> Result<WorkspaceMembershipPatch> {
+        if !candidate.is_current() {
+            return Err(SessionError::Internal(
+                "workspace patch lost a candidate compiled instance; retry preparation".into(),
+            ));
+        }
+        self.validate_unchanged(updates)?;
+        let mut members = Vec::with_capacity(updates.len());
+        for update in updates {
+            if update.key.is_some() != candidate.covers_site(update.candidate) {
+                return Err(SessionError::Internal("workspace patch binding and instance evidence disagree; rebuild preparation before committing membership".into()));
+            }
+            let member = if let Some(key) = &update.key {
+                let cached = cache.entries.get(key).ok_or_else(|| SessionError::Internal(format!("workspace patch site {} lost its compiled binding before commit; retry preparation", update.original.index())))?;
+                let expected = candidate._members.get(update.candidate.index()).and_then(Option::as_ref)
+                    .ok_or_else(|| SessionError::Internal("workspace patch has a binding without candidate instance evidence; rebuild preparation".into()))?;
+                let weak = Arc::downgrade(expected);
+                if !cached
+                    .workspace
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|memo| memo.subscribers.0.iter().any(|saved| saved.ptr_eq(&weak)))
+                {
+                    return Err(SessionError::Internal(format!(
+                        "workspace patch site {} changed its compiled instance before commit; retry preparation",
+                        update.original.index()
+                    )));
+                }
+                let member = Arc::new(WorkspaceKernelMembership {
+                    scope: Arc::downgrade(&self.flag),
+                    alive: AtomicBool::new(true),
+                });
+                cached
+                    .workspace
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("validated metadata memo")
+                    .subscribers
+                    .0
+                    .push(Arc::downgrade(&member));
+                Some(member)
+            } else {
+                None
+            };
+            members.push((update.original, member));
+        }
+        Ok(WorkspaceMembershipPatch { members })
+    }
+
+    pub(super) fn validate_unchanged(&self, updates: &[WorkspaceSiteUpdate]) -> Result<()> {
+        // Re-read on every validation boundary. A failed flag may only reflect
+        // changed old instances; then verify all surviving members explicitly.
+        if self.is_current() {
+            return Ok(());
+        }
+        for (index, member) in self._members.iter().enumerate() {
+            if updates
+                .binary_search_by_key(&index, |update| update.original.index())
+                .is_err()
+                && member
+                    .as_ref()
+                    .is_some_and(|member| !member.alive.load(Ordering::Relaxed))
+            {
+                return Err(SessionError::Internal(format!(
+                    "workspace patch lost unchanged compiled instance at site {index} before commit; retry full preparation"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only after metadata and memberships have been validated under
+    /// unique memo ownership, with no provider calls or cache mutation in between.
+    pub(super) fn commit_patch(&mut self, patch: WorkspaceMembershipPatch) {
+        for (site, member) in patch.members {
+            if self._members.len() <= site.index() {
+                self._members.resize_with(site.index() + 1, || None);
+            }
+            self._members[site.index()] = member;
+        }
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Initial cold membership construction is separate from published metadata.
+/// A superseded site's token dies, so an old instance cannot invalidate its
+/// replacement later. Candidates own separate flags/memberships for rollback.
+pub(super) struct WorkspaceCollectionBuilder {
+    flag: Arc<AtomicBool>,
+    members: Vec<Option<Arc<WorkspaceKernelMembership>>>,
+}
+impl Default for WorkspaceCollectionBuilder {
+    fn default() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(true)),
+            members: Vec::new(),
+        }
+    }
+}
+impl WorkspaceCollectionBuilder {
+    pub(super) fn finish(self) -> onnx_runtime_ep_api::Result<WorkspaceCollectionValidity> {
+        if !self.flag.load(Ordering::Relaxed) {
+            return Err(EpError::KernelFailed(
+                "workspace metadata collection lost a compiled kernel instance during preparation; retry preparation after kernel reconfiguration or eviction has completed, and keep its compiled bindings alive until publication".into(),
+            ));
+        }
+        Ok(WorkspaceCollectionValidity {
+            flag: self.flag,
+            _members: self.members,
+        })
+    }
+}
+
+struct WorkspaceKernelMembership {
+    scope: std::sync::Weak<AtomicBool>,
+    alive: AtomicBool,
+}
+pub(super) struct WorkspaceMembershipPatch {
+    members: Vec<(WorkspaceSiteId, Option<Arc<WorkspaceKernelMembership>>)>,
+}
+#[derive(Default)]
+struct WorkspaceKernelSubscribers(SmallVec<[std::sync::Weak<WorkspaceKernelMembership>; 1]>);
+impl WorkspaceKernelSubscribers {
+    fn subscribe(&mut self, site: WorkspaceSiteId, scope: &mut WorkspaceCollectionBuilder) {
+        // Only dead memberships are removed. An invalid scope may still need
+        // unchanged live memberships; false is not equivalent to revoked.
+        self.0.retain(|weak| weak.strong_count() != 0);
+        let index = site.index();
+        if scope.members.len() <= index {
+            scope.members.resize_with(index + 1, || None);
+        }
+        let slot = &mut scope.members[index];
+        if let Some(member) = slot {
+            let current = Arc::downgrade(member);
+            if self.0.iter().any(|weak| weak.ptr_eq(&current)) {
+                return;
+            }
+        }
+        let member = Arc::new(WorkspaceKernelMembership {
+            scope: Arc::downgrade(&scope.flag),
+            alive: AtomicBool::new(true),
+        });
+        self.0.push(Arc::downgrade(&member));
+        *slot = Some(member);
+    }
+}
+impl Drop for WorkspaceKernelSubscribers {
+    fn drop(&mut self) {
+        for subscriber in &self.0 {
+            if let Some(member) = subscriber.upgrade() {
+                member.alive.store(false, Ordering::Relaxed);
+                if let Some(flag) = member.scope.upgrade() {
+                    flag.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 struct KernelWorkspaceInput {
@@ -848,6 +1033,7 @@ struct KernelWorkspaceInput {
     present: bool,
 }
 struct KernelWorkspaceMemo {
+    subscribers: WorkspaceKernelSubscribers,
     context: onnx_runtime_ep_api::WorkspaceContextKey,
     inputs: Vec<KernelWorkspaceInput>,
     outputs: Vec<OutputMetadata<'static>>,
@@ -892,7 +1078,16 @@ impl CachedKernel {
         // Never hold a RefCell loan across provider code, and never publish a
         // failed query. A previous successful metadata key may remain usable.
         let preparation = self.kernel.workspace_requirement(inputs, outputs)?;
+        // A new metadata key is still the same fixed compiled instance. Keep
+        // its witness; explicit kernel_mut reconfiguration clears the owner.
+        let subscribers = self
+            .workspace
+            .borrow_mut()
+            .as_mut()
+            .map(|memo| std::mem::take(&mut memo.subscribers))
+            .unwrap_or_default();
         *self.workspace.borrow_mut() = Some(Box::new(KernelWorkspaceMemo {
+            subscribers,
             context,
             inputs: inputs
                 .iter()
@@ -909,6 +1104,36 @@ impl CachedKernel {
                 .collect(),
             preparation,
         }));
+        Ok(preparation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn workspace_subscription_count_for_test(&self) -> usize {
+        self.workspace
+            .borrow()
+            .as_ref()
+            .map_or(0, |memo| memo.subscribers.0.len())
+    }
+
+    pub(super) fn kernel(&self) -> &dyn Kernel {
+        self.kernel.as_ref()
+    }
+
+    pub(super) fn workspace_preparation_for_collection(
+        &self,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+        site: WorkspaceSiteId,
+        validity: &mut WorkspaceCollectionBuilder,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        let preparation = self.workspace_preparation(context, inputs, outputs)?;
+        self.workspace
+            .borrow_mut()
+            .as_mut()
+            .expect("successful workspace preparation installed metadata")
+            .subscribers
+            .subscribe(site, validity);
         Ok(preparation)
     }
 

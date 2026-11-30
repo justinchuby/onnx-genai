@@ -631,6 +631,7 @@ impl Executor {
         // `cache` and `kernel_bindings` are kept as separate locals because the
         // resolved kernel reference borrows `cache` for the rest of the dispatch.
         let workspace_replacement = self.workspace_replacement();
+        let owns_workspace_lane = self.parent_workspace_policy.is_none();
         let shape_facts = self.kernel_shape_facts[pi];
         let cache = &mut self.cache;
         let kernel_bindings = &mut self.kernel_bindings;
@@ -639,6 +640,10 @@ impl Executor {
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
+            retirement_scope: self
+                .workspace_collection_memo
+                .as_deref()
+                .filter(|_| self.workspace_refresh.is_current()),
             executor: self.instance_id,
             ep: &ep,
             graph: &self.graph,
@@ -655,6 +660,10 @@ impl Executor {
             persistent_workspace: &mut workspace_owners.persistent,
             step_workspace: &mut workspace_owners.step,
             workspace_replacement,
+            owns_workspace_lane,
+            inherited_floors: self.parent_workspace_policy.map(|policy| policy.floors),
+            persistent_workspace_upgrades: &mut self.persistent_workspace_upgrades,
+            step_workspace_upgrades: &mut self.step_workspace_upgrades,
         };
 
         // Build the (possibly strided) input views once; they feed both the
@@ -742,7 +751,7 @@ impl Executor {
                 )
                 .expect("kernel binding resolved immediately before lookup")
         };
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         // Preflight cannot compile a node whose inputs become concrete only
         // during runtime shape resolution. If lookup above created that
         // specialization, the cache publication chokepoint invalidated the
@@ -807,7 +816,7 @@ impl Executor {
                 })
                 .collect::<Vec<_>>();
             let output_metadata = unresolved_output_metadata(node, ctx.graph);
-            let (_, workspace) = ctx.prepare_kernel_workspace(
+            let workspace = ctx.prepare_kernel_workspace(
                 compiled,
                 inputs,
                 &views,
@@ -815,7 +824,7 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
-            let result = kernel.execute_kernel_sized(&views, &requested, workspace)?;
+            let result = kernel.execute_kernel_sized(&views, &requested, workspace.view())?;
             validate_kernel_sized_outputs(
                 &result,
                 &requested,
@@ -847,6 +856,10 @@ impl Executor {
                     }
                 }
             }
+            // Kernel-sized payloads now own their output bytes. Finish the
+            // admission scope after all validation and before publishing them
+            // mutably through the executor/cache again.
+            drop(workspace);
             drop(views);
             self.scratch_input_infos = in_infos;
             self.scratch_materialized_inputs = materialized;
@@ -1778,6 +1791,7 @@ fn materialize_strided_inputs(
 /// order without ever borrowing `self` whole (which would collide with the
 /// resolved kernel's borrow of `self.cache`). No field is cloned.
 struct KernelDispatchContext<'a> {
+    retirement_scope: Option<&'a WorkspaceCollectionMemo>,
     executor: ExecutorInstanceId,
     ep: &'a Arc<dyn ExecutionProvider>,
     graph: &'a Graph,
@@ -1800,6 +1814,10 @@ struct KernelDispatchContext<'a> {
     persistent_workspace: &'a mut Option<PreparedWorkspace>,
     step_workspace: &'a mut Option<PreparedWorkspace>,
     workspace_replacement: WorkspaceReplacement,
+    owns_workspace_lane: bool,
+    inherited_floors: Option<WorkspaceScopeFloors>,
+    persistent_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    step_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
 }
 
 impl KernelDispatchContext<'_> {
@@ -1988,16 +2006,16 @@ impl KernelDispatchContext<'_> {
     /// Resolve and bind scratch once, regardless of whether outputs are sized
     /// before execution or discovered by the kernel. Returned views borrow the
     /// existing lifetime slot; no owner is returned to a pool during the call.
-    fn prepare_kernel_workspace(
+    fn prepare_kernel_workspace<'k>(
         &mut self,
-        compiled: &CachedKernel,
+        compiled: &'k CachedKernel,
         inputs: &[Option<ValueId>],
         views: &[TensorView],
         outputs: (&[OutputMetadata<'_>], &[TensorMut]),
         node: &Node,
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
-    ) -> Result<(WorkspaceRequirement, Option<WorkspaceView>)> {
-        let kernel = compiled.kernel.as_ref();
+    ) -> Result<onnx_runtime_ep_api::ResolvedWorkspace<'k>> {
+        let kernel = compiled.kernel();
         let (output_metadata, output_views) = outputs;
         let metadata: SmallVec<[TensorMetadata<'_>; 16]> = views
             .iter()
@@ -2040,8 +2058,50 @@ impl KernelDispatchContext<'_> {
             output_metadata,
             cached,
         )?;
-        preparation.resolve(kernel, |requirement| {
-            self.admit_kernel_workspace(node, workspace_planning, requirement)
+        let host = if !self.capturing
+            && matches!(
+                preparation,
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+            ) {
+            self.ep
+                .synchronous_host_workspace()
+                .map(|service| service.execution_proof())
+        } else {
+            None
+        };
+        let floor = match preparation {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => self
+                .retirement_scope
+                .and_then(|memo| {
+                    memo.current_retirement(self.ep.workspace_preparation_context().read())
+                })
+                .map(|plan| plan.floor_for_root(node.id, minimum.requirement().lifetime))
+                .unwrap_or(onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved),
+            _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        };
+        let floor = if let (
+            Some(parent),
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum),
+        ) = (self.inherited_floors, preparation)
+        {
+            floor.within_borrowed_scope(parent.for_lifetime(minimum.requirement().lifetime))?
+        } else {
+            floor
+        };
+        let floor = if !self.owns_workspace_lane
+            || self.capturing
+            || matches!(
+                self.workspace_replacement,
+                WorkspaceReplacement::CapturePinned
+            ) {
+            floor.without_retirement()
+        } else {
+            floor
+        };
+        // A shared graph floor must come from the complete preparation scope;
+        // the current kernel minimum alone cannot authorize retirement.
+        preparation.resolve_execution(kernel, views, host, floor, |request| {
+            self.admit_kernel_workspace(node, workspace_planning, request)
         })
     }
 
@@ -2049,8 +2109,28 @@ impl KernelDispatchContext<'_> {
         &mut self,
         node: &Node,
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
-        requirement: WorkspaceRequirement,
+        request: onnx_runtime_ep_api::WorkspaceAdmissionRequest,
     ) -> Result<Option<WorkspaceView>> {
+        let (requirement, tight, preferred) = match request {
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => {
+                (requirement, None, None)
+            }
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
+                (minimum.requirement(), Some(minimum), None)
+            }
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { minimum, preferred } => {
+                (minimum.requirement(), None, Some(preferred))
+            }
+        };
+        if tight.is_some()
+            && (self.capturing
+                || matches!(
+                    self.workspace_replacement,
+                    super::workspace_reuse::WorkspaceReplacement::CapturePinned
+                ))
+        {
+            return Err(EpError::KernelFailed(format!("node #{} ('{}::{}') cannot retire workspace referenced by an active or installed device graph; reset every installed graph before cold Host replacement",node.id.0,node.domain,node.op_type)).into());
+        }
         if !requirement.capacity.is_empty()
             && workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None
         {
@@ -2080,20 +2160,40 @@ impl KernelDispatchContext<'_> {
                     requirement.capacity.minimum()
                 ))
             })?;
+            if let Some(preferred) = preferred
+                && self.owns_workspace_lane
+                && !self.capturing
+                && matches!(self.workspace_replacement, WorkspaceReplacement::Allowed)
+            {
+                let attempts = match requirement.lifetime {
+                    WorkspaceLifetime::SessionPersistent => {
+                        &mut *self.persistent_workspace_upgrades
+                    }
+                    WorkspaceLifetime::StepScoped => &mut *self.step_workspace_upgrades,
+                };
+                Executor::upgrade_prepared_workspace(
+                    self.ep.as_ref(),
+                    prepared,
+                    preferred,
+                    attempts,
+                )?;
+            }
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {
                 required > workspace.bytes || requirement.alignment > workspace.alignment
             });
-            if needs_replacement {
+            if let Some(minimum) = tight {
+                Executor::reserve_tight_workspace(self.ep.as_ref(), prepared, minimum)?;
+            } else if needs_replacement {
                 self.workspace_replacement
                     .check(prepared.as_ref(), requirement)?;
             }
-            if needs_replacement && self.capturing {
+            if tight.is_none() && needs_replacement && self.capturing {
                 return Err(EpError::KernelFailed(format!(
                     "node #{} ('{}::{}') cannot grow workspace while recording a device graph; eagerly warm the exact route and its workspace before capture",
                     node.id.0, node.domain, node.op_type
                 )).into());
             }
-            if needs_replacement {
+            if tight.is_none() && needs_replacement {
                 // Provider replacement owns the cold preflight, completion
                 // boundary and release transaction. It can refuse without
                 // consuming the previous owner or synchronizing a capture.
@@ -2155,7 +2255,7 @@ impl KernelDispatchContext<'_> {
         views: &[TensorView],
         outs: &mut [TensorMut],
     ) -> Result<()> {
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
             outs.iter().map(OutputMetadata::from_view).collect();
         let kernel_inputs = has_lazy_inputs.then(|| {
@@ -2220,7 +2320,7 @@ impl KernelDispatchContext<'_> {
 
         let execution = {
             let _s = phase_span!("exec_kernel.compute");
-            let (_, workspace) = self.prepare_kernel_workspace(
+            let workspace = self.prepare_kernel_workspace(
                 compiled,
                 inputs,
                 views,
@@ -2229,8 +2329,8 @@ impl KernelDispatchContext<'_> {
                 workspace_planning,
             )?;
             match &kernel_inputs {
-                Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace),
-                None => kernel.execute_with_workspace(views, outs, workspace),
+                Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace.view()),
+                None => kernel.execute_with_workspace(views, outs, workspace.view()),
             }
         };
         execution.map_err(|error| {

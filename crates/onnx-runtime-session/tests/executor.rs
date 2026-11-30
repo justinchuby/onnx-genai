@@ -1840,11 +1840,12 @@ fn shape_keyed_cache_is_reused_across_runs() {
     assert_eq!(after_run1.misses, 2, "no recompilation");
     // With kernel pre-binding, static-shape graphs serve lookups via the
     // zero-alloc pre-bound path (prebind_hits) instead of the HashMap path
-    // (hits). Either way, each node is served from the cache.
+    // (hits). The first Run also reads MatMul workspace metadata once through
+    // its existing binding; that lookup must not recur on stable Runs.
     assert_eq!(
         after_run1.hits + after_run1.prebind_hits,
-        2,
-        "each node served from cache (via HashMap or pre-binding)"
+        3,
+        "two dispatch lookups plus one initial workspace metadata lookup"
     );
 
     let out2 = session.run(&[("X", &x_tensor)]).unwrap();
@@ -1853,9 +1854,23 @@ fn shape_keyed_cache_is_reused_across_runs() {
     assert_eq!(after_run2.misses, 2);
     assert_eq!(
         after_run2.hits + after_run2.prebind_hits,
-        4,
+        5,
         "second run hit the cache again"
     );
+
+    for _ in 0..8 {
+        let before = session.cache_stats();
+        let output = session.run(&[("X", &x_tensor)]).unwrap();
+        let after = session.cache_stats();
+        assert_eq!(after.entries, before.entries);
+        assert_eq!(after.misses, before.misses, "stable Runs never recompile");
+        assert_eq!(
+            after.hits + after.prebind_hits - before.hits - before.prebind_hits,
+            2,
+            "stable Runs only dispatch: workspace metadata stays memoized"
+        );
+        assert_close(&output[0].to_vec_f32(), &[1.0, 2.0, 3.0, 4.0]);
+    }
 
     // Identity matmul + relu of [1,2,3,4] → [1,2,3,4].
     assert_close(&out1[0].to_vec_f32(), &[1.0, 2.0, 3.0, 4.0]);

@@ -1,0 +1,127 @@
+{
+  "kind": "comparison",
+  "arm_binary_build": {
+    "baseline": "baseline",
+    "candidate": "candidate"
+  },
+  "binary_sha256": {
+    "baseline": "db25fc7043a058cb044f2ebaa77c585ee957926eaa246006dd983ebd02a5839c",
+    "candidate": "ed64fc43d7b74ced1d1346a7d7fb86fb14a38ab937a34385874d203d1ba54e71"
+  },
+  "runs": [
+    {
+      "index": 0,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "0-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 0,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "0-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "1-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 1,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "1-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "2-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 2,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "2-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "3-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 3,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "3-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "4-candidate-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 4,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "4-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "5-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 5,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "5-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "experts": 4,
+      "stem": "6-baseline-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 6,
+      "arm": "baseline",
+      "experts": 1,
+      "stem": "6-baseline-e1",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "experts": 4,
+      "stem": "7-candidate-e4",
+      "exit_code": 0
+    },
+    {
+      "index": 7,
+      "arm": "candidate",
+      "experts": 1,
+      "stem": "7-candidate-e1",
+      "exit_code": 0
+    }
+  ],
+  "comparison_valid": true,
+  "completed": true
+}

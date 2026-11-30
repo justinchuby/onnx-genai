@@ -50,6 +50,19 @@ pub enum WorkspacePoolError {
         outcome: Box<AllocationReleaseOutcome>,
     },
     #[error(
+        "Host cold replacement requires an active backing mechanism, got {lifecycle:?}; retain the original owner and recreate or reactivate the Host resource domain"
+    )]
+    ColdReplacementUnavailable {
+        lifecycle: onnx_runtime_memory_api::MechanismLifecycle,
+    },
+    #[error(
+        "Host workspace {identity:?} cannot begin cold replacement: {reason}; the caller retains its unchanged owner"
+    )]
+    ReplacementPreflight {
+        identity: AllocationIdentity,
+        reason: String,
+    },
+    #[error(
         "Host workspace return belongs to a different binding, holder or resource role; return it to its original pool"
     )]
     ForeignReturn { allocation: Box<ManagedAllocation> },
@@ -60,6 +73,79 @@ pub enum WorkspacePoolError {
         views: usize,
         allocation: Box<ManagedAllocation>,
     },
+}
+
+struct WorkspaceRequest {
+    capacity: CapacityRange,
+    alignment: usize,
+    role: MemoryRole,
+}
+impl WorkspaceRequest {
+    fn new(
+        capacity: CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<Self, WorkspacePoolError> {
+        if capacity.is_empty()
+            || !matches!(role, MemoryRole::Workspace { .. })
+            || !valid_layout(capacity, alignment)
+        {
+            return Err(WorkspacePoolError::InvalidRequest {
+                capacity,
+                alignment,
+                role,
+            });
+        }
+        Ok(Self {
+            capacity,
+            alignment,
+            role,
+        })
+    }
+}
+fn valid_layout(capacity: CapacityRange, alignment: usize) -> bool {
+    usize::try_from(capacity.preferred())
+        .ok()
+        .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, alignment).ok())
+        .is_some()
+}
+
+/// Validated, positive exact physical demand for a cold Host replacement.
+/// Construct this before consuming the previous workspace owner.
+pub struct TightWorkspaceRequest(WorkspaceRequest);
+impl TightWorkspaceRequest {
+    pub fn new(
+        minimum: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<Self, WorkspacePoolError> {
+        WorkspaceRequest::new(CapacityRange::exact(minimum), alignment, role).map(Self)
+    }
+
+    fn preserving_geometry(self, bytes: usize, alignment: usize) -> Option<Self> {
+        // Both input geometries are validated. Their combination may still
+        // overflow Layout's rounded size; decline this optional optimization.
+        Self::new(
+            self.0.capacity.minimum().max(bytes as u64),
+            self.0.alignment.max(alignment),
+            self.0.role,
+        )
+        .ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReturnRejection {
+    Foreign,
+    Borrowed(usize),
+}
+
+// Ordinary execution retains its peak. Tight replacement is an explicit cold
+// admission operation, never a different interpretation of CapacityRange::exact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseCapacity {
+    AtLeastMinimum,
+    ExactMinimum,
 }
 
 #[derive(Debug)]
@@ -288,26 +374,38 @@ impl HostWorkspacePool {
     /// admitted warm checkout needs neither wrapper allocation nor authority callback.
     pub fn checkout(
         &self,
-        mut capacity: CapacityRange,
-        mut alignment: usize,
+        capacity: CapacityRange,
+        alignment: usize,
         role: MemoryRole,
     ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
-        let valid_layout = |capacity: CapacityRange, alignment| {
-            usize::try_from(capacity.preferred())
-                .ok()
-                .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, alignment).ok())
-                .is_some()
-        };
-        if capacity.is_empty()
-            || !matches!(role, MemoryRole::Workspace { .. })
-            || !valid_layout(capacity, alignment)
-        {
-            return Err(WorkspacePoolError::InvalidRequest {
-                capacity,
-                alignment,
-                role,
-            });
-        }
+        self.checkout_with_reuse(
+            WorkspaceRequest::new(capacity, alignment, role)?,
+            ReuseCapacity::AtLeastMinimum,
+        )
+    }
+
+    /// Obtain exactly the physical minimum for an explicit cold admission retry.
+    /// Unlike ordinary checkout, an oversized idle backing cannot be reused or
+    /// retained as the replacement peak. Only idle owners may be retired; an
+    /// active owner must be separately released by its exclusive caller first.
+    /// Replacement can fail after retiring idle backing; no old owner is promised.
+    pub fn checkout_tight(
+        &self,
+        request: TightWorkspaceRequest,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        self.checkout_with_reuse(request.0, ReuseCapacity::ExactMinimum)
+    }
+
+    fn checkout_with_reuse(
+        &self,
+        request: WorkspaceRequest,
+        reuse: ReuseCapacity,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        let WorkspaceRequest {
+            mut capacity,
+            mut alignment,
+            role,
+        } = request;
         let minimum = capacity.minimum() as usize;
         let _operation = self.0.context_scope.enter()?;
         let replacement = {
@@ -322,7 +420,10 @@ impl HostWorkspacePool {
                 .enumerate()
                 .filter(|(_, slot)| {
                     slot.role == role
-                        && slot.owner.len() >= minimum
+                        && match reuse {
+                            ReuseCapacity::AtLeastMinimum => slot.owner.len() >= minimum,
+                            ReuseCapacity::ExactMinimum => slot.owner.len() == minimum,
+                        }
                         && slot.owner.alignment() >= alignment
                 })
                 .min_by_key(|(_, slot)| {
@@ -353,8 +454,10 @@ impl HostWorkspacePool {
                 })
         };
         if let Some(old) = replacement {
-            capacity = capacity.retaining_peak(old.owner.len() as u64);
-            alignment = alignment.max(old.owner.alignment());
+            if reuse == ReuseCapacity::AtLeastMinimum {
+                capacity = capacity.retaining_peak(old.owner.len() as u64);
+                alignment = alignment.max(old.owner.alignment());
+            }
             if !valid_layout(capacity, alignment) {
                 self.0
                     .idle
@@ -383,17 +486,8 @@ impl HostWorkspacePool {
         &self,
         allocation: Box<ManagedAllocation>,
     ) -> Result<(), WorkspacePoolError> {
-        let (holder, role) = allocation.holder_and_role();
-        if allocation.identity().binding() != self.0.binding.identity()
-            || holder != self.0.holder.id()
-            || !matches!(role, MemoryRole::Workspace { .. })
-        {
-            return Err(WorkspacePoolError::ForeignReturn { allocation });
-        }
-        let views = allocation.owner_ref().outstanding_views();
-        if views != 0 {
-            return Err(WorkspacePoolError::BorrowedReturn { views, allocation });
-        }
+        let allocation = self.validate_return(allocation)?;
+        let (_, role) = allocation.holder_and_role();
         self.0
             .idle
             .slots
@@ -405,6 +499,126 @@ impl HostWorkspacePool {
             });
         Ok(())
     }
+    fn return_rejection(&self, allocation: &ManagedAllocation) -> Option<ReturnRejection> {
+        let (holder, role) = allocation.holder_and_role();
+        if allocation.identity().binding() != self.0.binding.identity()
+            || holder != self.0.holder.id()
+            || !matches!(role, MemoryRole::Workspace { .. })
+        {
+            return Some(ReturnRejection::Foreign);
+        }
+        let views = allocation.owner_ref().outstanding_views();
+        (views != 0).then_some(ReturnRejection::Borrowed(views))
+    }
+
+    fn validate_return(
+        &self,
+        allocation: Box<ManagedAllocation>,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        match self.return_rejection(&allocation) {
+            Some(ReturnRejection::Foreign) => Err(WorkspacePoolError::ForeignReturn { allocation }),
+            Some(ReturnRejection::Borrowed(views)) => {
+                Err(WorkspacePoolError::BorrowedReturn { views, allocation })
+            }
+            None => Ok(allocation),
+        }
+    }
+
+    /// Replace one exclusively held, completed owner with exact physical demand.
+    /// Context/domain/view/role refusals leave `old` unchanged. Once release
+    /// begins, errors leave None and retain funded release errors/quarantine;
+    /// a consumed owner is never recreated or retried.
+    pub fn replace_tight(
+        &self,
+        old: &mut Option<Box<ManagedAllocation>>,
+        request: TightWorkspaceRequest,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        let _operation = self.0.context_scope.enter()?;
+        self.validate_replacement(old.as_deref(), request.0.role)?;
+        if let Some(owner) = old.take() {
+            let (_, role) = owner.holder_and_role();
+            self.0.idle.release_slot(IdleSlot { owner, role })?;
+        }
+        self.checkout_tight(request)
+    }
+
+    fn validate_replacement(
+        &self,
+        old: Option<&ManagedAllocation>,
+        role: MemoryRole,
+    ) -> Result<(), WorkspacePoolError> {
+        let lifecycle = self.0.binding.mechanism_snapshot()?.lifecycle;
+        if lifecycle != onnx_runtime_memory_api::MechanismLifecycle::Active {
+            return Err(WorkspacePoolError::ColdReplacementUnavailable { lifecycle });
+        }
+        if let Some(owner) = old {
+            let reason = match self.return_rejection(owner) {
+                Some(ReturnRejection::Foreign) => {
+                    Some("return the owner to its original Host binding/holder".to_string())
+                }
+                Some(ReturnRejection::Borrowed(views)) => Some(format!(
+                    "finish its {views} outstanding owned views before replacing backing"
+                )),
+                None if owner.holder_and_role().1 != role => Some(format!(
+                    "requested role {:?} differs from the owner's {:?}; preserve the original workspace lifetime",
+                    role,
+                    owner.holder_and_role().1
+                )),
+                None => None,
+            };
+            if let Some(reason) = reason {
+                return Err(WorkspacePoolError::ReplacementPreflight {
+                    identity: owner.identity(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Attempt a complete optional owner while retaining the mandatory owner.
+    /// Returns false on non-reclaiming capacity refusal. A sufficiently large,
+    /// aligned owner is reused without admission. Success installs the candidate
+    /// before retiring the old owner; if retirement fails, the candidate remains
+    /// in `old` and the old backing remains charged through quarantine.
+    pub fn try_upgrade(
+        &self,
+        old: &mut Option<Box<ManagedAllocation>>,
+        target: TightWorkspaceRequest,
+    ) -> Result<bool, WorkspacePoolError> {
+        let _operation = self.0.context_scope.enter()?;
+        self.validate_replacement(old.as_deref(), target.0.role)?;
+        let Some(current) = old.as_ref() else {
+            // Optional upgrades never manufacture a mandatory initial owner.
+            return Ok(false);
+        };
+        if current.len() >= target.0.capacity.minimum() as usize
+            && current.alignment() >= target.0.alignment
+        {
+            return Ok(true);
+        }
+        // An alignment-only upgrade must preserve the enclosing scope's
+        // already-funded capacity, and a size upgrade its existing alignment.
+        let Some(target) = target.preserving_geometry(current.len(), current.alignment()) else {
+            return Ok(false);
+        };
+        let Some(candidate) = self.0.binding.try_allocate_host_workspace(
+            target.0.capacity,
+            target.0.alignment,
+            target.0.role,
+            self.0.holder.clone(),
+        )?
+        else {
+            return Ok(false);
+        };
+        let previous = old.replace(Box::new(candidate));
+        if let Some(owner) = previous {
+            let (_, role) = owner.holder_and_role();
+            self.0.idle.release_slot(IdleSlot { owner, role })?;
+        }
+        Ok(true)
+    }
+
     /// Release idle backing and settle only verified physical release outcomes.
     pub fn trim_idle(&self, want: u64) -> Result<u64, WorkspacePoolError> {
         self.0.idle.release(want)
@@ -547,6 +761,67 @@ mod tests {
     const ROLE: MemoryRole = MemoryRole::Workspace { step_scoped: true };
 
     #[test]
+    fn optional_combined_geometry_overflow_declines_without_allocation() {
+        let old_bytes = isize::MAX as usize;
+        assert!(std::alloc::Layout::from_size_align(old_bytes, 1).is_ok());
+        let target = TightWorkspaceRequest::new(8, 64, ROLE).unwrap();
+        assert!(target.preserving_geometry(old_bytes, 1).is_none());
+    }
+
+    #[test]
+    fn optional_alignment_upgrade_never_shrinks_scope_capacity() {
+        let (books, _, _, pool) = fixture(128);
+        let mut owner = Some(pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap());
+        assert!(
+            pool.try_upgrade(&mut owner, TightWorkspaceRequest::new(8, 64, ROLE).unwrap())
+                .unwrap()
+        );
+        assert_eq!(owner.as_ref().unwrap().len(), 64);
+        assert_eq!(owner.as_ref().unwrap().alignment(), 64);
+        assert_eq!(books.used(Tier::Host), 64);
+        pool.recycle_completed(owner.take().unwrap()).unwrap();
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 64);
+    }
+
+    #[test]
+    fn optional_upgrade_preserves_minimum_on_refusal_and_reuses_warm_owner() {
+        let (books, manager, _, pool) = fixture(80);
+        let mut old = Some(pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap());
+        let identity = old.as_ref().unwrap().identity();
+        assert!(
+            !pool
+                .try_upgrade(&mut old, TightWorkspaceRequest::new(80, 16, ROLE).unwrap())
+                .unwrap()
+        );
+        assert_eq!(old.as_ref().unwrap().identity(), identity);
+        assert_eq!(books.used(Tier::Host), 16);
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        assert!(
+            pool.try_upgrade(&mut old, TightWorkspaceRequest::new(64, 32, ROLE).unwrap())
+                .unwrap()
+        );
+        let upgraded = old.as_ref().unwrap();
+        assert_ne!(upgraded.identity(), identity);
+        assert_eq!(upgraded.len(), 64);
+        assert_eq!(upgraded.alignment(), 32);
+        assert_eq!(books.used(Tier::Host), 64);
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        let callbacks = books.callbacks();
+        let identity = upgraded.identity();
+        for _ in 0..128 {
+            assert!(
+                pool.try_upgrade(&mut old, TightWorkspaceRequest::new(64, 32, ROLE).unwrap())
+                    .unwrap()
+            );
+            assert_eq!(old.as_ref().unwrap().identity(), identity);
+        }
+        assert_eq!(books.callbacks(), callbacks);
+        pool.recycle_completed(old.take().unwrap()).unwrap();
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(books.used(Tier::Host), 0);
+    }
+
+    #[test]
     fn warm_runs_reuse_peak_capacity_and_its_exact_original_grant() {
         let (books, manager, _, pool) = fixture(64);
         let owner = pool.checkout(CapacityRange::exact(16), 16, ROLE).unwrap();
@@ -605,6 +880,79 @@ mod tests {
             );
         }
         assert_eq!(books.callbacks(), before);
+    }
+
+    #[test]
+    fn explicit_tight_retry_releases_peak_for_weights_and_keeps_warm_reuse() {
+        let (books, manager, _, pool) = fixture(64);
+        let peak = pool.checkout(CapacityRange::exact(48), 64, ROLE).unwrap();
+        let peak_id = peak.identity();
+        pool.recycle_completed(peak).unwrap();
+        let normal = pool.checkout(CapacityRange::exact(8), 16, ROLE).unwrap();
+        assert_eq!(normal.identity(), peak_id);
+        assert_eq!(normal.len(), 48);
+        assert!(
+            books
+                .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+                .is_err()
+        );
+        pool.recycle_completed(normal).unwrap();
+        let before = books.callbacks();
+        let tight = pool
+            .checkout_tight(TightWorkspaceRequest::new(8, 16, ROLE).unwrap())
+            .unwrap();
+        assert_ne!(tight.identity(), peak_id);
+        assert_eq!(tight.len(), 8);
+        assert_eq!(tight.alignment(), 16);
+        assert_eq!(books.callbacks(), (before.0 + 1, before.1 + 1));
+        let weight = books
+            .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+            .unwrap();
+        assert_eq!(books.used(Tier::Host), 48);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        let tight_id = tight.identity();
+        pool.recycle_completed(tight).unwrap();
+        let warm = books.callbacks();
+        for _ in 0..4096 {
+            let owner = pool.checkout(CapacityRange::exact(8), 16, ROLE).unwrap();
+            assert_eq!(owner.identity(), tight_id);
+            pool.recycle_completed(owner).unwrap();
+        }
+        assert_eq!(books.callbacks(), warm);
+        drop(weight);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
+    #[test]
+    fn tight_checkout_never_retires_active_or_invalid_request_backing() {
+        let (books, manager, _, pool) = fixture(64);
+        let active = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+        let identity = active.identity();
+        assert!(
+            pool.checkout_tight(TightWorkspaceRequest::new(8, 16, ROLE).unwrap())
+                .is_err()
+        );
+        assert_eq!(active.identity(), identity);
+        assert_eq!(books.used(Tier::Host), 64);
+        pool.recycle_completed(active).unwrap();
+        let before = books.callbacks();
+        for (minimum, alignment, role) in [
+            (0, 16, ROLE),
+            (8, 3, ROLE),
+            (8, 16, MemoryRole::Weights),
+            (u64::MAX, 16, ROLE),
+        ] {
+            assert!(TightWorkspaceRequest::new(minimum, alignment, role).is_err());
+        }
+        assert_eq!(books.callbacks(), before);
+        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+        assert_eq!(owner.identity(), identity);
+        pool.recycle_completed(owner).unwrap();
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 
     #[test]
@@ -685,6 +1033,29 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert_eq!(books.callbacks(), (callbacks.0, callbacks.1 + 8));
         assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
+    #[test]
+    fn cold_replacement_refuses_retired_mechanism_without_consuming_owner() {
+        let books = Counting::new(64);
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
+        let mut old = Some(pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap());
+        let identity = old.as_ref().unwrap().identity();
+        let before = books.callbacks();
+        manager
+            .retire(&pool.0._registration.as_ref().unwrap().mechanism)
+            .unwrap();
+        let error = pool
+            .replace_tight(&mut old, TightWorkspaceRequest::new(8, 16, ROLE).unwrap())
+            .unwrap_err();
+        assert_eq!(old.as_ref().unwrap().identity(), identity);
+        assert_eq!(books.callbacks(), before);
+        assert!(error.to_string().contains("Retired"), "{error}");
+        // Retirement forbids new allocation but keeps original release authority.
+        pool.recycle_completed(old.take().unwrap()).unwrap();
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 
     #[test]
@@ -846,50 +1217,64 @@ mod tests {
     }
     #[test]
     fn incomplete_physical_release_never_refunds_or_reuses_the_backing() {
-        let books = Counting::new(64);
-        let manager = ProcessMemoryManager::new().unwrap();
-        let context = manager
-            .register_provider_context(DeviceKey::HOST, "failure test", Arc::new(()))
-            .unwrap();
-        let authority = manager
-            .register_authority(
-                DeviceKey::HOST,
-                "shared books",
-                Arc::new(()),
-                Arc::new(books.clone()),
+        for cold_replace in [false, true] {
+            let books = Counting::new(64);
+            let manager = ProcessMemoryManager::new().unwrap();
+            let context = manager
+                .register_provider_context(DeviceKey::HOST, "failure test", Arc::new(()))
+                .unwrap();
+            let authority = manager
+                .register_authority(
+                    DeviceKey::HOST,
+                    "shared books",
+                    Arc::new(()),
+                    Arc::new(books.clone()),
+                )
+                .unwrap();
+            let allocator = Arc::new(RefuseRelease::default());
+            let mechanism = manager
+                .register_allocator(&context, &authority, "release refusal", allocator.clone())
+                .unwrap();
+            let pool = HostWorkspacePool::new(
+                &manager,
+                &authority,
+                manager.bind_registered(&mechanism).unwrap(),
             )
             .unwrap();
-        let allocator = Arc::new(RefuseRelease::default());
-        let mechanism = manager
-            .register_allocator(&context, &authority, "release refusal", allocator.clone())
-            .unwrap();
-        let pool = HostWorkspacePool::new(
-            &manager,
-            &authority,
-            manager.bind_registered(&mechanism).unwrap(),
-        )
-        .unwrap();
-        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
-        pool.recycle_completed(owner).unwrap();
-        assert!(matches!(
-            pool.trim_idle(64),
-            Err(WorkspacePoolError::IncompleteRelease { .. })
-        ));
-        assert_eq!(books.used(Tier::Host), 64);
-        assert_eq!(books.callbacks(), (1, 0));
-        assert_eq!(manager.process_used(Tier::Host), 64);
-        assert!(pool.checkout(CapacityRange::exact(64), 16, ROLE).is_err());
-        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
-        // Test-only teardown of deliberately quarantined physical memory. No
-        // production settlement is fabricated and no later operation uses it.
-        if let Some((ptr, bytes, alignment)) = allocator.0.lock().unwrap().take() {
-            unsafe {
-                HostAllocator.deallocate(
-                    std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
-                    bytes,
-                    alignment,
-                )
+            let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+            let failure = if cold_replace {
+                let mut old = Some(owner);
+                let result =
+                    pool.replace_tight(&mut old, TightWorkspaceRequest::new(8, 16, ROLE).unwrap());
+                assert!(
+                    old.is_none(),
+                    "retirement failure must not recreate a consumed old owner"
+                );
+                result.map(|_| ())
+            } else {
+                pool.recycle_completed(owner).unwrap();
+                pool.trim_idle(64).map(|_| ())
             };
+            assert!(matches!(
+                failure,
+                Err(WorkspacePoolError::IncompleteRelease { .. })
+            ));
+            assert_eq!(books.used(Tier::Host), 64);
+            assert_eq!(books.callbacks(), (1, 0));
+            assert_eq!(manager.process_used(Tier::Host), 64);
+            assert!(pool.checkout(CapacityRange::exact(64), 16, ROLE).is_err());
+            assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+            // Test-only teardown of deliberately quarantined physical memory. No
+            // production settlement is fabricated and no later operation uses it.
+            if let Some((ptr, bytes, alignment)) = allocator.0.lock().unwrap().take() {
+                unsafe {
+                    HostAllocator.deallocate(
+                        std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
+                        bytes,
+                        alignment,
+                    )
+                };
+            }
         }
     }
     #[test]

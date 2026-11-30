@@ -76,21 +76,34 @@ impl WorkspaceOwner {
             "eager workspace layout is invalid: {} bytes aligned to {}; correct the kernel workspace requirement",
             requirement.capacity.minimum(), requirement.alignment
         )))?;
-        let allocation = self
-            .allocation
-            .as_mut()
-            .expect("live workspace owns its allocation");
+        let allocation = self.allocation.as_mut().ok_or_else(|| EpError::KernelFailed("eager workspace has no backing after a failed cold replacement; prepare a new owner before borrowing storage".into()))?;
         let backing = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-        let [view] = WorkspaceLayout::new([layout])?.bind(Some(backing))?;
-        Ok(view)
+        WorkspaceLayout::new([layout])?.bind(Some(backing))?;
+        // Resource admission must see actual funded capacity, including an
+        // oversized pool owner; the checked minimum is not its physical size.
+        Ok(backing)
+    }
+
+    fn replace_tight(
+        &mut self,
+        minimum: onnx_runtime_ep_api::HostAdmissionRequirement,
+    ) -> Result<()> {
+        let requirement = minimum.requirement();
+        let service = self.provider.0.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("eager provider '{}' has no synchronous Host cold workspace service; retain the original owner and use a supported preparation domain",self.provider.0.name())))?;
+        let fresh = service.replace_tight(
+            &mut self.allocation,
+            requirement.capacity.minimum(),
+            requirement.alignment,
+            requirement.role(),
+        )?;
+        self.allocation = Some(fresh);
+        Ok(())
     }
 
     fn release(mut self) -> Result<()> {
-        let allocation = self
-            .allocation
-            .take()
-            .expect("live workspace owns its allocation");
-        self.provider.0.deallocate_workspace(allocation)?;
+        if let Some(allocation) = self.allocation.take() {
+            self.provider.0.deallocate_workspace(allocation)?;
+        }
         Ok(())
     }
 }
@@ -113,6 +126,8 @@ impl Drop for WorkspaceOwner {
 pub(crate) struct PreparedKernel {
     kernel: Box<dyn Kernel>,
     persistent: Option<WorkspaceOwner>,
+    persistent_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    step_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
 }
 
 impl PreparedKernel {
@@ -120,6 +135,8 @@ impl PreparedKernel {
         Self {
             kernel,
             persistent: None,
+            persistent_upgrades: Default::default(),
+            step_upgrades: Default::default(),
         }
     }
 
@@ -147,11 +164,47 @@ impl PreparedKernel {
         )?;
         let mut step = None;
         let execution = (|| -> Result<()> {
-            let (_, workspace) = preparation.resolve(self.kernel.as_ref(), |requirement| {
+            let host = if matches!(
+                preparation,
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+            ) {
+                provider
+                    .0
+                    .synchronous_host_workspace()
+                    .map(|service| service.execution_proof())
+            } else {
+                None
+            };
+            let floor = match preparation {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => {
+                    onnx_runtime_ep_api::WorkspaceTightFloor::Known(minimum.requirement())
+                }
+                _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            };
+            let workspace = preparation.resolve_execution(self.kernel.as_ref(), inputs, host, floor, |request| {
+                let (requirement, tight, preferred) = match request {
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement,None,None),
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => (minimum.requirement(),Some(minimum),None),
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade {minimum, preferred} => (minimum.requirement(),None,Some(preferred)),
+                };
                 let owner = match requirement.lifetime {
                     WorkspaceLifetime::StepScoped => &mut step,
                     WorkspaceLifetime::SessionPersistent => &mut self.persistent,
                 };
+                if let Some(preferred) = preferred {
+                    let workspace = owner.as_mut().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires its mandatory workspace owner".into()))?;
+                    let service = provider.0.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires synchronous Host resource support".into()))?;
+                    let attempts=match requirement.lifetime {
+                        WorkspaceLifetime::StepScoped=>&mut self.step_upgrades,
+                        WorkspaceLifetime::SessionPersistent=>&mut self.persistent_upgrades,
+                    };
+                    attempts.try_upgrade(service,&mut workspace.allocation,preferred)?;
+                    return workspace.view(requirement).map(Some);
+                }
+                if let Some(minimum) = tight {
+                    owner.as_mut().ok_or_else(|| EpError::KernelFailed("eager cold replacement requires its existing physical owner; prepare minimum backing before a retry".into()))?.replace_tight(minimum)?;
+                    return owner.as_mut().expect("tight replacement retains its owner slot").view(requirement).map(Some);
+                }
                 if owner
                     .as_ref()
                     .is_none_or(|owner: &WorkspaceOwner| !owner.fits(requirement))
@@ -168,7 +221,7 @@ impl PreparedKernel {
                     .map(Some)
             })?;
             self.kernel
-                .execute_with_workspace(inputs, outputs, workspace)?;
+                .execute_with_workspace(inputs, outputs, workspace.view())?;
             Ok(())
         })();
         // The synchronous registration witness also covers preparation/launch
@@ -977,5 +1030,219 @@ mod tests {
         assert_eq!(context.cache_stats().entries, 1);
         drop(context);
         assert_eq!(probe.releases.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[cfg(test)]
+mod host_admission_tests {
+    use super::*;
+    use onnx_runtime_ep_api::{
+        HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement, HostWorkspaceOffer,
+        WorkspaceExecutionPreparation,
+    };
+    use onnx_runtime_ep_cpu::{CpuMemoryResources, DerivedWeightMemory};
+    use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
+        ProcessMemoryManager,
+    };
+    use std::cell::Cell;
+
+    struct HostProbe {
+        books: Arc<LedgerGovernor>,
+        pending: Cell<Option<MemoryLease>>,
+        offers: Arc<std::sync::Mutex<Vec<usize>>>,
+        panic_before_consume: bool,
+        preference: Option<u64>,
+        executed_bytes: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+    impl Kernel for HostProbe {
+        fn workspace_requirement_for_execution(
+            &self,
+            _: &[TensorView],
+            _: &[TensorMut],
+            _: &[TensorMetadata<'_>],
+            _: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+            _: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+        ) -> onnx_runtime_ep_api::Result<WorkspaceExecutionPreparation> {
+            Ok(WorkspaceExecutionPreparation::HostAdmission(
+                HostAdmissionRequirement::new(WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(8),
+                    alignment: 16,
+                    lifetime: WorkspaceLifetime::StepScoped,
+                })?,
+            ))
+        }
+        fn prepare_host_workspace_admission(
+            &self,
+            _: &[TensorView],
+            offer: HostWorkspaceOffer,
+            attempt: HostAdmissionAttempt,
+        ) -> onnx_runtime_ep_api::Result<HostAdmissionDecision> {
+            self.offers.lock().unwrap().push(offer.bytes());
+            match self
+                .books
+                .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+            {
+                Ok(lease) => {
+                    self.pending.set(Some(lease));
+                    Ok(match self.preference {
+                        Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
+                            HostAdmissionRequirement::new(WorkspaceRequirement {
+                                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+                                alignment: 16,
+                                lifetime: WorkspaceLifetime::StepScoped,
+                            })?,
+                        ),
+                        None => HostAdmissionDecision::Ready,
+                    })
+                }
+                Err(
+                    MemoryError::TierExhausted { .. } | MemoryError::CapacityUnavailable { .. },
+                ) if attempt == HostAdmissionAttempt::CurrentOwner && offer.bytes() > 8 => {
+                    Ok(HostAdmissionDecision::RetryTightMinimum)
+                }
+                Err(error) => Err(EpError::Memory(error)),
+            }
+        }
+        fn discard_host_workspace_admission(&self) {
+            drop(self.pending.take());
+        }
+        fn execute_with_workspace(
+            &self,
+            inputs: &[TensorView],
+            outputs: &mut [TensorMut],
+            workspace: Option<WorkspaceView>,
+        ) -> onnx_runtime_ep_api::Result<()> {
+            self.executed_bytes
+                .lock()
+                .unwrap()
+                .push(workspace.unwrap().bytes());
+            self.execute(inputs, outputs)
+        }
+        fn execute(
+            &self,
+            _: &[TensorView],
+            _: &mut [TensorMut],
+        ) -> onnx_runtime_ep_api::Result<()> {
+            if self.panic_before_consume {
+                panic!("injected eager Host execution unwind")
+            }
+            let lease = self
+                .pending
+                .take()
+                .expect("execution owns its admitted resource ticket");
+            let mut payload = Vec::new();
+            payload.try_reserve_exact(40).map_err(|error| {
+                EpError::KernelFailed(format!("Host probe payload allocation failed: {error}"))
+            })?;
+            payload.resize(40, 7u8);
+            assert_eq!(payload.iter().map(|&v| usize::from(v)).sum::<usize>(), 280);
+            drop(payload);
+            drop(lease);
+            Ok(())
+        }
+    }
+    #[test]
+    fn eager_optional_upgrade_preserves_funded_minimum_or_uses_full_candidate() {
+        for budget in [64, 128] {
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )));
+            let manager = ProcessMemoryManager::new().unwrap();
+            let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let resources = CpuMemoryResources::new(
+                DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+                Default::default(),
+            )
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+            let provider =
+                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources));
+            let executed_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut prepared = PreparedKernel::new(Box::new(HostProbe {
+                books: books.clone(),
+                pending: Cell::new(None),
+                offers: Default::default(),
+                panic_before_consume: false,
+                preference: Some(64),
+                executed_bytes: executed_bytes.clone(),
+            }));
+            prepared
+                .execute(&provider, "HostProbe", &[], &mut [])
+                .unwrap();
+            let expected = if budget == 64 { 8 } else { 64 };
+            assert_eq!(*executed_bytes.lock().unwrap(), [expected]);
+            assert_eq!(
+                books.used(Tier::Host),
+                expected as u64,
+                "admitted weight ticket was consumed/refunded before the step owner returned"
+            );
+            assert_eq!(manager.process_used(Tier::Host), expected as u64);
+            assert_eq!(pool.trim_idle(u64::MAX).unwrap(), expected as u64);
+            assert_eq!(books.used(Tier::Host), 0);
+        }
+    }
+
+    #[test]
+    fn real_host_eager_admission_observes_peak_rehomes_once_and_cleans_on_unwind() {
+        for panic_before_consume in [false, true] {
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                64,
+                0,
+            )));
+            let manager = ProcessMemoryManager::new().unwrap();
+            let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let resources = CpuMemoryResources::new(
+                DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+                Default::default(),
+            )
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+            let provider =
+                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources));
+            let peak = provider
+                .0
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    16,
+                    MemoryRole::Workspace { step_scoped: true },
+                )
+                .unwrap();
+            provider.0.deallocate_workspace(peak).unwrap();
+            let offers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut prepared = PreparedKernel::new(Box::new(HostProbe {
+                books: books.clone(),
+                pending: Cell::new(None),
+                offers: offers.clone(),
+                panic_before_consume,
+                preference: None,
+                executed_bytes: Default::default(),
+            }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepared.execute(&provider, "HostProbe", &[], &mut [])
+            }));
+            if panic_before_consume {
+                assert!(result.is_err())
+            } else {
+                result.unwrap().unwrap();
+            }
+            assert_eq!(*offers.lock().unwrap(), [64, 8]);
+            assert_eq!(
+                books.used(Tier::Host),
+                8,
+                "execution/guard must return the weight ticket before releasing its step owner"
+            );
+            assert_eq!(manager.process_used(Tier::Host), 8);
+            assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 8);
+            assert_eq!(books.used(Tier::Host), 0);
+        }
     }
 }

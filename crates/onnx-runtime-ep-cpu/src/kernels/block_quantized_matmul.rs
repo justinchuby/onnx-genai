@@ -8,7 +8,9 @@
 //! block dots and caller-owned activation scratch; it never selects dense-f32
 //! compute based on cache admission.
 
-use super::weight_cache::{WeightCache, WeightCacheStatus, WeightLoad, WeightSpec};
+use super::weight_cache::{
+    WeightCache, WeightCacheStatus, WeightLoad, WeightPreparation, WeightSpec,
+};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +29,8 @@ use rayon::prelude::*;
 use super::block_dequant::{decode_e2m1, decode_e8m0_scale};
 use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
+use super::matmul::dense_workspace;
+#[cfg(test)]
 use super::matmul::gemm;
 use super::packed_bytes::{PackedByteDigest, PackedByteSource};
 use super::packed_projection::{PackedProjectionPlan, validate_format};
@@ -207,7 +211,7 @@ impl BlockFormat {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct InputStaging {
     activation: usize,
     bias: usize,
@@ -229,15 +233,88 @@ impl InputStaging {
     }
 }
 
+enum DenseAdmission {
+    Streamed,
+    Required {
+        bytes: usize,
+        ticket: Option<WeightPreparation<DenseWeightCacheKey, Vec<f32>>>,
+    },
+}
+struct PreparedProjection {
+    rows: usize,
+    packed_bytes: usize,
+    staging: InputStaging,
+    minimum: WorkspaceLayout<5>,
+    preferred: WorkspaceLayout<5>,
+    matrix: Option<dense_workspace::Plan>,
+    result_elements: usize,
+    projection: PackedProjectionPlan,
+    dense: DenseAdmission,
+}
+impl PreparedProjection {
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.minimum.bytes() as u64),
+            alignment: self.minimum.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+
+    fn layout(&self, workspace: Option<WorkspaceView>) -> WorkspaceLayout<5> {
+        if self.preferred.bind(workspace).is_ok() {
+            self.preferred
+        } else {
+            self.minimum
+        }
+    }
+
+    fn preparation(&self) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(match self.dense {
+            DenseAdmission::Streamed => {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement())
+            }
+            DenseAdmission::Required { .. } => {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(
+                    onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement())?,
+                )
+            }
+        })
+    }
+}
+
+struct BlockNodeState {
+    cache: WeightCache<DenseWeightCacheKey>,
+    identity: DenseWeightIdentity,
+}
+impl BlockNodeState {
+    fn new(cache: WeightCache<DenseWeightCacheKey>) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            identity: Default::default(),
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockStateParameters {
+    k: usize,
+    n: usize,
+    format: BlockFormat,
+    arithmetic: ActivationArithmetic,
+    cache_bytes: usize,
+}
+struct BoundBlockNodeState {
+    parameters: BlockStateParameters,
+    state: Arc<BlockNodeState>,
+}
+
 pub struct BlockQuantizedMatMulKernel {
     k: usize,
     n: usize,
     format: BlockFormat,
     arithmetic: ActivationArithmetic,
     packed_b_constant: bool,
-    weight_identity: DenseWeightIdentity,
-    prepared_projection: std::cell::Cell<Option<PackedProjectionPlan>>,
-    weight_cache: WeightCache<DenseWeightCacheKey>,
+    prepared_projection: std::cell::RefCell<Option<PreparedProjection>>,
+    node_state: Arc<BlockNodeState>,
 }
 
 pub struct BlockQuantizedMatMulFactory {
@@ -281,9 +358,8 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             format,
             arithmetic,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::new(
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::new(
                 self.memory.clone(),
                 if node
                     .attr(onnx_runtime_optimizer::quantized_matmul::STREAM_DECODED_ROWS)
@@ -294,7 +370,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
                 } else {
                     self.cache_bytes
                 },
-            ),
+            )),
         }))
     }
 }
@@ -312,6 +388,53 @@ fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmeti
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
+    fn bind_node_run_state(
+        &mut self,
+        bind: &mut dyn FnMut(
+            Arc<dyn std::any::Any + Send + Sync>,
+        ) -> Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<()> {
+        if self.arithmetic != ActivationArithmetic::Float32
+            || self.node_state.cache.byte_limit() == 0
+        {
+            return Ok(());
+        }
+        if self.prepared_projection.get_mut().is_some() {
+            return Err(error(
+                "cannot bind node weight state while a projection plan or weight ticket is live; finish or discard that execution before rebinding",
+            ));
+        }
+        let parameters = BlockStateParameters {
+            k: self.k,
+            n: self.n,
+            format: self.format,
+            arithmetic: self.arithmetic,
+            cache_bytes: self.node_state.cache.byte_limit(),
+        };
+        let state = bind(Arc::new(BoundBlockNodeState {
+            parameters,
+            state: Arc::clone(&self.node_state),
+        }));
+        let shared=Arc::downcast::<BoundBlockNodeState>(state).map_err(|_|error("node run state is not Block projection weight state; keep each node's preparation scoped to its selected operation"))?;
+        if parameters != shared.parameters {
+            return Err(error(format!(
+                "node weight state has incompatible packing/cache configuration: expected {parameters:?}, got {:?}; bind shape variants of the same node configuration",
+                shared.parameters
+            )));
+        }
+        if !self
+            .node_state
+            .cache
+            .shares_source_with(&shared.state.cache)
+        {
+            return Err(error(
+                "cannot bind node weight state from a different derived-weight grant source; create shape variants from clones of the same CpuMemoryResources",
+            ));
+        }
+        self.node_state = Arc::clone(&shared.state);
+        Ok(())
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.packed_b_constant = constant_inputs.get(1).copied().unwrap_or(false);
     }
@@ -327,7 +450,9 @@ impl Kernel for BlockQuantizedMatMulKernel {
         if rows != 0 {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
-        let (_, requirement) = self.plan_workspace(rows, 0, InputStaging::default())?;
+        let requirement = self
+            .plan_workspace(rows, 0, InputStaging::default())?
+            .requirement();
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             requirement,
         ))
@@ -341,7 +466,8 @@ impl Kernel for BlockQuantizedMatMulKernel {
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
         _cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
-        self.prepared_projection.set(None);
+        let previous = self.prepared_projection.borrow_mut().take();
+        drop(previous);
         let rows = self.metadata_rows(metadata)?;
         let packed_bytes = self.packed_lane_bytes(rows, inputs)?;
         let activation = inputs.first().filter(|v| !v.is_absent()).ok_or_else(|| error("live workspace planning needs activation A; bind its Host tensor view before admission"))?;
@@ -352,11 +478,147 @@ impl Kernel for BlockQuantizedMatMulKernel {
             .map(|v| ProjectionInput::new(OP, "bias", v))
             .transpose()?;
         let staging = InputStaging::for_sources(rows, &activation, bias.as_ref());
-        let (plan, requirement) = self.plan_workspace(rows, packed_bytes, staging)?;
-        self.prepared_projection.set(Some(plan));
-        Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            requirement,
-        ))
+        let mut prepared = self.plan_workspace(rows, packed_bytes, staging)?;
+        let requirement = prepared.requirement();
+        let dense = if rows > 0
+            && self.arithmetic == ActivationArithmetic::Float32
+            && requirement.capacity.minimum() > 0
+        {
+            // Full expansion is optional: a valid compressed minimum must not
+            // become invalid merely because its f32 cache cannot be represented.
+            self.k
+                .checked_mul(self.n)
+                .and_then(|elements| std::alloc::Layout::array::<f32>(elements).ok())
+                .map(|layout| layout.size())
+                .filter(|&bytes| bytes > 0 && bytes <= self.node_state.cache.byte_limit())
+                .map_or(DenseAdmission::Streamed, |bytes| DenseAdmission::Required {
+                    bytes,
+                    ticket: None,
+                })
+        } else {
+            DenseAdmission::Streamed
+        };
+        prepared.matrix = if matches!(dense, DenseAdmission::Required { .. }) {
+            Some(dense_workspace::Plan::tiered(
+                crate::backend::CpuBackend::auto_detect(),
+                rows,
+                self.k,
+                self.n,
+                dense_workspace::Scheduling::Parallel,
+            )?)
+        } else {
+            None
+        };
+        prepared.preferred = prepared
+            .matrix
+            .as_ref()
+            .and_then(|matrix| {
+                let mut regions = prepared.minimum.regions();
+                let phase = matrix.region();
+                regions[0] = std::alloc::Layout::from_size_align(
+                    regions[0].size().max(phase.size()),
+                    regions[0].align().max(phase.align()),
+                )
+                .ok()?;
+                WorkspaceLayout::new(regions).ok()
+            })
+            .unwrap_or(prepared.minimum);
+        prepared.dense = dense;
+        let preparation = prepared.preparation()?;
+        *self.prepared_projection.borrow_mut() = Some(prepared);
+        Ok(preparation)
+    }
+
+    fn prepare_host_workspace_admission(
+        &self,
+        inputs: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionAttempt, HostAdmissionDecision};
+        let (bytes, previous_ticket) = {
+            let mut prepared = self.prepared_projection.borrow_mut();
+            let prepared = prepared.as_mut().ok_or_else(|| error("Host admission has no live projection plan; prepare current inputs before admitting weights"))?;
+            let DenseAdmission::Required { bytes, ticket } = &mut prepared.dense else {
+                return Err(error(
+                    "Host admission was requested for a streamed-only plan; use its Ready workspace preparation",
+                ));
+            };
+            // Return the previous grant/fill permit before asking this cache
+            // again. Cold tickets are owned and deliberately non-reentrant.
+            (*bytes, ticket.take())
+        };
+        drop(previous_ticket);
+        let packed = inputs.get(1).filter(|v| !v.is_absent()).ok_or_else(|| {
+            error(
+                "Host dense admission needs present packed_B storage; bind the packed weight view",
+            )
+        })?;
+        let source = PackedByteSource::full(OP, packed)?;
+        let key = if self.packed_b_constant {
+            Some(self.node_state.identity.resolve(
+                packed,
+                self.format,
+                self.k,
+                self.n,
+                0,
+                None,
+                || source.digest(),
+            )?)
+        } else {
+            None
+        };
+        let preparation = self
+            .node_state
+            .cache
+            .prepare_group(&[match key.as_deref() {
+                Some(key) => WeightSpec::cached(key)?,
+                None => WeightSpec::transient(bytes),
+            }])?;
+        if matches!(
+            &preparation,
+            WeightPreparation::Declined(
+                onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+                    | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. }
+            )
+        ) && attempt == HostAdmissionAttempt::CurrentOwner
+            && offer.tight_target().is_some()
+        {
+            return Ok(HostAdmissionDecision::RetryTightMinimum);
+        }
+        let mut prepared = self.prepared_projection.borrow_mut();
+        let Some(PreparedProjection {
+            dense: DenseAdmission::Required { ticket, .. },
+            ..
+        }) = prepared.as_mut()
+        else {
+            return Err(error(
+                "projection plan changed during Host admission; keep preparation and execution exclusive for one kernel",
+            ));
+        };
+        let funded = !matches!(preparation, WeightPreparation::Declined(_));
+        *ticket = Some(preparation);
+        let preferred = prepared.as_ref().expect("plan was checked above");
+        if funded
+            && (preferred.preferred.bytes() > preferred.minimum.bytes()
+                || preferred.preferred.alignment() > preferred.minimum.alignment())
+        {
+            return Ok(HostAdmissionDecision::ReadyWithPreference(
+                onnx_runtime_ep_api::HostAdmissionRequirement::new(WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(
+                        preferred.preferred.bytes() as u64,
+                    ),
+                    alignment: preferred.preferred.alignment(),
+                    ..preferred.requirement()
+                })?,
+            ));
+        }
+        Ok(HostAdmissionDecision::Ready)
+    }
+
+    fn discard_host_workspace_admission(&self) {
+        let previous = self.prepared_projection.borrow_mut().take();
+        drop(previous);
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -393,6 +655,42 @@ fn require_compute_dtype(name: &str, got: DataType) -> Result<()> {
 }
 
 impl BlockQuantizedMatMulKernel {
+    #[cfg(test)]
+    fn execute_admitted_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        let preparation = self
+            .prepared_projection
+            .borrow()
+            .as_ref()
+            .map(PreparedProjection::preparation)
+            .transpose()?;
+        let Some(preparation) = preparation else {
+            return self.execute_with_workspace(inputs, outputs, workspace);
+        };
+        let provider = matches!(
+            preparation,
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+        )
+        .then(crate::CpuExecutionProvider::new);
+        let host = provider
+            .as_ref()
+            .and_then(|p| p.synchronous_host_workspace())
+            .map(|service| service.execution_proof());
+        let resolved = preparation.resolve_execution(self, inputs, host,
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved, |request| -> Result<_> {
+                let (onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(_) | onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { .. }) = request else {
+                    return Err(error("manual test workspace cannot retire governed backing; use a real pool fixture for tight replacement"));
+                };
+                Ok(workspace)
+            })?;
+        self.execute_with_workspace(inputs, outputs, resolved.view())
+    }
+
     fn metadata_rows(&self, inputs: &[TensorMetadata<'_>]) -> Result<usize> {
         let Some(a) = inputs.first().filter(|a| a.present) else {
             return Err(error(
@@ -424,17 +722,21 @@ impl BlockQuantizedMatMulKernel {
         rows: usize,
         packed_bytes: usize,
         staging: InputStaging,
-    ) -> Result<(PackedProjectionPlan, WorkspaceRequirement)> {
-        let plan = PackedProjectionPlan::for_current_pool(self.arithmetic);
-        let (layout, _) = self.execution_workspace_layout(rows, plan, packed_bytes, staging)?;
-        Ok((
-            plan,
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.bytes() as u64),
-                alignment: layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
-        ))
+    ) -> Result<PreparedProjection> {
+        let projection = PackedProjectionPlan::for_current_pool(self.arithmetic);
+        let (minimum, result_elements) =
+            self.execution_workspace_layout(rows, projection, packed_bytes, staging)?;
+        Ok(PreparedProjection {
+            rows,
+            packed_bytes,
+            staging,
+            minimum,
+            preferred: minimum,
+            matrix: None,
+            result_elements,
+            projection,
+            dense: DenseAdmission::Streamed,
+        })
     }
 
     fn execution_workspace_layout(
@@ -499,7 +801,7 @@ impl BlockQuantizedMatMulKernel {
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        let projection_plan = self.prepared_projection.take();
+        let projection_plan = self.prepared_projection.borrow_mut().take();
         check_arity(OP, inputs, outputs, 2, 3, 1)?;
         require_compute_dtype("A", inputs[0].dtype)?;
         require_dtype("packed_B", inputs[1].dtype, DataType::Uint8)?;
@@ -538,9 +840,10 @@ impl BlockQuantizedMatMulKernel {
         )?;
 
         let m = self.projection_rows(a_shape)?;
-        let plan = projection_plan.ok_or_else(|| error(
+        let prepared = projection_plan.ok_or_else(|| error(
             "execution plan is absent or consumed; call workspace_requirement_for_execution in the selected execution context before workspace admission and launch"
         ))?;
+        let plan = prepared.projection;
         let bias_view = inputs.get(2).filter(|input| !input.is_absent());
         if let Some(bias) = bias_view {
             require_compute_dtype("bias", bias.dtype)?;
@@ -559,8 +862,16 @@ impl BlockQuantizedMatMulKernel {
             .map(|v| ProjectionInput::new(OP, "bias", v))
             .transpose()?;
         let staging = InputStaging::for_sources(m, &activation_source, bias_source.as_ref());
-        let (layout, result_elements) =
-            self.execution_workspace_layout(m, plan, packed_bytes, staging)?;
+        if prepared.rows != m
+            || prepared.packed_bytes != packed_bytes
+            || prepared.staging != staging
+        {
+            return Err(error(
+                "prepared rows or input staging changed; prepare and admit the current A/packed_B/bias geometry before execution",
+            ));
+        }
+        let layout = prepared.layout(workspace);
+        let result_elements = prepared.result_elements;
         // SAFETY: the executor exclusively lends live Host storage for this
         // dispatch. Complete binding proves capacity, alignment and disjoint
         // regions before materializing any activation, bias or packed payload.
@@ -585,56 +896,33 @@ impl BlockQuantizedMatMulKernel {
             .map(|source| source.read(&mut bias_lane))
             .transpose()?;
         let activations = activation_source.read(&mut activation_lane)?;
-        let dense = if self.arithmetic == ActivationArithmetic::Q8_0 {
-            None
-        } else {
-            let dense_bytes = self
-            .k
-            .checked_mul(self.n)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| error(format!(
-                "dense weight byte count overflow for K={}, N={}; supply dimensions whose f32 projection fits the address space", self.k, self.n
-            )))?;
-            let cache_budget = self.weight_cache.byte_limit();
-            let use_dense = dense_bytes <= cache_budget;
-            if use_dense {
-                let key = if self.packed_b_constant {
-                    Some(self.weight_identity.resolve(
-                        &inputs[1],
+        let dense = match prepared.dense {
+            DenseAdmission::Streamed => None,
+            DenseAdmission::Required { bytes, ticket } => {
+                let preparation = ticket.ok_or_else(|| error(
+                    "dense Host weight ticket is absent; resolve workspace preparation with synchronous Host support and hold its cleanup guard through execution"))?;
+                match preparation.build_slices(|_, output| {
+                    BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS.fetch_add(1, Ordering::Relaxed);
+                    let packed = source.read(&mut packed_lane)?;
+                    decode_dense_weight_into(
                         self.format,
                         self.k,
                         self.n,
-                        0,
-                        None,
-                        || source.digest(),
-                    )?)
-                } else {
-                    None
-                };
-                match self.weight_cache.load_group(
-                    &[match key.as_deref() {
-                        Some(key) => WeightSpec::cached(key)?,
-                        None => WeightSpec::transient(dense_bytes),
-                    }],
-                    |_, output| {
-                        BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS.fetch_add(1, Ordering::Relaxed);
-                        let packed = source.read(&mut packed_lane)?;
-                        decode_dense_weight_into(
-                            self.format,
-                            self.k,
-                            self.n,
-                            packed,
-                            output,
-                            DenseWeightLayout::Kn,
-                        )
-                    },
-                )? {
+                        packed,
+                        output,
+                        DenseWeightLayout::Kn,
+                    )
+                })? {
                     WeightLoad::Ready(mut loaded) => {
                         if loaded.statuses[0] == WeightCacheStatus::Hit {
                             BLOCK_QUANT_MATMUL_CACHED_DENSE_TEST_HITS
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        Some((loaded.weights.remove(0), dense_bytes, cache_budget))
+                        Some((
+                            loaded.weights.remove(0),
+                            bytes,
+                            self.node_state.cache.byte_limit(),
+                        ))
                     }
                     WeightLoad::Declined(reason) => {
                         onnx_runtime_ep_api::record_kernel_variant!(
@@ -644,12 +932,6 @@ impl BlockQuantizedMatMulKernel {
                         None
                     }
                 }
-            } else {
-                onnx_runtime_ep_api::record_kernel_variant!(
-                    "block_matmul.streamed_rows",
-                    "dense projection requires {dense_bytes} bytes; dense cache budget is {cache_budget} bytes"
-                );
-                None
             }
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
@@ -678,7 +960,8 @@ impl BlockQuantizedMatMulKernel {
         #[cfg(test)]
         BLOCK_QUANTIZED_MATMUL_DENSE_F32_TEST_HITS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        gemm(activations, weight_kn, result, m, self.k, self.n)?;
+        prepared.matrix.as_ref().ok_or_else(||error("admitted dense weights have no prepared matrix operation; prepare the complete projection before execution"))?
+            .run_available(activations,weight_kn,result,&mut scratch)?;
         if let Some(bias) = bias {
             for row in result.chunks_exact_mut(self.n) {
                 for (value, bias) in row.iter_mut().zip(bias) {
@@ -1794,8 +2077,8 @@ mod tests {
     };
     use super::*;
     use crate::CpuExecutionProvider;
-    use crate::kernels::testutil::Owned;
     use crate::kernels::testutil::PreparedTestKernel;
+    use crate::kernels::testutil::{InitialWorkspaceForTest, Owned};
     use onnx_runtime_ep_api::ExecutionProvider;
     use onnx_runtime_ir::{Attribute, Graph, NodeId, static_shape};
     use onnx_runtime_loader::Model;
@@ -1885,9 +2168,8 @@ mod tests {
             n: N,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::with_limit(0),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::with_limit(0)),
         });
         let mut packed = Vec::new();
         for _ in 0..N {
@@ -1915,7 +2197,7 @@ mod tests {
                 let req = kernel
                     .workspace_requirement_for_execution(&inputs, &[], &metadata, &[], Some(cached))
                     .unwrap()
-                    .require_ready()
+                    .initial_requirement()
                     .unwrap();
                 let tile = if super::super::matmul::serial_projection_is_portable() {
                     4
@@ -1942,7 +2224,7 @@ mod tests {
                                 preparation
                             )
                             .unwrap()
-                            .require_ready()
+                            .initial_requirement()
                             .unwrap(),
                         req
                     );
@@ -1951,7 +2233,12 @@ mod tests {
                         0,
                         "live refinement must not issue a metadata query"
                     );
-                    let selected = kernel.prepared_projection.get().unwrap();
+                    let selected = kernel
+                        .prepared_projection
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .projection;
                     let explicit = super::super::decoded_projection::DecodedProjectionPlan::new(
                         NonZeroUsize::new(width).unwrap(),
                         NonZeroUsize::new(tile).unwrap(),
@@ -1961,14 +2248,18 @@ mod tests {
                         explicit.layout(R, K, N).unwrap().bytes()
                     );
                     kernel
-                        .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                        .execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
                         .unwrap();
                     assert!(y.to_f32().iter().all(|v| *v == K as f32));
                     assert!(scratch[expected / 4..].iter().all(|v| *v == 83.));
                     let unchanged = y.bytes.clone();
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_admitted_with_workspace(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                Some(view)
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -1997,7 +2288,11 @@ mod tests {
                     );
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_admitted_with_workspace(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                Some(view)
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -2152,9 +2447,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = kernel.dequantize_weight_kn(&view.view()).unwrap();
         let values = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -2308,9 +2602,8 @@ mod tests {
             n,
             format: BlockFormat::Mxfp4,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let weight = kernel.dequantize_weight_kn(&packed_weight.view()).unwrap();
 
@@ -2367,9 +2660,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq4Nl,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let expected: Vec<f32> = IQ4_NL_CODEBOOK
@@ -2409,9 +2701,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq4Xs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = Vec::with_capacity(IQ_SUPER_QK);
@@ -2439,9 +2730,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq3S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![0.0; IQ_SUPER_QK];
@@ -2474,9 +2764,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq3Xxs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2509,9 +2798,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2545,9 +2833,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2Xs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let group = [
@@ -2579,9 +2866,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq2Xxs,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let sign_masks = [0u8, 129, 130, 3];
@@ -2623,9 +2909,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq1S,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![-1.75; IQ_SUPER_QK];
@@ -2652,9 +2937,8 @@ mod tests {
             n: 1,
             format: BlockFormat::Iq1M,
             packed_b_constant: false,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         let actual = decoder.dequantize_weight_kn(&view.view()).unwrap();
         let mut expected = vec![-1.75; IQ_SUPER_QK];
@@ -2880,9 +3164,8 @@ mod tests {
                 n,
                 format,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
-                weight_cache: WeightCache::new(memory, budget),
+                prepared_projection: std::cell::RefCell::new(None),
+                node_state: BlockNodeState::new(WeightCache::new(memory, budget)),
             };
             let views = [a.view(), b.view()];
             let metadata = views
@@ -2896,7 +3179,7 @@ mod tests {
             let requirement = kernel
                 .workspace_requirement_for_execution(&views, &[y.view_mut()], &metadata, &[], None)
                 .unwrap()
-                .require_ready()
+                .initial_requirement()
                 .unwrap();
             assert!(requirement.capacity.minimum() > 0);
             let error = kernel
@@ -2944,10 +3227,14 @@ mod tests {
                         None,
                     )
                     .unwrap()
-                    .require_ready()
+                    .initial_requirement()
                     .unwrap();
                 kernel
-                    .execute_with_workspace(&[a.view(), b.view()], &mut [y.view_mut()], Some(view))
+                    .execute_admitted_with_workspace(
+                        &[a.view(), b.view()],
+                        &mut [y.view_mut()],
+                        Some(view),
+                    )
                     .unwrap();
                 cpu.deallocate_workspace(loan).unwrap();
                 let counts = (books.claims(), books.releases());
@@ -2963,16 +3250,16 @@ mod tests {
             }
             if arithmetic == ActivationArithmetic::Float32 && budget != 0 {
                 assert_eq!(
-                    kernel.weight_cache.stats().0,
+                    kernel.node_state.cache.stats().0,
                     1,
                     "dense route must retain its admitted weight"
                 );
                 assert!(
-                    kernel.weight_cache.activity().1 > 0,
+                    kernel.node_state.cache.activity().1 > 0,
                     "dense positive control must exercise expansion"
                 );
             } else {
-                assert_eq!(kernel.weight_cache.activity(), (0, 0));
+                assert_eq!(kernel.node_state.cache.activity(), (0, 0));
             }
             drop(cpu);
             pool.trim_idle(u64::MAX).unwrap();
@@ -3104,9 +3391,10 @@ mod tests {
                                 n,
                                 format,
                                 packed_b_constant: constant,
-                                weight_identity: DenseWeightIdentity::default(),
-                                prepared_projection: std::cell::Cell::new(None),
-                                weight_cache: WeightCache::with_limit_and_memory(bytes, memory),
+                                prepared_projection: std::cell::RefCell::new(None),
+                                node_state: BlockNodeState::new(
+                                    WeightCache::with_limit_and_memory(bytes, memory),
+                                ),
                             };
                             let streamed = BlockQuantizedMatMulKernel {
                                 arithmetic: ActivationArithmetic::Float32,
@@ -3114,9 +3402,8 @@ mod tests {
                                 n,
                                 format,
                                 packed_b_constant: constant,
-                                weight_identity: DenseWeightIdentity::default(),
-                                prepared_projection: std::cell::Cell::new(None),
-                                weight_cache: WeightCache::with_limit(0),
+                                prepared_projection: std::cell::RefCell::new(None),
+                                node_state: BlockNodeState::new(WeightCache::with_limit(0)),
                             };
                             let mut packed = packed_for_format(format, 1, n, k);
                             let mut padded: Vec<_> =
@@ -3160,7 +3447,7 @@ mod tests {
                                         .all(|value| value.is_finite())
                                 );
                                 assert_eq!(
-                                    actual.weight_cache.activity(),
+                                    actual.node_state.cache.activity(),
                                     (0, 0),
                                     "refused projection must not decode any dense weight"
                                 );
@@ -3212,12 +3499,13 @@ mod tests {
             .unwrap();
         let view = weights.view();
         let resolved = concrete
-            .weight_identity
+            .node_state
+            .identity
             .resolve(&view, BlockFormat::Mxfp4, k, n, 0, None, || {
                 PackedByteSource::full(OP, &view)?.digest()
             })
             .unwrap();
-        let active = concrete.weight_cache.test_get(&resolved).unwrap();
+        let active = concrete.node_state.cache.test_get(&resolved).unwrap();
         second
             .execute_prepared(&[input.view(), weights.view()], &mut [actual.view_mut()])
             .unwrap();
@@ -3232,7 +3520,8 @@ mod tests {
                 .as_any()
                 .downcast_ref::<BlockQuantizedMatMulKernel>()
                 .unwrap()
-                .weight_cache
+                .node_state
+                .cache
                 .stats(),
             (0, 0),
             "an active reader prevents cross-cache eviction and forces row execution"
@@ -3298,9 +3587,8 @@ mod tests {
                 n,
                 format,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
-                weight_cache: WeightCache::with_limit(budget),
+                prepared_projection: std::cell::RefCell::new(None),
+                node_state: BlockNodeState::new(WeightCache::with_limit(budget)),
             };
             let dense = make(bytes);
             for budget in [bytes - 1, 0] {
@@ -3340,12 +3628,12 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(streamed.weight_cache.stats(), (0, 0));
-                assert_eq!(streamed.weight_cache.activity(), (0, 0));
-                assert_eq!(streamed.weight_identity.stats(), (0, 0));
+                assert_eq!(streamed.node_state.cache.stats(), (0, 0));
+                assert_eq!(streamed.node_state.cache.activity(), (0, 0));
+                assert_eq!(streamed.node_state.identity.stats(), (0, 0));
             }
-            assert_eq!(dense.weight_cache.stats(), (1, bytes));
-            assert_eq!(dense.weight_cache.activity().1, 1);
+            assert_eq!(dense.node_state.cache.stats(), (1, bytes));
+            assert_eq!(dense.node_state.cache.activity().1, 1);
         }
     }
 
@@ -3364,9 +3652,8 @@ mod tests {
                 n: 2,
                 format: BlockFormat::Mxfp4,
                 packed_b_constant: true,
-                weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
-                weight_cache: WeightCache::with_limit(0),
+                prepared_projection: std::cell::RefCell::new(None),
+                node_state: BlockNodeState::new(WeightCache::with_limit(0)),
             };
             let a = floats(&[2, 32], &[1.; 64]);
             let bias = floats(&[2], &[0.5, -0.5]);
@@ -3414,8 +3701,8 @@ mod tests {
                 .execute_prepared(&[a.view(), b, bias.view()], &mut [y.view_mut()])
                 .unwrap();
             assert_eq!(compute_values(&y, dtype), vec![33.5, 31.5, 33.5, 31.5]);
-            assert_eq!(kernel.weight_identity.stats(), (0, 0));
-            assert_eq!(kernel.weight_cache.activity(), (0, 0));
+            assert_eq!(kernel.node_state.identity.stats(), (0, 0));
+            assert_eq!(kernel.node_state.cache.activity(), (0, 0));
         }
     }
 
@@ -3427,9 +3714,8 @@ mod tests {
             n: 2,
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::with_limit(1024),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::with_limit(1024)),
         };
         let a = Owned::f32(&[0, 32], &[]);
         let b = Owned::u8(
@@ -3450,8 +3736,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("bias must have shape [2]"), "{error}");
-        assert_eq!(kernel.weight_identity.stats(), (0, 0));
-        assert_eq!(kernel.weight_cache.activity(), (0, 0));
+        assert_eq!(kernel.node_state.identity.stats(), (0, 0));
+        assert_eq!(kernel.node_state.cache.activity(), (0, 0));
     }
 
     #[test]
@@ -3487,9 +3773,8 @@ mod tests {
                     n,
                     format,
                     packed_b_constant: false,
-                    weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
-                    weight_cache: WeightCache::default(),
+                    prepared_projection: std::cell::RefCell::new(None),
+                    node_state: BlockNodeState::new(WeightCache::default()),
                 };
                 let mut expected = Owned::zeros(dtype, &[1, n]);
                 uncached
@@ -3505,9 +3790,8 @@ mod tests {
                     n,
                     format,
                     packed_b_constant: false,
-                    weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
-                    weight_cache: WeightCache::default(),
+                    prepared_projection: std::cell::RefCell::new(None),
+                    node_state: BlockNodeState::new(WeightCache::default()),
                 };
                 cached.set_constant_inputs(&[false, true]);
                 let hits_before = BLOCK_QUANT_MATMUL_CACHED_DENSE_TEST_HITS.load(Ordering::Relaxed);
@@ -3526,7 +3810,7 @@ mod tests {
                     .unwrap();
 
                 assert_eq!(
-                    cached.weight_cache.stats().0,
+                    cached.node_state.cache.stats().0,
                     1,
                     "{format:?}/{dtype:?} should reuse one cached dense matrix"
                 );
@@ -3571,9 +3855,8 @@ mod tests {
             n,
             format: BlockFormat::Mxfp4,
             packed_b_constant: true,
-            weight_identity: DenseWeightIdentity::default(),
-            prepared_projection: std::cell::Cell::new(None),
-            weight_cache: WeightCache::default(),
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::default()),
         };
         kernel.set_constant_inputs(&[false, true]);
 
@@ -3581,19 +3864,19 @@ mod tests {
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
             .unwrap();
-        let identity_after_first = kernel.weight_identity.stats();
-        let activity_after_first = kernel.weight_cache.activity();
+        let identity_after_first = kernel.node_state.identity.stats();
+        let activity_after_first = kernel.node_state.cache.activity();
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
             .unwrap();
 
         assert_eq!(
-            kernel.weight_cache.stats().0,
+            kernel.node_state.cache.stats().0,
             1,
             "constant packed_B should occupy one bounded dense cache entry across repeated calls"
         );
         assert_eq!(
-            kernel.weight_identity.stats(),
+            kernel.node_state.identity.stats(),
             identity_after_first,
             "a stable constant cache hit must not copy or hash packed_B again"
         );
@@ -3603,7 +3886,7 @@ mod tests {
             "the initial contiguous weight should be hashed once without materialization"
         );
         assert_eq!(
-            kernel.weight_cache.activity(),
+            kernel.node_state.cache.activity(),
             (activity_after_first.0 + 1, activity_after_first.1),
             "the repeated call must hit without another dense expansion"
         );
@@ -3875,9 +4158,8 @@ mod tests {
                 n: N,
                 format,
                 packed_b_constant: false,
-                weight_identity: DenseWeightIdentity::default(),
-                prepared_projection: std::cell::Cell::new(None),
-                weight_cache: WeightCache::default(),
+                prepared_projection: std::cell::RefCell::new(None),
+                node_state: BlockNodeState::new(WeightCache::default()),
             };
 
             let decode_start = Instant::now();

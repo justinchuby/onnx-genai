@@ -222,7 +222,10 @@ fn capture_pin_and_parent_loan_do_not_enroll_pending_capacity_as_idle() {
         "pinned release retains active ownership without polling"
     );
     executor.set_pin_workspace_lane(false);
-    executor.parent_workspace_policy = Some(WorkspaceReplacement::Allowed);
+    executor.parent_workspace_policy = Some(ParentWorkspacePolicy {
+        replacement: WorkspaceReplacement::Allowed,
+        floors: Default::default(),
+    });
     executor.release_workspaces().unwrap();
     assert_eq!(
         ep.completion_observations.load(Ordering::Relaxed),

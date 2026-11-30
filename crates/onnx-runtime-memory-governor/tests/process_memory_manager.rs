@@ -41,6 +41,7 @@ struct TestAllocator {
     allocations: AtomicU64,
     releases: AtomicU64,
     fail_allocate: AtomicBool,
+    refuse_backing: AtomicBool,
     release_behavior: Mutex<ReleaseBehavior>,
     live: Mutex<HashMap<usize, Layout>>,
 }
@@ -52,6 +53,7 @@ impl TestAllocator {
             allocations: AtomicU64::new(0),
             releases: AtomicU64::new(0),
             fail_allocate: AtomicBool::new(false),
+            refuse_backing: AtomicBool::new(false),
             release_behavior: Mutex::new(ReleaseBehavior::Complete),
             live: Mutex::new(HashMap::new()),
         })
@@ -92,6 +94,13 @@ impl Drop for TestAllocator {
 
 impl DeviceAllocator for TestAllocator {
     fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
+        if self.refuse_backing.load(Ordering::Acquire) {
+            return Err(MemoryError::BackingAllocationRefused {
+                tier: self.device.tier.name(),
+                requested: bytes as u64,
+                reason: "injected backing capacity refusal".into(),
+            });
+        }
         if self.fail_allocate.load(Ordering::Acquire) {
             return Err(MemoryError::AllocationFailed {
                 tier: self.device.tier.name(),
@@ -607,10 +616,8 @@ fn reserve_allocate_commit_and_publish_failures_roll_back_exactly() {
         .unwrap_err();
     assert!(matches!(
         allocation_error,
-        AllocationTransactionError::Step {
-            stage: "allocate",
-            ..
-        }
+        AllocationTransactionError::AllocationMemory { ref source }
+            if matches!(source, MemoryError::AllocationFailed { .. })
     ));
     assert_eq!(fixture.governor.used(Tier::Host), 0);
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
@@ -2789,7 +2796,29 @@ fn unsupported_range_releases_parent_surplus_before_minimum_admission() {
     assert_eq!(owner.len(), 16);
     assert_eq!(governor.calls.load(Ordering::SeqCst), 1);
     assert_eq!(manager.process_used(Tier::Host), 16);
-    pool.recycle_completed(owner).unwrap();
+    let identity = owner.identity();
+    let mut owner = Some(owner);
+    assert!(
+        !pool
+            .try_upgrade(
+                &mut owner,
+                onnx_runtime_memory_governor::TightWorkspaceRequest::new(
+                    64,
+                    16,
+                    MemoryRole::Workspace { step_scoped: true }
+                )
+                .unwrap(),
+            )
+            .unwrap()
+    );
+    assert_eq!(owner.as_ref().unwrap().identity(), identity);
+    assert_eq!(
+        governor.calls.load(Ordering::SeqCst),
+        1,
+        "optional admission must not invoke mandatory reserve when range admission is unsupported"
+    );
+    assert_eq!(manager.process_used(Tier::Host), 16);
+    pool.recycle_completed(owner.take().unwrap()).unwrap();
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(governor.used(Tier::Host), 0);
@@ -2901,4 +2930,126 @@ fn range_capacity_refusal_drops_surplus_before_minimum_only_pressure() {
     assert!(owner.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
     assert_eq!(fixture.governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn optional_workspace_retains_old_owner_and_charges_complete_candidate() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        64,
+        ProcessMemoryLimits {
+            host_bytes: 64,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let role = MemoryRole::Workspace { step_scoped: true };
+    let old = binding
+        .allocate_host_workspace(CapacityRange::exact(16), 16, role, fixture.holder.clone())
+        .unwrap();
+    let identity = old.identity();
+    // A 64-byte candidate cannot fit alongside the live 16-byte mandatory owner.
+    assert!(
+        binding
+            .try_allocate_host_workspace(CapacityRange::exact(64), 16, role, fixture.holder.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(old.identity(), identity);
+    assert_eq!(fixture.governor.used(Tier::Host), 16);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    let candidate = binding
+        .try_allocate_host_workspace(CapacityRange::exact(48), 16, role, fixture.holder.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.len(), 48);
+    assert_ne!(candidate.identity(), identity);
+    assert_eq!(fixture.governor.used(Tier::Host), 64);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 64);
+    assert_eq!(fixture.manager.snapshot().unwrap().allocations.len(), 2);
+    assert!(old.release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 48);
+    assert!(candidate.release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn optional_workspace_only_swallows_known_backing_refusal() {
+    let fixture = Fixture::new(DeviceKey::HOST, 64, ProcessMemoryLimits::UNLIMITED);
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let role = MemoryRole::Workspace { step_scoped: true };
+    let old = binding
+        .allocate_host_workspace(CapacityRange::exact(16), 16, role, fixture.holder.clone())
+        .unwrap();
+    fixture
+        .allocator
+        .refuse_backing
+        .store(true, Ordering::Release);
+    assert!(
+        binding
+            .try_allocate_host_workspace(CapacityRange::exact(32), 16, role, fixture.holder.clone())
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .allocator
+        .refuse_backing
+        .store(false, Ordering::Release);
+    fixture
+        .allocator
+        .fail_allocate
+        .store(true, Ordering::Release);
+    let error = binding
+        .try_allocate_host_workspace(CapacityRange::exact(32), 16, role, fixture.holder.clone())
+        .unwrap_err();
+    assert!(
+        matches!(error, AllocationTransactionError::AllocationMemory { ref source } if matches!(source, MemoryError::AllocationFailed { .. }))
+    );
+    assert!(error.to_string().contains("injected allocation failure"));
+    assert!(matches!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<MemoryError>(),
+        Some(MemoryError::AllocationFailed { .. })
+    ));
+    assert_eq!(fixture.governor.used(Tier::Host), 16);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    assert_eq!(fixture.manager.snapshot().unwrap().allocations.len(), 1);
+    assert!(old.release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn optional_upgrade_keeps_new_owner_when_old_release_is_quarantined() {
+    let fixture = Fixture::new(DeviceKey::HOST, 64, ProcessMemoryLimits::UNLIMITED);
+    let pool = onnx_runtime_memory_governor::HostWorkspacePool::new(
+        &fixture.manager,
+        &fixture.authority,
+        fixture.manager.bind_registered(&fixture.mechanism).unwrap(),
+    )
+    .unwrap();
+    let role = MemoryRole::Workspace { step_scoped: true };
+    let mut owner = Some(pool.checkout(CapacityRange::exact(16), 16, role).unwrap());
+    let original = owner.as_ref().unwrap().identity();
+    fixture.allocator.quarantine();
+    let error = pool
+        .try_upgrade(
+            &mut owner,
+            onnx_runtime_memory_governor::TightWorkspaceRequest::new(32, 16, role).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        onnx_runtime_memory_governor::WorkspacePoolError::IncompleteRelease { .. }
+    ));
+    assert_ne!(owner.as_ref().unwrap().identity(), original);
+    assert_eq!(owner.as_ref().unwrap().len(), 32);
+    assert_eq!(fixture.governor.used(Tier::Host), 48);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 48);
+    assert_eq!(fixture.manager.snapshot().unwrap().allocations.len(), 2);
+    // Both releases refuse; neither may manufacture a capacity refund.
+    assert!(!owner.take().unwrap().release_now().unwrap().is_complete());
+    assert_eq!(fixture.governor.used(Tier::Host), 48);
+    fixture.allocator.cleanup();
 }

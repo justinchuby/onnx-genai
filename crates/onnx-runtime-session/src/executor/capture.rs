@@ -518,7 +518,8 @@ impl Executor {
                 )
             })
             .collect();
-        self.workspace_preparation_memo = None;
+        self.workspace_collection_memo = None;
+        self.workspace_refresh.invalidate();
         self.capacity_pinned_kv_symbols = pinned;
         if std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_ok() {
             eprintln!(
@@ -751,7 +752,7 @@ impl Executor {
                 "kernel has not been warmed for the requested capture shape",
             ));
         };
-        kernel_capture_decline(plan.node_id, node, kernel.kernel.as_ref())
+        kernel_capture_decline(plan.node_id, node, kernel.kernel())
     }
 
     /// Partition the plan into maximal contiguous captured segments separated by
@@ -862,7 +863,7 @@ impl Executor {
                     plan.node_id.0
                 ))
             })?;
-            kernels.push(kernel.kernel.as_ref());
+            kernels.push(kernel.kernel());
         }
         Ok(kernels)
     }

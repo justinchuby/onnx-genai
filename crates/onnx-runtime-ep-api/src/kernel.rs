@@ -791,12 +791,259 @@ impl WorkspacePreparation {
     }
 }
 
+/// A complete positive physical minimum for Host resource admission. Optional
+/// packing must be considered only after required workspace and weights fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostAdmissionRequirement {
+    requirement: WorkspaceRequirement,
+    layout: std::alloc::Layout,
+}
+impl HostAdmissionRequirement {
+    pub fn new(requirement: WorkspaceRequirement) -> Result<Self> {
+        let invalid = || {
+            crate::EpError::KernelFailed(format!(
+                "Host resource admission requires positive exact addressable workspace with valid alignment, got {requirement:?}; declare the physical minimum before optional packing"
+            ))
+        };
+        if requirement.capacity.minimum() == 0
+            || requirement.capacity.minimum() != requirement.capacity.preferred()
+        {
+            return Err(invalid());
+        }
+        let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| invalid())?;
+        let layout = std::alloc::Layout::from_size_align(bytes, requirement.alignment)
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            requirement,
+            layout,
+        })
+    }
+    pub const fn requirement(self) -> WorkspaceRequirement {
+        self.requirement
+    }
+
+    fn offer(
+        self,
+        view: Option<WorkspaceView>,
+        target: Option<Self>,
+    ) -> Result<HostWorkspaceOffer> {
+        crate::WorkspaceLayout::new([self.layout])?.bind(view)?;
+        let bytes = view.map_or(0, WorkspaceView::bytes);
+        Ok(HostWorkspaceOffer {
+            bytes,
+            tight_target: target.filter(|target| bytes > target.layout.size()),
+        })
+    }
+}
+
+/// Caller-owned mandatory bounds for this entire shared execution lane and
+/// lifetime, excluding preferred capacity and historical retained backing.
+/// Unknown downstream requirements prohibit retirement, not ordinary hits or
+/// weight admission against the current owner. Refresh with the scope's normal
+/// shape/context/binding/kernel invalidation; never scan payloads here.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkspaceTightFloor {
+    Known(WorkspaceRequirement),
+    /// Known demand still participates in Fit, but incomplete scope knowledge
+    /// or a borrowed/pinned owner prevents retirement by this execution.
+    Retained(WorkspaceRequirement),
+    Unresolved,
+}
+impl WorkspaceTightFloor {
+    /// Restrict permission while preserving every known enclosing requirement.
+    /// Unknown demand never becomes known through this operation.
+    pub fn without_retirement(self) -> Self {
+        match self {
+            Self::Known(bound) | Self::Retained(bound) => Self::Retained(bound),
+            Self::Unresolved => Self::Unresolved,
+        }
+    }
+
+    /// Combine local and enclosing lower bounds for a borrowed lane. A child
+    /// can retain additional known demand but can never create retirement
+    /// permission, including when the enclosing future demand is unknown.
+    pub fn within_borrowed_scope(self, enclosing: Self) -> Result<Self> {
+        let mut combined: Option<WorkspaceRequirement> = None;
+        for source in [self, enclosing] {
+            let bound = match source {
+                Self::Known(bound) | Self::Retained(bound) => bound,
+                Self::Unresolved => continue,
+            };
+            if usize::try_from(bound.capacity.minimum())
+                .ok()
+                .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, bound.alignment).ok())
+                .is_none()
+            {
+                return Err(crate::EpError::KernelFailed(format!(
+                    "borrowed workspace floor {bound:?} has an unaddressable mandatory layout; preserve addressable minima and power-of-two alignment"
+                )));
+            }
+            if let Some(previous) = combined {
+                if previous.lifetime != bound.lifetime {
+                    return Err(crate::EpError::KernelFailed(format!(
+                        "cannot combine borrowed workspace floors {:?} and {:?}; keep persistent and step lanes separate",
+                        previous.lifetime, bound.lifetime
+                    )));
+                }
+                combined = Some(WorkspaceRequirement {
+                    capacity: crate::CapacityRange::exact(
+                        previous.capacity.minimum().max(bound.capacity.minimum()),
+                    ),
+                    alignment: previous.alignment.max(bound.alignment),
+                    ..previous
+                });
+            } else {
+                combined = Some(WorkspaceRequirement {
+                    capacity: crate::CapacityRange::exact(bound.capacity.minimum()),
+                    ..bound
+                });
+            }
+        }
+        Ok(combined.map_or(Self::Unresolved, Self::Retained))
+    }
+
+    fn target(self, minimum: HostAdmissionRequirement) -> Result<Option<HostAdmissionRequirement>> {
+        let floor = match self {
+            Self::Known(bound) | Self::Retained(bound) => bound,
+            Self::Unresolved => return Ok(None),
+        };
+        let requirement = minimum.requirement;
+        if floor.lifetime != requirement.lifetime || !floor.alignment.is_power_of_two() {
+            return Err(crate::EpError::KernelFailed(format!(
+                "execution workspace floor {floor:?} is incompatible with kernel minimum {requirement:?}; provide this lane's lifetime and valid mandatory alignment, separately from the other lifetime"
+            )));
+        }
+        HostAdmissionRequirement::new(WorkspaceRequirement {
+            capacity: crate::CapacityRange::exact(
+                floor.capacity.minimum().max(requirement.capacity.minimum()),
+            ),
+            alignment: floor.alignment.max(requirement.alignment),
+            lifetime: requirement.lifetime,
+        })
+        .map(Some)
+    }
+}
+
+/// Physical capacity only: no workspace address can survive relocation through
+/// a Host admission callback.
+#[derive(Clone, Copy, Debug)]
+pub struct HostWorkspaceOffer {
+    bytes: usize,
+    tight_target: Option<HostAdmissionRequirement>,
+}
+impl HostWorkspaceOffer {
+    /// A smaller, caller-proven mandatory target for the whole shared lane.
+    /// None means retain the current owner on capacity refusal.
+    pub const fn tight_target(self) -> Option<HostAdmissionRequirement> {
+        self.tight_target
+    }
+    pub const fn bytes(self) -> usize {
+        self.bytes
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAdmissionAttempt {
+    CurrentOwner,
+    TightMinimum,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAdmissionDecision {
+    Ready,
+    /// Required resources are owned; optionally upgrade the operation scratch.
+    ReadyWithPreference(HostAdmissionRequirement),
+    RetryTightMinimum,
+}
+
+/// One owner operation. Fit retains existing peak backing; Tight is a cold
+/// physical replacement, never ordinary recycling or a request per panel.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkspaceAdmissionRequest {
+    Fit(WorkspaceRequirement),
+    Tight(HostAdmissionRequirement),
+    /// Best effort only. Refusal returns the current valid minimum view.
+    Upgrade {
+        minimum: HostAdmissionRequirement,
+        preferred: HostAdmissionRequirement,
+    },
+}
+
+/// Keeps staged resource ownership scoped through all checks and the actual
+/// kernel execution. No heap allocation is added for this cleanup guard.
+/// The caller holds exclusive kernel and workspace ownership until Drop.
+pub struct ResolvedWorkspace<'k> {
+    requirement: WorkspaceRequirement,
+    view: Option<WorkspaceView>,
+    host: Option<&'k dyn Kernel>,
+}
+impl ResolvedWorkspace<'_> {
+    pub const fn requirement(&self) -> WorkspaceRequirement {
+        self.requirement
+    }
+    pub const fn view(&self) -> Option<WorkspaceView> {
+        self.view
+    }
+    fn upgrade<E: From<crate::EpError>>(
+        mut self,
+        minimum: HostAdmissionRequirement,
+        preferred: HostAdmissionRequirement,
+        prepare: &mut impl FnMut(
+            WorkspaceAdmissionRequest,
+        ) -> std::result::Result<Option<WorkspaceView>, E>,
+    ) -> std::result::Result<Self, E> {
+        if minimum.requirement.lifetime != preferred.requirement.lifetime {
+            return Err(crate::EpError::KernelFailed("optional Host workspace preference changes the mandatory lifetime; use the same execution lane for both layouts".into()).into());
+        }
+        let requirement = WorkspaceRequirement {
+            capacity: crate::CapacityRange::exact(
+                minimum
+                    .requirement
+                    .capacity
+                    .minimum()
+                    .max(preferred.requirement.capacity.minimum()),
+            ),
+            alignment: minimum
+                .requirement
+                .alignment
+                .max(preferred.requirement.alignment),
+            lifetime: minimum.requirement.lifetime,
+        };
+        // Both requirements are individually valid; their combined rounding
+        // may overflow. This declines only the optional optimization.
+        let Ok(preferred) = HostAdmissionRequirement::new(requirement) else {
+            return Ok(self);
+        };
+        if crate::WorkspaceLayout::new([preferred.layout])?
+            .bind(self.view)
+            .is_ok()
+        {
+            return Ok(self);
+        }
+        let previous_bytes = self.view.map_or(0, WorkspaceView::bytes);
+        self.view = prepare(WorkspaceAdmissionRequest::Upgrade { minimum, preferred })?;
+        minimum.offer(self.view, None)?;
+        if self.view.map_or(0, WorkspaceView::bytes) < previous_bytes {
+            return Err(crate::EpError::KernelFailed("optional Host workspace upgrade shrank the existing physical lane; retain its complete capacity on both success and refusal".into()).into());
+        }
+        Ok(self)
+    }
+}
+impl Drop for ResolvedWorkspace<'_> {
+    fn drop(&mut self) {
+        if let Some(kernel) = self.host {
+            kernel.discard_host_workspace_admission();
+        }
+    }
+}
+
 /// Execution preparation either has a complete requirement or needs one real
 /// prefix binding before it can choose its final layout/algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceExecutionPreparation {
     Ready(WorkspaceRequirement),
     Bind(WorkspaceRequirement),
+    /// Inputs-aware, synchronous Host resource admission after the physical
+    /// minimum is owned. This is deliberately separate from geometry-only Bind.
+    HostAdmission(HostAdmissionRequirement),
 }
 
 impl WorkspaceExecutionPreparation {
@@ -805,10 +1052,94 @@ impl WorkspaceExecutionPreparation {
     pub fn require_ready(self) -> Result<WorkspaceRequirement> {
         match self {
             Self::Ready(requirement) => Ok(requirement),
+            Self::HostAdmission(_) => Err(crate::EpError::KernelFailed("workspace requires synchronous Host resource admission; use resolve_execution and hold its cleanup guard through kernel execution".into())),
             Self::Bind(_) => Err(crate::EpError::KernelFailed(
                 "workspace planning requires a real prefix binding; use WorkspaceExecutionPreparation::resolve with the caller's workspace owner before executing".into(),
             )),
         }
+    }
+
+    /// Resolve one execution. Host callbacks may own cache readers or admitted
+    /// build tickets, never workspace/input references. At most one Tight retry
+    /// is permitted. The returned guard must remain live through execute,
+    /// including validation failures and unwind after this method returns.
+    pub fn resolve_execution<'k, E: From<crate::EpError>>(
+        self,
+        kernel: &'k dyn Kernel,
+        inputs: &[TensorView<'_>],
+        host: Option<crate::provider::HostWorkspaceExecutionProof>,
+        floor: WorkspaceTightFloor,
+        mut prepare: impl FnMut(
+            WorkspaceAdmissionRequest,
+        ) -> std::result::Result<Option<WorkspaceView>, E>,
+    ) -> std::result::Result<ResolvedWorkspace<'k>, E> {
+        let Self::HostAdmission(minimum) = self else {
+            let (requirement, view) = self.resolve(kernel, |requirement| {
+                prepare(WorkspaceAdmissionRequest::Fit(requirement))
+            })?;
+            return Ok(ResolvedWorkspace {
+                requirement,
+                view,
+                host: None,
+            });
+        };
+        let mut resolved = ResolvedWorkspace {
+            requirement: minimum.requirement,
+            view: None,
+            host: Some(kernel),
+        };
+        let _proof = host.ok_or_else(|| crate::EpError::KernelFailed("Host resource admission requires explicit synchronous Host execution and cold workspace support; device capture/ordered execution must use its own preparation protocol".into()))?;
+        for (index, input) in inputs.iter().enumerate() {
+            if !input.is_absent() && !input.device.is_host_accessible() {
+                return Err(crate::EpError::KernelFailed(format!("Host resource admission input {index} is on {:?}; bind Host inputs explicitly before reading resource identities", input.device)).into());
+            }
+        }
+        let scope_floor = floor.target(minimum)?;
+        let required = scope_floor.unwrap_or(minimum);
+        let target = if matches!(floor, WorkspaceTightFloor::Known(_)) {
+            scope_floor
+        } else {
+            None
+        };
+        resolved.requirement = required.requirement;
+        resolved.view = prepare(WorkspaceAdmissionRequest::Fit(required.requirement))?;
+        let offer = required.offer(resolved.view, target)?;
+        match kernel.prepare_host_workspace_admission(
+            inputs,
+            offer,
+            HostAdmissionAttempt::CurrentOwner,
+        )? {
+            HostAdmissionDecision::Ready => return Ok(resolved),
+            HostAdmissionDecision::ReadyWithPreference(preferred) => {
+                return resolved.upgrade(required, preferred, &mut prepare);
+            }
+            HostAdmissionDecision::RetryTightMinimum if offer.tight_target().is_none() => {
+                return Err(crate::EpError::KernelFailed("Host resource admission requested tight replacement without oversized backing above a proven execution floor; retain the owner and choose a funded fallback when downstream demand is unresolved or the mandatory floor already fills it".into()).into());
+            }
+            HostAdmissionDecision::RetryTightMinimum => {}
+        }
+        let target = offer
+            .tight_target()
+            .expect("retry guard proves a smaller execution target");
+        resolved.view = prepare(WorkspaceAdmissionRequest::Tight(target))?;
+        let offer = target.offer(resolved.view, None)?;
+        if offer.bytes() != target.layout.size() {
+            return Err(crate::EpError::KernelFailed(format!("Host tight replacement returned {} bytes for exact minimum {}; retire oversized backing and return the exact physical owner", offer.bytes(), target.layout.size())).into());
+        }
+        match kernel.prepare_host_workspace_admission(
+            inputs,
+            offer,
+            HostAdmissionAttempt::TightMinimum,
+        )? {
+            HostAdmissionDecision::Ready => {}
+            HostAdmissionDecision::ReadyWithPreference(preferred) => {
+                return resolved.upgrade(target, preferred, &mut prepare);
+            }
+            HostAdmissionDecision::RetryTightMinimum => {
+                return Err(crate::EpError::KernelFailed("Host resource admission attempted a second tight retry; select a funded minimum algorithm after the single permitted cold replacement".into()).into());
+            }
+        }
+        Ok(resolved)
     }
 
     /// Resolve through the caller's existing owner. Ready plans have one
@@ -840,6 +1171,7 @@ impl WorkspaceExecutionPreparation {
         };
         match self {
             Self::Ready(requirement) => Ok((requirement, admit(requirement)?)),
+            Self::HostAdmission(_) => Err(crate::EpError::KernelFailed("geometry-only workspace resolution cannot admit Host resources; use resolve_execution with an explicit synchronous Host execution proof".into()).into()),
             Self::Bind(prefix) => {
                 if prefix.alignment == 0 || !prefix.alignment.is_power_of_two() {
                     return Err(crate::EpError::KernelFailed(format!(
@@ -1318,6 +1650,23 @@ pub trait Kernel: Send + KernelType {
         .require_ready()
         .map(WorkspaceExecutionPreparation::Ready)
     }
+
+    /// Own Host cache readers/admission tickets for this execution. This may
+    /// inspect current Host inputs but cannot retain views or workspace addresses.
+    /// RetryTightMinimum is allowed only after capacity refusal and must not
+    /// retain an admitted ticket. Geometry-only Bind remains payload-free.
+    fn prepare_host_workspace_admission(
+        &self,
+        _inputs: &[TensorView<'_>],
+        _offer: HostWorkspaceOffer,
+        _attempt: HostAdmissionAttempt,
+    ) -> Result<HostAdmissionDecision> {
+        Err(crate::EpError::KernelFailed("kernel requested Host resource admission without an admission hook; implement prepare_host_workspace_admission or declare Ready/Bind workspace".into()))
+    }
+
+    /// Idempotently drop pending owned admission state on every exit path.
+    /// Called while kernel execution is still exclusive. Must not panic.
+    fn discard_host_workspace_admission(&self) {}
 
     /// Refine one staged Bind plan using an admitted prefix. The final owner
     /// may move; preserve the prefix's layout/alignment contract and return a
@@ -2259,5 +2608,778 @@ mod bound_workspace_tests {
             .resolve::<crate::EpError>(&kernel, |_| panic!("empty range must not admit"))
             .unwrap();
         assert!(view.is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_admission_tests {
+    use super::*;
+    use crate::provider::{
+        HostWorkspaceExecutionProof, SynchronousHostWorkspace, WorkspaceAllocation,
+    };
+    use std::cell::{Cell, RefCell};
+
+    struct HostService;
+    impl SynchronousHostWorkspace for HostService {
+        fn try_upgrade(
+            &self,
+            _: &mut Option<WorkspaceAllocation>,
+            _: u64,
+            _: usize,
+            _: onnx_runtime_memory_api::MemoryRole,
+        ) -> Result<bool> {
+            panic!("resolver tests supply their own owner callback")
+        }
+        fn replace_tight(
+            &self,
+            _: &mut Option<WorkspaceAllocation>,
+            _: u64,
+            _: usize,
+            _: onnx_runtime_memory_api::MemoryRole,
+        ) -> Result<WorkspaceAllocation> {
+            panic!("resolver tests supply their own owner callback")
+        }
+    }
+    fn proof() -> Option<HostWorkspaceExecutionProof> {
+        Some(HostService.execution_proof())
+    }
+    fn demand() -> HostAdmissionRequirement {
+        HostAdmissionRequirement::new(WorkspaceRequirement {
+            capacity: crate::CapacityRange::exact(16),
+            alignment: 16,
+            lifetime: WorkspaceLifetime::StepScoped,
+        })
+        .unwrap()
+    }
+    #[derive(Default)]
+    struct Probe {
+        attempts: RefCell<Vec<(HostAdmissionAttempt, usize)>>,
+        pending: Cell<bool>,
+        cleanup: Cell<usize>,
+        retry: bool,
+        preference: Option<HostAdmissionRequirement>,
+        second_retry: bool,
+        respect_floor: bool,
+        fail: bool,
+    }
+    impl Kernel for Probe {
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> Result<()> {
+            assert!(
+                self.pending.replace(false),
+                "execution must consume the current prepared state"
+            );
+            Ok(())
+        }
+        fn prepare_host_workspace_admission(
+            &self,
+            _: &[TensorView],
+            offer: HostWorkspaceOffer,
+            attempt: HostAdmissionAttempt,
+        ) -> Result<HostAdmissionDecision> {
+            self.attempts.borrow_mut().push((attempt, offer.bytes()));
+            if self.fail {
+                return Err(crate::EpError::KernelFailed(
+                    "injected Host admission failure".into(),
+                ));
+            }
+            if ((self.retry && attempt == HostAdmissionAttempt::CurrentOwner) || self.second_retry)
+                && (!self.respect_floor || offer.tight_target().is_some())
+            {
+                return Ok(HostAdmissionDecision::RetryTightMinimum);
+            }
+            assert!(!self.pending.replace(true));
+            Ok(self.preference.map_or(
+                HostAdmissionDecision::Ready,
+                HostAdmissionDecision::ReadyWithPreference,
+            ))
+        }
+        fn discard_host_workspace_admission(&self) {
+            self.pending.set(false);
+            self.cleanup.set(self.cleanup.get() + 1);
+        }
+    }
+    fn view(backing: &mut [u128], bytes: usize) -> Option<WorkspaceView> {
+        Some(WorkspaceView::new(
+            crate::DevicePtrMut(backing.as_mut_ptr().cast()),
+            bytes,
+        ))
+    }
+    #[test]
+    fn borrowed_floor_combination_preserves_bounds_and_never_promotes_unknown_parent() {
+        let local = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(8, 512).unwrap(),
+            ..demand().requirement()
+        });
+        let parent = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(64, 1024).unwrap(),
+            alignment: 32,
+            ..demand().requirement()
+        });
+        for enclosing in [parent, parent.without_retirement()] {
+            let inherited = local.within_borrowed_scope(enclosing).unwrap();
+            let WorkspaceTightFloor::Retained(bound) = inherited else {
+                panic!("a borrowed floor never authorizes retirement")
+            };
+            assert_eq!(bound.capacity, crate::CapacityRange::exact(64));
+            assert_eq!(bound.alignment, 32);
+            let nested = local.within_borrowed_scope(inherited).unwrap();
+            assert!(
+                matches!(nested,WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==64)
+            );
+        }
+        assert!(
+            matches!(local.within_borrowed_scope(WorkspaceTightFloor::Unresolved).unwrap(),WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==8)
+        );
+        assert!(
+            matches!(WorkspaceTightFloor::Unresolved.within_borrowed_scope(parent).unwrap(),WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum()==64)
+        );
+        assert!(matches!(
+            WorkspaceTightFloor::Unresolved
+                .within_borrowed_scope(WorkspaceTightFloor::Unresolved)
+                .unwrap(),
+            WorkspaceTightFloor::Unresolved
+        ));
+        let wrong = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            lifetime: WorkspaceLifetime::SessionPersistent,
+            ..demand().requirement()
+        });
+        assert!(
+            local
+                .within_borrowed_scope(wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("lanes separate")
+        );
+        let invalid = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            alignment: 3,
+            ..demand().requirement()
+        });
+        assert!(local.within_borrowed_scope(invalid).is_err());
+    }
+
+    #[test]
+    fn retained_enclosing_floor_raises_fit_without_authorizing_retirement() {
+        #[repr(align(64))]
+        struct Aligned([u128; 8]);
+        let mut backing = Aligned([0; 8]);
+        let kernel = Probe {
+            retry: true,
+            respect_floor: true,
+            ..Default::default()
+        };
+        let floor = WorkspaceTightFloor::Known(WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(64, 1024).unwrap(),
+            alignment: 32,
+            ..demand().requirement()
+        })
+        .without_retirement();
+        let mut calls = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(&kernel, &[], proof(), floor, |request| {
+                let WorkspaceAdmissionRequest::Fit(requirement) = request else {
+                    panic!("borrowed or pinned owner cannot authorize physical replacement")
+                };
+                assert_eq!(requirement.capacity, crate::CapacityRange::exact(64));
+                assert_eq!(requirement.alignment, 32);
+                calls += 1;
+                Ok(view(&mut backing.0, 128))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            resolved.requirement().capacity,
+            crate::CapacityRange::exact(64)
+        );
+        assert_eq!(
+            *kernel.attempts.borrow(),
+            [(HostAdmissionAttempt::CurrentOwner, 128)]
+        );
+        assert!(matches!(
+            WorkspaceTightFloor::Unresolved.without_retirement(),
+            WorkspaceTightFloor::Unresolved
+        ));
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+
+    #[test]
+    fn optional_upgrade_runs_after_admission_and_preserves_minimum_on_refusal() {
+        for upgraded in [false, true] {
+            let preference = HostAdmissionRequirement::new(WorkspaceRequirement {
+                capacity: crate::CapacityRange::exact(64),
+                ..demand().requirement()
+            })
+            .unwrap();
+            let kernel = Probe {
+                preference: Some(preference),
+                ..Default::default()
+            };
+            let mut minimum = [0u128; 1];
+            let mut preferred = [0u128; 4];
+            let mut requests = 0;
+            let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    proof(),
+                    WorkspaceTightFloor::Known(demand().requirement()),
+                    |request| {
+                        requests += 1;
+                        match request {
+                            WorkspaceAdmissionRequest::Fit(_) => {
+                                assert!(!kernel.pending.get());
+                                Ok(view(&mut minimum, 16))
+                            }
+                            WorkspaceAdmissionRequest::Upgrade {
+                                minimum: required,
+                                preferred: target,
+                            } => {
+                                assert!(
+                                    kernel.pending.get(),
+                                    "weight/resource ticket must precede upgrade"
+                                );
+                                assert_eq!(required.requirement(), demand().requirement());
+                                assert_eq!(target.requirement().capacity.minimum(), 64);
+                                Ok(if upgraded {
+                                    view(&mut preferred, 64)
+                                } else {
+                                    view(&mut minimum, 16)
+                                })
+                            }
+                            WorkspaceAdmissionRequest::Tight(_) => {
+                                panic!("no tight retry requested")
+                            }
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(requests, 2);
+            assert_eq!(
+                resolved.view().unwrap().bytes(),
+                if upgraded { 64 } else { 16 }
+            );
+            assert_eq!(
+                kernel.attempts.borrow().len(),
+                1,
+                "upgrade must not re-admit weights"
+            );
+            assert!(kernel.pending.get());
+            drop(resolved);
+            assert_eq!(kernel.cleanup.get(), 1);
+            assert!(!kernel.pending.get());
+        }
+    }
+
+    #[test]
+    fn sufficient_bytes_with_insufficient_pointer_alignment_still_requests_upgrade() {
+        #[repr(align(64))]
+        struct Aligned([u8; 192]);
+        let preference = HostAdmissionRequirement::new(WorkspaceRequirement {
+            capacity: crate::CapacityRange::exact(64),
+            alignment: 64,
+            ..demand().requirement()
+        })
+        .unwrap();
+        let kernel = Probe {
+            preference: Some(preference),
+            ..Default::default()
+        };
+        let mut backing = Aligned([0; 192]);
+        // SAFETY: the offset remains inside the fixed live backing; 128 bytes fit.
+        let pointer = unsafe { backing.0.as_mut_ptr().add(16) };
+        let mut upgrades = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                proof(),
+                WorkspaceTightFloor::Unresolved,
+                |request| {
+                    if matches!(request, WorkspaceAdmissionRequest::Upgrade { .. }) {
+                        upgrades += 1;
+                    }
+                    Ok(Some(WorkspaceView::new(
+                        crate::DevicePtrMut(pointer.cast()),
+                        128,
+                    )))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            upgrades, 1,
+            "capacity alone cannot satisfy a preferred layout"
+        );
+        assert_eq!(resolved.view().unwrap().ptr().0, pointer.cast());
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+
+    #[test]
+    fn already_fitting_preference_skips_owner_callback() {
+        let kernel = Probe {
+            preference: Some(demand()),
+            ..Default::default()
+        };
+        let mut backing = [0u128; 4];
+        let mut calls = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                proof(),
+                WorkspaceTightFloor::Unresolved,
+                |request| {
+                    assert!(matches!(request, WorkspaceAdmissionRequest::Fit(_)));
+                    calls += 1;
+                    Ok(view(&mut backing, 64))
+                },
+            )
+            .unwrap();
+        assert_eq!(calls, 1);
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+
+    #[test]
+    fn optional_upgrade_failure_cleans_ticket_and_rejects_shrinking_owner() {
+        for shrink in [false, true] {
+            let preference = HostAdmissionRequirement::new(WorkspaceRequirement {
+                capacity: crate::CapacityRange::exact(128),
+                ..demand().requirement()
+            })
+            .unwrap();
+            let kernel = Probe {
+                preference: Some(preference),
+                ..Default::default()
+            };
+            let mut backing = [0u128; 4];
+            let result = WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    proof(),
+                    WorkspaceTightFloor::Unresolved,
+                    |request| match request {
+                        WorkspaceAdmissionRequest::Fit(_) => Ok(view(&mut backing, 64)),
+                        WorkspaceAdmissionRequest::Upgrade { .. } if shrink => {
+                            Ok(view(&mut backing, 16))
+                        }
+                        WorkspaceAdmissionRequest::Upgrade { .. } => {
+                            Err(crate::EpError::KernelFailed(
+                                "injected optional context failure".into(),
+                            ))
+                        }
+                        WorkspaceAdmissionRequest::Tight(_) => panic!("no tight retry requested"),
+                    },
+                );
+            assert!(result.is_err());
+            assert_eq!(kernel.cleanup.get(), 1);
+            assert!(!kernel.pending.get());
+        }
+    }
+
+    #[test]
+    fn tight_retry_uses_physical_offers_and_keeps_cleanup_through_execute() {
+        let kernel = Probe {
+            retry: true,
+            ..Default::default()
+        };
+        let mut large = [0u128; 4];
+        let mut tight = [0u128; 1];
+        let mut calls = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                proof(),
+                WorkspaceTightFloor::Known(demand().requirement()),
+                |request| {
+                    calls += 1;
+                    match request {
+                        WorkspaceAdmissionRequest::Fit(req) => {
+                            assert_eq!(req, demand().requirement());
+                            Ok(view(&mut large, 64))
+                        }
+                        WorkspaceAdmissionRequest::Upgrade { .. } => {
+                            panic!("no preference requested")
+                        }
+                        WorkspaceAdmissionRequest::Tight(req) => {
+                            assert_eq!(req, demand());
+                            Ok(view(&mut tight, 16))
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            *kernel.attempts.borrow(),
+            [
+                (HostAdmissionAttempt::CurrentOwner, 64),
+                (HostAdmissionAttempt::TightMinimum, 16)
+            ]
+        );
+        assert_eq!(resolved.view().unwrap().ptr().0, tight.as_mut_ptr().cast());
+        assert_eq!(kernel.cleanup.get(), 0);
+        assert!(kernel.pending.get());
+        kernel
+            .execute_with_workspace(&[], &mut [], resolved.view())
+            .unwrap();
+        assert!(!kernel.pending.get());
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+    #[test]
+    fn owned_preparation_cleans_on_post_resolve_error_and_unwind() {
+        for panic_after_resolve in [false, true] {
+            let kernel = Probe::default();
+            let mut backing = [0u128; 1];
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    let _resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+                        .resolve_execution::<crate::EpError>(
+                        &kernel,
+                        &[],
+                        proof(),
+                        WorkspaceTightFloor::Known(demand().requirement()),
+                        |_| Ok(view(&mut backing, 16)),
+                    )?;
+                    assert!(kernel.pending.get());
+                    if panic_after_resolve {
+                        panic!("injected post-admission unwind");
+                    }
+                    Err(crate::EpError::KernelFailed(
+                        "injected output validation failure".into(),
+                    ))
+                }));
+            if panic_after_resolve {
+                assert!(result.is_err())
+            } else {
+                assert!(result.unwrap().is_err())
+            }
+            assert!(!kernel.pending.get());
+            assert_eq!(kernel.cleanup.get(), 1);
+        }
+        for fail_admission in [false, true] {
+            let kernel = Probe {
+                fail: fail_admission,
+                ..Default::default()
+            };
+            let mut backing = [0u128; 1];
+            let result = WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    proof(),
+                    WorkspaceTightFloor::Known(demand().requirement()),
+                    |_| {
+                        if fail_admission {
+                            Ok(view(&mut backing, 16))
+                        } else {
+                            Err(crate::EpError::KernelFailed(
+                                "injected owner admission failure".into(),
+                            ))
+                        }
+                    },
+                );
+            assert!(result.is_err());
+            assert_eq!(kernel.cleanup.get(), 1);
+            assert!(!kernel.pending.get());
+        }
+    }
+    #[test]
+    fn host_admission_rejects_missing_proof_invalid_backing_and_unbounded_retries() {
+        let kernel = Probe::default();
+        let mut calls = 0;
+        assert!(
+            WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    None,
+                    WorkspaceTightFloor::Unresolved,
+                    |_| {
+                        calls += 1;
+                        panic!("missing Host proof cannot admit")
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert!(kernel.attempts.borrow().is_empty());
+        assert_eq!(kernel.cleanup.get(), 1);
+        for (first, second, second_retry, expected) in [
+            (16, 16, false, "without oversized"),
+            (64, 32, false, "exact minimum"),
+            (64, 16, true, "second tight retry"),
+        ] {
+            let kernel = Probe {
+                retry: true,
+                second_retry,
+                ..Default::default()
+            };
+            let mut backing = [0u128; 4];
+            let error = match WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    proof(),
+                    WorkspaceTightFloor::Known(demand().requirement()),
+                    |request| {
+                        Ok(view(
+                            &mut backing,
+                            match request {
+                                WorkspaceAdmissionRequest::Fit(_) => first,
+                                WorkspaceAdmissionRequest::Upgrade { .. } => {
+                                    panic!("no preference requested")
+                                }
+                                WorkspaceAdmissionRequest::Tight(_) => second,
+                            },
+                        ))
+                    },
+                ) {
+                Err(error) => error,
+                Ok(_) => panic!("invalid retry must fail"),
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(kernel.cleanup.get(), 1);
+            assert!(!kernel.pending.get());
+        }
+        let kernel = Probe::default();
+        let mut backing = [0u128; 1];
+        assert!(
+            WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve_execution::<crate::EpError>(
+                    &kernel,
+                    &[],
+                    proof(),
+                    WorkspaceTightFloor::Known(demand().requirement()),
+                    |_| Ok(view(&mut backing, 8))
+                )
+                .is_err()
+        );
+        assert!(kernel.attempts.borrow().is_empty());
+        assert_eq!(kernel.cleanup.get(), 1);
+    }
+    #[test]
+    fn foreign_inputs_and_failed_tight_admission_cleanup_before_execution() {
+        let kernel = Probe::default();
+        let foreign = TensorView::new(
+            crate::DevicePtr(std::ptr::dangling::<u8>().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &[1],
+            &[1],
+            crate::DeviceId::cuda(0),
+        );
+        let result = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[foreign],
+                proof(),
+                WorkspaceTightFloor::Known(demand().requirement()),
+                |_| panic!("foreign input cannot reach owner admission"),
+            );
+        assert!(result.is_err());
+        assert!(kernel.attempts.borrow().is_empty());
+        assert_eq!(kernel.cleanup.get(), 1);
+        let kernel = Probe {
+            retry: true,
+            ..Default::default()
+        };
+        let mut backing = [0u128; 4];
+        let result = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                proof(),
+                WorkspaceTightFloor::Known(demand().requirement()),
+                |request| match request {
+                    WorkspaceAdmissionRequest::Fit(_) => Ok(view(&mut backing, 64)),
+                    WorkspaceAdmissionRequest::Upgrade { .. } => panic!("no preference requested"),
+                    WorkspaceAdmissionRequest::Tight(_) => Err(crate::EpError::KernelFailed(
+                        "injected physical replacement failure".into(),
+                    )),
+                },
+            );
+        assert!(result.is_err());
+        assert_eq!(
+            *kernel.attempts.borrow(),
+            [(HostAdmissionAttempt::CurrentOwner, 64)]
+        );
+        assert_eq!(kernel.cleanup.get(), 1);
+        assert!(!kernel.pending.get());
+    }
+
+    #[test]
+    fn execution_floor_controls_fit_and_tight_target_without_chasing_preferred() {
+        #[repr(align(64))]
+        struct Backing([u8; 128]);
+        let mut peak = Backing([0; 128]);
+        let mut tight = Backing([0; 128]);
+        let kernel = Probe {
+            retry: true,
+            respect_floor: true,
+            ..Default::default()
+        };
+        let floor = WorkspaceRequirement {
+            capacity: crate::CapacityRange::new(64, 512).unwrap(),
+            alignment: 32,
+            ..demand().requirement()
+        };
+        let mut calls = 0;
+        let resolved = WorkspaceExecutionPreparation::HostAdmission(demand())
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                proof(),
+                WorkspaceTightFloor::Known(floor),
+                |request| {
+                    calls += 1;
+                    let (requirement, ptr, bytes) = match request {
+                        WorkspaceAdmissionRequest::Fit(requirement) => {
+                            (requirement, peak.0.as_mut_ptr(), 128)
+                        }
+                        WorkspaceAdmissionRequest::Upgrade { .. } => {
+                            panic!("no preference requested")
+                        }
+                        WorkspaceAdmissionRequest::Tight(target) => {
+                            (target.requirement(), tight.0.as_mut_ptr(), 64)
+                        }
+                    };
+                    assert_eq!(requirement.capacity, crate::CapacityRange::exact(64));
+                    assert_eq!(requirement.alignment, 32);
+                    Ok(Some(WorkspaceView::new(
+                        crate::DevicePtrMut(ptr.cast()),
+                        bytes,
+                    )))
+                },
+            )
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(resolved.view().unwrap().bytes(), 64);
+        assert_eq!(
+            *kernel.attempts.borrow(),
+            [
+                (HostAdmissionAttempt::CurrentOwner, 128),
+                (HostAdmissionAttempt::TightMinimum, 64)
+            ]
+        );
+        kernel.execute(&[], &mut []).unwrap();
+        drop(resolved);
+    }
+
+    #[test]
+    fn shared_required_peak_or_unresolved_successor_preserves_owner_across_runs() {
+        let mut backing = [0u128; 4];
+        for floor in [
+            WorkspaceTightFloor::Known(WorkspaceRequirement {
+                capacity: crate::CapacityRange::exact(64),
+                ..demand().requirement()
+            }),
+            WorkspaceTightFloor::Unresolved,
+        ] {
+            let kernel = Probe {
+                retry: true,
+                respect_floor: true,
+                ..Default::default()
+            };
+            let mut fits = 0;
+            for _ in 0..32 {
+                let resolved=WorkspaceExecutionPreparation::HostAdmission(demand()).resolve_execution::<crate::EpError>(&kernel,&[],proof(),floor,|request| {
+                    let WorkspaceAdmissionRequest::Fit(_)=request else {panic!("shared mandatory peak or unknown successor cannot authorize retirement")};
+                    fits+=1;Ok(view(&mut backing,64))
+                }).unwrap();
+                assert_eq!(
+                    resolved.view().unwrap().ptr().0,
+                    backing.as_mut_ptr().cast()
+                );
+                kernel.execute(&[], &mut []).unwrap();
+                drop(resolved);
+            }
+            assert_eq!(fits, 32);
+            assert_eq!(kernel.cleanup.get(), 32);
+            assert!(
+                kernel
+                    .attempts
+                    .borrow()
+                    .iter()
+                    .all(
+                        |&(attempt, bytes)| attempt == HostAdmissionAttempt::CurrentOwner
+                            && bytes == 64
+                    )
+            );
+        }
+    }
+
+    #[test]
+    fn floor_lifetime_and_alignment_cannot_be_borrowed_from_another_lane() {
+        let persistent = HostAdmissionRequirement::new(WorkspaceRequirement {
+            lifetime: WorkspaceLifetime::SessionPersistent,
+            ..demand().requirement()
+        })
+        .unwrap();
+        assert!(
+            WorkspaceTightFloor::Known(demand().requirement())
+                .target(persistent)
+                .is_err()
+        );
+        assert_eq!(
+            WorkspaceTightFloor::Known(persistent.requirement())
+                .target(persistent)
+                .unwrap()
+                .unwrap(),
+            persistent
+        );
+        assert!(
+            WorkspaceTightFloor::Known(WorkspaceRequirement {
+                alignment: 3,
+                ..demand().requirement()
+            })
+            .target(demand())
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn host_minimum_is_typed_and_geometry_resolution_cannot_bypass_admission() {
+        for (minimum, preferred, alignment) in [
+            (0, 0, 16),
+            (8, 32, 16),
+            (16, 16, 3),
+            (u64::MAX, u64::MAX, 16),
+        ] {
+            let req = WorkspaceRequirement {
+                capacity: crate::CapacityRange::new(minimum, preferred).unwrap(),
+                alignment,
+                ..demand().requirement()
+            };
+            assert!(HostAdmissionRequirement::new(req).is_err());
+        }
+        let kernel = Probe::default();
+        assert!(
+            WorkspaceExecutionPreparation::HostAdmission(demand())
+                .require_ready()
+                .is_err()
+        );
+        assert!(
+            WorkspaceExecutionPreparation::HostAdmission(demand())
+                .resolve::<crate::EpError>(&kernel, |_| panic!(
+                    "geometry cannot admit Host resources"
+                ))
+                .is_err()
+        );
+        assert!(kernel.attempts.borrow().is_empty());
+        let resolved = WorkspaceExecutionPreparation::Ready(WorkspaceRequirement::NONE)
+            .resolve_execution::<crate::EpError>(
+                &kernel,
+                &[],
+                None,
+                WorkspaceTightFloor::Unresolved,
+                |_| panic!("empty Ready cannot admit"),
+            )
+            .unwrap();
+        assert!(resolved.view().is_none());
+        drop(resolved);
+        assert_eq!(kernel.cleanup.get(), 0);
     }
 }

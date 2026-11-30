@@ -2713,7 +2713,7 @@ impl MatMulNBitsKernel {
                     let funded_dense = prepared
                         .dense
                         .as_ref()
-                        .filter(|plan| plan.region().size() <= decoded_lane.capacity_bytes());
+                        .filter(|plan| decoded_lane.fits(plan.region()));
                     let dense_weight = if let Some(plan) = funded_dense {
                         self.load_dense_weight(&mut dense_inputs, false, WeightLayout::Kn)?
                             .map(|weight| (plan, weight))

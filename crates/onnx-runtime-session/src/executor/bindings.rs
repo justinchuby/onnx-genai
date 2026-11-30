@@ -1,5 +1,12 @@
 use super::*;
 
+/// Cold metadata identity includes the provider context and collection policy.
+#[derive(Clone, Copy)]
+struct WorkspaceMetadataQuery {
+    context: onnx_runtime_ep_api::WorkspaceContextKey,
+    policy: WorkspaceCollectionPolicy,
+}
+
 /// Capacity describes possible logical growth, not padding on a statically
 /// declared axis. This applies only when execution exposes a logical prefix.
 fn refill_binding_capacity_shape(
@@ -221,6 +228,50 @@ pub(super) fn merge_workspace_peak(
     peak.alignment = alignment;
 }
 
+/// Symbol reads follow the existing resolver, including failed substitutions.
+/// Ordinary callers use the map directly; collection records only cold metadata
+/// dependencies, never tensor payloads or ownership proofs.
+pub(super) trait WorkspaceSymbolBindings {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize>;
+
+    fn resolve_shape(&self, shape: &[Dim]) -> Option<Vec<usize>> {
+        super::geometry::substitute_with(shape, |symbol| self.get_binding(symbol))
+    }
+}
+
+impl WorkspaceSymbolBindings for HashMap<SymbolId, usize> {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize> {
+        self.get(symbol).copied()
+    }
+}
+
+struct RecordedWorkspaceSymbols<'a> {
+    values: &'a HashMap<SymbolId, usize>,
+    reads: &'a std::cell::RefCell<WorkspaceDependencyRecorder>,
+    site: WorkspaceSiteId,
+}
+impl<'a> RecordedWorkspaceSymbols<'a> {
+    fn new(
+        values: &'a HashMap<SymbolId, usize>,
+        reads: &'a std::cell::RefCell<WorkspaceDependencyRecorder>,
+        registration: WorkspaceSiteRegistration<'_>,
+    ) -> Self {
+        let site = reads.borrow_mut().begin_site(registration);
+        Self {
+            values,
+            reads,
+            site,
+        }
+    }
+}
+impl WorkspaceSymbolBindings for RecordedWorkspaceSymbols<'_> {
+    fn get_binding(&self, symbol: &SymbolId) -> Option<usize> {
+        let value = self.values.get(symbol).copied();
+        self.reads.borrow_mut().record(self.site, *symbol, value);
+        value
+    }
+}
+
 impl Executor {
     fn constant_i64_values(&self, value: ValueId) -> Option<Vec<i64>> {
         if let Some(WeightRef::Inline(tensor)) = self.graph.initializers.get(&value) {
@@ -280,7 +331,7 @@ impl Executor {
     fn exact_runtime_i64_vector(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         depth: usize,
     ) -> Option<Vec<i64>> {
         if depth >= 16 {
@@ -361,14 +412,14 @@ impl Executor {
     fn exact_runtime_value_shape(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         depth: usize,
     ) -> Option<Vec<usize>> {
         if let Some(shape) = self
             .value_shapes
             .get(&value)
             .and_then(Option::as_ref)
-            .and_then(|shape| substitute(shape, symbols))
+            .and_then(|shape| symbols.resolve_shape(shape))
         {
             return Some(shape);
         }
@@ -550,7 +601,7 @@ impl Executor {
     fn planned_axis_upper_bound(
         &self,
         symbol: SymbolId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
     ) -> Option<AxisBound> {
         let declared_max = self
             .graph
@@ -561,7 +612,7 @@ impl Executor {
             && let Some(capacity) = self
                 .capture_growing_symbols
                 .iter()
-                .filter_map(|growing| symbols.get(growing).copied())
+                .filter_map(|growing| symbols.get_binding(growing))
                 .max()
         {
             return Some(AxisBound::KvCapacity(
@@ -577,16 +628,23 @@ impl Executor {
     /// it to a provable upper bound and reports the over-reservation. A dim
     /// unresolved for any *other* reason is a hard error — there the extent is
     /// genuinely unknown and a guess would under-reserve.
-    pub(super) fn resolve_planned_workspace_input_shape(
+    pub(super) fn resolve_workspace_input_shape(
         &self,
         value: ValueId,
-        symbols: &HashMap<SymbolId, usize>,
+        symbols: &impl WorkspaceSymbolBindings,
         node_id: NodeId,
         node: &Node,
         index: usize,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<PlannedInputShape> {
         if let Some(dims) = self.exact_runtime_value_shape(value, symbols, 0) {
             return Ok(PlannedInputShape::Exact(dims));
+        }
+        if policy == WorkspaceCollectionPolicy::ExecutionExact {
+            return Ok(PlannedInputShape::Deferred(format!(
+                "node #{} ('{}::{}') input {index} value#{} has no exact runtime shape; defer workspace planning until its live metadata is available",
+                node_id.0, node.domain, node.op_type, value.0
+            )));
         }
         let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref) else {
             return Ok(PlannedInputShape::Deferred(format!(
@@ -600,7 +658,7 @@ impl Executor {
             match dim {
                 Dim::Static(n) => dims.push(*n),
                 Dim::Symbolic(symbol) => {
-                    if let Some(&bound) = symbols.get(symbol) {
+                    if let Some(bound) = symbols.get_binding(symbol) {
                         dims.push(bound);
                     } else if let Some(axis_bound) = self.planned_axis_upper_bound(*symbol, symbols)
                     {
@@ -651,191 +709,318 @@ impl Executor {
         self.resolve_awaiting_validation()?;
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
-        let stats = self.cache.stats();
         let workspace_context = self.ep.workspace_preparation_context().read();
-        // Input/external-binding validation above always runs. The immutable
-        // graph and weights plus this exact symbol map determine every planned
-        // shape (including nested shapes and capacity bounds). New/evicted
-        // specializations conservatively invalidate the metadata-only plan.
-        if self.overridable_inputs.is_empty()
-            && let Some(memo) = &self.workspace_preparation_memo
-            && memo.context == workspace_context
-            && memo.symbols == symbols
-            && memo.output_bindings.matches(&external)
-            && memo.growing_symbols == self.capture_growing_symbols
-            && memo.artifacts == self.artifact_config
-            && memo.kernel_misses == stats.misses
-            && memo.kernel_evictions == stats.evictions
-            && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
-        {
-            let (persistent, step) = (memo.persistent, memo.step);
-            self.reserve_prepared_workspaces(persistent, step)?;
-            return Ok(WorkspacePreparationReport::Complete(
-                WorkspaceBounds::from_requirements([persistent, step]),
-            ));
+        let candidate = self.workspace_collection_candidate(
+            &symbols,
+            &external,
+            workspace_context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )?;
+        let (persistent, step) = candidate
+            .as_ref()
+            .map(WorkspaceCollectionCandidate::bounds)
+            .unwrap_or_else(|| {
+                let collected = &self
+                    .workspace_collection_memo
+                    .as_ref()
+                    .expect("memo hit has a collected plan")
+                    .collected;
+                (collected.persistent, collected.step)
+            });
+        // Metadata hits never prove physical ownership. Reserve on every call;
+        // a failed reservation keeps the previous memo rather than publishing
+        // a new candidate or manufacturing a complete preparation report.
+        self.reserve_prepared_workspaces(persistent, step)?;
+        self.persistent_workspace_upgrades.reset();
+        self.step_workspace_upgrades.reset();
+        if let Some(candidate) = candidate {
+            self.publish_workspace_candidate(&external, workspace_context, candidate)?;
         }
-        // Track one peak per lifetime class: session-persistent and step-scoped
-        // scratch live in separate executor slots, so a single peak cannot stand
-        // in for both when a graph mixes governed ops (e.g. QMoE + Attention).
-        let mut peak_persistent = WorkspaceRequirement::NONE;
-        let mut peak_step = WorkspaceRequirement::NONE;
-        let mut pending = Vec::new();
+        Ok(self
+            .workspace_collection_memo
+            .as_ref()
+            .expect("successful collection was published")
+            .collected
+            .report())
+    }
+
+    /// Publish metadata only: Run does not promise or reserve physical capacity.
+    /// Actual Host admission still establishes minimum workspace before weights
+    /// and negotiates optional capacity afterward. Do not reset refusal history.
+    pub(super) fn refresh_workspace_metadata_for_run(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+    ) -> Result<bool> {
+        let context = self.ep.workspace_preparation_context().read();
+        if let Some(candidate) = self.workspace_collection_candidate(
+            symbols,
+            external,
+            context,
+            WorkspaceCollectionPolicy::ExecutionExact,
+        )? {
+            self.publish_workspace_candidate(external, context, candidate)?;
+            self.workspace_refresh.mark_current();
+            return Ok(true);
+        }
+        self.workspace_refresh.mark_current();
+        Ok(false)
+    }
+
+    /// None is a matching metadata collection, including a Partial plan. No
+    /// owner/admission promise is made; callers choose their reservation phase.
+    pub(super) fn workspace_collection_candidate(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
+    ) -> Result<Option<WorkspaceCollectionCandidate>> {
+        if self.workspace_collection_matches(symbols, external, workspace_context, policy) {
+            return Ok(None);
+        }
+        if self.workspace_collection_configuration_matches(external, workspace_context, policy) {
+            let base = Arc::clone(
+                self.workspace_collection_memo
+                    .as_ref()
+                    .expect("matching collection"),
+            );
+            let mut dirty = self.workspace_refresh.take_dirty_buffer();
+            base.collected
+                .dependencies
+                .changed_sites(symbols, &mut dirty);
+            // Temporary nested queries still require cold construction. Their
+            // estimates cannot be promoted to persistent child cache evidence.
+            if !dirty.is_empty()
+                && dirty
+                    .iter()
+                    .all(|site| base.collected.dependencies.root_plan_index(*site).is_some())
+            {
+                let result = (|| {
+                    let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+                    let mut builder = WorkspaceCollectionBuilder::default();
+                    let mut updates = Vec::with_capacity(dirty.len());
+                    for &original in &dirty {
+                        let node = base.collected.dependencies.site(original).node;
+                        let pi = base
+                            .collected
+                            .dependencies
+                            .root_plan_index(original)
+                            .expect("root patch has a plan index");
+                        if self.plan.get(pi).map(|entry| entry.node_id) != Some(node) {
+                            return Err(SessionError::Internal(format!(
+                                "workspace patch plan index {pi} no longer names node #{}; rebuild preparation before reusing the dependency index",
+                                node.0
+                            )));
+                        }
+                        let bindings = RecordedWorkspaceSymbols::new(
+                            symbols,
+                            &reads,
+                            WorkspaceSiteRegistration::Root {
+                                plan_index: pi,
+                                node,
+                            },
+                        );
+                        let preparation = self.collect_workspace_site(
+                            pi,
+                            bindings.site,
+                            &bindings,
+                            external,
+                            WorkspaceMetadataQuery {
+                                context: workspace_context,
+                                policy,
+                            },
+                            &mut builder,
+                        )?;
+                        updates.push(WorkspaceSiteUpdate {
+                            original,
+                            candidate: bindings.site,
+                            preparation,
+                            key: self.kernel_bindings[pi].clone(),
+                        });
+                    }
+                    let validity = builder.finish()?;
+                    for update in &mut updates {
+                        if !validity.covers_site(update.candidate) {
+                            update.key = None;
+                        }
+                    }
+                    WorkspaceCollectionPatch::new(
+                        base,
+                        updates,
+                        reads.into_inner().finish(),
+                        validity,
+                    )
+                    .map(|patch| Some(WorkspaceCollectionCandidate::Patch(patch)))
+                })();
+                self.workspace_refresh.restore_dirty_buffer(dirty);
+                return result;
+            }
+            self.workspace_refresh.restore_dirty_buffer(dirty);
+        }
+        self.collect_workspace_requirements(symbols, external, workspace_context, policy)
+            .map(|collected| Some(WorkspaceCollectionCandidate::Full(collected)))
+    }
+
+    pub(super) fn workspace_collection_matches(
+        &self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
+    ) -> bool {
+        self.workspace_collection_configuration_matches(external, context, policy)
+            && self
+                .workspace_collection_memo
+                .as_ref()
+                .is_some_and(|memo| memo.collected.dependencies.matches(symbols))
+    }
+
+    fn workspace_collection_configuration_matches(
+        &self,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
+    ) -> bool {
+        self.overridable_inputs.is_empty()
+            && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
+                memo.context == context
+                    && memo.collected.policy == policy
+                    && memo.output_bindings.matches(external)
+                    && memo.growing_symbols == self.capture_growing_symbols
+                    && memo.artifacts == self.artifact_config
+                    && memo.collected.validity.is_current()
+                    && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
+            })
+    }
+
+    pub(super) fn update_workspace_refresh_frontier(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) {
+        if self.workspace_collection_memo.as_ref().is_some_and(|memo| {
+            self.workspace_collection_configuration_matches(
+                external,
+                context,
+                memo.collected.policy,
+            )
+        }) {
+            let memo = self
+                .workspace_collection_memo
+                .as_ref()
+                .expect("matching configuration has a collection");
+            self.workspace_refresh
+                .refresh(&memo.collected.dependencies, symbols);
+        } else {
+            self.workspace_refresh.invalidate();
+        }
+    }
+
+    pub(super) fn publish_workspace_collection(
+        &mut self,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        collected: CollectedWorkspaceRequirements,
+    ) {
+        self.workspace_collection_memo = Some(Arc::new(WorkspaceCollectionMemo {
+            context,
+            output_bindings: WorkspaceOutputBindings::from_external(external),
+            growing_symbols: self.capture_growing_symbols.clone(),
+            artifacts: self.artifact_config,
+            collected,
+        }));
+    }
+
+    pub(super) fn publish_workspace_candidate(
+        &mut self,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        candidate: WorkspaceCollectionCandidate,
+    ) -> Result<()> {
+        if self.ep.workspace_preparation_context().read() != context {
+            return Err(SessionError::Internal("provider workspace context changed during preparation; retry with a stable execution context before publishing metadata".into()));
+        }
+        match candidate {
+            WorkspaceCollectionCandidate::Full(collected) => {
+                self.publish_workspace_collection(external, context, collected)
+            }
+            WorkspaceCollectionCandidate::Patch(patch) => {
+                let current = self.workspace_collection_memo.as_mut().ok_or_else(|| {
+                    SessionError::Internal(
+                        "workspace patch lost its base collection; rebuild preparation".into(),
+                    )
+                })?;
+                if !Arc::ptr_eq(current, &patch.base)
+                    || current.context != context
+                    || !current.output_bindings.matches(external)
+                    || current.artifacts != self.artifact_config
+                    || current.growing_symbols != self.capture_growing_symbols
+                    || !self.overridable_inputs.is_empty()
+                {
+                    return Err(SessionError::Internal(
+                        "workspace patch base or bindings changed before commit; retry preparation"
+                            .into(),
+                    ));
+                }
+                let WorkspaceCollectionPatch {
+                    base,
+                    updates,
+                    dependencies,
+                    validity,
+                    summary,
+                } = patch;
+                drop(base);
+                let current = Arc::get_mut(current).ok_or_else(|| SessionError::Internal("workspace metadata still has a retained snapshot; release that snapshot before committing a preparation patch".into()))?;
+                let memberships =
+                    current
+                        .collected
+                        .validity
+                        .prepare_patch(&updates, &self.cache, &validity)?;
+                current
+                    .collected
+                    .commit_patch(updates, dependencies, summary, memberships);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect_workspace_requirements(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
+    ) -> Result<CollectedWorkspaceRequirements> {
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+        let mut site_results = Vec::new();
+        let mut validity = WorkspaceCollectionBuilder::default();
 
         for pi in 0..self.plan.len() {
-            let node_id = self.plan[pi].node_id;
-            let node = self.graph.node(node_id);
             if self.plan[pi].workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None {
                 continue;
             }
-            let planned_shapes = self.plan[pi]
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(index, input)| match input {
-                    None => Ok(PlannedInputShape::Exact(Vec::new())),
-                    Some(value) => self.resolve_planned_workspace_input_shape(
-                        *value, &symbols, node_id, node, index,
-                    ),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
-                for (index, planned) in planned_shapes.iter().enumerate() {
-                    if let PlannedInputShape::Bounded { dims, applied } = planned {
-                        eprintln!(
-                            "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
-                             over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
-                            node_id.0, node.domain, node.op_type
-                        );
-                    }
-                }
-            }
-            let mut input_shapes = Vec::with_capacity(planned_shapes.len());
-            let mut deferred_shape = false;
-            for shape in planned_shapes {
-                match shape {
-                    PlannedInputShape::Exact(dims) | PlannedInputShape::Bounded { dims, .. } => {
-                        input_shapes.push(dims)
-                    }
-                    PlannedInputShape::Deferred(reason) => {
-                        pending.push(reason);
-                        deferred_shape = true;
-                    }
-                }
-            }
-            if deferred_shape {
-                continue;
-            }
-            // Preparation uses the same specialization binding as dispatch.
-            // Reuse it before resolving constants or constructing a cache key:
-            // both are cold-path work when concrete metadata has not changed.
-            let shape_facts = self.kernel_shape_facts[pi];
-            let prebound = self.kernel_bindings[pi].as_ref().is_some_and(|binding| {
-                self.cache.has_prebound(binding, &input_shapes, shape_facts)
-            });
-            if !prebound {
-                let constant_inputs = self.plan[pi]
-                    .inputs
-                    .iter()
-                    .map(|input| {
-                        input.is_some_and(|value| is_immutable_initializer(&self.graph, value))
-                    })
-                    .collect::<Vec<_>>();
-                let constant_values = resolve_kernel_constant_inputs(
-                    &self.graph,
-                    &self.weights,
-                    &self.plan[pi].inputs,
-                    &input_shapes,
-                )?;
-                let opset = effective_opset(&self.graph, node);
-                // Must match what dispatch computes for this node, or prepare-only
-                // planning would key a different kernel than execution uses.
-                let graph_tokens = std::array::from_fn(|index| {
-                    let capture = &self.slot_capture[index];
-                    capture
-                        .capture_schedule
-                        .as_ref()
-                        .is_some_and(|schedule| {
-                            schedule.segments.iter().any(|segment| {
-                                segment.captured && (segment.start..segment.end).contains(&pi)
-                            })
-                        })
-                        .then_some(capture.device_graph_token)
-                        .flatten()
-                });
-                let (_, key) = self.cache.get_or_create(
-                    node_id,
-                    node,
-                    &input_shapes,
-                    &self.plan[pi].input_dtypes,
-                    &constant_inputs,
-                    &constant_values,
-                    opset,
-                    shape_facts,
-                    self.artifact_config,
-                    &mut self.provider_artifact_readiness,
-                    self.ep.as_ref(),
-                    graph_tokens,
-                    self.plan[pi]
-                        .graph_kernel
-                        .then_some(onnx_runtime_ep_api::GraphKernelRequest {
-                            scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
-                                provider: self.artifact_config.provider(),
-                                executor: self.artifact_config.executor(),
-                                generation: self.artifact_config.generation(),
-                            },
-
-                            graph: &self.graph,
-                            node,
-                            inputs: &self.plan[pi].inputs,
-                        }),
-                )?;
-                self.kernel_bindings[pi] = Some(key);
-            }
-            let kernel = self
-                .cache
-                .get_prebound(
-                    self.kernel_bindings[pi]
-                        .as_ref()
-                        .expect("workspace kernel binding installed"),
-                    &input_shapes,
-                    shape_facts,
-                )
-                .expect("workspace kernel resolved immediately before lookup");
-            let compiled = kernel;
-            let kernel = compiled.kernel.as_ref();
-            let metadata = input_shapes
-                .iter()
-                .zip(&self.plan[pi].input_dtypes)
-                .zip(&self.plan[pi].inputs)
-                .map(|((shape, dtype), input)| TensorMetadata::new(*dtype, shape, input.is_some()))
-                .collect::<Vec<_>>();
-            let output_metadata = if kernel.has_kernel_sized_outputs() {
-                super::dispatch::unresolved_output_metadata(node, &self.graph)
-            } else {
-                workspace_output_metadata(&self.graph, node, &symbols, Some(&external))
-            };
-            let requirement = match compiled.workspace_preparation(
-                workspace_context,
-                &metadata,
-                &output_metadata,
-            )? {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
-                onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(format!(
-                        "node #{} ('{}::{}') requires live tensor bindings or runtime values",
-                        node.id.0, node.domain, node.op_type
-                    ));
-                    continue;
-                }
-            };
-            if requirement.capacity.is_empty() {
-                continue;
-            }
-            let peak = match requirement.lifetime {
-                WorkspaceLifetime::SessionPersistent => &mut peak_persistent,
-                WorkspaceLifetime::StepScoped => &mut peak_step,
-            };
-            merge_workspace_peak(peak, requirement);
+            let node_id = self.plan[pi].node_id;
+            let bindings = RecordedWorkspaceSymbols::new(
+                symbols,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: pi,
+                    node: node_id,
+                },
+            );
+            site_results.push(self.collect_workspace_site(
+                pi,
+                bindings.site,
+                &bindings,
+                external,
+                WorkspaceMetadataQuery {
+                    context: workspace_context,
+                    policy,
+                },
+                &mut validity,
+            )?);
         }
         let child_graphs = self
             .graph
@@ -847,40 +1032,204 @@ impl Executor {
                     .iter()
                     .any(|node| node.node_id == *owner && node.graph_kernel)
             })
-            .map(|((owner, attribute), child)| (format!("node#{}/{attribute}/", owner.0), child))
+            .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
         for (scope, child) in child_graphs {
             self.collect_nested_workspace_requirement(
                 child,
-                &symbols,
+                symbols,
                 &scope,
-                &mut peak_persistent,
-                &mut peak_step,
-                &mut pending,
+                &reads,
+                &mut site_results,
+                policy,
             )?;
         }
 
-        // Publish only a fully successful plan and reservation. A failed
-        // attempt leaves the previous signature intact and cannot become a hit.
-        self.reserve_prepared_workspaces(peak_persistent, peak_step)?;
-        let known = WorkspaceBounds::from_requirements([peak_persistent, peak_step]);
-        if !pending.is_empty() {
-            self.workspace_preparation_memo = None;
-            return Ok(WorkspacePreparationReport::Deferred { known, pending });
-        }
-        let stats = self.cache.stats();
-        self.workspace_preparation_memo = Some(WorkspacePreparationMemo {
+        CollectedWorkspaceRequirements::from_sites(
+            reads.into_inner().finish(),
+            validity.finish()?,
+            site_results,
+            policy,
+        )
+    }
+
+    /// Plan exactly one metadata site. Reservation and retirement consume the
+    /// same result, preserving bounded-shape provenance and unresolved reasons.
+    /// This does not reserve backing or publish a scope-wide certificate.
+    fn collect_workspace_site(
+        &mut self,
+        pi: usize,
+        site: WorkspaceSiteId,
+        symbols: &impl WorkspaceSymbolBindings,
+        external: &ExternalBindings,
+        query: WorkspaceMetadataQuery,
+        validity: &mut WorkspaceCollectionBuilder,
+    ) -> Result<WorkspaceSitePreparation> {
+        let WorkspaceMetadataQuery {
             context: workspace_context,
-            output_bindings: WorkspaceOutputBindings::from_external(&external),
-            symbols,
-            growing_symbols: self.capture_growing_symbols.clone(),
-            artifacts: self.artifact_config,
-            kernel_misses: stats.misses,
-            kernel_evictions: stats.evictions,
-            persistent: peak_persistent,
-            step: peak_step,
-        });
-        Ok(WorkspacePreparationReport::Complete(known))
+            policy,
+        } = query;
+        let node_id = self.plan[pi].node_id;
+        let node = self.graph.node(node_id);
+        let mut pending = Vec::new();
+        let planned_shapes = self.plan[pi]
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| match input {
+                None => Ok(PlannedInputShape::Exact(Vec::new())),
+                Some(value) => self
+                    .resolve_workspace_input_shape(*value, symbols, node_id, node, index, policy),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
+            for (index, planned) in planned_shapes.iter().enumerate() {
+                if let PlannedInputShape::Bounded { dims, applied } = planned {
+                    eprintln!(
+                        "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
+                         over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
+                        node_id.0, node.domain, node.op_type
+                    );
+                }
+            }
+        }
+        let mut input_shapes = Vec::with_capacity(planned_shapes.len());
+        let mut deferred_shape = false;
+        let mut bounded_shape = false;
+        for shape in planned_shapes {
+            match shape {
+                PlannedInputShape::Exact(dims) => input_shapes.push(dims),
+                PlannedInputShape::Bounded { dims, .. } => {
+                    bounded_shape = true;
+                    input_shapes.push(dims);
+                }
+                PlannedInputShape::Deferred(reason) => {
+                    pending.push(PendingWorkspaceSite::input_shape(&[], node_id, reason));
+                    deferred_shape = true;
+                }
+            }
+        }
+        if deferred_shape {
+            return Ok(WorkspaceSitePreparation::Deferred(pending));
+        }
+        // Preparation uses the same specialization binding as dispatch.
+        // Reuse it before resolving constants or constructing a cache key:
+        // both are cold-path work when concrete metadata has not changed.
+        let shape_facts = self.kernel_shape_facts[pi];
+        let prebound = self.kernel_bindings[pi]
+            .as_ref()
+            .is_some_and(|binding| self.cache.has_prebound(binding, &input_shapes, shape_facts));
+        if !prebound {
+            let constant_inputs = self.plan[pi]
+                .inputs
+                .iter()
+                .map(|input| {
+                    input.is_some_and(|value| is_immutable_initializer(&self.graph, value))
+                })
+                .collect::<Vec<_>>();
+            let constant_values = resolve_kernel_constant_inputs(
+                &self.graph,
+                &self.weights,
+                &self.plan[pi].inputs,
+                &input_shapes,
+            )?;
+            let opset = effective_opset(&self.graph, node);
+            // Must match what dispatch computes for this node, or prepare-only
+            // planning would key a different kernel than execution uses.
+            let graph_tokens = std::array::from_fn(|index| {
+                let capture = &self.slot_capture[index];
+                capture
+                    .capture_schedule
+                    .as_ref()
+                    .is_some_and(|schedule| {
+                        schedule.segments.iter().any(|segment| {
+                            segment.captured && (segment.start..segment.end).contains(&pi)
+                        })
+                    })
+                    .then_some(capture.device_graph_token)
+                    .flatten()
+            });
+            let (_, key) = self.cache.get_or_create(
+                node_id,
+                node,
+                &input_shapes,
+                &self.plan[pi].input_dtypes,
+                &constant_inputs,
+                &constant_values,
+                opset,
+                shape_facts,
+                self.artifact_config,
+                &mut self.provider_artifact_readiness,
+                self.ep.as_ref(),
+                graph_tokens,
+                self.plan[pi]
+                    .graph_kernel
+                    .then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                        scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
+                            provider: self.artifact_config.provider(),
+                            executor: self.artifact_config.executor(),
+                            generation: self.artifact_config.generation(),
+                        },
+
+                        graph: &self.graph,
+                        node,
+                        inputs: &self.plan[pi].inputs,
+                    }),
+            )?;
+            self.kernel_bindings[pi] = Some(key);
+        }
+        let kernel = self
+            .cache
+            .get_prebound(
+                self.kernel_bindings[pi]
+                    .as_ref()
+                    .expect("workspace kernel binding installed"),
+                &input_shapes,
+                shape_facts,
+            )
+            .expect("workspace kernel resolved immediately before lookup");
+        let compiled = kernel;
+        let kernel = compiled.kernel();
+        let metadata = input_shapes
+            .iter()
+            .zip(&self.plan[pi].input_dtypes)
+            .zip(&self.plan[pi].inputs)
+            .map(|((shape, dtype), input)| TensorMetadata::new(*dtype, shape, input.is_some()))
+            .collect::<Vec<_>>();
+        let output_metadata = if kernel.has_kernel_sized_outputs() {
+            super::dispatch::unresolved_output_metadata(node, &self.graph)
+        } else {
+            workspace_output_metadata(&self.graph, node, symbols, Some(external))
+        };
+        let preparation = compiled.workspace_preparation_for_collection(
+            workspace_context,
+            &metadata,
+            &output_metadata,
+            site,
+            validity,
+        )?;
+        let requirement = match preparation {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
+                pending.push(PendingWorkspaceSite::node(
+                    &[],
+                    node.id,
+                    format!(
+                        "('{}::{}') requires live tensor bindings or runtime values",
+                        node.domain, node.op_type
+                    ),
+                ));
+                return Ok(WorkspaceSitePreparation::Deferred(pending));
+            }
+        };
+        Ok(WorkspaceSitePreparation::Ready {
+            requirement,
+            evidence: if bounded_shape {
+                WorkspaceBoundEvidence::Bounded
+            } else {
+                WorkspaceBoundEvidence::Exact
+            },
+        })
     }
 
     fn reserve_prepared_workspaces(
@@ -931,6 +1280,57 @@ impl Executor {
                 peak.capacity.minimum()
             ))
         })?;
+        Self::replace_prepared_workspace(slot, |old| {
+            ep.replace_workspace(old, peak.capacity, peak.alignment, peak.role())
+        })
+    }
+
+    pub(super) fn reserve_tight_workspace(
+        ep: &dyn ExecutionProvider,
+        slot: &mut Option<PreparedWorkspace>,
+        minimum: onnx_runtime_ep_api::HostAdmissionRequirement,
+    ) -> Result<()> {
+        let service = ep.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("provider '{}' has no synchronous Host workspace replacement service; refuse cold resource admission on this execution domain",ep.name())))?;
+        let requirement = minimum.requirement();
+        Self::replace_prepared_workspace(slot, |old| {
+            service.replace_tight(
+                old,
+                requirement.capacity.minimum(),
+                requirement.alignment,
+                requirement.role(),
+            )
+        })
+    }
+
+    pub(super) fn upgrade_prepared_workspace(
+        ep: &dyn ExecutionProvider,
+        slot: &mut Option<PreparedWorkspace>,
+        preferred: onnx_runtime_ep_api::HostAdmissionRequirement,
+        attempts: &mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    ) -> Result<()> {
+        let service = ep.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("provider '{}' has no synchronous Host upgrade service; retain its mandatory workspace", ep.name())))?;
+        Self::mutate_prepared_workspace(slot, |owner| {
+            attempts.try_upgrade(service, owner, preferred).map(|_| ())
+        })
+    }
+
+    fn replace_prepared_workspace(
+        slot: &mut Option<PreparedWorkspace>,
+        replace: impl FnOnce(
+            &mut Option<WorkspaceAllocation>,
+        ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation>,
+    ) -> Result<()> {
+        Self::mutate_prepared_workspace(slot, |owner| {
+            let fresh = replace(owner)?;
+            *owner = Some(fresh);
+            Ok(())
+        })
+    }
+
+    fn mutate_prepared_workspace(
+        slot: &mut Option<PreparedWorkspace>,
+        mutate: impl FnOnce(&mut Option<WorkspaceAllocation>) -> onnx_runtime_ep_api::Result<()>,
+    ) -> Result<()> {
         // Restore the owner on normal errors and unwind. Once the provider
         // takes it, the empty option prevents resurrecting a consumed release.
         struct RestoreSlot<'a> {
@@ -944,13 +1344,7 @@ impl Executor {
         }
         let owner = slot.take().map(|workspace| workspace.buffer);
         let mut restore = RestoreSlot { slot, owner };
-        let fresh = ep.replace_workspace(
-            &mut restore.owner,
-            peak.capacity,
-            peak.alignment,
-            peak.role(),
-        )?;
-        restore.owner = Some(fresh);
+        mutate(&mut restore.owner)?;
         Ok(())
     }
 
@@ -958,10 +1352,10 @@ impl Executor {
         &self,
         graph: &Graph,
         symbols: &HashMap<SymbolId, usize>,
-        scope: &str,
-        peak_persistent: &mut WorkspaceRequirement,
-        peak_step: &mut WorkspaceRequirement,
-        pending: &mut Vec<String>,
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        reads: &std::cell::RefCell<WorkspaceDependencyRecorder>,
+        site_results: &mut Vec<WorkspaceSitePreparation>,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -970,6 +1364,21 @@ impl Executor {
             if workspace_planning_for_node(self.ep.as_ref(), graph, node, graph_kernel, &self.graph)
                 == onnx_runtime_ep_api::WorkspacePlanning::None
             {
+                continue;
+            }
+            let bindings = RecordedWorkspaceSymbols::new(
+                symbols,
+                reads,
+                WorkspaceSiteRegistration::Nested {
+                    scope,
+                    node: node_id,
+                },
+            );
+            if policy == WorkspaceCollectionPolicy::ExecutionExact {
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+                    scope, node_id,
+                    format!("('{}::{}') requires metadata from the actually selected child executor after formal/capture binding", node.domain, node.op_type),
+                )]));
                 continue;
             }
             let inputs = if graph_kernel {
@@ -984,11 +1393,11 @@ impl Executor {
                     Some(value) => graph
                         .value(*value)
                         .tensor_shape()
-                        .and_then(|shape| substitute(shape, symbols)),
+                        .and_then(|shape| bindings.resolve_shape(shape)),
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
-                pending.push(format!("{scope}node #{} ('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node_id.0, node.domain, node.op_type));
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type))]));
                 continue;
             };
             let mut kernel = if graph_kernel {
@@ -1041,35 +1450,42 @@ impl Executor {
             let output_metadata = if kernel.has_kernel_sized_outputs() {
                 super::dispatch::unresolved_output_metadata(node, graph)
             } else {
-                workspace_output_metadata(graph, node, symbols, None)
+                workspace_output_metadata(graph, node, &bindings, None)
             };
             let requirement = match kernel.workspace_requirement(&metadata, &output_metadata)? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(format!("{scope}node #{} ('{}::{}') requires live tensor bindings or runtime values", node.id.0, node.domain, node.op_type));
+                    site_results.push(WorkspaceSitePreparation::Deferred(vec![
+                        PendingWorkspaceSite::node(
+                            scope,
+                            node.id,
+                            format!(
+                                "('{}::{}') requires live tensor bindings or runtime values",
+                                node.domain, node.op_type
+                            ),
+                        ),
+                    ]));
                     continue;
                 }
             };
-            if requirement.capacity.is_empty() {
-                continue;
-            }
-            let peak = match requirement.lifetime {
-                WorkspaceLifetime::SessionPersistent => &mut *peak_persistent,
-                WorkspaceLifetime::StepScoped => &mut *peak_step,
-            };
-            merge_workspace_peak(peak, requirement);
+            site_results.push(WorkspaceSitePreparation::Ready {
+                requirement,
+                evidence: WorkspaceBoundEvidence::Temporary,
+            });
         }
         for ((node_id, attribute), child) in &graph.subgraphs {
             if claims.contains(*node_id) {
                 continue;
             }
+            let mut child_scope = scope.to_vec();
+            child_scope.push((*node_id, attribute.clone()));
             self.collect_nested_workspace_requirement(
                 child,
                 symbols,
-                &format!("{scope}node#{}/{attribute}/", node_id.0),
-                peak_persistent,
-                peak_step,
-                pending,
+                &child_scope,
+                reads,
+                site_results,
+                policy,
             )?;
         }
         Ok(())
@@ -2098,7 +2514,7 @@ mod planned_workspace_node_tests {
 fn workspace_output_metadata(
     graph: &Graph,
     node: &Node,
-    symbols: &HashMap<SymbolId, usize>,
+    symbols: &impl WorkspaceSymbolBindings,
     external: Option<&ExternalBindings>,
 ) -> SmallVec<[OutputMetadata<'static>; 8]> {
     node.outputs
@@ -2111,7 +2527,7 @@ fn workspace_output_metadata(
             let spec = graph.value(*value);
             match spec
                 .tensor_shape()
-                .and_then(|shape| substitute(shape, symbols))
+                .and_then(|shape| symbols.resolve_shape(shape))
             {
                 None => match external.and_then(|external| external.outputs.get(value)) {
                     // An exact binding fixes every valid output view. A logical
@@ -2245,6 +2661,199 @@ mod binding_capacity_shape_tests {
                 "model-compatible",
             ] {
                 assert!(text.contains(detail), "{text}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_symbol_dependency_tests {
+    use super::*;
+    use onnx_runtime_ir::static_shape;
+
+    fn executor() -> Executor {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+        Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn shape_expression_reads_follow_the_resolver_and_watch_missing_bindings() {
+        let mut exec = executor();
+        let rows = exec.graph.create_symbol(None);
+        let unknown = exec.graph.create_symbol(None);
+        let unrelated = exec.graph.create_symbol(None);
+        let data =
+            exec.graph
+                .create_named_value("data", DataType::Float32, vec![Dim::Symbolic(rows)]);
+        let ends = exec
+            .graph
+            .create_named_value("ends", DataType::Int64, static_shape([1]));
+        exec.graph
+            .insert_node(Node::new(NodeId(1), "Shape", vec![Some(data)], vec![ends]));
+        let starts = exec
+            .graph
+            .create_named_value("starts", DataType::Int64, static_shape([1]));
+        let mut constant = Node::new(NodeId(2), "Constant", vec![], vec![starts]);
+        constant
+            .attributes
+            .insert("value_ints".into(), Attribute::Ints(vec![0]));
+        exec.graph.insert_node(constant);
+        let sliced = exec.graph.create_named_value(
+            "sliced",
+            DataType::Float32,
+            vec![Dim::Symbolic(unknown)],
+        );
+        exec.graph.insert_node(Node::new(
+            NodeId(3),
+            "Slice",
+            vec![Some(data), Some(starts), Some(ends)],
+            vec![sliced],
+        ));
+        for value in [data, sliced] {
+            exec.value_shapes
+                .insert(value, exec.graph.value(value).tensor_shape().cloned());
+        }
+        for count in [8, 5] {
+            let values = HashMap::from([(rows, count), (unrelated, 1024)]);
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
+            assert_eq!(
+                exec.exact_runtime_value_shape(sliced, &symbols, 0),
+                Some(vec![count])
+            );
+            assert_eq!(
+                reads.borrow().bindings(),
+                HashMap::from([(unknown, None), (rows, Some(count))])
+            );
+        }
+        let values = HashMap::from([(rows, 5), (unknown, 9)]);
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+        let symbols = RecordedWorkspaceSymbols::new(
+            &values,
+            &reads,
+            WorkspaceSiteRegistration::Root {
+                plan_index: 0,
+                node: NodeId(0),
+            },
+        );
+        assert_eq!(
+            exec.exact_runtime_value_shape(sliced, &symbols, 0),
+            Some(vec![9])
+        );
+        assert_eq!(
+            reads.borrow().bindings(),
+            HashMap::from([(unknown, Some(9))])
+        );
+    }
+
+    #[test]
+    fn bounded_kv_fallback_watches_every_participant_but_exact_shapes_do_not() {
+        let mut exec = executor();
+        let axis = exec.graph.create_symbol(None);
+        let first = exec.graph.create_symbol(None);
+        let second = exec.graph.create_symbol(None);
+        exec.capture_growing_symbols.extend([axis, first, second]);
+        let input =
+            exec.graph
+                .create_named_value("bounded", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        exec.value_shapes
+            .insert(input, exec.graph.value(input).tensor_shape().cloned());
+        let node = Node::new(NodeId(10), "Identity", vec![Some(input)], vec![]);
+        for capacity in [128, 192] {
+            let values = HashMap::from([(first, 64), (second, capacity)]);
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
+            assert!(
+                matches!(exec.resolve_workspace_input_shape(input, &symbols, node.id, &node, 0, WorkspaceCollectionPolicy::ReservationBounds).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
+            );
+            assert_eq!(
+                reads.borrow().bindings(),
+                HashMap::from([(axis, None), (first, Some(64)), (second, Some(capacity))])
+            );
+        }
+        let values = HashMap::from([(axis, 7), (first, 64), (second, 192)]);
+        let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+        let symbols = RecordedWorkspaceSymbols::new(
+            &values,
+            &reads,
+            WorkspaceSiteRegistration::Root {
+                plan_index: 0,
+                node: NodeId(0),
+            },
+        );
+        assert_eq!(
+            exec.resolve_workspace_input_shape(
+                input,
+                &symbols,
+                node.id,
+                &node,
+                0,
+                WorkspaceCollectionPolicy::ReservationBounds
+            )
+            .unwrap(),
+            PlannedInputShape::Exact(vec![7])
+        );
+        assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, Some(7))]));
+    }
+
+    #[test]
+    fn unresolved_output_symbols_are_dependencies_even_without_formal_inputs() {
+        let mut graph = Graph::new();
+        let axis = graph.create_symbol(None);
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        let node = Node::new(NodeId(0), "Identity", vec![], vec![output]);
+        for extent in [None, Some(3)] {
+            let values = extent
+                .map(|n| HashMap::from([(axis, n)]))
+                .unwrap_or_default();
+            let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+            let symbols = RecordedWorkspaceSymbols::new(
+                &values,
+                &reads,
+                WorkspaceSiteRegistration::Root {
+                    plan_index: 0,
+                    node: NodeId(0),
+                },
+            );
+            let metadata = workspace_output_metadata(&graph, &node, &symbols, None);
+            assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, extent)]));
+            match extent {
+                None => assert!(matches!(metadata[0], OutputMetadata::Unresolved { .. })),
+                Some(n) => assert!(
+                    matches!(&metadata[0], OutputMetadata::Tensor { shape, .. } if shape.as_ref() == [n])
+                ),
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::testutil::InitialWorkspaceForTest;
 use crate::kernels::testutil::{Owned, PreparedTestKernel, Repacked};
 use onnx_runtime_ep_api::DevicePtrMut;
 use onnx_runtime_ir::{Attribute, NodeId};
@@ -73,9 +74,8 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                     n: 2,
                     format: BlockFormat::Q8_0,
                     packed_b_constant: true,
-                    weight_identity: DenseWeightIdentity::default(),
-                    prepared_projection: std::cell::Cell::new(None),
-                    weight_cache: WeightCache::new(Default::default(), 1 << 20),
+                    prepared_projection: std::cell::RefCell::new(None),
+                    node_state: BlockNodeState::new(WeightCache::new(Default::default(), 1 << 20)),
                 };
                 let mut y = match dtype {
                     DataType::Float32 => Owned::zeros_f32(&[1, 2]),
@@ -100,7 +100,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                         ActivationArithmetic::Q8_0 => {
                             assert_eq!(values[0], 0.);
                             assert!(values[1] > 0.);
-                            assert_eq!(kernel.weight_cache.activity(), (0, 0));
+                            assert_eq!(kernel.node_state.cache.activity(), (0, 0));
                         }
                     }
                 }
@@ -117,9 +117,8 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         n: 2,
         format: BlockFormat::Q8_0,
         packed_b_constant: false,
-        weight_identity: DenseWeightIdentity::default(),
-        prepared_projection: std::cell::Cell::new(None),
-        weight_cache: WeightCache::new(Default::default(), 1 << 20),
+        prepared_projection: std::cell::RefCell::new(None),
+        node_state: BlockNodeState::new(WeightCache::new(Default::default(), 1 << 20)),
     };
     let a = Owned::f32(&[1, 32], &[1.; 32]);
     let b = Owned::u8(&[2, 1, 34], &packed_for_format(BlockFormat::Q8_0, 1, 2, 32));
@@ -148,10 +147,10 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         kernel
             .workspace_requirement_for_execution(&views, &[y.view_mut()], &metadata, &[], None)
             .unwrap()
-            .require_ready()
+            .initial_requirement()
             .unwrap();
         let error = kernel
-            .execute_with_workspace(&views, &mut [y.view_mut()], workspace)
+            .execute_admitted_with_workspace(&views, &mut [y.view_mut()], workspace)
             .unwrap_err();
         assert!(
             error

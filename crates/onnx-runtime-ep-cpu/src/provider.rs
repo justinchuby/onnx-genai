@@ -402,6 +402,105 @@ fn current_workspace_context() -> onnx_runtime_ep_api::WorkspaceContextKey {
     }
 }
 
+// Restore whichever owner remains on refusal, error or unwind. Tight retirement
+// consumes the old owner; optional upgrade may leave its funded successor.
+struct ManagedHostWorkspaceSlot<'a> {
+    slot: &'a mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
+    owner: Option<Box<onnx_runtime_memory_governor::ManagedAllocation>>,
+    device: DeviceId,
+}
+impl Drop for ManagedHostWorkspaceSlot<'_> {
+    fn drop(&mut self) {
+        *self.slot = self.owner.take().map(|owner| {
+            onnx_runtime_ep_api::WorkspaceAllocation::new(DeviceBuffer::from_managed_allocation(
+                owner,
+                self.device,
+            ))
+        });
+    }
+}
+
+impl<'a> ManagedHostWorkspaceSlot<'a> {
+    fn take(
+        slot: &'a mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        if let Some(previous) = slot.as_ref()
+            && (previous.device() != device || previous.managed_owner().is_none())
+        {
+            return Err(EpError::KernelFailed(format!(
+                "CPU Host workspace operation requires its own managed Host allocation on {:?}, got {:?} with managed ownership={}; retain and return the original provider owner",
+                device,
+                previous.device(),
+                previous.managed_owner().is_some()
+            )));
+        }
+        let owner = slot.take().map(|workspace| {
+            let Ok(onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)) =
+                workspace.into_buffer().into_bound_ownership()
+            else {
+                unreachable!("exclusive preflight proved managed workspace ownership")
+            };
+            owner
+        });
+        Ok(Self {
+            slot,
+            owner,
+            device,
+        })
+    }
+}
+
+impl onnx_runtime_ep_api::SynchronousHostWorkspace for CpuExecutionProvider {
+    fn try_upgrade(
+        &self,
+        current: &mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
+        preferred: u64,
+        alignment: usize,
+        role: onnx_runtime_memory_api::MemoryRole,
+    ) -> Result<bool> {
+        let target =
+            onnx_runtime_memory_governor::TightWorkspaceRequest::new(preferred, alignment, role)
+                .map_err(|source| EpError::Backend {
+                    operation: "validate optional CPU Host workspace upgrade",
+                    source: Box::new(source),
+                })?;
+        let pool = self.workspace_pool()?;
+        let mut restore = ManagedHostWorkspaceSlot::take(current, self.device)?;
+        pool.try_upgrade(&mut restore.owner, target)
+            .map_err(|source| EpError::Backend {
+                operation: "upgrade optional CPU Host workspace",
+                source: Box::new(source),
+            })
+    }
+
+    fn replace_tight(
+        &self,
+        old: &mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
+        minimum: u64,
+        alignment: usize,
+        role: onnx_runtime_memory_api::MemoryRole,
+    ) -> Result<onnx_runtime_ep_api::WorkspaceAllocation> {
+        let request =
+            onnx_runtime_memory_governor::TightWorkspaceRequest::new(minimum, alignment, role)
+                .map_err(|source| EpError::Backend {
+                    operation: "validate CPU cold workspace replacement",
+                    source: Box::new(source),
+                })?;
+        let pool = self.workspace_pool()?;
+        let mut restore = ManagedHostWorkspaceSlot::take(old, self.device)?;
+        let owner = pool
+            .replace_tight(&mut restore.owner, request)
+            .map_err(|source| EpError::Backend {
+                operation: "replace CPU cold Host workspace",
+                source: Box::new(source),
+            })?;
+        Ok(onnx_runtime_ep_api::WorkspaceAllocation::new(
+            DeviceBuffer::from_managed_allocation(owner, self.device),
+        ))
+    }
+}
+
 impl ExecutionProvider for CpuExecutionProvider {
     fn supports_overridable_initializer_inputs(&self) -> bool {
         self.graph_compiler.is_none()
@@ -883,6 +982,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         Ok(unsafe {
             DeviceBuffer::from_raw_parts(ptr.as_ptr().cast(), self.device, size, alignment)
         })
+    }
+
+    fn synchronous_host_workspace(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {
+        Some(self)
     }
 
     fn allocate_workspace(
@@ -1561,6 +1666,241 @@ mod tests {
         assert!(manager.snapshot().unwrap().allocations.is_empty());
         drop(kv);
         assert_eq!(books.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn optional_host_workspace_upgrade_preserves_mandatory_owner_and_weights() {
+        use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+        use onnx_runtime_memory_governor::{
+            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+            ProcessMemoryManager,
+        };
+        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            80,
+            0,
+        )));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let ep = CpuExecutionProvider::with_resources(resources);
+        let role = MemoryRole::Workspace { step_scoped: true };
+        let mut current = Some(
+            ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(16), 16, role)
+                .unwrap(),
+        );
+        let identity = current
+            .as_ref()
+            .unwrap()
+            .managed_owner()
+            .unwrap()
+            .identity();
+        // SAFETY: exclusive access to 16 live Host bytes; no workspace view exists.
+        unsafe {
+            current
+                .as_mut()
+                .unwrap()
+                .as_mut_ptr()
+                .cast::<u8>()
+                .write_bytes(0x5a, 16);
+        }
+        let weight = books
+            .reserve(Tier::Host, 32, MemoryRole::Weights, HolderId::new(99))
+            .unwrap();
+        let service = ep.synchronous_host_workspace().unwrap();
+        assert!(!service.try_upgrade(&mut current, 48, 64, role).unwrap());
+        assert_eq!(
+            current
+                .as_ref()
+                .unwrap()
+                .managed_owner()
+                .unwrap()
+                .identity(),
+            identity
+        );
+        // SAFETY: refusal retained the original live allocation and its contents.
+        assert!(
+            unsafe {
+                std::slice::from_raw_parts(current.as_ref().unwrap().as_ptr().cast::<u8>(), 16)
+            }
+            .iter()
+            .all(|byte| *byte == 0x5a)
+        );
+        assert_eq!(books.used(Tier::Host), 48);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ManagedHostWorkspaceSlot::take(&mut current, ep.device).unwrap();
+            panic!("injected operation unwind");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(
+            current
+                .as_ref()
+                .unwrap()
+                .managed_owner()
+                .unwrap()
+                .identity(),
+            identity
+        );
+        assert_eq!(books.used(Tier::Host), 48);
+        drop(weight);
+        assert!(service.try_upgrade(&mut current, 48, 64, role).unwrap());
+        let identity = current
+            .as_ref()
+            .unwrap()
+            .managed_owner()
+            .unwrap()
+            .identity();
+        assert_eq!(current.as_ref().unwrap().len(), 48);
+        assert_eq!(current.as_ref().unwrap().alignment(), 64);
+        assert_eq!(books.used(Tier::Host), 48);
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        for _ in 0..128 {
+            assert!(service.try_upgrade(&mut current, 48, 64, role).unwrap());
+            assert_eq!(
+                current
+                    .as_ref()
+                    .unwrap()
+                    .managed_owner()
+                    .unwrap()
+                    .identity(),
+                identity
+            );
+        }
+        ep.deallocate_workspace(current.take().unwrap()).unwrap();
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 48);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn cold_host_workspace_replacement_retires_active_peak_before_exact_admission() {
+        use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
+        use onnx_runtime_memory_governor::{
+            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+            ProcessMemoryManager,
+        };
+        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64,
+            0,
+        )));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let ep = CpuExecutionProvider::with_resources(resources);
+        let role = MemoryRole::Workspace { step_scoped: true };
+        let mut old = Some(
+            ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 64, role)
+                .unwrap(),
+        );
+        let identity = old.as_ref().unwrap().managed_owner().unwrap().identity();
+        assert!(
+            books
+                .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+                .is_err()
+        );
+        let service = ep.synchronous_host_workspace().unwrap();
+        let fresh = service.replace_tight(&mut old, 8, 16, role).unwrap();
+        assert!(old.is_none());
+        assert_eq!(fresh.len(), 8);
+        assert_eq!(fresh.alignment(), 16);
+        assert_ne!(fresh.managed_owner().unwrap().identity(), identity);
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        let weight = books
+            .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+            .unwrap();
+        assert_eq!(books.used(Tier::Host), 48);
+        ep.deallocate_workspace(fresh).unwrap();
+        drop(weight);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(books.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn cold_host_workspace_preflight_preserves_invalid_borrowed_and_foreign_owners() {
+        use onnx_runtime_memory_api::MemoryRole;
+        let ep = CpuExecutionProvider::new();
+        let role = MemoryRole::Workspace { step_scoped: true };
+        let mut old = Some(
+            ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(32), 16, role)
+                .unwrap(),
+        );
+        let identity = old.as_ref().unwrap().managed_owner().unwrap().identity();
+        let service = ep.synchronous_host_workspace().unwrap();
+        for (minimum, alignment, request_role) in [
+            (0, 16, role),
+            (8, 3, role),
+            (8, 16, MemoryRole::Weights),
+            (8, 16, MemoryRole::Workspace { step_scoped: false }),
+        ] {
+            assert!(
+                service
+                    .replace_tight(&mut old, minimum, alignment, request_role)
+                    .is_err()
+            );
+            assert!(
+                service
+                    .try_upgrade(&mut old, minimum, alignment, request_role)
+                    .is_err()
+            );
+            assert_eq!(
+                old.as_ref().unwrap().managed_owner().unwrap().identity(),
+                identity
+            );
+        }
+        let view = old
+            .as_ref()
+            .unwrap()
+            .managed_owner()
+            .unwrap()
+            .view(0, 8)
+            .unwrap();
+        assert!(service.try_upgrade(&mut old, 64, 16, role).is_err());
+        let error = service.replace_tight(&mut old, 8, 16, role).unwrap_err();
+        assert!(
+            error.to_string().contains("outstanding owned views"),
+            "{error}"
+        );
+        assert_eq!(
+            old.as_ref().unwrap().managed_owner().unwrap().identity(),
+            identity
+        );
+        drop(view);
+        let other = CpuExecutionProvider::new();
+        assert!(
+            other
+                .synchronous_host_workspace()
+                .unwrap()
+                .try_upgrade(&mut old, 64, 16, role)
+                .is_err()
+        );
+        assert!(
+            other
+                .synchronous_host_workspace()
+                .unwrap()
+                .replace_tight(&mut old, 8, 16, role)
+                .is_err()
+        );
+        assert_eq!(
+            old.as_ref().unwrap().managed_owner().unwrap().identity(),
+            identity
+        );
+        ep.deallocate_workspace(old.take().unwrap()).unwrap();
     }
 
     #[test]

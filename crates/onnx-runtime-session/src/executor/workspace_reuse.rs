@@ -498,8 +498,10 @@ impl Executor {
     }
 
     pub(super) fn workspace_replacement(&self) -> WorkspaceReplacement {
-        WorkspaceReplacement::for_captures(&self.slot_capture)
-            .including(self.parent_workspace_policy)
+        WorkspaceReplacement::for_captures(&self.slot_capture).including(
+            self.parent_workspace_policy
+                .map(|policy| policy.replacement),
+        )
     }
 
     pub(super) fn restore_completed_workspaces(&mut self) {

@@ -226,7 +226,7 @@ impl DeviceAllocator for HostAllocator {
         })?;
         // SAFETY: `layout` has a non-zero size and valid power-of-two alignment.
         let ptr = unsafe { std::alloc::alloc(layout) };
-        NonNull::new(ptr).ok_or_else(|| MemoryError::AllocationFailed {
+        NonNull::new(ptr).ok_or_else(|| MemoryError::BackingAllocationRefused {
             tier: Tier::Host.name(),
             requested: bytes as u64,
             reason: String::from(

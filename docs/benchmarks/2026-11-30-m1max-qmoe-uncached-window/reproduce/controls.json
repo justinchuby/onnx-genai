@@ -1,0 +1,38 @@
+[
+  {
+    "synthetic_case": "null",
+    "expected": "unresolved",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "synthetic_case": "reduction",
+    "expected": "reduction",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "synthetic_case": "increase",
+    "expected": "increase",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "synthetic_case": "repeat_noise",
+    "expected": "unqualified",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "synthetic_case": "efficiency",
+    "expected": "unqualified",
+    "exit_code": 0,
+    "passed": true
+  },
+  {
+    "synthetic_case": "bad_provenance",
+    "expected": null,
+    "exit_code": 1,
+    "passed": true
+  }
+]

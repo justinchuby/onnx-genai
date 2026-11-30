@@ -1504,6 +1504,9 @@ impl Executor {
             }),
             value_shapes,
             value_dtypes,
+            has_workspace_metadata: plan.iter().any(|entry| {
+                entry.workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::Metadata
+            }),
             plan,
             input_index,
             supplied_host_inputs,
@@ -1565,10 +1568,13 @@ impl Executor {
             kernel_bindings: vec![None; plan_len],
             provider_artifact_readiness: ProviderArtifactReadiness::default(),
             workspaces: WorkspaceLane::default(),
+            persistent_workspace_upgrades: Default::default(),
+            step_workspace_upgrades: Default::default(),
             workspace_completion: WorkspaceCompletion::Pending,
             pin_workspace_lane: false,
             parent_workspace_policy: None,
-            workspace_preparation_memo: None,
+            workspace_collection_memo: None,
+            workspace_refresh: WorkspaceRefreshFrontier::default(),
             workspace_node_locations,
         };
 
