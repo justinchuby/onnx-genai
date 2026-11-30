@@ -2639,7 +2639,7 @@ fn prepare_workspace_requirement(
     requirement: onnx_runtime_ep_api::WorkspaceRequirement,
     node_label: impl std::fmt::Display + Copy,
 ) -> Result<Option<WorkspaceView>, String> {
-    if requirement.capacity.minimum() == 0 {
+    if requirement.capacity.is_empty() {
         return Ok(None);
     }
 
@@ -2670,6 +2670,12 @@ fn prepare_workspace_requirement(
             .map_err(|error| format!("{node_label}: {error}"));
     }
 
+    // ORT's non-provider-owned scratch path offers only the correctness
+    // minimum. It has no retained owner/range negotiation, so optional-only
+    // demand declines here without placement FFI or a transient allocation.
+    if bytes == 0 {
+        return Ok(None);
+    }
     let total =
         workspace_block_bytes(bytes, alignment).map_err(|e| format!("{node_label}: {e}"))?;
 
@@ -12413,4 +12419,58 @@ fn unresolved_workspace_outputs(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod optional_workspace_tests {
+    use super::*;
+    #[test]
+    fn unowned_ort_scratch_declines_optional_only_without_placement_or_allocation() {
+        // A zeroed ORT table has no callable FFI entries. The minimum-only
+        // policy must return without inspecting operands or requesting scratch.
+        let api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        let memo = std::cell::Cell::new(None);
+        let placement = PlacementSources {
+            ort_inputs: OrtOperands::Resolved(&[0]),
+            subgraph_fallback: SubgraphFallback {
+                staging: None,
+                memo: &memo,
+            },
+        };
+        let mut lane = crate::workspace::WorkspaceLane::new(None, None);
+        let requirement = onnx_runtime_ep_api::WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(0, 80).unwrap(),
+            alignment: 16,
+            ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
+        };
+        assert!(
+            prepare_workspace_requirement(
+                &api,
+                std::ptr::null_mut(),
+                placement,
+                &mut lane,
+                requirement,
+                "optional"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(memo.get().is_none());
+        let bad = onnx_runtime_ep_api::WorkspaceRequirement {
+            alignment: 3,
+            ..requirement
+        };
+        assert!(
+            prepare_workspace_requirement(
+                &api,
+                std::ptr::null_mut(),
+                placement,
+                &mut lane,
+                bad,
+                "optional"
+            )
+            .unwrap_err()
+            .contains("alignment")
+        );
+    }
 }

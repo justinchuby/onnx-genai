@@ -1501,14 +1501,26 @@ pub(crate) fn gemm_with_backend(
 
 fn record_gemm(backend: CpuBackend, m: usize, k: usize, n: usize) {
     dispatch_ledger::record_with(|| {
-        dispatch_ledger::Observation::gemm(
+        let mut observation = dispatch_ledger::Observation::gemm(
             dispatch_ledger::KernelFamily::MatMulF32,
             ledger_backend(backend),
             "f32",
             m,
             n,
             k,
-        )
+        );
+        observation.isa = match backend {
+            CpuBackend::Generic => dispatch_ledger::Isa::Scalar,
+            #[cfg(target_os = "android")]
+            CpuBackend::Xnnpack => dispatch_ledger::Isa::Scalar,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            CpuBackend::SimdX86 => dispatch_ledger::Isa::Avx2Fma,
+            #[cfg(feature = "mlas")]
+            CpuBackend::Mlas => observation.isa,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            CpuBackend::Accelerate => observation.isa,
+        };
+        observation
     });
 }
 

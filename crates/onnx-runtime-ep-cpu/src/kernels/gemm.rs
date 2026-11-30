@@ -66,6 +66,67 @@ impl HalfExecution {
 struct GemmWorkspacePlan {
     layout: WorkspaceLayout<3>,
     half: HalfExecution,
+    dense: Option<matmul::dense_workspace::Plan>,
+    preferred_layout: WorkspaceLayout<3>,
+}
+
+impl GemmWorkspacePlan {
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(
+                self.layout.bytes() as u64,
+                self.preferred_layout.bytes() as u64,
+            )
+            .expect("preferred GEMM capacity contains the executable minimum"),
+            alignment: self.layout.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    fn bind(&self, offer: Option<WorkspaceView>) -> Result<[WorkspaceView; 3]> {
+        let layout = if offer.map_or(0, |view| view.bytes()) >= self.preferred_layout.bytes() {
+            self.preferred_layout
+        } else {
+            self.layout
+        };
+        layout.bind(offer)
+    }
+    fn run_dense(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        geometry: GemmGeometry,
+        phase: WorkspaceView,
+    ) -> Result<()> {
+        if let Some(plan) = self
+            .dense
+            .as_ref()
+            .filter(|plan| plan.region().size() <= phase.bytes())
+        {
+            // SAFETY: the caller's complete operation bind proved this region
+            // disjoint from transposes, matrices and output until compute joins.
+            let [mut scratch] = unsafe {
+                super::decoded_projection::ProjectionScratch::bind_layout(
+                    "Gemm NN phase",
+                    WorkspaceLayout::new([Layout::array::<f32>(phase.bytes() / 4)
+                        .expect("bound GEMM phase is addressable f32 storage")])?,
+                    Some(phase),
+                )
+            }?;
+            plan.run(a, b, out, &mut scratch)
+        } else {
+            // Explicit low-capacity tier: never redispatch to owning SIMD NN.
+            matmul::gemm_with_backend(
+                crate::backend::CpuBackend::Generic,
+                a,
+                b,
+                out,
+                geometry.rows,
+                geometry.k,
+                geometry.n,
+            )
+        }
+    }
 }
 
 /// Factory reading `alpha`/`beta` (default 1.0) and `transA`/`transB`
@@ -189,6 +250,8 @@ impl GemmKernel {
             return Ok(GemmWorkspacePlan {
                 layout: WorkspaceLayout::EMPTY,
                 half: HalfExecution::Other,
+                dense: None,
+                preferred_layout: WorkspaceLayout::EMPTY,
             });
         }
         let half = self.half_execution(views, geometry)?;
@@ -215,9 +278,43 @@ impl GemmKernel {
                 regions[index] = Layout::array::<f32>(elements).map_err(|_| EpError::KernelFailed(format!("Gemm operand {index} shape {shape:?} exceeds f32 workspace capacity; reduce the matrix dimensions")))?;
             }
         }
+        let layout = WorkspaceLayout::new(regions)?;
+        let dense_fallback = match &half {
+            HalfExecution::Other => true,
+            #[cfg(feature = "mlas")]
+            HalfExecution::TryPackedDense => true,
+            _ => false,
+        };
+        let mut dense = if dense_fallback {
+            matmul::dense_workspace::Plan::optional(
+                crate::backend::CpuBackend::auto_detect(),
+                geometry.rows,
+                geometry.k,
+                geometry.n,
+            )?
+        } else {
+            None
+        };
+        // Half and dense NN execute mutually exclusive phases. The existing
+        // transpose lanes remain live, so only the final phase may be reused.
+        let mut preferred_regions = regions;
+        if let Some(plan) = &dense {
+            preferred_regions[2] = plan.region();
+        }
+        let preferred_layout = match WorkspaceLayout::new(preferred_regions) {
+            Ok(layout) => layout,
+            // Every individual region is valid: only aggregate capacity can
+            // fail. Preserve baseline execution without optional NN packing.
+            Err(_) => {
+                dense = None;
+                layout
+            }
+        };
         Ok(GemmWorkspacePlan {
-            layout: WorkspaceLayout::new(regions)?,
+            layout,
             half,
+            dense,
+            preferred_layout,
         })
     }
 
@@ -335,11 +432,7 @@ impl Kernel for GemmKernel {
         }
         let plan = self.layout_plan(inputs, None)?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.layout.bytes() as u64),
-                alignment: plan.layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
+            plan.requirement(),
         ))
     }
 
@@ -358,11 +451,7 @@ impl Kernel for GemmKernel {
         }
         let plan = self.layout_plan(metadata, Some(inputs))?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(plan.layout.bytes() as u64),
-                alignment: plan.layout.alignment(),
-                ..WorkspaceRequirement::NONE
-            },
+            plan.requirement(),
         ))
     }
 
@@ -451,12 +540,20 @@ impl GemmKernel {
             flops
         });
 
-        // Only half routes and transposes need preparation. Preserve ordinary
-        // nontransposed f32 GEMM's existing path without metadata construction.
+        // Half routes, transposes and native NN packing need an operation
+        // plan. Other backends and native M1 keep their original direct path.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let native_nn = output_elements != 0
+            && k != 0
+            && m > 1
+            && crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::SimdX86;
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let native_nn = false;
         let operation_plan = if matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype)
             .is_some()
             || trans_a
             || self.trans_b
+            || native_nn
         {
             let metadata = std::array::from_fn::<_, 2, _>(|index| {
                 TensorMetadata::new(inputs[index].dtype, inputs[index].shape, true)
@@ -466,7 +563,7 @@ impl GemmKernel {
             None
         };
         let regions = if let Some(plan) = &operation_plan {
-            plan.layout.bind(workspace)?
+            plan.bind(workspace)?
         } else {
             [WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(std::ptr::null_mut()), 0); 3]
         };
@@ -592,7 +689,11 @@ impl GemmKernel {
 
             let mut output = vec![0.0f32; output_elements];
             if m != 0 && n != 0 && k != 0 {
-                matmul::gemm(&a_rm, &b_rm, &mut output, m, k, n)?;
+                if let Some(plan) = &operation_plan {
+                    plan.run_dense(&a_rm, &b_rm, &mut output, geometry, regions[2])?;
+                } else {
+                    matmul::gemm(&a_rm, &b_rm, &mut output, m, k, n)?;
+                }
             }
             if self.alpha != 1.0 {
                 for value in &mut output {
@@ -846,7 +947,28 @@ mod tests {
         if let Some(c) = c {
             ins.push(c.view());
         }
-        k.execute_prepared(&ins, &mut [out.view_mut()]).unwrap();
+        // Ordinary numerical/performance fixtures exercise the selected backend
+        // with its preferred capacity. Explicit budget tests keep minimum offers.
+        let metadata: Vec<_> = ins
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
+            .collect();
+        let mut outputs = [out.view_mut()];
+        let req = k
+            .workspace_requirement_for_execution(&ins, &outputs, &metadata, &[], None)
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        let bytes = req.capacity.preferred() as usize;
+        let mut backing = vec![0u128; bytes.div_ceil(16)];
+        let workspace = (bytes != 0).then(|| {
+            WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                bytes,
+            )
+        });
+        k.execute_with_workspace(&ins, &mut outputs, workspace)
+            .unwrap();
     }
 
     #[test]
@@ -1112,7 +1234,19 @@ mod tests {
                     .require_ready()
                     .unwrap(),
                 WorkspaceRequirement {
-                    capacity: onnx_runtime_ep_api::CapacityRange::exact(24),
+                    capacity: {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        let preferred = if crate::backend::CpuBackend::auto_detect()
+                            == crate::backend::CpuBackend::SimdX86
+                        {
+                            16480
+                        } else {
+                            24
+                        };
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                        let preferred = 24;
+                        onnx_runtime_ep_api::CapacityRange::new(24, preferred).unwrap()
+                    },
                     alignment: 4,
                     ..WorkspaceRequirement::NONE
                 }
@@ -2587,3 +2721,7 @@ mod half_decode_route_bench {
 #[cfg(test)]
 #[path = "gemm/half_workspace_tests.rs"]
 mod half_workspace_tests;
+
+#[cfg(test)]
+#[path = "gemm/dense_workspace_tests.rs"]
+mod dense_workspace_tests;

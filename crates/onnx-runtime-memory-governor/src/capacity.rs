@@ -50,6 +50,13 @@ impl CapacityRange {
         }
     }
 
+    /// No workspace at either tier. A zero minimum with a nonzero preference
+    /// still requests one best-effort admission; an existing minimum-fit owner
+    /// remains reusable even when its actual capacity is zero.
+    pub const fn is_empty(self) -> bool {
+        self.preferred == 0
+    }
+
     pub const fn minimum(self) -> u64 {
         self.minimum
     }

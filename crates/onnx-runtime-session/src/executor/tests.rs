@@ -20003,3 +20003,6 @@ fn child_plan_lookup_borrows_owned_and_scoped_capture_geometry_without_allocatin
 
 #[path = "half_projection_workspace_tests.rs"]
 mod half_projection_workspace_tests;
+
+#[path = "optional_workspace_tests.rs"]
+mod optional_workspace_tests;

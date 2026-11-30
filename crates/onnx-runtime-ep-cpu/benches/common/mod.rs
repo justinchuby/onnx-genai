@@ -12,7 +12,8 @@ use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_conti
 /// Fixed-geometry benchmark workspace. Metadata preparation is cached, but each
 /// launch must refine a fresh execution plan using the current storage origins.
 /// Tensor facts and scratch are allocated once, outside the timed loop.
-/// This adapter owns ordinary benchmark Vec storage, not governed admission.
+/// This adapter funds preferred capacity in ordinary benchmark Vec storage,
+/// not governed admission. Low-capacity tiers require separate explicit offers.
 pub struct PreparedKernel<'a> {
     kernel: Box<dyn Kernel>,
     scratch: Vec<u128>,
@@ -67,7 +68,7 @@ impl<'a> PreparedKernel<'a> {
             req.alignment,
             std::mem::align_of::<u128>()
         );
-        let bytes = usize::try_from(req.capacity.minimum())
+        let bytes = usize::try_from(req.capacity.preferred())
             .expect("benchmark workspace must be addressable");
         Self {
             kernel,
@@ -139,7 +140,7 @@ impl<'a> PreparedKernel<'a> {
                 std::mem::align_of::<u128>()
             )));
         }
-        let workspace = (req.capacity.minimum() != 0).then(|| {
+        let workspace = (capacity != 0).then(|| {
             onnx_runtime_ep_api::WorkspaceView::new(
                 DevicePtrMut(self.scratch.as_mut_ptr().cast()),
                 capacity,

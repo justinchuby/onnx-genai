@@ -813,8 +813,9 @@ impl WorkspaceExecutionPreparation {
 
     /// Resolve through the caller's existing owner. Ready plans have one
     /// admission and no bound hook; Bind plans have exactly one bound hook and
-    /// at most two admissions. Zero demand never calls `prepare`. For nonzero
-    /// demand, `prepare` supplies a validated live enclosing view from its owner.
+    /// at most two admissions. Empty (0..0) demand never calls `prepare`. Optional-only
+    /// demand is admitted once too; `prepare` may supply a zero-capacity owner.
+    /// Nonempty offers must be validated live enclosing views from that owner.
     ///
     /// Preparation borrows geometry only: it may select host algorithms but may
     /// not submit device work, upload metadata, or retain a prefix address as
@@ -831,7 +832,7 @@ impl WorkspaceExecutionPreparation {
         mut prepare: impl FnMut(WorkspaceRequirement) -> std::result::Result<Option<WorkspaceView>, E>,
     ) -> std::result::Result<(WorkspaceRequirement, Option<WorkspaceView>), E> {
         let mut admit = |requirement: WorkspaceRequirement| {
-            if requirement.capacity.minimum() == 0 {
+            if requirement.capacity.is_empty() {
                 Ok(None)
             } else {
                 prepare(requirement)
@@ -2213,5 +2214,50 @@ mod bound_workspace_tests {
             .to_string();
         assert!(error.contains("injected bound planner failure"), "{error}");
         assert_eq!(calls, 1);
+    }
+    #[test]
+    fn optional_only_admission_keeps_zero_partial_and_full_owners() {
+        for bytes in [0usize, 32, 80] {
+            let req = WorkspaceRequirement {
+                capacity: crate::CapacityRange::new(0, 80).unwrap(),
+                ..requirement(0)
+            };
+            let kernel = probe(req);
+            let mut backing = [0u128; 5];
+            for preparation in [
+                WorkspaceExecutionPreparation::Ready(req),
+                WorkspaceExecutionPreparation::Bind(req),
+            ] {
+                kernel.bindings.lock().unwrap().clear();
+                let mut calls = 0;
+                let (_, view) = preparation
+                    .resolve::<crate::EpError>(&kernel, |observed| {
+                        calls += 1;
+                        assert_eq!(observed, req);
+                        Ok(Some(WorkspaceView::new(
+                            crate::DevicePtrMut(backing.as_mut_ptr().cast()),
+                            bytes,
+                        )))
+                    })
+                    .unwrap();
+                assert_eq!(calls, 1);
+                assert_eq!(view.unwrap().bytes(), bytes);
+                let bindings = kernel.bindings.lock().unwrap();
+                if matches!(preparation, WorkspaceExecutionPreparation::Bind(_)) {
+                    assert_eq!(
+                        *bindings,
+                        [None],
+                        "optional capacity is not a guaranteed prefix"
+                    );
+                } else {
+                    assert!(bindings.is_empty());
+                }
+            }
+        }
+        let kernel = probe(requirement(0));
+        let (_, view) = WorkspaceExecutionPreparation::Ready(requirement(0))
+            .resolve::<crate::EpError>(&kernel, |_| panic!("empty range must not admit"))
+            .unwrap();
+        assert!(view.is_none());
     }
 }
