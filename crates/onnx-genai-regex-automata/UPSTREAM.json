@@ -231,7 +231,7 @@
     "tests/nfa/thompson/pikevm/mod.rs": "33ca171775a61cf66407fb6a5fb2b5b940fdbc55378478bc7be71289d8d55ff5",
     "tests/nfa/thompson/pikevm/regression.rs": "23f352d2e1a2485c88c13cacfa0c5b86f35dab336f26abc7a50fa465f7ecf4bb",
     "tests/nfa/thompson/pikevm/suite.rs": "ba0c4eb9fc24fc682dbcf8d747077d101b9647ea6dfe9150781f0adeaff5b56e",
-    "tests/retained_arc_layout.rs": "7f6031a1f24dabff5a13e2189474a6176e8f5ef1ca4789510671c9b2271b4c6b",
+    "tests/retained_arc_layout.rs": "a21a23365e5ca733ad29c482c42b73f7af9ec875ae327cc3644cae8833a58819",
     "tests/test_distribution.py": "a22818fa67c6223459b3d1b019a2cbd391bdb93caa1c7e095a0d7b5df4e3b459",
     "testdata/README.md": "8c06d771da52048ac5b67de8b61f386a4aa70c904a7da4efec1aa86c710b0be5",
     "testdata/anchored.toml": "7a1b5cd81deed2099796a451bf764a3f9bd21f0d60c0fa46accd3a35666866f2",

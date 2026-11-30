@@ -654,9 +654,41 @@ fn lora_routes_through_canonical_adapter_selection() {
         json!("onnx-genai.adapters@1")
     );
     assert_eq!(
-        document["adapters"]["selection"]["segments"],
-        json!("request.adapter_segments")
+        document["adapters"]["selection"],
+        json!({
+            "kind": "workflow_ports",
+            "segments": "request.adapter_segments",
+            "adapter_counts": "request.adapter_counts",
+            "scales": "request.adapter_scales",
+            "max_adapters": 2,
+        })
     );
+}
+
+#[test]
+fn native_adapter_request_contract_becomes_typed_workflow_ports() {
+    let mut adapters = adapter_contract();
+    adapters["selection"] = json!({"kind":"request", "max_adapters":3});
+    let options = ConvertOptions {
+        adapters: Some(adapters),
+        ..ConvertOptions::default()
+    };
+    let (_, document, _) = convert(&lora_workflow(), &options).unwrap();
+    assert_eq!(
+        document["adapters"]["selection"]["kind"],
+        json!("workflow_ports")
+    );
+    assert_eq!(document["adapters"]["selection"]["max_adapters"], json!(3));
+    for name in [
+        "request.adapter_segments",
+        "request.adapter_counts",
+        "request.adapter_scales",
+    ] {
+        assert!(
+            workflow_of(&document)["inputs"][name].is_object(),
+            "missing {name}"
+        );
+    }
 }
 
 #[test]

@@ -58,7 +58,9 @@ mod tests;
 
 use std::path::Path;
 
-use onnx_genai_metadata::InferenceMetadata;
+use onnx_genai_metadata::{
+    AdapterSelectionContract, AdapterWorkflowSelectionPorts, InferenceMetadata,
+};
 use serde_json::Value;
 
 pub use graph::{ComfyGraph, Link, Node};
@@ -83,6 +85,12 @@ pub enum ComfyUiConfigError {
     /// The file was not valid JSON.
     #[error("failed to parse ComfyUI workflow JSON: {0}")]
     Parse(#[from] serde_json::Error),
+
+    /// The canonical adapter selection could not be encoded.
+    #[error(
+        "failed to serialize canonical adapter workflow selection: {0}; report this ComfyUI importer bug with the adapter contract"
+    )]
+    AdapterSelectionSerialization(#[source] serde_json::Error),
 
     /// The document is not a ComfyUI API-format workflow at all.
     #[error(
@@ -354,12 +362,16 @@ fn resolve_adapters(
     if let Some(object) = adapters.as_object_mut() {
         object.insert(
             "selection".to_owned(),
-            serde_json::json!({
-                "segments": "request.adapter_segments",
-                "adapter_counts": "request.adapter_counts",
-                "scales": "request.adapter_scales",
-                "max_adapters": max_adapters,
-            }),
+            serde_json::to_value(AdapterSelectionContract::WorkflowPorts(
+                AdapterWorkflowSelectionPorts {
+                    segments: "request.adapter_segments".to_owned(),
+                    adapter_counts: "request.adapter_counts".to_owned(),
+                    scales: "request.adapter_scales".to_owned(),
+                    active: None,
+                    max_adapters,
+                },
+            ))
+            .map_err(ComfyUiConfigError::AdapterSelectionSerialization)?,
         );
         object
             .entry("application_capability")
