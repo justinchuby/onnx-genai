@@ -116,7 +116,13 @@
         "audio_state_file_http",
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
-        "audio_invalid_native_http"
+        "audio_invalid_native_http",
+        "replay_reader_body_lifetime",
+        "replay_reader_global_pressure",
+        "replay_reader_offset_refund",
+        "replay_reader_capacity_config",
+        "replay_reader_refused_replacement",
+        "replay_reader_server_configuration"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -5258,6 +5264,72 @@
         "officialUi",
         "browserErrors"
       ]
+    },
+    "replay_reader_body_lifetime": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::completed_copy_tasks_do_not_refund_unread_http_bodies",
+      "execution_contract": "Real replay byte bodies and Bytes clones; no inference/model claim",
+      "assertions": "Completed copying tasks retain local/global permits through unread bodies and last zero-copy frame clone; exact bytes and final refunds are checked.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_global_pressure": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::evicted_reader_owners_bound_global_retention_and_refuse_before_route_work",
+      "execution_contract": "Real replay middleware/router with slow readers; no inference/model claim",
+      "assertions": "Readers of evicted completed streams consume shared capacity; pressure returns 429 before route work, disconnect releases retained owner, and healthy retry preserves bytes.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_offset_refund": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::rejected_offsets_refund_both_reader_limits",
+      "execution_contract": "Real replay reader admission and lost byte offsets; no inference/model claim",
+      "assertions": "Rejected truncated offsets refund conversation and shared reader permits.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_capacity_config": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::replay_reader_capacity_rejects_semaphore_overflow_before_construction",
+      "execution_contract": "Actual replay constructor and capacity calculation; no runtime generation claim",
+      "assertions": "Unrepresentable shared reader counts reject actionably before constructing a semaphore.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_refused_replacement": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::reader_pressure_does_not_cancel_the_existing_active_producer",
+      "execution_contract": "Real replay middleware with a live source byte channel; no inference/model claim",
+      "assertions": "Exhausted global reader capacity rejects same-ID POST before route work while preserving the original producer channel, replay entry and exact retained payload.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_server_configuration": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/state.rs",
+      "target": "lib",
+      "test": "state::replay_configuration_tests::replay_reader_limit_is_validated_with_server_configuration",
+      "execution_contract": "Actual ServerConfig validation; no inference/model claim",
+      "assertions": "An unrepresentable global replay reader limit fails configuration validation with the named field and actionable correction.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -5516,7 +5588,10 @@
       "path": "/v1/stream",
       "scope": "server",
       "evidence": [
-        "replay"
+        "replay",
+        "replay_reader_body_lifetime",
+        "replay_reader_global_pressure",
+        "replay_reader_offset_refund"
       ],
       "assertions": "Byte-exact retained event replay and model-qualified lookup.",
       "remaining": [
