@@ -1,4 +1,4 @@
-//! Native ngram-simple selected by real server flags, with unextended HTTP wire.
+//! Native ngram strategies selected by actual flags, props and existing HTTP wire.
 #![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
@@ -21,21 +21,35 @@ struct Flags {
     #[command(flatten)]
     engine: onnx_genai_server::runtime_args::EngineArgs,
 }
-fn router(root: &Path, enabled: bool) -> axum::Router {
-    let mut arguments = vec!["test", "--backend", "native", "--device", "cpu"];
-    if enabled {
+fn strategy_arguments(strategy: &str) -> Vec<String> {
+    let mut arguments = [
+        "test",
+        "--backend",
+        "native",
+        "--device",
+        "cpu",
+        "--spec-type",
+        strategy,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    if strategy != "none" {
+        assert!(["ngram-simple", "ngram-map-k", "ngram-map-k4v"].contains(&strategy));
         arguments.extend([
-            "--spec-type",
-            "ngram-simple",
-            "--spec-ngram-simple-size-n",
-            "1",
-            "--spec-ngram-simple-size-m",
-            "2",
-            "--spec-ngram-simple-min-hits",
-            "7",
+            format!("--spec-{strategy}-size-n"),
+            "1".into(),
+            format!("--spec-{strategy}-size-m"),
+            "2".into(),
+            format!("--spec-{strategy}-min-hits"),
+            if strategy == "ngram-simple" { "7" } else { "1" }.into(),
         ]);
     }
-    router_with_arguments(root, arguments)
+    arguments
+}
+fn router(root: &Path, strategy: &str) -> axum::Router {
+    let arguments = strategy_arguments(strategy);
+    router_with_arguments(root, arguments.iter().map(String::as_str).collect())
 }
 fn router_with_arguments(root: &Path, arguments: Vec<&str>) -> axum::Router {
     let flags = Flags::try_parse_from(arguments).unwrap();
@@ -78,8 +92,37 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
     )
     .unwrap();
     for stream in [false, true] {
-        for enabled in [false, true] {
-            let router = router(root.path(), enabled);
+        for strategy in ["none", "ngram-simple", "ngram-map-k", "ngram-map-k4v"] {
+            let router = router(root.path(), strategy);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get("/props?model=ngram")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let properties: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                properties["default_generation_settings"]["params"]["speculative.types"],
+                strategy
+            );
+            assert_eq!(
+                properties["nxrt_capabilities"]["speculation"]["type"],
+                strategy
+            );
+            if strategy.starts_with("ngram-map-") {
+                let details = &properties["nxrt_capabilities"]["speculation"];
+                assert_eq!(details["size_n"], 1);
+                assert_eq!(details["size_m"], 2);
+                assert_eq!(details["min_hits"], 1);
+                assert_eq!(details["effective_u16_min_hits"], 1);
+                assert_eq!(details["uses_min_hits"], strategy == "ngram-map-k4v");
+            }
             for native in [false, true] {
                 let body = if native {
                     json!({"prompt":[22,22,22,22,22,22],"n_predict":6,"temperature":0,"stream":stream,"return_tokens":true,"timings_per_token":true})
@@ -110,6 +153,13 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
                 .unwrap();
                 assert_eq!(status, StatusCode::OK, "{wire}");
                 let values = frames(&wire, stream, native);
+                if native {
+                    let final_frame = values.iter().find(|value| value["stop"] == true).unwrap();
+                    assert_eq!(
+                        final_frame["generation_settings"]["speculative.types"],
+                        strategy
+                    );
+                }
                 let text = values
                     .iter()
                     .filter_map(|value| {
@@ -126,7 +176,7 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
                     .iter()
                     .filter_map(|value| value["timings"]["draft_n_accepted"].as_u64())
                     .max();
-                if enabled {
+                if strategy != "none" {
                     assert!(
                         drafted.is_some_and(|count| count > 1),
                         "actual native verify/accept must run, not buffered callback emulation: {wire}"
@@ -143,8 +193,8 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
     // Real non-neutral processing must stay on the ordinary path even at
     // temperature zero. A blanket argmax shortcut would emit tok22 instead.
     for stream in [false, true] {
-        for enabled in [false, true] {
-            let response=router(root.path(),enabled).oneshot(Request::post("/v1/chat/completions")
+        for strategy in ["none", "ngram-simple", "ngram-map-k", "ngram-map-k4v"] {
+            let response=router(root.path(),strategy).oneshot(Request::post("/v1/chat/completions")
                 .header(header::CONTENT_TYPE,"application/json")
                 .body(Body::from(json!({"model":"ngram","messages":[{"role":"user","content":"tok22 tok22 tok22 tok22 tok22 tok22"}],"max_tokens":3,"temperature":0,"stream":stream,"timings_per_token":true,"logit_bias":{"23":100.0}}).to_string())).unwrap()).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -177,6 +227,87 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
         }
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_ngram_map_parallel_owners_preserve_distinct_token_histories_and_props() {
+    let root = tempfile::tempdir().unwrap();
+    let cycle = decoder::build_cycle(
+        root.path(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+    )
+    .unwrap();
+    for strategy in ["ngram-map-k", "ngram-map-k4v"] {
+        let config = Flags::try_parse_from(strategy_arguments(strategy))
+            .unwrap()
+            .engine
+            .to_config()
+            .unwrap();
+        let router = app(AppState::load_with_config(
+            root.path(),
+            Some("ngram".into()),
+            ServerConfig {
+                parallel: onnx_genai_server::ParallelWorkerCount::new(2).unwrap(),
+                engine_config: config,
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/props?model=ngram")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let props: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(props["total_slots"], 2);
+        assert_eq!(
+            props["default_generation_settings"]["params"]["speculative.types"],
+            strategy
+        );
+        let make_request = |slot: usize| {
+            let prompt = cycle
+                .iter()
+                .copied()
+                .cycle()
+                .skip(slot)
+                .take(6)
+                .collect::<Vec<_>>();
+            Request::post("/completion").header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(json!({"prompt":prompt,"n_predict":4,"temperature":0,"return_tokens":true,"id_slot":slot}).to_string())).unwrap()
+        };
+        let (first, second) = tokio::join!(
+            router.clone().oneshot(make_request(0)),
+            router.clone().oneshot(make_request(1))
+        );
+        for (slot, response) in [first.unwrap(), second.unwrap()].into_iter().enumerate() {
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            let expected = cycle
+                .iter()
+                .copied()
+                .cycle()
+                .skip(slot)
+                .take(4)
+                .collect::<Vec<_>>();
+            assert_eq!(value["tokens"], json!(expected), "{strategy}: {value}");
+            assert_eq!(value["id_slot"], slot);
+            assert_eq!(value["tokens_predicted"], 4);
+            assert!(value["timings"]["draft_n"].as_u64().unwrap() > 0, "{value}");
+            assert!(
+                value["timings"]["draft_n_accepted"].as_u64().unwrap() > 0,
+                "{value}"
+            );
+        }
+    }
+}
+
 async fn connect(
     address: std::net::SocketAddr,
     path: &str,
@@ -211,12 +342,26 @@ async fn slot(address: std::net::SocketAddr) -> Value {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserves_usable_cache() {
+    assert_tcp_stream_disconnect("ngram-simple").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_ngram_map_tcp_disconnect_preserves_real_committed_prefix_and_retry() {
+    for strategy in ["ngram-map-k", "ngram-map-k4v"] {
+        assert_tcp_stream_disconnect(strategy).await;
+    }
+}
+async fn assert_tcp_stream_disconnect(strategy: &str) {
     let root = tempfile::tempdir().unwrap();
-    decoder::build_cycle(
+    let cycle = decoder::build_cycle(
         root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
     )
     .unwrap();
+    // Three periods keep a nonzero earlier key inside the pinned map search
+    // window; the two-period case may correctly publish an ordinary first token.
+    let prompt_len = cycle.len() * 3;
+    let output_budget = 8;
+    decoder::extend_context(root.path(), prompt_len + output_budget).unwrap();
     struct GateState {
         published: Option<(usize, onnx_genai_engine::NativeStreamTestCancellation)>,
         release: bool,
@@ -231,23 +376,12 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
         std::sync::Condvar::new(),
     ));
     let callback = gate.clone();
-    let mut config = Flags::try_parse_from([
-        "test",
-        "--backend",
-        "native",
-        "--device",
-        "cpu",
-        "--spec-type",
-        "ngram-simple",
-        "--spec-ngram-simple-size-n",
-        "1",
-        "--spec-ngram-simple-size-m",
-        "2",
-    ])
-    .unwrap()
-    .engine
-    .to_config()
-    .unwrap();
+    let arguments = strategy_arguments(strategy);
+    let mut config = Flags::try_parse_from(arguments)
+        .unwrap()
+        .engine
+        .to_config()
+        .unwrap();
     config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
         move |count, cancellation| {
             if count == 0 {
@@ -268,11 +402,21 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = router_with_config(root.path(), config);
+    let router = app(AppState::load_with_config(
+        root.path(),
+        Some("ngram".into()),
+        ServerConfig {
+            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
+            max_queue_depth: 1,
+            engine_config: config,
+            ..Default::default()
+        },
+    )
+    .unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let mut source = connect(address, "/v1/chat/completions", Some(json!({"model":"ngram","messages":[{"role":"user","content":"tok22 tok23 tok24 tok22 tok23 tok24"}],"max_tokens":8,"temperature":0,"stream":true,"timings_per_token":true}))).await;
+    let mut source = connect(address, "/v1/chat/completions", Some(json!({"model":"ngram","messages":[{"role":"user","content":"tok22 tok23 tok24 tok22 tok23 tok24 tok22 tok23 tok24"}],"max_tokens":output_budget,"temperature":0,"stream":true,"timings_per_token":true}))).await;
     let waiting = gate.clone();
     let (batch_size, cancellation) = tokio::task::spawn_blocking(move || {
         let (lock, wake) = &*waiting;
@@ -292,7 +436,7 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
     .unwrap();
     assert_eq!(
         batch_size, 4,
-        "the synchronizing gate must observe a genuine multi-token committed batch"
+        "{strategy}: the synchronizing gate must observe a genuine multi-token committed batch"
     );
     let first = tokio::time::timeout(Duration::from_secs(10), async {
         let mut line = String::new();
@@ -334,6 +478,30 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
         !gate.0.lock().unwrap().expired,
         "is_processing must be observed while the producer is held at the actual post-publish gate"
     );
+    // The first real producer owns the sole generation permit. Another actual
+    // request must fail promptly without consuming or cancelling its prefix.
+    let mut refused = connect(
+        address,
+        "/completion",
+        Some(json!({"prompt":[22,23,24,22,23,24],"n_predict":4,"temperature":0})),
+    )
+    .await;
+    let mut refusal = String::new();
+    tokio::time::timeout(Duration::from_secs(5), refused.read_to_string(&mut refusal))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(refusal.starts_with("HTTP/1.1 429"), "{strategy}: {refusal}");
+    assert!(
+        refusal
+            .lines()
+            .any(|line| line.split_once(':').is_some_and(|(name, value)| name
+                .eq_ignore_ascii_case("retry-after")
+                && value.trim() == "1")),
+        "{refusal}"
+    );
+    assert!(refusal.contains("\"error\""), "{refusal}");
+    assert!(!gate.0.lock().unwrap().release);
     source.get_ref().set_zero_linger().unwrap();
     drop(source);
     // Observe transport-driven cancellation while the Native producer remains
@@ -365,7 +533,7 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
     let retained = snapshot["n_past"].as_u64().unwrap();
     assert_eq!(
         retained,
-        (6 + batch_size - 1) as u64,
+        (prompt_len + batch_size - 1) as u64,
         "only the complete first batch, including its pending bonus token, may become durable; no later quantum ran: {snapshot}"
     );
     let mut retry = connect(address, "/completion", Some(json!({"prompt":[22,22,22,22,22,22],"n_predict":1,"temperature":0,"return_tokens":true}))).await;
@@ -379,6 +547,27 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
         "cache must remain dispatchable: {wire}"
     );
     assert!(wire.contains("tok22"), "{wire}");
+    let mut resumed = connect(address, "/completion", Some(json!({"prompt":[22,23,24,22,23,24],"n_predict":4,"temperature":0,"return_tokens":true}))).await;
+    let mut retry_wire = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        resumed.read_to_string(&mut retry_wire),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        retry_wire.starts_with("HTTP/1.1 200"),
+        "{strategy}: {retry_wire}"
+    );
+    let body = retry_wire.split_once("\r\n\r\n").unwrap().1;
+    let value: Value =
+        serde_json::from_str(&body[body.find('{').unwrap()..=body.rfind('}').unwrap()]).unwrap();
+    assert_eq!(value["tokens"], json!([22, 23, 24, 22]));
+    assert!(
+        value["timings"]["draft_n_accepted"].as_u64().unwrap() > 0,
+        "healthy retry must execute the configured verifier: {value}"
+    );
     server.abort();
     let _ = server.await;
 }
