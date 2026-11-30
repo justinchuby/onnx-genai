@@ -44,6 +44,14 @@ mod half_workspace;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) use half_workspace::{BoundPlan as HalfBoundPlan, Plan as HalfPlan};
 
+// Pure packing geometry is shared by NN, NT, quantized and half drivers.
+// It deliberately says nothing about the scheduler that executes the strips.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+#[path = "x86_sgemm/strip_grid.rs"]
+mod strip_grid;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+use strip_grid::StripGrid;
+
 /// Register-tile rows.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const MR: usize = 6;
@@ -189,15 +197,13 @@ fn sgemm_simd_packed_impl(
 
     // Choose an NR-aligned column strip width: enough strips for load balance
     // across the Rayon pool while keeping each packed B panel cache-friendly.
-    let n_panels = n.div_ceil(NR);
     let target_tasks = if parallel {
         rayon::current_num_threads().saturating_mul(8).max(1)
     } else {
         1
     };
-    let panels_per_strip = n_panels.div_ceil(target_tasks).clamp(1, 16);
-    let strip_cols = panels_per_strip * NR;
-    let strip_count = n.div_ceil(strip_cols);
+    let grid = StripGrid::new(n, target_tasks);
+    let (strip_cols, strip_count) = (grid.columns(), grid.count());
 
     let cptr = CPtr(c.as_mut_ptr());
     let apack = &apack;
@@ -311,12 +317,9 @@ fn sgemm_simd_nt_packed(a: &[f32], b_nk: &[f32], c: &mut [f32], m: usize, k: usi
     // Choose an NR-aligned column strip width: enough strips for load balance
     // while keeping each packed B panel cache-friendly (same policy as the NN
     // packed path).
-    let n_panels = n.div_ceil(NR);
     let threads = rayon::current_num_threads().max(1);
-    let target_tasks = threads.saturating_mul(8).max(1);
-    let panels_per_strip = n_panels.div_ceil(target_tasks).clamp(1, 16);
-    let strip_cols = panels_per_strip * NR;
-    let strip_count = n.div_ceil(strip_cols);
+    let grid = StripGrid::new(n, threads.saturating_mul(8).max(1));
+    let (strip_cols, strip_count) = (grid.columns(), grid.count());
 
     let cptr = CPtr(c.as_mut_ptr());
     let apack = &apack;
@@ -1248,12 +1251,9 @@ pub(crate) fn quant_prefill_gebp<W, S>(
 
     // Same strip policy as `sgemm_simd_packed`: NR-aligned, enough strips to
     // balance the pool, narrow enough that a strip's packed panels stay warm.
-    let n_panels = n.div_ceil(NR);
     let threads = rayon::current_num_threads().max(1);
-    let target_tasks = threads.saturating_mul(8).max(1);
-    let panels_per_strip = n_panels.div_ceil(target_tasks).clamp(1, 16);
-    let strip_cols = panels_per_strip * NR;
-    let strip_count = n.div_ceil(strip_cols);
+    let grid = StripGrid::new(n, threads.saturating_mul(8).max(1));
+    let (strip_cols, strip_count) = (grid.columns(), grid.count());
 
     let cptr = CPtr(c.as_mut_ptr());
     let apack = &apack;

@@ -4285,3 +4285,34 @@ buffers; preserving arithmetic and task order does not establish equal latency.
 Actual AVX2/FMA execution, NUMA behavior and performance need their own evidence.
 Other f32/quantized SGEMM payloads, output vectors and rank metadata remain
 separate work; optional MLAS references are not removed by this change.
+
+
+### Keep packing geometry separate from scheduler capacity
+
+Dense NN (including serial caller-tiled panels), dense NT, quantized GEBP and
+borrowed half GEBP now use one `StripGrid` rule: choose 1..=16 NR panels per
+strip from N and a target task count. It owns no payload and queries no pool.
+Each caller supplies its existing target: one for serial NN, and its original
+Rayon-width times eight for parallel NN, NT, quantized and half execution.
+Empty-work returns and all execution/packing loops stay at their original
+boundaries. This removes four copies of the same policy without adding a
+resource protocol or changing the amount of scratch currently requested.
+
+The target is not a concurrency bound. In particular NT still derives geometry
+from Rayon width and then may dispatch through the installed host pool. That
+host API exposes neither a worker index nor a width, so its callbacks cannot
+safely use Rayon-indexed scratch slots. Reserving one full slot per strip could
+approach KC*N storage; redirecting host work to Rayon or changing the task grain
+would alter the execution policy. Those are separate design questions, not
+consequences of sharing the geometric rule.
+
+Quantized GEBP is the next operation-loan migration. Plan every potentially
+reachable quantized route from validated descriptors, not current cache hits.
+An int8 NT attempt may fail resident-cache admission and still reach fused
+quantized packing, even when the retention policy initially allows NT. The
+fallback therefore needs funded capacity before execution. Its packed A and
+bounded B panels can share the existing operation loan with the mutually
+exclusive row-decoder region using their maximum, while preserving current
+NT/cache priority, strip schedule, numerical packers and microkernel. This
+paragraph is the design boundary; quantized payload migration is not yet
+implemented or validated here.
