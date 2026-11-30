@@ -733,6 +733,31 @@ impl Kernel for QMoEKernel {
             "routed contribution byte count",
         )?;
         let contributions = contribution_scratch.zeroed_prefix(contribution_elements)?;
+        let mut compute = |expert: usize,
+                           expert_tasks: ExpertTasks<'_>,
+                           weights: ExpertExecutionView<'_>,
+                           contributions: &mut [f32]|
+         -> Result<()> {
+            write_grouped_contributions(
+                contributions,
+                &mut expert_workspace,
+                x,
+                expert_tasks.iter(),
+                expert,
+                weights,
+                &fc1,
+                &fc2,
+                fc3.as_ref(),
+                fc1_bias,
+                fc2_bias,
+                fc3_bias,
+                fc1_size,
+                hidden,
+                inter,
+                &self.attributes,
+            )
+        };
+
         if let Some(cache_operation) = self.begin_route_operation(
             fc1.metadata,
             fc2.metadata,
@@ -743,31 +768,6 @@ impl Kernel for QMoEKernel {
             // in the capacity proof. The operation freezes that registry until
             // its worker finishes, so another layer cannot invalidate the proof
             // by registering and admitting a previously unseen bank midway.
-            let mut compute = |expert: usize,
-                               expert_tasks: ExpertTasks<'_>,
-                               weights: ExpertExecutionView<'_>,
-                               contributions: &mut [f32]|
-             -> Result<()> {
-                write_grouped_contributions(
-                    contributions,
-                    &mut expert_workspace,
-                    x,
-                    expert_tasks.iter(),
-                    expert,
-                    weights,
-                    &fc1,
-                    &fc2,
-                    fc3.as_ref(),
-                    fc1_bias,
-                    fc2_bias,
-                    fc3_bias,
-                    fc1_size,
-                    hidden,
-                    inter,
-                    &self.attributes,
-                )
-            };
-
             let prefetch_memory = if self.prefetch_experts && tasks.counts().len() > 1 {
                 cache_operation.prefetch_memory(tasks.counts())?
             } else {
@@ -824,33 +824,29 @@ impl Kernel for QMoEKernel {
                 }
             }
         } else {
+            let mut window = SerialStreamingWindow::for_transient(
+                tasks.counts().len(),
+                self.host_cache.memory(),
+                &fc1,
+                &fc2,
+                fc3.as_ref(),
+            )?;
             for (expert, expert_tasks) in tasks.groups() {
-                let weights = load_transient_expert(
-                    expert,
-                    &fc1,
-                    &fc2,
-                    fc3.as_ref(),
-                    self.host_cache.memory(),
-                    false,
-                )?;
-                write_grouped_contributions(
-                    contributions,
-                    &mut expert_workspace,
-                    x,
-                    expert_tasks.iter(),
-                    expert,
-                    weights.view(),
-                    &fc1,
-                    &fc2,
-                    fc3.as_ref(),
-                    fc1_bias,
-                    fc2_bias,
-                    fc3_bias,
-                    fc1_size,
-                    hidden,
-                    inter,
-                    &self.attributes,
-                )?;
+                if let Some(window) = &mut window {
+                    window.with_expert(expert, |weights| {
+                        compute(expert, expert_tasks, weights, contributions)
+                    })?;
+                } else {
+                    let weights = load_transient_expert(
+                        expert,
+                        &fc1,
+                        &fc2,
+                        fc3.as_ref(),
+                        self.host_cache.memory(),
+                        false,
+                    )?;
+                    compute(expert, expert_tasks, weights.view(), contributions)?;
+                }
             }
         }
         // All expert reads and the prefetch scope have ended. Bank A is at
@@ -1070,41 +1066,94 @@ impl ExpertExecution {
     }
 }
 
+/// Selects bookkeeping for a serial payload; this value owns no capacity.
+#[derive(Clone, Copy)]
+enum SerialExpertSource<'operation, 'cache> {
+    Offload(&'operation HostCacheOperation<'cache>),
+    Transient(&'operation DerivedWeightMemory),
+}
+
 /// One complete expert allowance, kept only across serial zero-retention
 /// groups. The first successful load establishes it; declines keep the original
 /// per-expert retry order. Holding it between groups intentionally prevents
 /// another request from taking this allowance until this operation finishes.
 struct SerialStreamingWindow<'operation, 'cache> {
-    operation: &'operation HostCacheOperation<'cache>,
+    source: SerialExpertSource<'operation, 'cache>,
     fc1: QuantizedExperts<'operation>,
     fc2: QuantizedExperts<'operation>,
     fc3: Option<QuantizedExperts<'operation>>,
     payload: Option<Box<DequantizedExpert>>,
 }
 
-impl SerialStreamingWindow<'_, '_> {
+impl<'operation, 'cache> SerialStreamingWindow<'operation, 'cache> {
+    fn for_transient(
+        groups: usize,
+        memory: &'operation DerivedWeightMemory,
+        fc1: &QuantizedExperts<'operation>,
+        fc2: &QuantizedExperts<'operation>,
+        fc3: Option<&QuantizedExperts<'operation>>,
+    ) -> Result<Option<Self>> {
+        if groups <= 1
+            || !memory.is_governed()
+            || QuantizedExpertMetadata::expanded_bytes(
+                fc1.metadata,
+                fc2.metadata,
+                fc3.map(|fc| fc.metadata),
+            )? == 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            source: SerialExpertSource::Transient(memory),
+            fc1: *fc1,
+            fc2: *fc2,
+            fc3: fc3.copied(),
+            payload: None,
+        }))
+    }
+
     fn with_expert<T>(
         &mut self,
         expert: usize,
         compute: impl for<'weights> FnOnce(ExpertExecutionView<'weights>) -> Result<T>,
     ) -> Result<T> {
         let previous = self.payload.take();
-        let memory = ExpertMemoryScope::OnDemand(&self.operation.cache.memory);
-        let execution = lease_route_first_expert_with(
-            self.operation,
-            expert,
-            &self.fc1,
-            &self.fc2,
-            self.fc3.as_ref(),
-            &memory,
-            || match previous {
-                Some(mut payload) => {
-                    payload.refill(expert, &self.fc1, &self.fc2, self.fc3.as_ref())?;
-                    Ok(ExpertExecution::OwnedDense(payload))
+        let memory = match self.source {
+            SerialExpertSource::Offload(operation) => &operation.cache.memory,
+            SerialExpertSource::Transient(memory) => memory,
+        };
+        let scope = ExpertMemoryScope::OnDemand(memory);
+        let load = || match previous {
+            Some(mut payload) => {
+                payload.refill(expert, &self.fc1, &self.fc2, self.fc3.as_ref())?;
+                Ok(ExpertExecution::OwnedDense(payload))
+            }
+            None => match self.source {
+                SerialExpertSource::Offload(_) => {
+                    scope.load(expert, &self.fc1, &self.fc2, self.fc3.as_ref())
                 }
-                None => memory.load(expert, &self.fc1, &self.fc2, self.fc3.as_ref()),
+                SerialExpertSource::Transient(_) => load_transient_expert(
+                    expert,
+                    &self.fc1,
+                    &self.fc2,
+                    self.fc3.as_ref(),
+                    memory,
+                    false,
+                ),
             },
-        )?;
+        };
+        let execution = match self.source {
+            SerialExpertSource::Offload(operation) => lease_route_first_expert_with(
+                operation,
+                expert,
+                &self.fc1,
+                &self.fc2,
+                self.fc3.as_ref(),
+                &scope,
+                load,
+            )?,
+            SerialExpertSource::Transient(_) => load()?,
+        };
         let payload = match execution {
             ExpertExecution::OwnedDense(payload) => payload,
             ExpertExecution::Dense(payload) => Box::new(Arc::try_unwrap(payload).map_err(|_| error(
@@ -1683,7 +1732,7 @@ impl<'cache> HostCacheOperation<'cache> {
             && matches!(self.banks, HostBankSnapshot::Streaming)
             && self.cache.memory.is_governed())
         .then_some(SerialStreamingWindow {
-            operation: self,
+            source: SerialExpertSource::Offload(self),
             fc1: *fc1,
             fc2: *fc2,
             fc3: fc3.copied(),
@@ -5798,177 +5847,223 @@ mod tests {
                     // exactly one complete payload allowance between groups.
                     {
                         use crate::kernels::testutil::RecordingGovernor;
-                        let books = RecordingGovernor::new_host(bytes as u64);
-                        let cache =
-                            WeightOffloadHostCache::new(0, books.weight_memory(HolderId::new(13)))
-                                .unwrap();
-                        let operation = cache.begin_operation(cache_key(0), E, bytes).unwrap();
-                        assert!(
-                            operation
-                                .serial_streaming_window(1, fc1, fc2, fc3)
-                                .is_none()
-                        );
-                        let mut window =
-                            operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
-                        // A failed full-payload construction cannot establish
-                        // a window or strand its initially granted allowance.
-                        assert!(window.with_expert(E, |_| Ok(())).is_err());
-                        assert!(window.payload.is_none());
-                        assert_eq!(books.used(Tier::Host), 0);
-                        let blocker = match cache.memory().try_grant(bytes).unwrap() {
-                            WeightAdmission::Granted(grant) => grant,
-                            WeightAdmission::Declined(reason) => panic!("{reason}"),
-                        };
-                        for _ in 0..2 {
-                            let original_before = books.claims();
-                            assert!(matches!(
-                                ExpertMemoryScope::OnDemand(cache.memory())
-                                    .load(1, fc1, fc2, fc3)
-                                    .unwrap(),
-                                ExpertExecution::RowStreamed(_)
-                            ));
-                            let original_attempts = books.claims() - original_before;
-                            let window_before = books.claims();
-                            window
-                                .with_expert(1, |view| {
-                                    assert!(matches!(view, ExpertExecutionView::RowStreamed(_)));
-                                    assert_close(&run(view), &expected);
-                                    Ok(())
-                                })
-                                .unwrap();
-                            assert!(window.payload.is_none());
-                            assert_eq!(
-                                books.claims() - window_before,
-                                original_attempts,
-                                "a refused window must preserve the original issuer retry count"
-                            );
-                        }
-                        drop(blocker);
-                        let before = (books.claims(), books.releases());
-                        let expected_banks = (0..E)
-                            .map(|expert| {
-                                (
-                                    fc1.dequantize_expert(expert).unwrap(),
-                                    fc2.dequantize_expert(expert).unwrap(),
-                                    fc3.map(|source| source.dequantize_expert(expert).unwrap()),
+                        for inline in [false, true] {
+                            let books = RecordingGovernor::new_host(bytes as u64);
+                            let cache = WeightOffloadHostCache::new(
+                                0,
+                                books.weight_memory(HolderId::new(13)),
+                            )
+                            .unwrap();
+                            let operation = cache.begin_operation(cache_key(0), E, bytes).unwrap();
+                            let make_window = || {
+                                if inline {
+                                    SerialStreamingWindow::for_transient(
+                                        E,
+                                        cache.memory(),
+                                        fc1,
+                                        fc2,
+                                        fc3,
+                                    )
+                                    .unwrap()
+                                    .unwrap()
+                                } else {
+                                    operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap()
+                                }
+                            };
+                            assert!(
+                                SerialStreamingWindow::for_transient(
+                                    1,
+                                    cache.memory(),
+                                    fc1,
+                                    fc2,
+                                    fc3
                                 )
-                            })
-                            .collect::<Vec<_>>();
-                        assert_ne!(expected_banks[0].0, expected_banks[1].0);
-                        let mut first_backing = None;
-                        for expert in [1, 0, 1] {
-                            window
-                                .with_expert(expert, |view| {
-                                    let ExpertExecutionView::Dense { fc1, fc2, fc3 } = view else {
-                                        panic!("full payload quota must stay dense")
-                                    };
-                                    let wanted = &expected_banks[expert];
-                                    assert_eq!(fc1, wanted.0);
-                                    assert_eq!(fc2, wanted.1);
-                                    assert_eq!(fc3, wanted.2.as_deref());
-                                    let backing = [
-                                        fc1.as_ptr() as usize,
-                                        fc2.as_ptr() as usize,
-                                        fc3.map_or(0, |v| v.as_ptr() as usize),
-                                    ];
-                                    if let Some(first) = first_backing {
-                                        assert_eq!(backing, first);
-                                    } else {
-                                        first_backing = Some(backing);
-                                    }
-                                    if expert == 1 {
-                                        let actual = run(view);
-                                        assert!(
-                                            actual
-                                                .iter()
-                                                .zip(&expected)
-                                                .all(|(a, b)| a.to_bits() == b.to_bits())
-                                        );
-                                    }
-                                    Ok(())
-                                })
-                                .unwrap();
-                            assert_eq!(books.used(Tier::Host), bytes as u64);
-                        }
-                        assert_eq!((books.claims(), books.releases()), (before.0 + 1, before.1));
-                        // This intentionally excludes competing requests even
-                        // between groups; the allowance belongs to this op.
-                        assert!(matches!(
-                            cache.memory().try_grant(bytes).unwrap(),
-                            WeightAdmission::Declined(_)
-                        ));
-                        let error = window
-                            .with_expert(1, |_| -> Result<()> {
-                                Err(error("injected serial compute failure"))
-                            })
-                            .unwrap_err();
-                        assert!(
-                            error
-                                .to_string()
-                                .contains("injected serial compute failure")
-                        );
-                        drop(window);
-                        assert_eq!(books.used(Tier::Host), 0);
-                        assert_eq!(books.releases(), before.1 + 1);
-                        // Fault a later projection after earlier FCs have been
-                        // overwritten. No mixed payload may reach compute, and
-                        // the failed slot must return its capacity before retry.
-                        for broken in 2..=if fc3.is_some() { 3 } else { 2 } {
-                            let mut window =
-                                operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
-                            window.with_expert(1, |_| Ok(())).unwrap();
-                            if broken == 2 {
-                                window.fc2.scales = &[];
-                            } else {
-                                window.fc3.as_mut().unwrap().scales = &[];
+                                .unwrap()
+                                .is_none()
+                            );
+                            assert!(
+                                SerialStreamingWindow::for_transient(
+                                    E,
+                                    &DerivedWeightMemory::default(),
+                                    fc1,
+                                    fc2,
+                                    fc3
+                                )
+                                .unwrap()
+                                .is_none()
+                            );
+                            assert!(
+                                operation
+                                    .serial_streaming_window(1, fc1, fc2, fc3)
+                                    .is_none()
+                            );
+                            let mut window = make_window();
+                            // A failed full-payload construction cannot establish
+                            // a window or strand its initially granted allowance.
+                            assert!(window.with_expert(E, |_| Ok(())).is_err());
+                            assert!(window.payload.is_none());
+                            assert_eq!(books.used(Tier::Host), 0);
+                            let blocker = match cache.memory().try_grant(bytes).unwrap() {
+                                WeightAdmission::Granted(grant) => grant,
+                                WeightAdmission::Declined(reason) => panic!("{reason}"),
+                            };
+                            for _ in 0..2 {
+                                let original_before = books.claims();
+                                assert!(matches!(
+                                    ExpertMemoryScope::OnDemand(cache.memory())
+                                        .load(1, fc1, fc2, fc3)
+                                        .unwrap(),
+                                    ExpertExecution::RowStreamed(_)
+                                ));
+                                let original_attempts = books.claims() - original_before;
+                                let window_before = books.claims();
+                                window
+                                    .with_expert(1, |view| {
+                                        assert!(matches!(
+                                            view,
+                                            ExpertExecutionView::RowStreamed(_)
+                                        ));
+                                        assert_close(&run(view), &expected);
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                                assert!(window.payload.is_none());
+                                assert_eq!(
+                                    books.claims() - window_before,
+                                    original_attempts,
+                                    "a refused window must preserve the original issuer retry count"
+                                );
                             }
-                            let called = std::cell::Cell::new(false);
-                            let failure = window
-                                .with_expert(0, |_| {
-                                    called.set(true);
-                                    Ok(())
+                            drop(blocker);
+                            let before = (books.claims(), books.releases());
+                            let expected_banks = (0..E)
+                                .map(|expert| {
+                                    (
+                                        fc1.dequantize_expert(expert).unwrap(),
+                                        fc2.dequantize_expert(expert).unwrap(),
+                                        fc3.map(|source| source.dequantize_expert(expert).unwrap()),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            assert_ne!(expected_banks[0].0, expected_banks[1].0);
+                            let mut first_backing = None;
+                            for expert in [1, 0, 1] {
+                                window
+                                    .with_expert(expert, |view| {
+                                        let ExpertExecutionView::Dense { fc1, fc2, fc3 } = view
+                                        else {
+                                            panic!("full payload quota must stay dense")
+                                        };
+                                        let wanted = &expected_banks[expert];
+                                        assert_eq!(fc1, wanted.0);
+                                        assert_eq!(fc2, wanted.1);
+                                        assert_eq!(fc3, wanted.2.as_deref());
+                                        let backing = [
+                                            fc1.as_ptr() as usize,
+                                            fc2.as_ptr() as usize,
+                                            fc3.map_or(0, |v| v.as_ptr() as usize),
+                                        ];
+                                        if let Some(first) = first_backing {
+                                            assert_eq!(backing, first);
+                                        } else {
+                                            first_backing = Some(backing);
+                                        }
+                                        if expert == 1 {
+                                            let actual = run(view);
+                                            assert!(
+                                                actual
+                                                    .iter()
+                                                    .zip(&expected)
+                                                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                                            );
+                                        }
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                                assert_eq!(books.used(Tier::Host), bytes as u64);
+                            }
+                            assert_eq!(
+                                (books.claims(), books.releases()),
+                                (before.0 + 1, before.1)
+                            );
+                            // This intentionally excludes competing requests even
+                            // between groups; the allowance belongs to this op.
+                            assert!(matches!(
+                                cache.memory().try_grant(bytes).unwrap(),
+                                WeightAdmission::Declined(_)
+                            ));
+                            let error = window
+                                .with_expert(1, |_| -> Result<()> {
+                                    Err(error("injected serial compute failure"))
                                 })
                                 .unwrap_err();
-                            assert!(failure.to_string().contains("scales span"), "{failure}");
                             assert!(
-                                failure.to_string().contains(&format!("FC{broken}")),
-                                "{failure}"
+                                error
+                                    .to_string()
+                                    .contains("injected serial compute failure")
                             );
-                            assert!(!called.get());
-                            assert!(window.payload.is_none());
-                            assert_eq!(books.used(Tier::Host), 0);
-                            window.fc2 = *fc2;
-                            window.fc3 = fc3.copied();
-                            window
-                                .with_expert(1, |view| {
-                                    assert_eq!(run(view), expected);
-                                    Ok(())
-                                })
-                                .unwrap();
                             drop(window);
                             assert_eq!(books.used(Tier::Host), 0);
+                            assert_eq!(books.releases(), before.1 + 1);
+                            // Fault a later projection after earlier FCs have been
+                            // overwritten. No mixed payload may reach compute, and
+                            // the failed slot must return its capacity before retry.
+                            for broken in 2..=if fc3.is_some() { 3 } else { 2 } {
+                                let mut window = make_window();
+                                window.with_expert(1, |_| Ok(())).unwrap();
+                                if broken == 2 {
+                                    window.fc2.scales = &[];
+                                } else {
+                                    window.fc3.as_mut().unwrap().scales = &[];
+                                }
+                                let called = std::cell::Cell::new(false);
+                                let failure = window
+                                    .with_expert(0, |_| {
+                                        called.set(true);
+                                        Ok(())
+                                    })
+                                    .unwrap_err();
+                                assert!(failure.to_string().contains("scales span"), "{failure}");
+                                assert!(
+                                    failure.to_string().contains(&format!("FC{broken}")),
+                                    "{failure}"
+                                );
+                                assert!(!called.get());
+                                assert!(window.payload.is_none());
+                                assert_eq!(books.used(Tier::Host), 0);
+                                window.fc2 = *fc2;
+                                window.fc3 = fc3.copied();
+                                window
+                                    .with_expert(1, |view| {
+                                        assert_eq!(run(view), expected);
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                                drop(window);
+                                assert_eq!(books.used(Tier::Host), 0);
+                            }
+                            let unwind =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let mut window = make_window();
+                                    let _ = window.with_expert(1, |_| -> Result<()> {
+                                        panic!("injected serial compute unwind")
+                                    });
+                                }));
+                            assert!(unwind.is_err());
+                            assert_eq!(books.used(Tier::Host), 0);
+                            let retained = WeightOffloadHostCache::new(
+                                bytes as u64,
+                                books.weight_memory(HolderId::new(14)),
+                            )
+                            .unwrap();
+                            let retaining_operation =
+                                retained.begin_operation(cache_key(0), E, bytes).unwrap();
+                            assert!(
+                                retaining_operation
+                                    .serial_streaming_window(E, fc1, fc2, fc3)
+                                    .is_none()
+                            );
                         }
-                        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut window =
-                                operation.serial_streaming_window(E, fc1, fc2, fc3).unwrap();
-                            let _ = window.with_expert(1, |_| -> Result<()> {
-                                panic!("injected serial compute unwind")
-                            });
-                        }));
-                        assert!(unwind.is_err());
-                        assert_eq!(books.used(Tier::Host), 0);
-                        let retained = WeightOffloadHostCache::new(
-                            bytes as u64,
-                            books.weight_memory(HolderId::new(14)),
-                        )
-                        .unwrap();
-                        let retaining_operation =
-                            retained.begin_operation(cache_key(0), E, bytes).unwrap();
-                        assert!(
-                            retaining_operation
-                                .serial_streaming_window(E, fc1, fc2, fc3)
-                                .is_none()
-                        );
                     }
                     let ExpertExecution::Dense(payload) = &dense else {
                         panic!("exact quota must admit a dense set")

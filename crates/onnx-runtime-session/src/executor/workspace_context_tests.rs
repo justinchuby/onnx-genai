@@ -1885,12 +1885,12 @@ impl ControlFlowMoEKind {
         }
     }
     fn assert_warm_callbacks(self, before: (usize, usize), after: (usize, usize)) {
-        // Inline legacy QMoE deliberately expands two selected experts for
-        // each of two iterations/slices in each of four warm outer Runs.
+        // Inline legacy QMoE reuses one governed transient allowance for
+        // its two serial experts in each of two steps in four warm Runs.
         // Its offload cache only accepts eligible mapped banks. BlockMoE's
         // immutable inline banks use the dense retention cache instead.
         let transient = match self {
-            Self::QMoE => 2 * 2 * 4,
+            Self::QMoE => 2 * 4,
             Self::Block => 0,
         };
         assert_eq!(

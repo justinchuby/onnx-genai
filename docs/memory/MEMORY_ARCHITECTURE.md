@@ -618,10 +618,22 @@ switch Rayon widths 1 → 2 → 1: each transition queries metadata once, the ol
 context is rejected, and warm Runs query none. Warm physical allocation
 identities stay unchanged. With an explicit 64-KiB dense retention ceiling,
 BlockMoE adds no warm quota callbacks. Inline legacy QMoE instead has a measured
-control count of 16 transient claims and returns over four two-step Runs: its
-mmap offload retention path does not accept these inline banks. An expert-cache
-ceiling alone does not change that eligibility. This is not a default-QMoE
-zero-callback or latency claim. Both cases release issuer/process usage to zero
+control count of eight transient claims and returns over four two-step Runs.
+Previously it needed 16: governed uncached serial execution now reuses one
+complete expert allowance and backing across its selected expert groups within
+each invocation. It requests nothing ahead of the first load; declines retain
+per-expert retry order until the first success. The allowance remains held
+between groups and ends with the invocation, so competing requests cannot take
+it during that interval. Fixed source geometry and a compute-only borrow keep
+that allowance out of retained state. Single-group, zero-payload and ungoverned
+cases keep their previous handling. The same window retains the original
+mmap/offload bookkeeping when used there; uncached sources do not gain fake
+cache operations or residency statistics. Source/read/refill failure, compute
+error and panic keep the payload/grant destruction order. Tests exercise both
+source modes across quantization widths and gates, refusal-then-success, backing
+address reuse and injected failures. The mmap offload retention path still does
+not accept inline banks; an expert-cache ceiling alone does not change that
+eligibility. This is not a default-QMoE zero-callback or latency claim. Both cases release issuer/process usage to zero
 at teardown.
 
 These are local child-cache proofs. They do not certify every future signature
