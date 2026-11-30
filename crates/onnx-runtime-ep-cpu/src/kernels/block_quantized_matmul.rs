@@ -546,7 +546,7 @@ impl BlockQuantizedMatMulKernel {
             .map(|service| service.execution_proof());
         let resolved = preparation.resolve_execution(self, inputs, host,
             onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved, |request| -> Result<_> {
-                let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(_) = request else {
+                let (onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(_) | onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { .. }) = request else {
                     return Err(error("manual test workspace cannot retire governed backing; use a real pool fixture for tight replacement"));
                 };
                 Ok(workspace)

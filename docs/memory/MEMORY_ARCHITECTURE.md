@@ -7091,3 +7091,18 @@ sufficient owners bypass admission; this proves no issuer callbacks on that path
 not zero synchronization cost or a latency improvement. The synchronous Host EP
 service exposes the same optional upgrade using the shared managed-owner restore
 guard. It is not yet connected to optional NN operation workspace selection.
+
+The execution protocol now carries `ReadyWithPreference` only after required
+resource admission, then sends a distinct `Upgrade` owner operation. A fitting
+actual pointer/layout skips that operation entirely. Native Session, eager and
+plugin adapters retain minimum backing on refusal; Session declines optional
+replacement for borrowed child lanes and capture-pinned lanes. Its owner guard
+reconstructs physical metadata even when retirement reports an error after a
+candidate was installed. Protocol tests and real governed adapter fixtures cover
+success and refusal; ordinary Block NN preference activation remains unfinished.
+
+Before enabling ordinary NN preferences, refused upgrades still need caller-local
+attempt suppression for each stable owner/target/cold preparation epoch. Do not
+turn a transient refusal into a permanent kernel/cache decision or probe the
+issuer every warm token. Re-arm at explicit preparation/profile or owner changes;
+this policy does not promise immediate discovery of unrelated capacity returns.

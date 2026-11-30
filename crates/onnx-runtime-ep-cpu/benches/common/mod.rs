@@ -148,6 +148,9 @@ impl<'a> PreparedKernel<'a> {
             // service. It cannot authorize a physical tight retry.
             onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
             |request| {
+                if let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { .. } = request {
+                    return Ok(Some(onnx_runtime_ep_api::WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),std::mem::size_of_val(scratch.as_slice()))));
+                }
                 let onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(req) = request else {
                     return Err(onnx_runtime_ep_api::EpError::KernelFailed(
                         "fixed benchmark scratch cannot retire and replace governed Host backing; use an admitted executor for tight-replacement measurements".into()));

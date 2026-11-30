@@ -631,6 +631,7 @@ impl Executor {
         // `cache` and `kernel_bindings` are kept as separate locals because the
         // resolved kernel reference borrows `cache` for the rest of the dispatch.
         let workspace_replacement = self.workspace_replacement();
+        let owns_workspace_lane = self.parent_workspace_policy.is_none();
         let shape_facts = self.kernel_shape_facts[pi];
         let cache = &mut self.cache;
         let kernel_bindings = &mut self.kernel_bindings;
@@ -660,6 +661,7 @@ impl Executor {
             persistent_workspace: &mut workspace_owners.persistent,
             step_workspace: &mut workspace_owners.step,
             workspace_replacement,
+            owns_workspace_lane,
         };
 
         // Build the (possibly strided) input views once; they feed both the
@@ -1810,6 +1812,7 @@ struct KernelDispatchContext<'a> {
     persistent_workspace: &'a mut Option<PreparedWorkspace>,
     step_workspace: &'a mut Option<PreparedWorkspace>,
     workspace_replacement: WorkspaceReplacement,
+    owns_workspace_lane: bool,
 }
 
 impl KernelDispatchContext<'_> {
@@ -2081,10 +2084,15 @@ impl KernelDispatchContext<'_> {
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
         request: onnx_runtime_ep_api::WorkspaceAdmissionRequest,
     ) -> Result<Option<WorkspaceView>> {
-        let (requirement, tight) = match request {
-            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement, None),
+        let (requirement, tight, preferred) = match request {
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => {
+                (requirement, None, None)
+            }
             onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
-                (minimum.requirement(), Some(minimum))
+                (minimum.requirement(), Some(minimum), None)
+            }
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { minimum, preferred } => {
+                (minimum.requirement(), None, Some(preferred))
             }
         };
         if tight.is_some()
@@ -2125,6 +2133,13 @@ impl KernelDispatchContext<'_> {
                     requirement.capacity.minimum()
                 ))
             })?;
+            if let Some(preferred) = preferred
+                && self.owns_workspace_lane
+                && !self.capturing
+                && matches!(self.workspace_replacement, WorkspaceReplacement::Allowed)
+            {
+                Executor::upgrade_prepared_workspace(self.ep.as_ref(), prepared, preferred)?;
+            }
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {
                 required > workspace.bytes || requirement.alignment > workspace.alignment
             });

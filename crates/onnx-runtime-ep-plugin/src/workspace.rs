@@ -125,6 +125,52 @@ impl WorkspaceLane {
         })
     }
 
+    pub(crate) fn try_upgrade(
+        &mut self,
+        minimum: onnx_runtime_ep_api::HostAdmissionRequirement,
+        preferred: onnx_runtime_ep_api::HostAdmissionRequirement,
+    ) -> Result<WorkspaceView, String> {
+        self.check_active()?;
+        if !self.step_enabled {
+            return Err(
+                "optional Host workspace upgrade requires an active synchronous Host Compute scope"
+                    .into(),
+            );
+        }
+        let requirement = preferred.requirement();
+        let provider = self
+            .provider
+            .as_ref()
+            .ok_or("optional Host workspace upgrade has no provider")?;
+        let slot = match requirement.lifetime {
+            onnx_runtime_ep_api::WorkspaceLifetime::StepScoped => &mut self.step_backing,
+            onnx_runtime_ep_api::WorkspaceLifetime::SessionPersistent => &mut self.backing,
+        };
+        let result = provider.with(|ep| {
+            let service = ep.synchronous_host_workspace().ok_or_else(|| onnx_runtime_ep_api::EpError::KernelFailed("optional Host workspace upgrade requires the originating provider's resource service".into()))?;
+            service.try_upgrade(slot, requirement.capacity.minimum(), requirement.alignment, requirement.role())
+        });
+        if let Err(error) = result {
+            let error = format!("optional Host workspace upgrade failed: {error}");
+            self.failure = Some(error.clone());
+            return Err(error);
+        }
+        let backing = slot
+            .as_mut()
+            .ok_or("optional upgrade lost its mandatory workspace owner")?;
+        let view = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr()), backing.len());
+        let requirement = minimum.requirement();
+        let layout = std::alloc::Layout::from_size_align(
+            requirement.capacity.minimum() as usize,
+            requirement.alignment,
+        )
+        .map_err(|error| error.to_string())?;
+        onnx_runtime_ep_api::WorkspaceLayout::new([layout])
+            .and_then(|layout| layout.bind(Some(view)))
+            .map_err(|error| error.to_string())?;
+        Ok(view)
+    }
+
     pub(crate) fn replace_tight(
         &mut self,
         minimum: onnx_runtime_ep_api::HostAdmissionRequirement,
@@ -428,15 +474,30 @@ mod host_admission_lane_tests {
                 .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
                 .unwrap();
             assert_eq!(books.used(Tier::Host), 48);
+            let preferred = HostAdmissionRequirement::new(WorkspaceRequirement {
+                capacity: CapacityRange::exact(32),
+                ..minimum().requirement()
+            })
+            .unwrap();
+            assert_eq!(
+                compute.try_upgrade(minimum(), preferred).unwrap().bytes(),
+                8
+            );
+            assert_eq!(books.used(Tier::Host), 48);
             drop(weight);
+            assert_eq!(
+                compute.try_upgrade(minimum(), preferred).unwrap().bytes(),
+                32
+            );
+            assert_eq!(books.used(Tier::Host), 32);
         }
         assert!(lane.host_admission_proof().is_none());
         assert_eq!(
             books.used(Tier::Host),
-            8,
-            "completed Compute returns its funded exact owner to the pool"
+            32,
+            "completed Compute returns its funded upgraded owner to the pool"
         );
-        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 32);
         assert_eq!(books.used(Tier::Host), 0);
     }
     #[test]

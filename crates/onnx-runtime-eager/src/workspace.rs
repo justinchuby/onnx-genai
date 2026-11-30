@@ -178,14 +178,22 @@ impl PreparedKernel {
                 _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
             };
             let workspace = preparation.resolve_execution(self.kernel.as_ref(), inputs, host, floor, |request| {
-                let (requirement, tight) = match request {
-                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement,None),
-                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => (minimum.requirement(),Some(minimum)),
+                let (requirement, tight, preferred) = match request {
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement,None,None),
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => (minimum.requirement(),Some(minimum),None),
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade {minimum, preferred} => (minimum.requirement(),None,Some(preferred)),
                 };
                 let owner = match requirement.lifetime {
                     WorkspaceLifetime::StepScoped => &mut step,
                     WorkspaceLifetime::SessionPersistent => &mut self.persistent,
                 };
+                if let Some(preferred) = preferred {
+                    let workspace = owner.as_mut().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires its mandatory workspace owner".into()))?;
+                    let preference = preferred.requirement();
+                    let service = provider.0.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires synchronous Host resource support".into()))?;
+                    service.try_upgrade(&mut workspace.allocation, preference.capacity.minimum(), preference.alignment, preference.role())?;
+                    return workspace.view(requirement).map(Some);
+                }
                 if let Some(minimum) = tight {
                     owner.as_mut().ok_or_else(|| EpError::KernelFailed("eager cold replacement requires its existing physical owner; prepare minimum backing before a retry".into()))?.replace_tight(minimum)?;
                     return owner.as_mut().expect("tight replacement retains its owner slot").view(requirement).map(Some);
@@ -1038,6 +1046,8 @@ mod host_admission_tests {
         pending: Cell<Option<MemoryLease>>,
         offers: Arc<std::sync::Mutex<Vec<usize>>>,
         panic_before_consume: bool,
+        preference: Option<u64>,
+        executed_bytes: Arc<std::sync::Mutex<Vec<usize>>>,
     }
     impl Kernel for HostProbe {
         fn workspace_requirement_for_execution(
@@ -1069,7 +1079,16 @@ mod host_admission_tests {
             {
                 Ok(lease) => {
                     self.pending.set(Some(lease));
-                    Ok(HostAdmissionDecision::Ready)
+                    Ok(match self.preference {
+                        Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
+                            HostAdmissionRequirement::new(WorkspaceRequirement {
+                                capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+                                alignment: 16,
+                                lifetime: WorkspaceLifetime::StepScoped,
+                            })?,
+                        ),
+                        None => HostAdmissionDecision::Ready,
+                    })
                 }
                 Err(
                     MemoryError::TierExhausted { .. } | MemoryError::CapacityUnavailable { .. },
@@ -1081,6 +1100,18 @@ mod host_admission_tests {
         }
         fn discard_host_workspace_admission(&self) {
             drop(self.pending.take());
+        }
+        fn execute_with_workspace(
+            &self,
+            inputs: &[TensorView],
+            outputs: &mut [TensorMut],
+            workspace: Option<WorkspaceView>,
+        ) -> onnx_runtime_ep_api::Result<()> {
+            self.executed_bytes
+                .lock()
+                .unwrap()
+                .push(workspace.unwrap().bytes());
+            self.execute(inputs, outputs)
         }
         fn execute(
             &self,
@@ -1105,6 +1136,51 @@ mod host_admission_tests {
             Ok(())
         }
     }
+    #[test]
+    fn eager_optional_upgrade_preserves_funded_minimum_or_uses_full_candidate() {
+        for budget in [64, 128] {
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )));
+            let manager = ProcessMemoryManager::new().unwrap();
+            let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let resources = CpuMemoryResources::new(
+                DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+                Default::default(),
+            )
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+            let provider =
+                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources));
+            let executed_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut prepared = PreparedKernel::new(Box::new(HostProbe {
+                books: books.clone(),
+                pending: Cell::new(None),
+                offers: Default::default(),
+                panic_before_consume: false,
+                preference: Some(64),
+                executed_bytes: executed_bytes.clone(),
+            }));
+            prepared
+                .execute(&provider, "HostProbe", &[], &mut [])
+                .unwrap();
+            let expected = if budget == 64 { 8 } else { 64 };
+            assert_eq!(*executed_bytes.lock().unwrap(), [expected]);
+            assert_eq!(
+                books.used(Tier::Host),
+                expected as u64,
+                "admitted weight ticket was consumed/refunded before the step owner returned"
+            );
+            assert_eq!(manager.process_used(Tier::Host), expected as u64);
+            assert_eq!(pool.trim_idle(u64::MAX).unwrap(), expected as u64);
+            assert_eq!(books.used(Tier::Host), 0);
+        }
+    }
+
     #[test]
     fn real_host_eager_admission_observes_peak_rehomes_once_and_cleans_on_unwind() {
         for panic_before_consume in [false, true] {
@@ -1140,6 +1216,8 @@ mod host_admission_tests {
                 pending: Cell::new(None),
                 offers: offers.clone(),
                 panic_before_consume,
+                preference: None,
+                executed_bytes: Default::default(),
             }));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 prepared.execute(&provider, "HostProbe", &[], &mut [])

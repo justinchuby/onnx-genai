@@ -1007,11 +1007,41 @@ impl Executor {
         })
     }
 
+    pub(super) fn upgrade_prepared_workspace(
+        ep: &dyn ExecutionProvider,
+        slot: &mut Option<PreparedWorkspace>,
+        preferred: onnx_runtime_ep_api::HostAdmissionRequirement,
+    ) -> Result<()> {
+        let requirement = preferred.requirement();
+        let service = ep.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("provider '{}' has no synchronous Host upgrade service; retain its mandatory workspace", ep.name())))?;
+        Self::mutate_prepared_workspace(slot, |owner| {
+            service
+                .try_upgrade(
+                    owner,
+                    requirement.capacity.minimum(),
+                    requirement.alignment,
+                    requirement.role(),
+                )
+                .map(|_| ())
+        })
+    }
+
     fn replace_prepared_workspace(
         slot: &mut Option<PreparedWorkspace>,
         replace: impl FnOnce(
             &mut Option<WorkspaceAllocation>,
         ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation>,
+    ) -> Result<()> {
+        Self::mutate_prepared_workspace(slot, |owner| {
+            let fresh = replace(owner)?;
+            *owner = Some(fresh);
+            Ok(())
+        })
+    }
+
+    fn mutate_prepared_workspace(
+        slot: &mut Option<PreparedWorkspace>,
+        mutate: impl FnOnce(&mut Option<WorkspaceAllocation>) -> onnx_runtime_ep_api::Result<()>,
     ) -> Result<()> {
         // Restore the owner on normal errors and unwind. Once the provider
         // takes it, the empty option prevents resurrecting a consumed release.
@@ -1026,8 +1056,7 @@ impl Executor {
         }
         let owner = slot.take().map(|workspace| workspace.buffer);
         let mut restore = RestoreSlot { slot, owner };
-        let fresh = replace(&mut restore.owner)?;
-        restore.owner = Some(fresh);
+        mutate(&mut restore.owner)?;
         Ok(())
     }
 

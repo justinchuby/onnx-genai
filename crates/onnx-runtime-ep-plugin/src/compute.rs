@@ -2651,6 +2651,10 @@ unsafe fn prepare_workspace<'k>(
                     onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
                         lane.replace_tight(minimum).map(Some)
                     }
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade {
+                        minimum,
+                        preferred,
+                    } => lane.try_upgrade(minimum, preferred).map(Some),
                 }
                 .map_err(onnx_runtime_ep_api::EpError::KernelFailed)
             },

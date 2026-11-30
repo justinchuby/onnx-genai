@@ -931,6 +931,8 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
 
 struct HostAdmissionProbeState {
     unknown_later: bool,
+    preference: Option<u64>,
+    executed_bytes: std::sync::Mutex<Vec<usize>>,
     books: Arc<WorkspaceCountingAuthority>,
     pending: std::sync::Mutex<Option<onnx_runtime_memory_governor::MemoryLease>>,
     cached: std::sync::Mutex<Option<HostAdmissionProbeWeights>>,
@@ -1010,7 +1012,15 @@ impl Kernel for HostAdmissionProbeKernel {
         ) {
             Ok(lease) => {
                 *self.state.pending.lock().unwrap() = Some(lease);
-                Ok(HostAdmissionDecision::Ready)
+                Ok(match self.state.preference {
+                    Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
+                        onnx_runtime_ep_api::HostAdmissionRequirement::new(WorkspaceRequirement {
+                            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+                            ..self.requirement()
+                        })?,
+                    ),
+                    None => HostAdmissionDecision::Ready,
+                })
             }
             Err(
                 onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
@@ -1036,6 +1046,11 @@ impl Kernel for HostAdmissionProbeKernel {
         workspace: Option<WorkspaceView>,
     ) -> onnx_runtime_ep_api::Result<()> {
         let workspace = workspace.expect("probe requires real workspace backing");
+        self.state
+            .executed_bytes
+            .lock()
+            .unwrap()
+            .push(workspace.bytes());
         assert!(workspace.bytes() as u64 >= self.requirement().capacity.minimum());
         assert_eq!(inputs[0].shape, [4]);
         assert_eq!(outputs[0].shape, [4]);
@@ -1113,6 +1128,8 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         .unwrap();
         let state = Arc::new(HostAdmissionProbeState {
             unknown_later,
+            preference: None,
+            executed_bytes: Default::default(),
             books: books.clone(),
             pending: Default::default(),
             cached: Default::default(),
@@ -1225,6 +1242,178 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         );
         assert_deferred_collection(&executor);
         drop(executor);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for (budget, borrowed) in [
+        (256, None),
+        (512, None),
+        (512, Some(WorkspaceReplacement::Allowed)),
+        (512, Some(WorkspaceReplacement::CapturePinned)),
+    ] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )),
+            claims: AtomicUsize::new(0),
+            returns: AtomicUsize::new(0),
+        })));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            unknown_later: false,
+            preference: Some(128),
+            executed_bytes: Default::default(),
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let ep: Arc<dyn ExecutionProvider> = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        let middle = graph.create_named_value("middle", DataType::Float32, static_shape([4]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![middle],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(middle)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        let mut parent_step = None;
+        let output_bytes = if let Some(replacement) = borrowed {
+            let mut allocation = ep
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact(64),
+                    16,
+                    MemoryRole::Workspace { step_scoped: true },
+                )
+                .unwrap();
+            let identity = allocation.managed_owner().unwrap().identity();
+            // SAFETY: exclusive completed Host backing, 64 bytes fully owned here.
+            unsafe {
+                allocation.as_mut_ptr().cast::<u8>().write_bytes(0x3c, 64);
+            }
+            parent_step = Some(PreparedWorkspace::from_buffer(allocation));
+            let mut persistent = None;
+            let mut completion = WorkspaceCompletion::Pending;
+            let owned = HashMap::new();
+            let scoped = HashMap::new();
+            let source = ExternalBindings::default();
+            let scope = ChildCaptureScope {
+                owned: &owned,
+                scoped: &scoped,
+                source: &source,
+            };
+            let result = {
+                let mut loan = ChildWorkspaceLoan::new(
+                    &mut executor,
+                    ParentWorkspaces {
+                        persistent: &mut persistent,
+                        step: &mut parent_step,
+                        completion: &mut completion,
+                        replacement,
+                        provider: &ep,
+                    },
+                )
+                .unwrap();
+                loan.run(&[("input", &input)], &scope).unwrap()[0]
+                    .as_ref()
+                    .unwrap()
+                    .as_tensor()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            };
+            let parent = parent_step.as_ref().unwrap();
+            assert_eq!(
+                parent.buffer.managed_owner().unwrap().identity(),
+                identity,
+                "child optional upgrade must not replace the parent's owner even with ample quota"
+            );
+            // SAFETY: the real loan ended; the same live owner is back in the parent slot.
+            assert!(
+                unsafe { std::slice::from_raw_parts(parent.buffer.as_ptr().cast::<u8>(), 64) }
+                    .iter()
+                    .all(|byte| *byte == 0x3c)
+            );
+            assert!(executor.workspaces.active().unwrap().is_empty());
+            assert!(executor.parent_workspace_policy.is_none());
+            result
+        } else {
+            let report = executor
+                .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                .unwrap();
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+            executor.run(&[("input", &input)]).unwrap()[0]
+                .as_bytes()
+                .to_vec()
+        };
+        assert_eq!(
+            output_bytes,
+            [3f32, 4., 5., 6.]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let bytes = if budget == 256 || borrowed.is_some() {
+            64
+        } else {
+            128
+        };
+        assert_eq!(
+            *state.executed_bytes.lock().unwrap(),
+            [bytes, bytes],
+            "both cold site and later site retain the complete execution scope"
+        );
+        assert_eq!(books.used(Tier::Host), bytes as u64 + 160);
+        assert_eq!(manager.process_used(Tier::Host), bytes as u64);
+        assert!(state.pending.lock().unwrap().is_none());
+        if let Some(parent) = parent_step.take() {
+            ep.deallocate_workspace(parent.buffer).unwrap();
+        }
+        drop(executor);
+        drop(ep);
         drop(state);
         pool.trim_idle(u64::MAX).unwrap();
         assert_eq!(books.used(Tier::Host), 0);

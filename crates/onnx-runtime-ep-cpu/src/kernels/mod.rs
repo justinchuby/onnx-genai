@@ -2947,6 +2947,9 @@ pub(crate) mod testutil {
             .map(|service| service.execution_proof());
         let mut backing = Vec::<u128>::new();
         let resolved = preparation.resolve_execution(kernel, inputs, host, WorkspaceTightFloor::Unresolved, |request| {
+            if let WorkspaceAdmissionRequest::Upgrade { .. } = request {
+                return Ok((!backing.is_empty()).then(|| onnx_runtime_ep_api::WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),backing.len()*16)));
+            }
             let WorkspaceAdmissionRequest::Fit(requirement) = request else {
                 return Err(onnx_runtime_ep_api::EpError::KernelFailed("test Vec workspace has no governed tight-replacement service; use a real CPU pool fixture to test retirement".into()));
             };
