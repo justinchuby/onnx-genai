@@ -541,15 +541,14 @@ impl PreparedTokenPolicy {
             tokenizer, &options, &scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut chain = crate::processors::build_processor_chain(
+        let chain = crate::processors::build_processor_chain(
             &options,
             Some(tokenizer),
             false,
-            preparation.as_ref().map(|p| p.contract().clone()),
+            preparation,
             scope.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.bind_publication_preparation(preparation);
         let context = if chain.is_empty() {
             crate::ProcessorContext::default()
         } else {

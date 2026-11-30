@@ -48,15 +48,29 @@ pub(crate) fn build_processor_chain(
     options: &GenerateOptions,
     tokenizer: Option<&Tokenizer>,
     has_custom_sampler: bool,
-    decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
     scope: crate::ProcessorAllocationScope,
 ) -> anyhow::Result<ProcessorChain> {
     anyhow::ensure!(
         options.minimum_indent == 0 || tokenizer.is_some(),
         "minimum_indent requires the model tokenizer; declare a tokenizer before requesting indentation stopping"
     );
+    let decoder = if decoder.is_none()
+        && tokenizer
+            .map(crate::contextual_decoder::ContextualDecoderPlan::required)
+            .transpose()?
+            .unwrap_or(false)
+    {
+        crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer.context("contextual decoder requires its tokenizer")?,
+            options,
+            &scope,
+        )?
+    } else {
+        decoder
+    };
     let mut chain = ProcessorChain::new(scope);
-    chain.bind_publication_decoder(decoder.clone());
+    chain.bind_publication_preparation(decoder.clone());
     // A temperature-zero stage still runs at its requested position. Only an
     // explicit greedy policy bypasses stochastic warpers before terminal selection.
     let samples = !options.greedy || has_custom_sampler;
@@ -157,7 +171,7 @@ pub(crate) struct CompiledConstraint {
 pub(crate) fn build_constraint(
     options: &GenerateOptions,
     tokenizer: &Tokenizer,
-    decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
+    decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
     scope: &crate::ProcessorAllocationScope,
 ) -> anyhow::Result<CompiledConstraint> {
     let constraint = options.constraint.as_ref().context("constraint compiler requires an explicit request constraint; install one before building its cursor")?;
@@ -171,6 +185,12 @@ pub(crate) fn build_constraint(
         GenerateConstraint::Gbnf { .. }
         | GenerateConstraint::RawLark { .. }
         | GenerateConstraint::LazyJsonSchema { .. } => Vec::new(),
+        _ if decoder
+            .as_ref()
+            .is_some_and(|prepared| prepared.contextual().is_some()) =>
+        {
+            Vec::new()
+        }
         _ => tokenizer_token_texts(tokenizer)?,
     };
     let projection = &options.response_projection;
@@ -216,9 +236,11 @@ pub(crate) fn build_constraint(
     };
     let grammar: Box<dyn crate::logits::Constraint> = match constraint {
         GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
-            let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
+            let contract = if let Some(plan) = decoder.as_ref().and_then(|prepared| prepared.contextual()) {
+                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan,scope)
+            } else {
+                crate::byte_stream::ByteStreamContract::resolve(tokenizer, crate::tokenization::SpecialTokenHandling::Preserve)
+            }.context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?;
             // GBNF inspects raw pieces, including declared special tokens.
             // Only explicitly resolved ending roles receive an EOS frame.
             // The shared byte contract proves density and exact decoder
@@ -263,9 +285,11 @@ pub(crate) fn build_constraint(
         }
 
         GenerateConstraint::LazyJsonSchema { schema, activation } => {
-            let contract = crate::byte_stream::ByteStreamContract::resolve(
-                    tokenizer, crate::tokenization::SpecialTokenHandling::Preserve,
-                ).context("resolve tokenizer.decoder byte contract for lazy JSON")?
+            let contract = if let Some(plan) = decoder.as_ref().and_then(|prepared| prepared.contextual()) {
+                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan,scope)
+            } else {
+                crate::byte_stream::ByteStreamContract::resolve(tokenizer, crate::tokenization::SpecialTokenHandling::Preserve)
+            }.context("resolve tokenizer.decoder byte contract for lazy JSON")?
                     .context("lazy JSON requires a resolved lossless tokenizer.decoder byte contract; use a supported raw byte decoder")?;
             Box::new(crate::gbnf::lazy::LazyGrammarConstraint::json_schema(
                 schema,
@@ -289,6 +313,7 @@ pub(crate) fn build_constraint(
                     endings(),
                     &options.effective_preserved_tokens(),
                     decoder.clone(),
+                    options.max_new_tokens,
                 ),
             )?)
         }
@@ -308,6 +333,7 @@ pub(crate) fn build_constraint(
                     endings(),
                     &options.effective_preserved_tokens(),
                     decoder.clone(),
+                    options.max_new_tokens,
                 ),
             )?)
         }
@@ -324,6 +350,7 @@ pub(crate) fn build_constraint(
                 endings(),
                 &options.effective_preserved_tokens(),
                 decoder.clone(),
+                options.max_new_tokens,
             ),
         )?),
         GenerateConstraint::XmlToolCall {
@@ -352,6 +379,7 @@ pub(crate) fn build_constraint(
                         endings(),
                         &options.effective_preserved_tokens(),
                         decoder.clone(),
+                        options.max_new_tokens,
                     ),
                 )?,
             )
@@ -369,6 +397,7 @@ pub(crate) fn build_constraint(
                 endings(),
                 &options.effective_preserved_tokens(),
                 decoder.clone(),
+                options.max_new_tokens,
             ),
         ) {
             Ok(constraint) => Box::new(constraint),

@@ -2590,11 +2590,11 @@ impl Engine {
             );
             history.append_tokens(generated_tokens)?;
             history.append_tokens(&draft_tokens[..idx])?;
-            let decoded = crate::canonical_decode_bound::decode(
+            let decoded = crate::canonical_decode_bound::stable_decode(
                 self.require_tokenizer()?,
                 history.tokens(),
-                &options.effective_preserved_tokens(),
-                chain.allocation_scope(),
+                options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             history.append_text(decoded.as_str())?;
@@ -2684,11 +2684,11 @@ impl Engine {
             );
             history.append_tokens(generated_tokens)?;
             history.append_tokens(draft_tokens)?;
-            let decoded = crate::canonical_decode_bound::decode(
+            let decoded = crate::canonical_decode_bound::stable_decode(
                 self.require_tokenizer()?,
                 history.tokens(),
-                &options.effective_preserved_tokens(),
-                chain.allocation_scope(),
+                options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             history.append_text(decoded.as_str())?;

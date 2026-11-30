@@ -28,12 +28,15 @@ pub(crate) const DEFAULT_STREAM_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 pub struct TokenTextDecoder {
     probability_budget: crate::canonical_decode_bound::TokenPrefixBudget,
+    canonical_bound: Option<crate::canonical_decode_bound::CanonicalStreamBound>,
     special_tokens: SpecialTokenHandling,
     preserved_tokens: Arc<BTreeSet<u32>>,
-    ids: Vec<u32>,
-    prefix: String,
+    ids: crate::TokenIds,
+    prefix: crate::Utf8Text,
+    allocation_scope: Option<crate::ProcessorAllocationScope>,
     prefix_index: usize,
     byte_stream: Option<LiteralTextState>,
+    contextual: Option<crate::contextual_decoder::ContextualTextState>,
     byte_stream_checked: bool,
     byte_limit: Option<usize>,
     _preparation: Option<Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
@@ -59,6 +62,10 @@ impl LiteralTextState {
     }
 }
 impl TokenTextDecoder {
+    #[cfg(test)]
+    pub(crate) fn retained_canonical_bytes(&self) -> u64 {
+        (self.ids.retained_capacity_bytes() + self.prefix.retained_capacity_bytes()) as u64
+    }
     pub(crate) fn probability_budget(&self) -> crate::canonical_decode_bound::TokenPrefixBudget {
         self.probability_budget.clone()
     }
@@ -78,20 +85,21 @@ impl TokenTextDecoder {
             .as_ref()
             .map(|prepared| prepared.fork_snapshot())
             .transpose()?;
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(self.ids.len()).context("allocate incremental decoder snapshot token IDs; release retained snapshots or increase Host headroom")?;
-        ids.extend_from_slice(&self.ids);
-        let mut prefix = String::new();
-        prefix.try_reserve_exact(self.prefix.len()).context("allocate incremental decoder snapshot UTF-8 prefix; release retained snapshots or increase Host headroom")?;
-        prefix.push_str(&self.prefix);
         Ok(Self {
             probability_budget: self.probability_budget.clone(),
+            canonical_bound: self.canonical_bound.clone(),
             special_tokens: self.special_tokens,
             preserved_tokens: self.preserved_tokens.clone(),
-            ids,
-            prefix,
+            ids: self.ids.clone(),
+            prefix: self.prefix.clone(),
+            allocation_scope: self.allocation_scope.clone(),
             prefix_index: self.prefix_index,
             byte_stream: self.byte_stream.clone(),
+            contextual: self
+                .contextual
+                .as_ref()
+                .map(|state| state.try_clone())
+                .transpose()?,
             byte_stream_checked: self.byte_stream_checked,
             byte_limit: self.byte_limit,
             _preparation: preparation,
@@ -101,8 +109,40 @@ impl TokenTextDecoder {
         &mut self,
         prepared: Arc<crate::publication_decoder::PreparedPublicationDecoder>,
     ) {
-        self.bind_literal_decoder(prepared.contract().clone(), prepared.limit());
+        self.allocation_scope = Some(prepared.allocation_scope().clone());
+        if let Some(contract) = prepared.contract() {
+            self.bind_literal_decoder(contract.clone(), prepared.limit());
+        } else {
+            self.byte_stream = None;
+            self.contextual = None;
+            self.byte_stream_checked = true;
+        }
         self._preparation = Some(prepared);
+    }
+    fn ensure_contextual_state(&mut self) -> anyhow::Result<()> {
+        if self.contextual.is_none()
+            && let Some(prepared) = self
+                ._preparation
+                .as_ref()
+                .filter(|prepared| prepared.contextual().is_some() && prepared.contract().is_none())
+        {
+            self.contextual = Some(prepared.contextual_state()?);
+        }
+        Ok(())
+    }
+    fn contextual_terminal_text(&self, ids: &[u32]) -> anyhow::Result<Option<String>> {
+        let Some(prepared) = self
+            ._preparation
+            .as_ref()
+            .filter(|prepared| prepared.contextual().is_some())
+        else {
+            return Ok(None);
+        };
+        let mut state = prepared.contextual_state()?;
+        for &id in ids {
+            state.step(id)?;
+        }
+        state.finish().map(Some)
     }
     pub(crate) fn publication_preparation(
         &self,
@@ -114,6 +154,7 @@ impl TokenTextDecoder {
         contract: Arc<crate::byte_stream::ByteStreamContract>,
         limit: usize,
     ) {
+        self.contextual = None;
         self.byte_stream = Some(LiteralTextState {
             state: contract.new_state(),
             contract,
@@ -134,20 +175,93 @@ impl TokenTextDecoder {
         self.byte_limit = Some(limit);
         Ok(())
     }
-    pub fn new(special_tokens: SpecialTokenHandling) -> Self {
+    pub fn new(
+        special_tokens: SpecialTokenHandling,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Self {
         Self {
             special_tokens,
+            allocation_scope: Some(scope.clone()),
             ..Default::default()
         }
     }
     /// Preserve selected special IDs without changing the shared tokenizer.
-    pub fn with_preserved_tokens(preserved: &BTreeSet<u32>) -> Self {
+    /// Prepare contextual matching and its mutable workspace under the caller's
+    /// real finite token/byte budgets and allocation authority. All forks and
+    /// terminal decoding share this immutable plan; no hidden governor is made.
+    pub fn prepared(
+        tokenizer: &Tokenizer,
+        options: &crate::GenerateOptions,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        let mut decoder = Self::with_preserved_tokens(&options.effective_preserved_tokens(), scope);
+        decoder.set_byte_limit(options.max_constraint_bytes)?;
+        if let Some(prepared) = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer, options, scope,
+        )? {
+            decoder.bind_preparation(prepared);
+        }
+        Ok(decoder)
+    }
+    pub fn with_preserved_tokens(
+        preserved: &BTreeSet<u32>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Self {
+        Self::from_preserved_owner(Arc::new(preserved.clone()), scope)
+    }
+    pub(crate) fn from_preserved_owner(
+        preserved: Arc<BTreeSet<u32>>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Self {
         Self {
-            preserved_tokens: Arc::new(preserved.clone()),
+            preserved_tokens: preserved,
+            allocation_scope: Some(scope.clone()),
             ..Default::default()
         }
     }
+    pub(crate) fn allocation_scope(&self) -> anyhow::Result<&crate::ProcessorAllocationScope> {
+        self.allocation_scope.as_ref().context("incremental canonical decoder has no request allocation authority; construct it with the actual ProcessorAllocationScope before decoding")
+    }
+    pub(crate) fn bind_allocation_scope(
+        &mut self,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            self.allocation_scope
+                .as_ref()
+                .is_none_or(|previous| previous.same_scope(scope)),
+            "incremental canonical decoder belongs to another request allocation scope; reset its history before preparing this request"
+        );
+        self.allocation_scope = Some(scope.clone());
+        Ok(())
+    }
     pub fn step(&mut self, tokenizer: &Tokenizer, id: u32) -> anyhow::Result<String> {
+        self.step_owned(tokenizer, id, None)
+            .with_context(|| format!("incremental decoding of token {id} failed; repair tokenizer.decoder or its token vocabulary"))
+            .map_err(crate::decoded_text_control::classify)
+    }
+    pub(crate) fn step_with_probability_bound(
+        &mut self,
+        tokenizer: &Tokenizer,
+        id: u32,
+        accepted: &crate::canonical_decode_bound::TokenPrefixBudget,
+    ) -> anyhow::Result<String> {
+        let bound = crate::canonical_decode_bound::CanonicalStreamBound::selected(
+            &self.probability_budget,
+            accepted,
+            tokenizer,
+            id,
+        )?;
+        self.step_owned(tokenizer, id, Some(bound))
+            .with_context(|| format!("incremental decoding of selected token {id} failed under its actual prefix bound"))
+            .map_err(crate::decoded_text_control::classify)
+    }
+    fn step_owned(
+        &mut self,
+        tokenizer: &Tokenizer,
+        id: u32,
+        bound: Option<crate::canonical_decode_bound::CanonicalStreamBound>,
+    ) -> anyhow::Result<String> {
         if self.special_tokens == SpecialTokenHandling::Skip
             && !self.preserved_tokens.contains(&id)
             && tokenizer
@@ -165,6 +279,17 @@ impl TokenTextDecoder {
             return Ok(String::new());
         }
 
+        self.ensure_contextual_state()?;
+        if let Some(state) = &mut self.contextual {
+            return state.step(id);
+        }
+        if crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)?
+            && self._preparation.is_none()
+        {
+            anyhow::bail!(
+                "contextual Regex decoder requires a request-owned prepared publication plan; construct the processor chain with the actual tokenizer, token/byte budgets and allocation scope before decoding"
+            );
+        }
         if !self.byte_stream_checked {
             if crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)? {
                 let preserved = if self.special_tokens == SpecialTokenHandling::Preserve {
@@ -192,18 +317,31 @@ impl TokenTextDecoder {
             self.byte_stream_checked = true;
         }
         if let Some(stream) = &mut self.byte_stream {
+            let mut work = self
+                ._preparation
+                .as_ref()
+                .map(|prepared| prepared.stream_work())
+                .unwrap_or_else(|| {
+                    crate::byte_stream::StreamWork::new(
+                        self.byte_limit
+                            .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
+                            .saturating_mul(64)
+                            .max(4096),
+                    )
+                });
             let piece = stream.contract.pieces.get(id as usize).with_context(|| {
                 format!("literal Replace token {id} is absent from tokenizer vocabulary")
             })?;
             let mut next = stream.clone();
             let bytes = next
                 .state
-                .step(
+                .step_with_work(
                     piece,
                     next.contract.kinds[id as usize],
                     self.byte_limit
                         .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
                         .saturating_sub(stream.published),
+                    &mut work,
                 )?
                 .into_owned();
             let text = next.text(&bytes, false)?;
@@ -214,27 +352,92 @@ impl TokenTextDecoder {
             *stream = next;
             return Ok(text);
         }
-        onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokenizers::tokenizer::step_decode_stream(
-                tokenizer.inner(), vec![id], false, &mut self.ids, &mut self.prefix, &mut self.prefix_index,
-            ).map(|text| text.unwrap_or_default()).map_err(|error| {
-                if error.is::<tokenizers::tokenizer::DecodeStreamError>() {
-                    anyhow::Error::new(NonMonotonicText)
-                } else {
-                    anyhow::Error::from_boxed(error)
-                }
-            })
-        })).with_context(|| format!("incremental decoding of token {id} failed; repair tokenizer.decoder or its token vocabulary"))
+        let scope = self.allocation_scope.as_ref().context(
+            "incremental canonical decoder has no request allocation authority; construct it with the actual ProcessorAllocationScope before decoding",
+        )?;
+        // The original state remains immutable and funded until every decode,
+        // prefix check and replacement owner has succeeded. A failed candidate
+        // cannot append its ID, advance the read index or release the old grant.
+        let mut prefix = self.prefix.clone();
+        let mut prefix_index = self.prefix_index;
+        if prefix.is_empty() && !self.ids.is_empty() {
+            let reconstructed = crate::canonical_decode_bound::stream_state_text(
+                tokenizer,
+                &self.ids,
+                scope,
+                bound.as_ref(),
+            )?;
+            if !reconstructed.ends_with('�') {
+                prefix = reconstructed;
+                prefix_index = self.ids.len();
+            }
+        }
+        let candidate = crate::TokenIds::copy_from_slices(
+            scope.clone(),
+            &self.ids,
+            &[id],
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
+        let decoded = crate::canonical_decode_bound::stream_state_text(
+            tokenizer,
+            &candidate,
+            scope,
+            bound.as_ref(),
+        )?;
+        let (ids, next_prefix, next_index, text) =
+            if decoded.len() > prefix.len() && !decoded.ends_with('�') {
+                let delta = decoded
+                    .strip_prefix(prefix.as_str())
+                    .ok_or(NonMonotonicText)?;
+                let retained = candidate.slice(prefix_index..candidate.len())?;
+                let retained_prefix = crate::canonical_decode_bound::stream_state_text(
+                    tokenizer,
+                    &retained,
+                    scope,
+                    bound.as_ref(),
+                )?;
+                let text = delta.to_owned();
+                let next_index = candidate.len() - prefix_index;
+                (retained, retained_prefix, next_index, text)
+            } else {
+                (candidate, prefix, prefix_index, String::new())
+            };
+        self.canonical_bound = bound;
+        self.ids = ids;
+        self.prefix = next_prefix;
+        self.prefix_index = next_index;
+        Ok(text)
     }
     /// Emit pending bytes at the terminal boundary, including the tokenizer's
     /// replacement text for an incomplete final UTF-8 sequence.
     pub fn finish(&mut self, tokenizer: &Tokenizer) -> anyhow::Result<String> {
+        self.finish_owned(tokenizer)
+            .map_err(crate::decoded_text_control::classify)
+    }
+    fn finish_owned(&mut self, tokenizer: &Tokenizer) -> anyhow::Result<String> {
+        self.ensure_contextual_state()?;
+        if let Some(state) = &mut self.contextual {
+            return state.finish();
+        }
         if let Some(stream) = &mut self.byte_stream {
+            let mut work = self
+                ._preparation
+                .as_ref()
+                .map(|prepared| prepared.stream_work())
+                .unwrap_or_else(|| {
+                    crate::byte_stream::StreamWork::new(
+                        self.byte_limit
+                            .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
+                            .saturating_mul(64)
+                            .max(4096),
+                    )
+                });
             let mut next = stream.clone();
-            let bytes = next.state.finish(
+            let bytes = next.state.finish_with_work(
                 self.byte_limit
                     .unwrap_or(DEFAULT_STREAM_BYTE_LIMIT)
                     .saturating_sub(stream.published),
+                &mut work,
             )?;
             let text = next.text(&bytes, true)?;
             next.published = next
@@ -244,17 +447,17 @@ impl TokenTextDecoder {
             *stream = next;
             return Ok(text);
         }
-        let decoded =
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokenizer
-                    .decode_with_special_tokens(&self.ids)
-                    .map_err(anyhow::Error::from)
-            }))
-            .context(
-                "decode pending terminal token text; repair tokenizer.decoder if decoding panicked",
-            )?;
+        let scope = self.allocation_scope.as_ref().context(
+            "terminal canonical decoder has no request allocation authority; construct it with the actual ProcessorAllocationScope before finishing",
+        )?;
+        let decoded = crate::canonical_decode_bound::stream_state_text(
+            tokenizer,
+            &self.ids,
+            scope,
+            self.canonical_bound.as_ref(),
+        )?;
         let tail = decoded
-            .strip_prefix(&self.prefix)
+            .strip_prefix(self.prefix.as_str())
             .ok_or(NonMonotonicText)?
             .to_owned();
         self.prefix = decoded;
@@ -306,6 +509,9 @@ pub(crate) fn decode_generation_output(
 ) -> anyhow::Result<String> {
     let preserved = options.effective_preserved_tokens();
     if options.minimum_indent == 0 {
+        if let Some(text) = decoder.contextual_terminal_text(ids)? {
+            return Ok(text);
+        }
         return decode_output(tokenizer, ids, &preserved);
     }
     let mut projection = crate::indentation::IndentationProjection::new(options.minimum_indent);
@@ -344,7 +550,10 @@ pub fn token_texts(
     // decoder may revise an earlier prefix (e.g. an invalid final byte run);
     // defer that batch's text to its last token instead of publishing a prefix
     // that the immutable final result would later have to retract.
-    let final_text = decode_output(tokenizer, ids, preserved)?;
+    let final_text = match decoder.contextual_terminal_text(ids)? {
+        Some(text) => text,
+        None => decode_output(tokenizer, ids, preserved)?,
+    };
     let mut attempt = || -> anyhow::Result<Vec<String>> {
         let mut offset = 0;
         let mut pieces = Vec::with_capacity(ids.len());
@@ -417,17 +626,13 @@ fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
     }
 }
 
-/// The grammar adapter's stable JSON interface isolates its tokenizer version.
-/// Runtime encoding and decoding keep using the workspace tokenizer.
+/// Reuse the actual tokenizer type and immutable programs in the grammar
+/// adapter; reconstructing JSON here would compile a second matcher authority.
 pub(crate) fn grammar_byte_tokenizer(
     tokenizer: &tokenizers::Tokenizer,
 ) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer> {
-    let json = tokenizer
-        .to_string(false)
-        .map_err(anyhow::Error::from_boxed)
-        .context("serialize declared tokenizer for grammar byte conversion")?;
-    toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(json.as_bytes())
-        .context("grammar adapter cannot read the declared tokenizer JSON; check decoder support in toktrie_hf_tokenizers")
+    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.clone())
+        .context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
 }
 
 /// Return exact per-token byte pieces, retaining incomplete UTF-8 fragments.
@@ -498,6 +703,12 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
 
 #[cfg(test)]
 mod tests {
+    fn decoder_scope() -> crate::ProcessorAllocationScope {
+        crate::ProcessorAllocationScope::standalone(
+            crate::GenerateOptions::default().max_constraint_bytes as u64,
+        )
+    }
+
     use super::*;
     use serde_json::{Value, json};
     fn tokenizer(byte_level: bool) -> Tokenizer {
@@ -534,7 +745,7 @@ mod tests {
             let tokenizer = tokenizer(byte_level);
             let ids = [31, 4, 5, 31];
             let preserved = BTreeSet::from([31]);
-            let mut decoder = TokenTextDecoder::with_preserved_tokens(&preserved);
+            let mut decoder = TokenTextDecoder::with_preserved_tokens(&preserved, &decoder_scope());
             let mut text = String::new();
             text.push_str(&decoder.step(&tokenizer, 31).unwrap());
             assert_eq!(decoder.step(&tokenizer, 4).unwrap(), "");
@@ -551,7 +762,7 @@ mod tests {
                     Some(&tokenizer),
                     &ids,
                     &preserved,
-                    TokenTextDecoder::with_preserved_tokens(&preserved)
+                    TokenTextDecoder::with_preserved_tokens(&preserved, &decoder_scope())
                 )
                 .unwrap()
                 .concat(),
@@ -608,11 +819,168 @@ mod tests {
         assert_eq!(tokenizer.decode(&[31, 22, 23]).unwrap(), "tok22tok23");
     }
     #[test]
+    fn selected_canonical_bound_rejects_foreign_token_tokenizer_and_origin_before_state_change()
+    -> anyhow::Result<()> {
+        let actual = tokenizer(false);
+        let other = tokenizer(false);
+        assert!(!std::ptr::eq(actual.inner(), other.inner()));
+        let scope = decoder_scope();
+        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Skip, &scope);
+        let original = live.probability_budget();
+        let accepted = original.extended(&actual, 22, &scope)?;
+        let foreign = crate::canonical_decode_bound::TokenPrefixBudget::default()
+            .extended(&actual, 22, &scope)?;
+        for (tokenizer, id, proof) in [
+            (&actual, 23, &accepted),
+            (&other, 22, &accepted),
+            (&actual, 22, &foreign),
+        ] {
+            let used = scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host);
+            let error = live
+                .step_with_probability_bound(tokenizer, id, proof)
+                .unwrap_err();
+            assert!(
+                error.is::<crate::canonical_decode_bound::CanonicalStreamBoundMismatch>(),
+                "{error:#}"
+            );
+            assert!(live.ids.is_empty());
+            assert!(live.prefix.is_empty());
+            assert_eq!(live.prefix_index, 0);
+            assert_eq!(
+                scope
+                    .memory_governor()
+                    .used(onnx_runtime_memory_api::Tier::Host),
+                used
+            );
+        }
+        let text = live.step_with_probability_bound(&actual, 22, &accepted)?;
+        live.commit_probability_budget(accepted);
+        assert_eq!(text, actual.decode(&[22])?);
+        assert_eq!(live.finish(&actual)?, "");
+        drop(live);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_bpe_rejected_step_preserves_numeric_text_cursor_and_grants_then_retries()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version":"1.0", "added_tokens":[],
+                "decoder":{"type":"BPEDecoder","suffix":"</w>"},
+                "model":{"type":"BPE","vocab":{"a</w>c":0,"b":1},"merges":[]}
+            }))?,
+        )?;
+        let oracle =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let first = oracle
+            .decode(&[0], true)
+            .map_err(anyhow::Error::from_boxed)?;
+        let rejected = oracle
+            .decode(&[0, 1], true)
+            .map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(first, "ac");
+        assert_eq!(rejected, "a cb");
+        assert!(!rejected.starts_with(&first));
+        let tokenizer = Tokenizer::from_file(path)?;
+        assert_eq!(tokenizer.decode(&[0])?, first);
+        assert_eq!(tokenizer.decode(&[0, 1])?, rejected);
+        let scope = decoder_scope();
+        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Skip, &scope);
+        assert_eq!(live.step(&tokenizer, 0)?, first);
+        let ids = live.ids.as_ptr();
+        let prefix = live.prefix.as_ptr();
+        let index = live.prefix_index;
+        let used = scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host);
+        let budget = crate::GenerateOptions::default().max_constraint_bytes as u64;
+        let pressure = scope.allocate::<u8>(
+            usize::try_from(budget - used - 96)?,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
+        let denied = live.step(&tokenizer, 1).unwrap_err();
+        assert!(
+            denied
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{denied:#}"
+        );
+        assert_eq!(live.ids.as_ptr(), ids);
+        assert_eq!(live.prefix.as_ptr(), prefix);
+        assert_eq!(live.prefix_index, index);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            budget - 96
+        );
+        drop(pressure);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            used
+        );
+        let error = live.step(&tokenizer, 1).unwrap_err();
+        assert!(error.is::<NonMonotonicText>(), "{error:#}");
+        assert_eq!(live.ids.as_slice(), &[0]);
+        assert_eq!(live.ids.as_ptr(), ids);
+        assert_eq!(live.prefix.as_str(), "ac");
+        assert_eq!(live.prefix.as_ptr(), prefix);
+        assert_eq!(live.prefix_index, index);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            used
+        );
+        let foreign = decoder_scope();
+        assert!(live.bind_allocation_scope(&foreign).is_err());
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            used
+        );
+        assert_eq!(live.finish(&tokenizer)?, "");
+        drop(live);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+        let mut retry = TokenTextDecoder::new(SpecialTokenHandling::Skip, &scope);
+        assert_eq!(retry.step(&tokenizer, 1)?, "b");
+        assert_eq!(retry.finish(&tokenizer)?, "");
+        drop(retry);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn candidate_decoder_forks_preserve_partial_unicode_and_special_policy() {
         for byte_level in [false, true] {
             let tokenizer = tokenizer(byte_level).clone();
             for policy in [SpecialTokenHandling::Skip, SpecialTokenHandling::Preserve] {
-                let mut live = TokenTextDecoder::new(policy);
+                let mut live = TokenTextDecoder::new(policy, &decoder_scope());
                 assert_eq!(
                     live.step(&tokenizer, 31).unwrap(),
                     if policy == SpecialTokenHandling::Preserve {
@@ -638,7 +1006,7 @@ mod tests {
     #[test]
     fn candidate_decoder_failure_does_not_change_live_lookbehind() {
         let tokenizer = tokenizer(false);
-        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
+        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve, &decoder_scope());
         live.step(&tokenizer, 4).unwrap();
         assert_eq!(live.step(&tokenizer, 5).unwrap(), "é");
         let mut rejected = live.try_clone().unwrap();
@@ -660,7 +1028,7 @@ mod tests {
                 .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
         )
         .unwrap();
-        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
+        let mut live = TokenTextDecoder::new(SpecialTokenHandling::Preserve, &decoder_scope());
         assert_eq!(live.step(&tokenizer, 4).unwrap(), "hello");
         let mut first = live.try_clone().unwrap();
         let mut second = live.try_clone().unwrap();
@@ -675,7 +1043,8 @@ mod tests {
         for byte_level in [false, true] {
             let tokenizer = tokenizer(byte_level);
             for ids in [vec![31, 4, 5, 31], vec![4]] {
-                let mut decoder = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
+                let mut decoder =
+                    TokenTextDecoder::new(SpecialTokenHandling::Preserve, &decoder_scope());
                 let mut text = String::new();
                 for id in &ids {
                     text.push_str(&decoder.step(&tokenizer, *id).unwrap());
@@ -690,7 +1059,7 @@ mod tests {
     #[test]
     fn protocol_decoder_refuses_to_retract_published_unicode() {
         let tokenizer = tokenizer(false);
-        let mut decoder = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
+        let mut decoder = TokenTextDecoder::new(SpecialTokenHandling::Preserve, &decoder_scope());
         assert_eq!(decoder.step(&tokenizer, 4).unwrap(), "");
         assert_eq!(decoder.step(&tokenizer, 5).unwrap(), "é");
         assert_eq!(decoder.step(&tokenizer, 16).unwrap(), "");
@@ -738,7 +1107,7 @@ mod tests {
     fn incremental_text_preserves_unicode_boundaries_and_terminal_fragments() {
         for byte_level in [false, true] {
             let tokenizer = tokenizer(byte_level);
-            let mut decoder = TokenTextDecoder::default();
+            let mut decoder = TokenTextDecoder::new(SpecialTokenHandling::Skip, &decoder_scope());
             assert_eq!(decoder.step(&tokenizer, 4).unwrap(), "");
             assert_eq!(decoder.step(&tokenizer, 5).unwrap(), "é");
             assert_eq!(decoder.finish(&tokenizer).unwrap(), "");
@@ -752,7 +1121,7 @@ mod tests {
                     Some(&tokenizer),
                     &ids,
                     &Default::default(),
-                    TokenTextDecoder::with_preserved_tokens(&Default::default()),
+                    TokenTextDecoder::with_preserved_tokens(&Default::default(), &decoder_scope()),
                 )
                 .unwrap_or_else(|error| panic!("byte_level={byte_level} ids={ids:?}: {error:#}"));
                 assert_eq!(chunks.concat(), tokenizer.decode(&ids).unwrap(), "{ids:?}");
@@ -768,7 +1137,7 @@ mod tests {
                 Some(&tokenizer),
                 &[22, 22],
                 &Default::default(),
-                TokenTextDecoder::with_preserved_tokens(&Default::default())
+                TokenTextDecoder::with_preserved_tokens(&Default::default(), &decoder_scope())
             )
             .unwrap(),
             vec!["tok22", " tok22"]

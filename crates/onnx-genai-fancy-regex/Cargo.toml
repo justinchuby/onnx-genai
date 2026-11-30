@@ -1,0 +1,46 @@
+[package]
+name = "onnx-genai-fancy-regex"
+version.workspace = true
+rust-version = "1.85"
+authors = ["Raph Levien <raph@google.com>", "Robin Stocker <robin@nibor.org>", "Keith Hall <keith.hall@available.systems>"]
+edition = "2018"
+license = "MIT"
+description = "Maintained Fancy Regex matcher with request-owned work, allocation and cancellation boundaries for exact contextual tokenizer decoding"
+readme = "README.md"
+repository.workspace = true
+categories = ["text-processing"]
+include = ["src/**", "tests/**", "LICENSE", "README.md", "UPSTREAM.json", "CHANGES.md", "NOTICE.md", "upstream/**", "verify_distribution.py", "build.rs", "RESOURCE_BOUNDARY.md", "!**/__pycache__/**", "!**/*.pyc"]
+
+[lib]
+name = "fancy_regex"
+
+[features]
+default = ["unicode", "perf", "std", "variable-lookbehinds"]
+# Enable #[track_caller] in unit tests.
+track_caller = []
+perf = ["regex-automata/perf"]
+unicode = ["regex-automata/unicode", "regex-syntax/unicode"]
+std = ["regex-automata/std", "regex-syntax/std", "bit-set/std"]
+# Enable variable-length lookbehinds using ordered reverse Thompson search
+variable-lookbehinds = []
+
+[dependencies.regex-automata]
+package = "onnx-genai-regex-automata"
+path = "../onnx-genai-regex-automata"
+version = "=0.1.0-dev.6"
+default-features = false
+features = ["alloc", "syntax", "meta", "nfa", "dfa", "hybrid"]
+
+[dependencies.regex-syntax]
+version = "=0.8.11"
+default-features = false
+
+[dependencies.bit-set]
+version = "0.8"
+default-features = false
+
+[dev-dependencies]
+upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
+matches = "0.1.10"
+quickcheck = "1.0"
+regex = "1.10"

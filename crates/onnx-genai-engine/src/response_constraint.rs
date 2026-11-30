@@ -30,32 +30,185 @@ struct ResponseConstraintRecovery {
     recovery: anyhow::Error,
 }
 
+// Only the arena owns each retained mutable payload. Predecessor indices
+// reconstruct a real token witness without cloning full histories per state.
+struct ContextualProductRow {
+    remaining: usize,
+    output: Vec<u8>,
+    stream: ByteStreamState,
+    predecessor: Option<(usize, TokenId)>,
+    _payload: crate::ProcessorExternalAdmission,
+}
+struct ContextualEffectRow {
+    terminal: bool,
+    output: Vec<u8>,
+    stream: ByteStreamState,
+    allowed: bool,
+    _payload: crate::ProcessorExternalAdmission,
+}
+
+impl crate::contextual_search::RetainedRow for ContextualProductRow {
+    fn retained_payload_bytes(&self) -> u64 {
+        self._payload.bytes()
+    }
+}
+impl crate::contextual_search::RetainedRow for ContextualEffectRow {
+    fn retained_payload_bytes(&self) -> u64 {
+        self._payload.bytes()
+    }
+}
+
+struct ContextualSearch<'a> {
+    scope: &'a crate::ProcessorAllocationScope,
+    budget: &'a Arc<fancy_regex::budget::ExecutionBudget>,
+}
+
 enum Codec {
     Bytes(Arc<ByteStreamContract>),
     Canonical(Box<Tokenizer>),
+    Contextual(Arc<crate::publication_decoder::PreparedPublicationDecoder>),
+}
+
+/// The Box is actual mutable descriptor backing, separately admitted from its
+/// immutable TokenIds/Utf8Text payload owners. Field order drops backing before
+/// its permit. Arc headers and the pre-existing preservation seed are not a
+/// claim of complete metadata/RSS governance.
+struct OwnedCanonicalDecoder {
+    decoder: Box<TokenTextDecoder>,
+    _descriptor: crate::ProcessorExternalAdmission,
+}
+impl OwnedCanonicalDecoder {
+    fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::new::<TokenTextDecoder>()
+    }
+    fn require_scope(&self, scope: &crate::ProcessorAllocationScope) -> anyhow::Result<()> {
+        ensure!(
+            self.decoder.allocation_scope()?.same_scope(scope),
+            "canonical response decoder descriptor belongs to another request allocation scope; reset its history before preparing this request"
+        );
+        Ok(())
+    }
+    fn construct(
+        scope: &crate::ProcessorAllocationScope,
+        build: impl FnOnce() -> anyhow::Result<TokenTextDecoder>,
+    ) -> anyhow::Result<Self> {
+        // SAFETY: allocate_with supplies the concrete, nonzero descriptor layout;
+        // this allocator returns unique global storage compatible with Box drop.
+        let allocate = |layout| unsafe { std::alloc::alloc(layout) };
+        unsafe { Self::allocate_with(scope, build, allocate) }
+    }
+    /// # Safety
+    /// `allocate` returns null or unique global-allocator storage for exactly the
+    /// supplied nonzero Layout, including its alignment and Box deallocation.
+    unsafe fn allocate_with(
+        scope: &crate::ProcessorAllocationScope,
+        build: impl FnOnce() -> anyhow::Result<TokenTextDecoder>,
+        allocate: impl FnOnce(std::alloc::Layout) -> *mut u8,
+    ) -> anyhow::Result<Self> {
+        let layout = Self::layout();
+        ensure!(
+            layout.size() > 0,
+            "canonical decoder descriptor unexpectedly has zero layout; repair its allocation owner"
+        );
+        let bytes = u64::try_from(layout.size())?;
+        let descriptor = scope.reserve_external(bytes, crate::ProcessorAllocationRole::Scratch)
+            .context("admit the actual canonical response decoder descriptor before allocation; release retained snapshots or increase Host headroom")?;
+        let state = build()?;
+        let pointer = allocate(layout).cast::<TokenTextDecoder>();
+        if pointer.is_null() {
+            return Err(onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                tier: "host", requested: bytes,
+                reason: "global allocator refused the canonical response decoder descriptor; release retained snapshots or increase Host/process headroom".into(),
+            }.into());
+        }
+        // SAFETY: the allocator contract provides uniquely owned aligned storage
+        // of the exact global layout. Initialize once, then transfer its sole
+        // ownership to Box, which drops the state and deallocates before permit.
+        let decoder = unsafe {
+            pointer.write(state);
+            Box::from_raw(pointer)
+        };
+        Ok(Self {
+            decoder,
+            _descriptor: descriptor,
+        })
+    }
+    fn try_clone(&self, scope: &crate::ProcessorAllocationScope) -> anyhow::Result<Self> {
+        // Never charge the old authority before rejecting a foreign caller.
+        self.require_scope(scope)?;
+        Self::construct(scope, || self.decoder.try_clone())
+    }
+}
+
+struct CanonicalDecoderSlot {
+    preserved: Arc<std::collections::BTreeSet<u32>>,
+    live: Option<OwnedCanonicalDecoder>,
+}
+impl CanonicalDecoderSlot {
+    fn unbound(preserved: &std::collections::BTreeSet<u32>) -> Self {
+        // Same preservation metadata seed as before; no Box or descriptor grant
+        // is created until a real request execution supplies its actual scope.
+        Self {
+            preserved: Arc::new(preserved.clone()),
+            live: None,
+        }
+    }
+    fn bind(
+        &mut self,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<&mut TokenTextDecoder> {
+        if let Some(live) = &self.live {
+            live.require_scope(scope)?;
+        }
+        if self.live.is_none() {
+            let preserved = self.preserved.clone();
+            let live = OwnedCanonicalDecoder::construct(scope, || {
+                Ok(TokenTextDecoder::from_preserved_owner(preserved, scope))
+            })?;
+            self.live = Some(live);
+        }
+        let live = self.live.as_mut().context("canonical descriptor allocation did not install its owned state; retry this request with a fresh grammar")?;
+        live.decoder.bind_allocation_scope(scope)?;
+        Ok(live.decoder.as_mut())
+    }
+    fn try_clone(&self, scope: &crate::ProcessorAllocationScope) -> anyhow::Result<Self> {
+        let live = self
+            .live
+            .as_ref()
+            .map(|live| live.try_clone(scope))
+            .transpose()?;
+        Ok(Self {
+            preserved: self.preserved.clone(),
+            live,
+        })
+    }
 }
 
 enum DecoderState {
     Bytes(ByteStreamState),
-    Canonical(TokenTextDecoder),
+    Canonical(CanonicalDecoderSlot),
+    Contextual(crate::contextual_decoder::ContextualTextState),
 }
 
 impl Codec {
-    fn new_state(&self, preserved: &std::collections::BTreeSet<u32>) -> DecoderState {
-        match self {
+    fn new_state(
+        &self,
+        preserved: &std::collections::BTreeSet<u32>,
+    ) -> anyhow::Result<DecoderState> {
+        Ok(match self {
             Self::Bytes(contract) => DecoderState::Bytes(contract.new_state()),
-            Self::Canonical(_) => {
-                DecoderState::Canonical(TokenTextDecoder::with_preserved_tokens(preserved))
-            }
-        }
+            Self::Canonical(_) => DecoderState::Canonical(CanonicalDecoderSlot::unbound(preserved)),
+            Self::Contextual(prepared) => DecoderState::Contextual(prepared.contextual_state()?),
+        })
     }
 }
 
 impl DecoderState {
-    fn try_clone(&self) -> anyhow::Result<Self> {
+    fn try_clone(&self, scope: &crate::ProcessorAllocationScope) -> anyhow::Result<Self> {
         match self {
             Self::Bytes(state) => Ok(Self::Bytes(state.clone())),
-            Self::Canonical(state) => state.try_clone().map(Self::Canonical),
+            Self::Canonical(state) => state.try_clone(scope).map(Self::Canonical),
+            Self::Contextual(state) => state.try_clone().map(Self::Contextual),
         }
     }
 
@@ -212,6 +365,32 @@ pub(crate) struct PreparedContentCapacity {
     replacement: Option<crate::ProcessorArray<TokenId>>,
 }
 
+#[derive(Default)]
+struct ContextualWitness {
+    tokens: Option<crate::ProcessorArray<TokenId>>,
+}
+impl std::ops::Deref for ContextualWitness {
+    type Target = [TokenId];
+    fn deref(&self) -> &[TokenId] {
+        self.tokens.as_ref().map_or(&[], |tokens| tokens.as_slice())
+    }
+}
+impl ContextualWitness {
+    fn set(
+        &mut self,
+        tokens: &[TokenId],
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
+        // Publish a fresh real caller-owned numeric array; a hint from another
+        // request may be read but its authority is never used for this growth.
+        let mut next =
+            scope.allocate::<TokenId>(tokens.len(), crate::ProcessorAllocationRole::History)?;
+        next.as_mut_slice().copy_from_slice(tokens);
+        self.tokens = Some(next);
+        Ok(())
+    }
+}
+
 struct State {
     projection: TextProjection,
     decoder: DecoderState,
@@ -220,6 +399,9 @@ struct State {
     raw: String,
     normalized: LogicalPrefix,
     ended: bool,
+    // A search ordering hint only: every reuse is fully decoded and checked
+    // against this candidate, its real remaining budget and the grammar.
+    contextual_witness: ContextualWitness,
 }
 
 /// Token endings, preserved specials and the prepared decoded vocabulary are
@@ -227,7 +409,8 @@ struct State {
 pub(crate) enum ConstraintTokens {
     Raw(ByteStreamContract),
     Decoded {
-        contract: Option<Arc<ByteStreamContract>>,
+        preparation: Option<Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+        max_tokens: usize,
         endings: Vec<TokenId>,
         preserved: std::collections::BTreeSet<u32>,
     },
@@ -236,10 +419,12 @@ impl ConstraintTokens {
     pub(crate) fn decoded(
         endings: Vec<TokenId>,
         preserved: &std::collections::BTreeSet<u32>,
-        contract: Option<Arc<ByteStreamContract>>,
+        preparation: Option<Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+        max_tokens: usize,
     ) -> Self {
         Self::Decoded {
-            contract,
+            preparation,
+            max_tokens,
             endings,
             preserved: preserved.clone(),
         }
@@ -252,6 +437,7 @@ pub(crate) struct ContentConstraint {
     projection_kind: ProjectionKind,
     prefix: String,
     max_bytes: usize,
+    max_tokens: Option<usize>,
     endings: HashSet<TokenId>,
     vocabulary: HashSet<TokenId>,
     codec: Codec,
@@ -348,15 +534,16 @@ impl ContentConstraint {
         max_bytes: usize,
         tokens: ConstraintTokens,
     ) -> anyhow::Result<Self> {
-        let (raw, decoded, endings, preserved) = match tokens {
+        let (raw, decoded, max_tokens, endings, preserved) = match tokens {
             ConstraintTokens::Raw(contract) => {
-                (Some(contract), None, Vec::new(), Default::default())
+                (Some(contract), None, None, Vec::new(), Default::default())
             }
             ConstraintTokens::Decoded {
-                contract,
+                preparation,
+                max_tokens,
                 endings,
                 preserved,
-            } => (None, contract, endings, preserved),
+            } => (None, preparation, Some(max_tokens), endings, preserved),
         };
         let vocabulary = tokenizer
             .inner()
@@ -364,16 +551,32 @@ impl ContentConstraint {
             .values()
             .copied()
             .collect::<HashSet<_>>();
-        let contract = match raw {
-            Some(contract) => Some(Arc::new(contract)),
-            None => match decoded {
-                Some(contract) => Some(contract),
-                None => ByteStreamContract::resolve_output(tokenizer, &preserved)?.map(Arc::new),
-            },
-        };
-        let codec = match contract {
-            Some(contract) => Codec::Bytes(contract),
-            None => Codec::Canonical(Box::new(tokenizer.clone())),
+        let codec = if let Some(plan) = decoded.as_ref().and_then(|prepared| prepared.contextual())
+        {
+            ensure!(
+                max_tokens.is_some_and(|n| n > 0 && n <= plan.limits().history_tokens),
+                "contextual grammar needs the same finite generation token budget as its publication plan; prepare the actual request before constraining it"
+            );
+            Codec::Contextual(
+                decoded
+                    .as_ref()
+                    .context("contextual plan lost its preparation authority")?
+                    .clone(),
+            )
+        } else {
+            let contract = match raw {
+                Some(contract) => Some(Arc::new(contract)),
+                None => match decoded.as_ref().and_then(|prepared| prepared.contract()) {
+                    Some(contract) => Some(contract.clone()),
+                    None => {
+                        ByteStreamContract::resolve_output(tokenizer, &preserved)?.map(Arc::new)
+                    }
+                },
+            };
+            match contract {
+                Some(contract) => Codec::Bytes(contract),
+                None => Codec::Canonical(Box::new(tokenizer.clone())),
+            }
         };
         let mut projection = projection_kind.create(prefix, max_bytes)?;
         let raw = projection.content(false)?;
@@ -395,13 +598,14 @@ impl ContentConstraint {
             }
             _ => None,
         };
-        let decoder = codec.new_state(&preserved);
+        let decoder = codec.new_state(&preserved)?;
         Ok(Self {
             identity: Arc::new(crate::constraint_workspace::ConstraintOwnerIdentity),
             normalization,
             projection_kind,
             prefix: prefix.into(),
             max_bytes,
+            max_tokens,
             endings: endings.into_iter().collect(),
             vocabulary,
             codec,
@@ -415,6 +619,7 @@ impl ContentConstraint {
                 raw,
                 normalized,
                 ended: false,
+                contextual_witness: ContextualWitness::default(),
             }),
         })
     }
@@ -451,7 +656,7 @@ impl ContentConstraint {
 
     fn reset(&self, state: &mut State) -> anyhow::Result<()> {
         state.projection = self.projection_kind.create(&self.prefix, self.max_bytes)?;
-        state.decoder = self.codec.new_state(&self.preserved);
+        state.decoder = self.codec.new_state(&self.preserved)?;
         state.history.clear();
         state.raw = state.projection.content(false)?;
         state.normalized = self.normalization.parse(&state.raw)?;
@@ -551,13 +756,30 @@ impl ContentConstraint {
         Ok(false)
     }
 
-    fn inspect(&self, state: &mut State, id: TokenId) -> anyhow::Result<bool> {
+    fn inspect(
+        &self,
+        state: &mut State,
+        id: TokenId,
+        scope: &crate::ProcessorAllocationScope,
+        budget: Option<&Arc<fancy_regex::budget::ExecutionBudget>>,
+    ) -> anyhow::Result<bool> {
         if !self.vocabulary.contains(&id) || state.ended {
             return Ok(false);
         }
+        if let Codec::Contextual(prepared) = &self.codec {
+            return self.contextual_can_continue(
+                state,
+                id,
+                prepared,
+                scope,
+                budget.context(
+                    "contextual candidate preview is missing its actual mask work authority",
+                )?,
+            );
+        }
         let terminal = self.endings.contains(&id);
-        let mut fork = state.decoder.try_clone()?;
-        let bytes = self.decode(&mut fork, id, terminal, true)?;
+        let mut fork = state.decoder.try_clone(scope)?;
+        let bytes = self.decode(&mut fork, id, terminal, true, scope)?;
         let retained = match &fork {
             DecoderState::Bytes(decoder) => decoder.retained_bytes(),
             _ => 0,
@@ -665,6 +887,10 @@ impl ContentConstraint {
             ))
         });
         let mut queue = VecDeque::from([(bytes, decoder)]);
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "ByteStreamState Eq/Hash use immutable semantic fields and stable Arc specification identity; profile OnceLock and funding are excluded and covered by the semantic-key invariant test"
+        )]
         let mut visited = HashSet::new();
         let mut memory = 0usize;
         let mut work = 0usize;
@@ -692,6 +918,10 @@ impl ContentConstraint {
             }))? {
                 return Ok(true);
             }
+            #[expect(
+                clippy::mutable_key_type,
+                reason = "ByteStreamState Eq/Hash use immutable semantic fields and stable Arc specification identity; profile OnceLock and funding are excluded and covered by the semantic-key invariant test"
+            )]
             let mut effects = HashSet::new();
             let mut effect_memory = 0usize;
             for &id in &ids {
@@ -824,6 +1054,10 @@ impl ContentConstraint {
             .saturating_mul(4)
             .clamp(4096, 16 * 1024 * 1024);
         let mut memory = 0usize;
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "ByteStreamState Eq/Hash use immutable semantic fields and stable Arc specification identity; profile OnceLock and funding are excluded and covered by the semantic-key invariant test"
+        )]
         let mut visited = HashSet::new();
         let mut queue = VecDeque::from([(bytes, decoder)]);
         while let Some((bytes, decoder)) = queue.pop_front() {
@@ -888,14 +1122,589 @@ impl ContentConstraint {
         Ok(false)
     }
 
-    fn token_allowed(&self, state: &mut State, id: TokenId) -> anyhow::Result<bool> {
-        Self::admit_preview(self.inspect(state, id))
+    fn contextual_stream_prefix(
+        contract: &ByteStreamContract,
+        history: &[TokenId],
+        limit: usize,
+        budget: &Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<(Vec<u8>, ByteStreamState)> {
+        let mut stream = contract.new_state();
+        let mut output = Vec::new();
+        let mut work =
+            crate::byte_stream::StreamWork::with_matcher_budget(256 * 1024 * 1024, budget.clone());
+        for &id in history {
+            let piece = contract
+                .pieces
+                .get(id as usize)
+                .context("contextual prefix ID absent from actual vocabulary")?;
+            let kind = *contract
+                .kinds
+                .get(id as usize)
+                .context("contextual prefix has no actual byte kind")?;
+            output.extend_from_slice(&stream.step_with_work(
+                piece,
+                kind,
+                limit.saturating_sub(output.len()),
+                &mut work,
+            )?);
+        }
+        Ok((output, stream))
+    }
+    fn contextual_inspect_text(
+        &self,
+        state: &mut State,
+        bytes: &[u8],
+        terminal: bool,
+    ) -> anyhow::Result<bool> {
+        Self::admit_preview(state.projection.with_preview(bytes, terminal, |view| {
+            Self::inspect_grammar(
+                view,
+                &mut state.json,
+                &state.raw,
+                state.normalized.canonical(),
+                terminal,
+                self.normalization,
+            )
+        }))
+    }
+    /// Product of the structurally resolved decoder state, emitted grammar
+    /// prefix and the exact remaining-token clock. Spent assertion-free NFA
+    /// context is canonically rebased, so equivalent vocabulary transitions
+    /// coalesce without erasing anchors, capture priority or zero-width state.
+    fn contextual_effect_hash(
+        clock: usize,
+        output: &[u8],
+        stream: &ByteStreamState,
+        budget: &fancy_regex::budget::ExecutionBudget,
+    ) -> anyhow::Result<u64> {
+        use std::hash::{Hash, Hasher};
+        Self::contextual_effect_compare_work(output, stream, budget)?;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        clock.hash(&mut hash);
+        output.hash(&mut hash);
+        stream.hash(&mut hash);
+        Ok(hash.finish())
+    }
+    fn contextual_effect_compare_work(
+        output: &[u8],
+        stream: &ByteStreamState,
+        budget: &fancy_regex::budget::ExecutionBudget,
+    ) -> anyhow::Result<()> {
+        let bytes = output
+            .len()
+            .checked_add(stream.storage_bytes())
+            .and_then(|n| n.checked_add(std::mem::size_of::<usize>()))
+            .context("contextual semantic-key inspection work overflows")?;
+        budget.charge_work(u64::try_from(bytes)?)?;
+        Ok(())
+    }
+    fn contextual_retained_payload(
+        output: &Vec<u8>,
+        stream: &ByteStreamState,
+    ) -> anyhow::Result<usize> {
+        output
+            .capacity()
+            .checked_add(stream.unique_storage_bytes()?)
+            .context("contextual retained mutable payload size overflows")
+    }
+
+    fn contextual_product(
+        &self,
+        state: &mut State,
+        id: TokenId,
+        prepared: &Arc<crate::publication_decoder::PreparedPublicationDecoder>,
+        contract: &ByteStreamContract,
+        maximum: usize,
+        search: ContextualSearch<'_>,
+    ) -> anyhow::Result<bool> {
+        let ContextualSearch { scope, budget } = search;
+        use crate::contextual_search::OwnedIndexArena;
+        let plan = prepared
+            .contextual()
+            .context("contextual product lost its canonical plan")?;
+        let _workspace = plan.reserve_workspace(scope)?;
+        let mut history =
+            scope.allocate::<TokenId>(maximum, crate::ProcessorAllocationRole::History)?;
+        let base = state
+            .history
+            .len()
+            .checked_add(1)
+            .context("contextual base history size overflows")?;
+        ensure!(
+            base <= maximum,
+            "contextual product base exceeds actual max_new_tokens; synchronize the real generation history before masking"
+        );
+        history.as_mut_slice()[..state.history.len()].copy_from_slice(&state.history);
+        history.as_mut_slice()[base - 1] = id;
+        let witness_len = state.contextual_witness.len();
+        let witness_valid = witness_len > 0 && witness_len <= maximum - base;
+        let witness_terminal = witness_valid
+            && (base + witness_len == maximum
+                || state
+                    .contextual_witness
+                    .last()
+                    .is_some_and(|id| self.endings.contains(id)));
+        if witness_valid {
+            budget.charge_work(u64::try_from(
+                witness_len
+                    .checked_mul(size_of::<TokenId>())
+                    .context("contextual witness copy work overflows")?,
+            )?)?;
+            history.as_mut_slice()[base..base + witness_len]
+                .copy_from_slice(&state.contextual_witness);
+        }
+        let mut terminal_accept = |ids: &[TokenId]| -> anyhow::Result<bool> {
+            Self::admit_preview(
+                plan.decode(ids, budget)
+                    .and_then(|text| self.contextual_inspect_text(state, text.as_bytes(), true)),
+            )
+        };
+        if self.endings.contains(&id) || base == maximum {
+            return terminal_accept(&history.as_slice()[..base]);
+        }
+        // A retained hint is revalidated at its genuine token/EOS boundary.
+        if witness_terminal && terminal_accept(&history.as_slice()[..base + witness_len])? {
+            return Ok(true);
+        }
+        let (output, stream) = Self::contextual_stream_prefix(
+            contract,
+            &history.as_slice()[..base],
+            self.max_bytes,
+            budget,
+        )?;
+        if !self.contextual_inspect_text(state, &output, false)? {
+            return Ok(false);
+        }
+        let mut arena = OwnedIndexArena::<ContextualProductRow>::new(scope, 64 * 1024 * 1024);
+        let root_hash = Self::contextual_effect_hash(maximum - base, &output, &stream, budget)?;
+        let root_bytes = Self::contextual_retained_payload(&output, &stream)?;
+        let root_owner = scope.reserve_external(
+            u64::try_from(root_bytes)?,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
+        arena.push_unique(
+            root_hash,
+            ContextualProductRow {
+                remaining: maximum - base,
+                output,
+                stream,
+                predecessor: None,
+                _payload: root_owner,
+            },
+            budget,
+        )?;
+        let mut path =
+            scope.allocate::<TokenId>(maximum, crate::ProcessorAllocationRole::History)?;
+        let mut work =
+            crate::byte_stream::StreamWork::with_matcher_budget(256 * 1024 * 1024, budget.clone());
+        let mut cursor = 0usize;
+        while cursor < arena.len() {
+            let mut ancestor = cursor;
+            let mut path_len = 0usize;
+            loop {
+                budget.charge_work(1)?;
+                let row = arena.get(ancestor).context(
+                    "contextual search predecessor row disappeared; report an internal arena error",
+                )?;
+                let Some((parent, token)) = row.predecessor else {
+                    break;
+                };
+                ensure!(
+                    parent < ancestor && path_len < maximum - base,
+                    "contextual search predecessor does not decrease or exceeds actual token clock; report an internal arena error"
+                );
+                path.as_mut_slice()[path_len] = token;
+                path_len += 1;
+                ancestor = parent;
+            }
+            let active = base
+                .checked_add(path_len)
+                .context("contextual reconstructed history size overflows")?;
+            budget.charge_work(u64::try_from(
+                path_len
+                    .checked_mul(size_of::<TokenId>())
+                    .context("contextual reconstructed history copy work overflows")?,
+            )?)?;
+            for offset in 0..path_len {
+                history.as_mut_slice()[base + offset] = path[path_len - offset - 1];
+            }
+            let row_remaining = arena
+                .get(cursor)
+                .context("contextual BFS row disappeared")?
+                .remaining;
+            ensure!(
+                active < maximum && row_remaining == maximum - active,
+                "contextual arena clock disagrees with its real predecessor history; report an internal search error"
+            );
+            for &id in self.endings.iter().chain(
+                self.vocabulary
+                    .iter()
+                    .filter(|id| !self.endings.contains(id)),
+            ) {
+                if !self.vocabulary.contains(&id) {
+                    continue;
+                }
+                budget.charge_work(1)?;
+                history.as_mut_slice()[active] = id;
+                let terminal = self.endings.contains(&id) || active + 1 == maximum;
+                let row = arena
+                    .get(cursor)
+                    .context("contextual BFS source disappeared")?;
+                let mut next = row.stream.clone();
+                let mut emitted = Vec::new();
+                emitted.try_reserve_exact(row.output.len()).context(
+                    "allocate contextual transition output inside admitted mutable workspace",
+                )?;
+                emitted.extend_from_slice(&row.output);
+                let Some(piece) = contract.pieces.get(id as usize) else {
+                    continue;
+                };
+                match next.step_with_work(
+                    piece,
+                    contract.kinds[id as usize],
+                    self.max_bytes.saturating_sub(emitted.len()),
+                    &mut work,
+                ) {
+                    Ok(bytes) => emitted.extend_from_slice(&bytes),
+                    Err(error) => {
+                        if !Self::admit_preview(Err(error))? {
+                            continue;
+                        }
+                        unreachable!()
+                    }
+                }
+                if terminal {
+                    if Self::admit_preview(
+                        plan.decode(&history.as_slice()[..active + 1], budget)
+                            .and_then(|text| {
+                                self.contextual_inspect_text(state, text.as_bytes(), true)
+                            }),
+                    )? {
+                        state
+                            .contextual_witness
+                            .set(&history.as_slice()[base..active + 1], scope)?;
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if !self.contextual_inspect_text(state, &emitted, false)? {
+                    continue;
+                }
+                let remaining = maximum - active - 1;
+                let hash = Self::contextual_effect_hash(remaining, &emitted, &next, budget)?;
+                if arena
+                    .find(
+                        hash,
+                        |row| {
+                            Self::contextual_effect_compare_work(&row.output, &row.stream, budget)?;
+                            Ok(row.remaining == remaining
+                                && row.output == emitted
+                                && row.stream == next)
+                        },
+                        budget,
+                    )?
+                    .is_some()
+                {
+                    continue;
+                }
+                let bytes = Self::contextual_retained_payload(&emitted, &next)?;
+                // The independent transient workspace remains alive through
+                // this transfer; the row owns the retained payload thereafter.
+                let owner = scope.reserve_external(
+                    u64::try_from(bytes)?,
+                    crate::ProcessorAllocationRole::Scratch,
+                )?;
+                arena.push_unique(
+                    hash,
+                    ContextualProductRow {
+                        remaining,
+                        output: emitted,
+                        stream: next,
+                        predecessor: Some((cursor, id)),
+                        _payload: owner,
+                    },
+                    budget,
+                )?;
+            }
+            cursor += 1;
+        }
+        Ok(false)
+    }
+
+    fn contextual_product_mask(
+        &self,
+        state: &mut State,
+        preparation: &Arc<crate::publication_decoder::PreparedPublicationDecoder>,
+        contract: &ByteStreamContract,
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        search: ContextualSearch<'_>,
+    ) -> anyhow::Result<()> {
+        let ContextualSearch { scope, budget } = search;
+        use crate::contextual_search::OwnedIndexArena;
+        let maximum = self
+            .max_tokens
+            .context("contextual mask lost its actual token limit")?;
+        let plan = preparation
+            .contextual()
+            .context("contextual mask lost its canonical plan")?;
+        let _workspace = plan.reserve_workspace(scope)?;
+        let (base, decoder) =
+            Self::contextual_stream_prefix(contract, &state.history, self.max_bytes, budget)?;
+        let mut work =
+            crate::byte_stream::StreamWork::with_matcher_budget(256 * 1024 * 1024, budget.clone());
+        let mut cache = OwnedIndexArena::<ContextualEffectRow>::new(scope, 64 * 1024 * 1024);
+        for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
+            let id = candidate.token_id;
+            if !self.vocabulary.contains(&id) || state.history.len() >= maximum {
+                *target = false;
+                continue;
+            }
+            let Some(piece) = contract.pieces.get(id as usize) else {
+                *target = false;
+                continue;
+            };
+            let mut next = decoder.clone();
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(base.len())
+                .context("allocate contextual effect output inside admitted mutable workspace")?;
+            output.extend_from_slice(&base);
+            match next.step_with_work(
+                piece,
+                contract.kinds[id as usize],
+                self.max_bytes.saturating_sub(output.len()),
+                &mut work,
+            ) {
+                Ok(bytes) => output.extend_from_slice(&bytes),
+                Err(error) => {
+                    *target = Self::admit_preview(Err(error))?;
+                    continue;
+                }
+            }
+            let terminal = self.endings.contains(&id) || state.history.len() + 1 == maximum;
+            if !self.contextual_inspect_text(state, &output, false)? {
+                *target = false;
+                continue;
+            }
+            let hash = Self::contextual_effect_hash(usize::from(terminal), &output, &next, budget)?;
+            if let Some(index) = cache.find(
+                hash,
+                |row| {
+                    Self::contextual_effect_compare_work(&row.output, &row.stream, budget)?;
+                    Ok(row.terminal == terminal && row.output == output && row.stream == next)
+                },
+                budget,
+            )? {
+                *target = cache
+                    .get(index)
+                    .context("contextual effect cache row disappeared")?
+                    .allowed;
+                continue;
+            }
+            *target = self.token_allowed(state, id, scope, Some(budget))?;
+            let bytes = Self::contextual_retained_payload(&output, &next)?;
+            let owner = scope.reserve_external(
+                u64::try_from(bytes)?,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            cache.push_unique(
+                hash,
+                ContextualEffectRow {
+                    terminal,
+                    output,
+                    stream: next,
+                    allowed: *target,
+                    _payload: owner,
+                },
+                budget,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Exact finite-budget continuation oracle for a non-sequential decoder.
+    /// A provisional end is not an actual end: only a declared ending token or
+    /// the real generation token limit closes this history. Iterative deepening
+    /// keeps live payload linear in the actual request budget and tries short
+    /// witnesses first. Hitting work/capacity limits is an error, never a mask.
+    fn contextual_can_continue(
+        &self,
+        state: &mut State,
+        id: TokenId,
+        prepared: &Arc<crate::publication_decoder::PreparedPublicationDecoder>,
+        scope: &crate::ProcessorAllocationScope,
+        budget: &Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<bool> {
+        let plan = prepared
+            .contextual()
+            .context("contextual grammar lost its compiled plan")?;
+        if !self.vocabulary.contains(&id) || state.ended {
+            return Ok(false);
+        }
+        let maximum = self.max_tokens.context("contextual grammar has no actual remaining-token budget; prepare its request before masking")?;
+        if state.history.len() >= maximum {
+            return Ok(false);
+        }
+        if let Some(contract) = prepared.contract() {
+            return self.contextual_product(
+                state,
+                id,
+                prepared,
+                contract,
+                maximum,
+                ContextualSearch { scope, budget },
+            );
+        }
+        let _workspace = plan.reserve_workspace(scope)?;
+        let mut history = Vec::new();
+        history
+            .try_reserve_exact(maximum)
+            .context("reserve exact contextual continuation history before search")?;
+        history.extend_from_slice(&state.history);
+        history.push(id);
+        let base = history.len();
+        let terminal = self.endings.contains(&id);
+        let witness = state.contextual_witness.to_vec();
+        let mut evaluate = |history: &[TokenId], terminal: bool| -> anyhow::Result<bool> {
+            budget.charge_work(history.len() as u64)?;
+            let text = if terminal {
+                plan.decode(history, budget)?
+            } else if let Some(contract) = prepared.contract() {
+                // A structural byte/fusion proof yields only immutable output.
+                // Rejection of that prefix rules out every continuation; an
+                // accepted prefix never establishes terminal productivity.
+                let mut stream = contract.new_state();
+                let mut output = Vec::new();
+                let mut work = crate::byte_stream::StreamWork::with_matcher_budget(
+                    usize::try_from(plan.limits().work)?,
+                    budget.clone(),
+                );
+                for &id in history {
+                    let piece = contract
+                        .pieces
+                        .get(id as usize)
+                        .context("oracle ID absent from actual byte vocabulary")?;
+                    let kind = *contract
+                        .kinds
+                        .get(id as usize)
+                        .context("oracle ID has no actual byte kind")?;
+                    let bytes = stream.step_with_work(
+                        piece,
+                        kind,
+                        self.max_bytes.saturating_sub(output.len()),
+                        &mut work,
+                    )?;
+                    output.extend_from_slice(&bytes);
+                }
+                String::from_utf8(output)?
+            } else {
+                return Ok(true);
+            };
+            let State {
+                projection,
+                json,
+                raw,
+                normalized,
+                ..
+            } = state;
+            Self::admit_preview(projection.with_preview(text.as_bytes(), terminal, |view| {
+                Self::inspect_grammar(
+                    view,
+                    json,
+                    raw,
+                    normalized.canonical(),
+                    terminal,
+                    self.normalization,
+                )
+            }))
+        };
+        if terminal || base == maximum {
+            return Self::admit_preview(evaluate(&history, true));
+        }
+        if !Self::admit_preview(evaluate(&history, false))? {
+            return Ok(false);
+        }
+        if !witness.is_empty() && witness.len() <= maximum - base {
+            history.extend_from_slice(&witness);
+            let true_end = history.last().is_some_and(|id| self.endings.contains(id))
+                || history.len() == maximum;
+            if true_end && Self::admit_preview(evaluate(&history, true))? {
+                return Ok(true);
+            }
+            history.truncate(base);
+        }
+        let mut vocabulary = self.vocabulary.iter().copied().collect::<Vec<_>>();
+        vocabulary.sort_unstable_by_key(|id| (!self.endings.contains(id), *id));
+        let endings = vocabulary
+            .iter()
+            .copied()
+            .filter(|id| self.endings.contains(id))
+            .collect::<Vec<_>>();
+        let remaining = maximum - base;
+        for depth_limit in 1..=remaining {
+            budget.check_cancelled()?;
+            let mut frames = vec![0usize];
+            history.truncate(base);
+            while let Some(next) = frames.last_mut() {
+                budget.charge_work(1)?;
+                let depth = history.len() - base;
+                let last = depth + 1 == depth_limit;
+                // Before the true maximum, the last search edge must itself
+                // declare EOS. This is a search ordering theorem, not a token
+                // spelling or model identity guess.
+                let choices = if last && depth_limit < remaining {
+                    &endings
+                } else {
+                    &vocabulary
+                };
+                if *next == choices.len() {
+                    frames.pop();
+                    if !frames.is_empty() {
+                        history.pop();
+                    }
+                    continue;
+                }
+                let token = choices[*next];
+                *next += 1;
+                history.push(token);
+                let end = self.endings.contains(&token) || history.len() == maximum;
+                if end {
+                    if Self::admit_preview(evaluate(&history, true))? {
+                        state.contextual_witness.set(&history[base..], scope)?;
+                        return Ok(true);
+                    }
+                    history.pop();
+                } else if last {
+                    history.pop();
+                } else if Self::admit_preview(evaluate(&history, false))? {
+                    frames.push(0);
+                } else {
+                    history.pop();
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn token_allowed(
+        &self,
+        state: &mut State,
+        id: TokenId,
+        scope: &crate::ProcessorAllocationScope,
+        budget: Option<&Arc<fancy_regex::budget::ExecutionBudget>>,
+    ) -> anyhow::Result<bool> {
+        Self::admit_preview(
+            self.inspect(state, id, scope, budget)
+                .map_err(crate::decoded_text_control::classify),
+        )
     }
 
     fn admit_preview(result: anyhow::Result<bool>) -> anyhow::Result<bool> {
         match result {
             Err(error)
-                if error.is::<std::str::Utf8Error>()
+                if error.is::<crate::strip_domain::UndefinedStripBoundary>()
+                    || error.is::<std::str::Utf8Error>()
                     || error.is::<IncompleteResponseUtf8>()
                     || error.is::<MissingResponseField>()
                     || error.is::<ResponseBufferExceeded>()
@@ -903,7 +1712,8 @@ impl ContentConstraint {
                     || error.is::<ByteStreamBufferExceeded>()
                     || error.is::<NonMonotonicText>()
                     || error.is::<InvalidJsonEscape>()
-                    || error.is::<NonMonotonicProjection>() =>
+                    || error.is::<NonMonotonicProjection>()
+                    || error.is::<crate::contextual_decoder::DecoderOutputExceeded>() =>
             {
                 Ok(false)
             }
@@ -933,33 +1743,39 @@ impl ContentConstraint {
         if state.ended {
             return Ok(true);
         }
-        let mut decoder = state.decoder.try_clone()?;
-        let pending = match (&self.codec, &mut decoder) {
-            (Codec::Bytes(_), DecoderState::Bytes(state)) => state.finish(self.max_bytes)?,
-            (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => {
-                state.finish(tokenizer)?.into_bytes()
-            }
-            _ => anyhow::bail!(
-                "logical completion decoder does not match its tokenizer contract; restart generation with a fresh constraint"
-            ),
-        };
-        let State {
-            projection,
-            json,
-            raw,
-            normalized,
-            ..
-        } = &mut *state;
-        Self::admit_preview(projection.with_preview(&pending, true, |view| {
-            Self::inspect_grammar(
-                view,
+        let mut decoder = state.decoder.try_clone(prepared.allocation_scope())?;
+        Self::admit_preview((|| {
+            let pending = match (&self.codec, &mut decoder) {
+                (Codec::Bytes(_), DecoderState::Bytes(state)) => state.finish(self.max_bytes)?,
+                (Codec::Contextual(_), DecoderState::Contextual(state)) => {
+                    state.finish()?.into_bytes()
+                }
+                (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => state
+                    .bind(prepared.allocation_scope())?
+                    .finish(tokenizer)?
+                    .into_bytes(),
+                _ => anyhow::bail!(
+                    "logical completion decoder does not match its tokenizer contract; restart generation with a fresh constraint"
+                ),
+            };
+            let State {
+                projection,
                 json,
                 raw,
-                normalized.canonical(),
-                true,
-                self.normalization,
-            )
-        }))
+                normalized,
+                ..
+            } = &mut *state;
+            projection.with_preview(&pending, true, |view| {
+                Self::inspect_grammar(
+                    view,
+                    json,
+                    raw,
+                    normalized.canonical(),
+                    true,
+                    self.normalization,
+                )
+            })
+        })())
     }
 
     fn decode(
@@ -968,8 +1784,16 @@ impl ContentConstraint {
         id: TokenId,
         terminal: bool,
         preview: bool,
+        scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Vec<u8>> {
         match (&self.codec, decoder) {
+            (Codec::Contextual(_), DecoderState::Contextual(state)) => {
+                let mut text = state.step(id)?;
+                if terminal {
+                    text.push_str(&state.finish()?);
+                }
+                Ok(text.into_bytes())
+            }
             (Codec::Bytes(contract), DecoderState::Bytes(state)) => {
                 let piece = contract
                     .pieces
@@ -985,6 +1809,7 @@ impl ContentConstraint {
                 Ok(bytes)
             }
             (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => {
+                let state = state.bind(scope)?;
                 let mut text = state.step(tokenizer, id)?;
                 if terminal {
                     text.push_str(&state.finish(tokenizer)?);
@@ -999,9 +1824,20 @@ impl ContentConstraint {
         }
     }
 
-    fn advance(&self, state: &mut State, id: TokenId) -> anyhow::Result<()> {
+    fn advance(
+        &self,
+        state: &mut State,
+        id: TokenId,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
         state.history.ensure_append()?;
-        let bytes = self.decode(&mut state.decoder, id, self.endings.contains(&id), false)?;
+        let bytes = self.decode(
+            &mut state.decoder,
+            id,
+            self.endings.contains(&id),
+            false,
+            scope,
+        )?;
         self.advance_bytes(state, &bytes, self.endings.contains(&id))?;
         state.history.push(id)?;
         state.ended = self.endings.contains(&id);
@@ -1094,6 +1930,20 @@ impl Constraint for ContentConstraint {
         prepared: &mut crate::PreparedConstraint,
     ) -> anyhow::Result<()> {
         candidates.validate_mask(allowed)?;
+        let scope = prepared.allocation_scope().clone();
+        // One actual mask operation, including history synchronization and all
+        // distinct semantic candidate searches, consumes one work authority.
+        // A vocabulary cannot multiply the total ceiling by creating a fresh
+        // budget for each rejected candidate.
+        let budget = match &self.codec {
+            Codec::Contextual(preparation) => Some(
+                preparation
+                    .contextual()
+                    .context("contextual mask lost its compiled plan")?
+                    .operation_budget(crate::decoded_text_control::probe(), &scope),
+            ),
+            _ => None,
+        };
         let replacement = prepared.take_history(context, &self.identity)?;
         let mut state = self.state.lock().map_err(|_|anyhow::anyhow!(
             "response content constraint state is poisoned; restart this generation with a fresh constraint"))?;
@@ -1104,11 +1954,11 @@ impl Constraint for ContentConstraint {
         let result = (|| {
             for &id in &context.generated_tokens[state.history.len()..] {
                 ensure!(
-                    self.token_allowed(&mut state, id)?,
+                    self.token_allowed(&mut state, id, &scope, budget.as_ref())?,
                     "response content history token {id} at generated offset {} is rejected; supply history admitted by the same tokenizer, template and grammar",
                     state.history.len()
                 );
-                self.advance(&mut state, id)?;
+                self.advance(&mut state, id, &scope)?;
             }
             if state.ended {
                 allowed.fill(false);
@@ -1157,11 +2007,28 @@ impl Constraint for ContentConstraint {
                                 && mask.get(id as usize)
                                 && state.projection.can_append_plain(piece.len())
                         } else {
-                            self.token_allowed(&mut state, id)?
+                            self.token_allowed(&mut state, id, &scope, budget.as_ref())?
                         }
                     };
                 }
                 return Ok(());
+            }
+            if let Codec::Contextual(preparation) = &self.codec
+                && let Some(contract) = preparation.contract()
+            {
+                return self.contextual_product_mask(
+                    &mut state,
+                    preparation,
+                    contract,
+                    candidates,
+                    allowed,
+                    ContextualSearch {
+                        scope: &scope,
+                        budget: budget
+                            .as_ref()
+                            .context("contextual mask has no actual work authority")?,
+                    },
+                );
             }
             for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                 if self.plain_vocabulary.is_some()
@@ -1176,7 +2043,8 @@ impl Constraint for ContentConstraint {
                     *target = false;
                     continue;
                 }
-                *target = self.token_allowed(&mut state, candidate.token_id)?;
+                *target =
+                    self.token_allowed(&mut state, candidate.token_id, &scope, budget.as_ref())?;
             }
             Ok(())
         })();
@@ -1254,9 +2122,172 @@ mod tests {
             ProjectionKind::Plain,
             "",
             4096,
-            ConstraintTokens::decoded(vec![3], &Default::default(), None),
+            ConstraintTokens::decoded(vec![3], &Default::default(), None, 16),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn canonical_descriptor_is_lazy_fallible_admitted_and_refunded_with_payload_owners()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{MemoryError, Tier};
+        let layout = OwnedCanonicalDecoder::layout();
+        let bytes = u64::try_from(layout.size())?;
+        let small = crate::ProcessorAllocationScope::standalone(bytes - 1);
+        let built = std::cell::Cell::new(false);
+        let allocated = std::cell::Cell::new(false);
+        let allocate = |requested| {
+            allocated.set(true);
+            // SAFETY: production allocate_with supplies its exact nonzero Box layout.
+            unsafe { std::alloc::alloc(requested) }
+        };
+        // SAFETY: the callback returns null or correctly aligned global storage.
+        let refused = unsafe {
+            OwnedCanonicalDecoder::allocate_with(
+                &small,
+                || {
+                    built.set(true);
+                    Ok(TokenTextDecoder::from_preserved_owner(
+                        Arc::new(Default::default()),
+                        &small,
+                    ))
+                },
+                allocate,
+            )
+        }
+        .err()
+        .context("actual descriptor layout must not fit below its size")?;
+        assert!(refused.chain().any(|cause| matches!(cause.downcast_ref::<MemoryError>(), Some(MemoryError::TierExhausted { requested, .. }) if *requested == bytes)), "{refused:#}");
+        assert!(
+            !built.get() && !allocated.get(),
+            "descriptor admission must precede state construction and its backing allocator"
+        );
+        assert_eq!(small.memory_governor().used(Tier::Host), 0);
+
+        let oom_scope = crate::ProcessorAllocationScope::standalone(bytes);
+        let called = std::cell::Cell::new(None);
+        let null_allocate = |requested: std::alloc::Layout| {
+            assert_eq!(
+                oom_scope.memory_governor().used(Tier::Host),
+                bytes,
+                "hold the real permit when entering the allocator"
+            );
+            called.set(Some((requested.size(), requested.align())));
+            std::ptr::null_mut()
+        };
+        // SAFETY: null is an explicitly permitted fallible allocator result.
+        let oom = unsafe {
+            OwnedCanonicalDecoder::allocate_with(
+                &oom_scope,
+                || {
+                    Ok(TokenTextDecoder::from_preserved_owner(
+                        Arc::new(Default::default()),
+                        &oom_scope,
+                    ))
+                },
+                null_allocate,
+            )
+        }
+        .err()
+        .context("simulated backing allocator refusal must propagate")?;
+        assert!(oom.chain().any(|cause| matches!(cause.downcast_ref::<MemoryError>(), Some(MemoryError::AllocationFailed { requested, .. }) if *requested == bytes)), "{oom:#}");
+        assert_eq!(called.get(), Some((layout.size(), layout.align())));
+        assert_eq!(oom_scope.memory_governor().used(Tier::Host), 0);
+
+        let exact = crate::ProcessorAllocationScope::standalone(bytes);
+        let mut lazy = CanonicalDecoderSlot::unbound(&Default::default());
+        assert!(lazy.live.is_none());
+        assert_eq!(
+            exact.memory_governor().used(Tier::Host),
+            0,
+            "unbound seed creates no claimed descriptor backing"
+        );
+        let pressure = exact.allocate::<u8>(1, crate::ProcessorAllocationRole::Scratch)?;
+        let error = lazy
+            .bind(&exact)
+            .err()
+            .context("one byte of real pressure must deny exact descriptor capacity")?;
+        assert!(
+            error.chain().any(|cause| cause.is::<MemoryError>()),
+            "{error:#}"
+        );
+        assert!(lazy.live.is_none());
+        assert_eq!(exact.memory_governor().used(Tier::Host), 1);
+        drop(pressure);
+        lazy.bind(&exact)?;
+        assert_eq!(exact.memory_governor().used(Tier::Host), bytes);
+        drop(lazy);
+        assert_eq!(exact.memory_governor().used(Tier::Host), 0);
+
+        let budget = crate::GenerateOptions::default().max_constraint_bytes as u64;
+        let scope = crate::ProcessorAllocationScope::standalone(budget);
+        let tokenizer = tokenizer(false);
+        let mut source = CanonicalDecoderSlot::unbound(&Default::default());
+        assert_eq!(
+            source.bind(&scope)?.step(&tokenizer, 4)?,
+            tokenizer.decode(&[4])?
+        );
+        let live = source.live.as_ref().context("source descriptor")?;
+        let pointer = std::ptr::from_ref(live.decoder.as_ref());
+        let used = scope.memory_governor().used(Tier::Host);
+        assert_eq!(used, bytes + live.decoder.retained_canonical_bytes());
+        let foreign = crate::ProcessorAllocationScope::standalone(budget);
+        assert!(source.try_clone(&foreign).is_err());
+        assert_eq!(foreign.memory_governor().used(Tier::Host), 0);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            used,
+            "foreign caller must not charge the old authority before rejection"
+        );
+        let pressure = scope.allocate::<u8>(
+            usize::try_from(budget - used - bytes + 1)?,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
+        let error = source
+            .try_clone(&scope)
+            .err()
+            .context("old plus new descriptor must require its full actual layout")?;
+        assert!(
+            error.chain().any(|cause| cause.is::<MemoryError>()),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::ptr::from_ref(source.live.as_ref().unwrap().decoder.as_ref()),
+            pointer
+        );
+        assert_eq!(scope.memory_governor().used(Tier::Host), budget - bytes + 1);
+        drop(pressure);
+        assert_eq!(scope.memory_governor().used(Tier::Host), used);
+        let mut fork = source.try_clone(&scope)?;
+        assert_ne!(
+            std::ptr::from_ref(fork.live.as_ref().unwrap().decoder.as_ref()),
+            pointer
+        );
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            used + bytes,
+            "two descriptors, shared immutable payload owners funded once"
+        );
+        drop(source);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            used,
+            "the surviving descriptor retains the shared token/text backing"
+        );
+        assert_eq!(fork.bind(&scope)?.finish(&tokenizer)?, "");
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            bytes
+                + fork
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .decoder
+                    .retained_canonical_bytes()
+        );
+        drop(fork);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        Ok(())
     }
 
     #[test]
@@ -1291,12 +2322,19 @@ mod tests {
         }
         assert_eq!(scope.memory_governor().used(Tier::Host), 5);
         drop(blocker);
-        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        let capacity = constraint
+            .prepare_capacity(context.generated_tokens.len(), &scope)
+            .unwrap();
         assert_eq!(
             constraint.state.lock().unwrap().history.capacity(),
             0,
             "preparation owns but does not publish replacement storage"
         );
+        constraint.install_capacity(capacity).unwrap();
+        let execution = crate::ProcessorAllocationScope::standalone(
+            crate::GenerateOptions::default().max_constraint_bytes as u64,
+        );
+        let mut prepared = constraint.prepare(&context, &execution).unwrap();
         let mut allowed = [false];
         constraint
             .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
@@ -1309,7 +2347,7 @@ mod tests {
                 generated_tokens: history,
                 ..Default::default()
             };
-            let mut prepared = constraint.prepare(&context, &scope).unwrap();
+            let mut prepared = constraint.prepare(&context, &execution).unwrap();
             constraint
                 .allowed_next_tokens(&context, candidates, &mut allowed, &mut prepared)
                 .unwrap();
@@ -1319,6 +2357,7 @@ mod tests {
         }
         drop(constraint);
         assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        assert_eq!(execution.memory_governor().used(Tier::Host), 0);
     }
 
     #[test]
@@ -1331,7 +2370,14 @@ mod tests {
             generated_tokens: &[4, 5],
             ..Default::default()
         };
-        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        let capacity = constraint
+            .prepare_capacity(context.generated_tokens.len(), &scope)
+            .unwrap();
+        constraint.install_capacity(capacity).unwrap();
+        let execution = crate::ProcessorAllocationScope::standalone(
+            crate::GenerateOptions::default().max_constraint_bytes as u64,
+        );
+        let mut prepared = constraint.prepare(&context, &execution).unwrap();
         constraint
             .allowed_next_tokens(
                 &context,
@@ -1369,6 +2415,7 @@ mod tests {
         );
         drop(constraint);
         assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        assert_eq!(execution.memory_governor().used(Tier::Host), 0);
     }
 
     #[test]
@@ -1386,7 +2433,7 @@ mod tests {
             ProjectionKind::Plain,
             "",
             128,
-            crate::response_constraint::ConstraintTokens::decoded(vec![], &preserved, None),
+            crate::response_constraint::ConstraintTokens::decoded(vec![], &preserved, None, 16),
         )
         .unwrap();
         constraint.seed_raw_bytes(b"\"\xc3").unwrap();
@@ -1457,6 +2504,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();
@@ -1465,15 +2513,28 @@ mod tests {
             text: "<eos>",
             is_eos: true,
         }];
+        let execution = crate::ProcessorAllocationScope::standalone(
+            crate::GenerateOptions::default().max_constraint_bytes as u64,
+        );
+        let mask = |constraint: &ContentConstraint, context: &ProcessorContext| {
+            let mut prepared = constraint.prepare(context, &execution).unwrap();
+            let mut allowed = vec![false; eos.len()];
+            constraint
+                .allowed_next_tokens(
+                    context,
+                    TokenCandidateSource::from_slice(&eos),
+                    &mut allowed,
+                    &mut prepared,
+                )
+                .unwrap();
+            allowed
+        };
         for (tokens, expected) in [(vec![], false), (vec![4], false), (vec![4, 5], true)] {
             let context = ProcessorContext {
                 generated_tokens: &tokens,
                 ..Default::default()
             };
-            assert_mask_eq!(
-                grammar.mask_owned_for_test(&context, &eos).unwrap(),
-                [expected]
-            );
+            assert_mask_eq!(mask(&grammar, &context), [expected]);
         }
         let plain = ContentConstraint::text(
             &tokenizer,
@@ -1485,6 +2546,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();
@@ -1492,16 +2554,9 @@ mod tests {
             generated_tokens: &[4, 5],
             ..Default::default()
         };
-        assert!(
-            plain
-                .can_finish(
-                    &context,
-                    &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024)
-                )
-                .unwrap()
-        );
+        assert!(plain.can_finish(&context, &execution).unwrap());
         assert_mask_eq!(
-            plain.mask_owned_for_test(&context, &eos).unwrap(),
+            mask(&plain, &context),
             [false],
             "an ordinary ending piece would add unwanted text after the completed root"
         );
@@ -1699,6 +2754,7 @@ mod tests {
                         vec![3],
                         &Default::default(),
                         None,
+                        16,
                     ),
                 )
                 .unwrap();
@@ -1712,6 +2768,7 @@ mod tests {
                         vec![3],
                         &Default::default(),
                         None,
+                        16,
                     ),
                 )
                 .unwrap();
@@ -1778,6 +2835,7 @@ mod tests {
                     vec![3],
                     &Default::default(),
                     None,
+                    16,
                 ),
             )
             .unwrap();
@@ -1827,6 +2885,7 @@ mod tests {
                         vec![3],
                         &Default::default(),
                         None,
+                        16,
                     ),
                 )
                 .unwrap();
@@ -1902,6 +2961,7 @@ mod tests {
                     vec![3],
                     &Default::default(),
                     None,
+                    16,
                 ),
             )
             .unwrap();
@@ -1944,7 +3004,12 @@ mod tests {
                     )
                     .unwrap();
                 assert!(final_mask[3]);
-                let mut decoder = TokenTextDecoder::default();
+                let mut decoder = TokenTextDecoder::new(
+                    crate::tokenization::SpecialTokenHandling::Skip,
+                    &crate::ProcessorAllocationScope::standalone(
+                        GenerateOptions::default().max_constraint_bytes as u64,
+                    ),
+                );
                 let mut text = String::new();
                 for id in [10, 9, 9, 9] {
                     text.push_str(&decoder.step(&tokenizer, id).unwrap());
@@ -1988,11 +3053,19 @@ mod tests {
             message.contains("vocabulary token") && message.contains("tokenizer.decoder"),
             "{message}"
         );
-        let mut decoder = TokenTextDecoder::default();
+        let mut decoder = TokenTextDecoder::new(
+            crate::tokenization::SpecialTokenHandling::Skip,
+            &crate::ProcessorAllocationScope::standalone(
+                GenerateOptions::default().max_constraint_bytes as u64,
+            ),
+        );
         let error = decoder.step(&tokenizer, 4).unwrap_err();
         assert!(format!("{error:#}").contains("token 4"));
-        let error = decoder.finish(&tokenizer).unwrap_err();
-        assert!(format!("{error:#}").contains("pending terminal token text"));
+        assert_eq!(
+            decoder.finish(&tokenizer).unwrap(),
+            "",
+            "a failed token must not contaminate the live decoder's pending terminal state"
+        );
     }
 
     #[test]
@@ -2140,6 +3213,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();
@@ -2153,6 +3227,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();
@@ -2650,6 +3725,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();
@@ -2718,7 +3794,7 @@ mod tests {
             ProjectionKind::Plain,
             "",
             4096,
-            ConstraintTokens::decoded(vec![3], &Default::default(), None),
+            ConstraintTokens::decoded(vec![3], &Default::default(), None, 16),
         )
         .unwrap();
         let ordinary = [4, 5, 6, 7, 8];
@@ -2819,6 +3895,792 @@ mod tests {
             initial,
             "history rewind restores the initial insertion boundary"
         );
+    }
+    #[test]
+    fn retained_contextual_witness_uses_new_caller_authority_and_keeps_previous_hint_on_refusal() {
+        use onnx_runtime_memory_api::Tier;
+        let first = crate::ProcessorAllocationScope::standalone(64);
+        let second = crate::ProcessorAllocationScope::standalone(64);
+        let mut witness = ContextualWitness::default();
+        witness.set(&[4; 16], &first).unwrap();
+        assert_eq!(first.memory_governor().used(Tier::Host), 64);
+        assert_eq!(second.memory_governor().used(Tier::Host), 0);
+        assert!(witness.set(&[5; 17], &second).is_err());
+        assert_eq!(&*witness, &[4; 16]);
+        assert_eq!(first.memory_governor().used(Tier::Host), 64);
+        assert_eq!(second.memory_governor().used(Tier::Host), 0);
+        witness.set(&[5; 8], &second).unwrap();
+        assert_eq!(&*witness, &[5; 8]);
+        assert_eq!(first.memory_governor().used(Tier::Host), 0);
+        assert_eq!(second.memory_governor().used(Tier::Host), 32);
+        drop(witness);
+        assert_eq!(second.memory_governor().used(Tier::Host), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum VocabDistribution {
+        DistinctWords,
+        SharedWordPrefix,
+        SingleScalar,
+    }
+
+    fn contextual_fifty_thousand_mask_case(
+        options: crate::GenerateOptions,
+        pattern: &str,
+        mask_bytes: u64,
+        plain_fuse: bool,
+        trailing_stop: usize,
+        distribution: VocabDistribution,
+    ) {
+        let base = byte_tokenizer(
+            true,
+            &[
+                (4, "a"),
+                (5, "b"),
+                (6, if plain_fuse { "<0x61>" } else { "z" }),
+            ],
+        );
+        let mut value: Value =
+            serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+        let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+        let start = vocab.len();
+        for id in start..start + 50000 {
+            let piece = match distribution {
+                VocabDistribution::DistinctWords => format!("noise_{id}"),
+                VocabDistribution::SharedWordPrefix => format!("a_common_{id}"),
+                VocabDistribution::SingleScalar => {
+                    char::from_u32(0x20000 + u32::try_from(id - start).unwrap())
+                        .unwrap()
+                        .to_string()
+                }
+            };
+            assert!(vocab.insert(piece, json!(id)).is_none());
+        }
+        let mut stages = Vec::new();
+        if !plain_fuse {
+            stages.push(json!({"type":"ByteFallback"}));
+        }
+        stages.extend([
+            json!({"type":"Fuse"}),
+            json!({"type":"Replace","pattern":{"Regex":pattern},"content":"7"}),
+        ]);
+        if trailing_stop > 0 {
+            stages.push(json!({"type":"Strip","content":" ","start":0,"stop":trailing_stop}));
+        }
+        value["decoder"] = json!({"type":"Sequence","decoders":stages});
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(&path).unwrap();
+        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        if trailing_stop > 0 {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || original.decode(&[], true)
+                ))
+                .is_err(),
+                "unmodified Strip has a real undefined empty EOS boundary"
+            );
+        }
+        assert_eq!(
+            options.max_new_tokens, 128,
+            "exercise the actual default rather than a reduced search depth"
+        );
+        let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
+        let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer, &options, &scope,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(prepared.contract().is_some());
+        let constraint = ContentConstraint::json_schema(
+            &tokenizer,
+            &json!({"const":7}),
+            ProjectionKind::Plain,
+            "",
+            options.max_constraint_bytes,
+            ConstraintTokens::decoded(
+                vec![3],
+                &Default::default(),
+                Some(prepared),
+                options.max_new_tokens,
+            ),
+        )
+        .unwrap();
+        let candidates = [3, 4, 5, 6]
+            .into_iter()
+            .chain((start..start + 50000).map(|id| u32::try_from(id).unwrap()))
+            .map(|token_id| TokenCandidate {
+                token_id,
+                text: "",
+                is_eos: token_id == 3,
+            })
+            .collect::<Vec<_>>();
+        for prefix in [&[][..], &[4][..]] {
+            for candidate in &candidates {
+                let mut ids = prefix.to_vec();
+                ids.push(candidate.token_id);
+                let expected = if prefix.is_empty() {
+                    matches!(candidate.token_id, 4 | 5)
+                } else {
+                    matches!(candidate.token_id, 3..=5)
+                };
+                if trailing_stop > 0 && prefix.is_empty() && candidate.is_eos {
+                    continue;
+                }
+                assert_eq!(
+                    original.decode(&ids, true).unwrap() == "7",
+                    expected,
+                    "independent full decoder terminal oracle: distribution={distribution:?}, prefix={prefix:?}, candidate={}",
+                    candidate.token_id
+                );
+            }
+        }
+        let mask_scope = crate::ProcessorAllocationScope::standalone(mask_bytes);
+        let mask_for = |context: &ProcessorContext| {
+            let mut mask = mask_scope
+                .allocate(candidates.len(), crate::ProcessorAllocationRole::Scratch)
+                .unwrap();
+            let mut prepared = constraint.prepare(context, &mask_scope).unwrap();
+            constraint
+                .allowed_next_tokens(
+                    context,
+                    TokenCandidateSource::from_slice(&candidates),
+                    mask.as_mut_slice(),
+                    &mut prepared,
+                )
+                .unwrap();
+            assert_eq!(
+                constraint.can_finish(context, &mask_scope).unwrap(),
+                !context.generated_tokens.is_empty(),
+                "terminal validity must use the real decoded unit and reject only its undefined empty ending"
+            );
+            mask
+        };
+        let mask = mask_for(&ProcessorContext::default());
+        for (candidate, allowed) in candidates.iter().zip(mask.as_slice().iter().copied()) {
+            assert_eq!(
+                allowed,
+                matches!(candidate.token_id, 4 | 5),
+                "actual candidate {}",
+                candidate.token_id
+            );
+        }
+        let context = ProcessorContext {
+            generated_tokens: &[4],
+            ..Default::default()
+        };
+        let mask = mask_for(&context);
+        for (candidate, allowed) in candidates.iter().zip(mask.as_slice().iter().copied()) {
+            assert_eq!(
+                allowed,
+                matches!(candidate.token_id, 3..=5),
+                "committed candidate {}",
+                candidate.token_id
+            );
+        }
+    }
+    #[test]
+    fn nonregular_backreference_fifty_thousand_distinct_vocab_uses_default_clock_and_response_budget()
+     {
+        let options = GenerateOptions::default();
+        assert_eq!(options.max_new_tokens, 128);
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        let base = byte_tokenizer(true, &[(4, "aa"), (5, "b"), (6, "z")]);
+        let mut value: Value =
+            serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+        let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+        let start = vocab.len();
+        for id in start..start + 50000 {
+            assert!(vocab.insert(format!("noise_{id}"), json!(id)).is_none());
+        }
+        value["decoder"] = json!({"type":"Sequence","decoders":[
+            {"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Replace","pattern":{"Regex":r"(a+)\1"},"content":"7"}
+        ]});
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(&path).unwrap();
+        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
+        let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer, &options, &scope,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(publication.contract().is_some());
+        let constraint = ContentConstraint::json_schema(
+            &tokenizer,
+            &json!({"const":7}),
+            ProjectionKind::Plain,
+            "",
+            options.max_constraint_bytes,
+            ConstraintTokens::decoded(
+                vec![3],
+                &Default::default(),
+                Some(publication),
+                options.max_new_tokens,
+            ),
+        )
+        .unwrap();
+        let candidates = [3, 4, 5, 6]
+            .into_iter()
+            .chain((start..start + 50000).map(|id| u32::try_from(id).unwrap()))
+            .map(|token_id| TokenCandidate {
+                token_id,
+                text: "",
+                is_eos: token_id == 3,
+            })
+            .collect::<Vec<_>>();
+        let context = ProcessorContext::default();
+        let mut mask = scope
+            .allocate(candidates.len(), crate::ProcessorAllocationRole::Scratch)
+            .unwrap();
+        let mut prepared = constraint.prepare(&context, &scope).unwrap();
+        constraint
+            .allowed_next_tokens(
+                &context,
+                TokenCandidateSource::from_slice(&candidates),
+                mask.as_mut_slice(),
+                &mut prepared,
+            )
+            .unwrap();
+        for (candidate, allowed) in candidates.iter().zip(mask.iter()) {
+            let expected = candidate.token_id == 4;
+            // Real EOS is a concrete canonical witness for the accepted token.
+            // Every rejected non-EOS candidate has an immutable non-a prefix,
+            // which the independent complete decoder keeps before the match.
+            assert_eq!(
+                original.decode(&[candidate.token_id, 3], true).unwrap() == "7",
+                expected
+            );
+            assert_eq!(
+                *allowed, expected,
+                "actual candidate {}",
+                candidate.token_id
+            );
+        }
+        assert!(!constraint.can_finish(&context, &scope).unwrap());
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext {
+                        generated_tokens: &[4],
+                        ..Default::default()
+                    },
+                    &scope
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn contextual_regular_grammar_masks_fifty_thousand_real_vocab_ids_at_default_token_budget() {
+        contextual_fifty_thousand_mask_case(
+            crate::GenerateOptions {
+                max_constraint_bytes: 4096,
+                ..Default::default()
+            },
+            r"(?:a|b)+",
+            8 * 1024 * 1024,
+            false,
+            0,
+            VocabDistribution::DistinctWords,
+        );
+    }
+    #[test]
+    fn contextual_regular_grammar_fifty_thousand_vocab_uses_actual_default_response_and_token_budgets()
+     {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        assert_eq!(options.max_new_tokens, 128);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"(?:a|b)+",
+            256 * 1024 * 1024,
+            false,
+            0,
+            VocabDistribution::DistinctWords,
+        );
+    }
+    #[test]
+    fn contextual_word_boundary_grammar_fifty_thousand_vocab_has_positive_negative_and_eos_controls_at_defaults()
+     {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        assert_eq!(options.max_new_tokens, 128);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"\b(?:a|b)+\b",
+            256 * 1024 * 1024,
+            false,
+            0,
+            VocabDistribution::DistinctWords,
+        );
+    }
+    #[test]
+    fn contextual_plain_fuse_grammar_fifty_thousand_vocab_uses_defaults_and_keeps_hex_as_text() {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        assert_eq!(options.max_new_tokens, 128);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"(?:a|b)+",
+            256 * 1024 * 1024,
+            true,
+            0,
+            VocabDistribution::DistinctWords,
+        );
+    }
+    #[test]
+    fn contextual_plain_fuse_strip_fifty_thousand_vocab_rejects_only_undefined_eos_at_defaults() {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_new_tokens, 128);
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"(?:a|b)+",
+            256 * 1024 * 1024,
+            true,
+            1,
+            VocabDistribution::DistinctWords,
+        );
+    }
+    #[test]
+    fn contextual_word_boundary_fifty_thousand_single_scalar_vocab_uses_default_budgets() {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        assert_eq!(options.max_new_tokens, 128);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"\b(?:a|b)+\b",
+            256 * 1024 * 1024,
+            false,
+            0,
+            VocabDistribution::SingleScalar,
+        );
+    }
+
+    #[test]
+    fn contextual_word_boundary_fifty_thousand_shared_prefix_vocab_uses_default_budgets() {
+        let options = crate::GenerateOptions::default();
+        assert_eq!(options.max_constraint_bytes, 4 * 1024 * 1024);
+        assert_eq!(options.max_new_tokens, 128);
+        contextual_fifty_thousand_mask_case(
+            options,
+            r"\b(?:a|b)+\b",
+            256 * 1024 * 1024,
+            false,
+            0,
+            VocabDistribution::SharedWordPrefix,
+        );
+    }
+
+    #[test]
+    fn contextual_masks_match_canonical_terminal_exhaustive_actual_vocab_and_clock() {
+        fn sequences(
+            alphabet: &[u32],
+            remaining: usize,
+            output: &mut Vec<Vec<u32>>,
+            current: &mut Vec<u32>,
+        ) {
+            output.push(current.clone());
+            if remaining == 0 {
+                return;
+            }
+            for &id in alphabet {
+                current.push(id);
+                sequences(alphabet, remaining - 1, output, current);
+                current.pop();
+            }
+        }
+        let ordinary = [1, 2, 3, 4, 5, 6];
+        let mut histories = Vec::new();
+        sequences(&ordinary, 2, &mut histories, &mut Vec::new());
+        for (pattern, replacement, target, strip) in [
+            ("^a+", "X", "X", false),
+            ("a$", "X", "X", false),
+            ("(?=a)a", "X", "X", false),
+            (r"(a)\1", "X", "X", false),
+            ("(?<=a)b", "X", "aX", false),
+            ("(?:a|b)+", "X", "X", false),
+            (r"\b(?:a|é)+\b", "X", "X", false),
+            (r"a\Z", "X", "X", false),
+            ("(?:)", "X", "XaX", false),
+            ("(?<=a+)b", "X", "aX", false),
+            ("a++a", "X", "a", false),
+            ("a+", "$1é", "$1é", false),
+            ("a$", "X", "X", true),
+        ] {
+            let mut decoders = vec![
+                json!({"type":"ByteFallback"}),
+                json!({"type":"Fuse"}),
+                json!({"type":"Replace","pattern":{"Regex":pattern},"content":replacement}),
+            ];
+            if strip {
+                decoders.push(json!({"type":"Strip","content":"\n","start":1,"stop":0}));
+            }
+            let value = json!({
+                "version":"1.0","truncation":null,"padding":null,
+                "added_tokens":[{"id":0,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+                "normalizer":null,"pre_tokenizer":null,"post_processor":null,
+                "decoder":{"type":"Sequence","decoders":decoders},
+                "model":{"type":"BPE","dropout":null,"unk_token":"<unk>","continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":true,"ignore_merges":false,"vocab":{"<eos>":0,"<unk>":1,"a":2,"b":3,"<0xC3>":4,"<0xA9>":5,"\n":6},"merges":[]}
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("tokenizer.json");
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let tokenizer = Tokenizer::from_file(&path).unwrap();
+            let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+            assert_eq!(
+                tokenizer.inner().get_vocab_size(true),
+                7,
+                "all real vocabulary ids must participate in continuation witnesses"
+            );
+            let options = GenerateOptions {
+                max_new_tokens: 3,
+                max_constraint_bytes: 256,
+                eos_token_id: Some(0),
+                ..Default::default()
+            };
+            let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
+            let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+                &tokenizer, &options, &scope,
+            )
+            .unwrap()
+            .unwrap();
+            let constraint = ContentConstraint::text(
+                &tokenizer,
+                &crate::config::TextGrammar::Regex(regex_syntax::escape(target)),
+                ProjectionKind::Plain,
+                "",
+                options.max_constraint_bytes,
+                ConstraintTokens::decoded(
+                    vec![0],
+                    &Default::default(),
+                    Some(publication),
+                    options.max_new_tokens,
+                ),
+            )
+            .unwrap();
+            let candidates = (0..7)
+                .map(|token_id| TokenCandidate {
+                    token_id,
+                    text: "",
+                    is_eos: token_id == 0,
+                })
+                .collect::<Vec<_>>();
+            let oracle_can_finish = |prefix: &[u32]| {
+                let mut suffixes = Vec::new();
+                sequences(
+                    &ordinary,
+                    options.max_new_tokens - prefix.len(),
+                    &mut suffixes,
+                    &mut Vec::new(),
+                );
+                suffixes.into_iter().any(|suffix| {
+                    let ids = prefix.iter().copied().chain(suffix).collect::<Vec<_>>();
+                    original.decode(&ids, true).unwrap() == target
+                })
+            };
+            let mut positive = 0;
+            let mut negative = 0;
+            let mut rejected_histories = 0;
+            let mut initial_mask: Option<Vec<bool>> = None;
+            for history in &histories {
+                let context = ProcessorContext {
+                    generated_tokens: history,
+                    ..Default::default()
+                };
+                let mut mask = scope
+                    .allocate(candidates.len(), crate::ProcessorAllocationRole::Scratch)
+                    .unwrap();
+                let mut prepared = constraint.prepare(&context, &scope).unwrap();
+                let result = constraint.allowed_next_tokens(
+                    &context,
+                    TokenCandidateSource::from_slice(&candidates),
+                    mask.as_mut_slice(),
+                    &mut prepared,
+                );
+                if !oracle_can_finish(history) {
+                    let error=result.expect_err("an independently impossible history must be explicitly rejected, never treated as an admitted prefix");
+                    assert!(
+                        format!("{error:#}").contains("response content history token"),
+                        "wrong refusal for {history:?}: {error:#}"
+                    );
+                    rejected_histories += 1;
+                    // The same constraint must recover to the independently
+                    // checked initial mask after an invalid external history.
+                    let empty = ProcessorContext::default();
+                    let mut recovered = constraint.prepare(&empty, &scope).unwrap();
+                    constraint
+                        .allowed_next_tokens(
+                            &empty,
+                            TokenCandidateSource::from_slice(&candidates),
+                            mask.as_mut_slice(),
+                            &mut recovered,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mask.as_slice(),
+                        initial_mask.as_ref().unwrap().as_slice(),
+                        "invalid history must not poison the next valid operation"
+                    );
+                    continue;
+                }
+                result.unwrap();
+                if history.is_empty() {
+                    initial_mask = Some(mask.as_slice().to_vec());
+                }
+                for (candidate, &actual) in candidates.iter().zip(mask.as_slice()) {
+                    let expected = if candidate.is_eos {
+                        original.decode(history, true).unwrap() == target
+                    } else {
+                        let prefix = history
+                            .iter()
+                            .copied()
+                            .chain([candidate.token_id])
+                            .collect::<Vec<_>>();
+                        oracle_can_finish(&prefix)
+                    };
+                    if expected {
+                        positive += 1;
+                    } else {
+                        negative += 1;
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "pattern={pattern:?} replacement={replacement:?} strip={strip} history={history:?} candidate={}",
+                        candidate.token_id
+                    );
+                }
+                assert_eq!(
+                    constraint.can_finish(&context, &scope).unwrap(),
+                    original.decode(history, true).unwrap() == target,
+                    "real EOF, pattern={pattern:?} history={history:?}"
+                );
+            }
+            assert!(
+                rejected_histories > 0,
+                "exercise independently impossible history refusal and recovery"
+            );
+            assert!(
+                positive > 0 && negative > 0,
+                "both independent positive and negative masks must be exercised for {pattern:?}"
+            );
+        }
+    }
+    fn contextual_test_tokenizer(
+        decoders: Value,
+        long_piece: &str,
+    ) -> (tempfile::TempDir, Tokenizer, upstream_tokenizers::Tokenizer) {
+        let base = byte_tokenizer(true, &[(4, "a"), (5, "X"), (6, long_piece)]);
+        let mut value: Value =
+            serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+        value["decoder"] = json!({"type":"Sequence","decoders":decoders});
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(&path).unwrap();
+        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        (directory, tokenizer, original)
+    }
+    #[test]
+    fn streaming_terminal_authority_preserves_long_piece_language_and_candidate_order() {
+        let long = "a".repeat(256);
+        let (_directory, tokenizer, original) = contextual_test_tokenizer(
+            json!([{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"^a+"},"content":"7"}]),
+            &long,
+        );
+        let options = GenerateOptions {
+            max_new_tokens: 8,
+            max_constraint_bytes: 128,
+            eos_token_id: Some(3),
+            ..Default::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
+        let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer, &options, &scope,
+        )
+        .unwrap()
+        .unwrap();
+        let plan = publication.contextual().unwrap();
+        assert_eq!(
+            plan.limits().stage_bytes,
+            1024,
+            "pin the old false materialization boundary rather than enlarging it to pass"
+        );
+        assert!(publication.contract().is_some());
+        let history = [6, 6, 6];
+        for next in [4, 6] {
+            let complete = history.into_iter().chain([next, 5]).collect::<Vec<_>>();
+            let expected = original.decode(&complete, true).unwrap();
+            assert_eq!(expected, "7X");
+            assert_eq!(
+                plan.decode(
+                    &complete,
+                    &plan.operation_budget(crate::decoded_text_control::probe(), &scope)
+                )
+                .unwrap(),
+                expected
+            );
+            let mut publisher =
+                crate::tokenization::TokenTextDecoder::prepared(&tokenizer, &options, &scope)
+                    .unwrap();
+            let mut text = String::new();
+            for id in complete {
+                text.push_str(&publisher.step(&tokenizer, id).unwrap());
+            }
+            text.push_str(&publisher.finish(&tokenizer).unwrap());
+            assert_eq!(text, expected);
+        }
+        let constraint = ContentConstraint::text(
+            &tokenizer,
+            &crate::config::TextGrammar::Regex("7X".into()),
+            ProjectionKind::Plain,
+            "",
+            options.max_constraint_bytes,
+            ConstraintTokens::decoded(
+                vec![3],
+                &Default::default(),
+                Some(publication.clone()),
+                options.max_new_tokens,
+            ),
+        )
+        .unwrap();
+        let context = ProcessorContext {
+            generated_tokens: &history,
+            ..Default::default()
+        };
+        for ids in [[4, 6], [6, 4]] {
+            let candidates = ids.map(|token_id| TokenCandidate {
+                token_id,
+                text: "",
+                is_eos: false,
+            });
+            let mut prepared = constraint.prepare(&context, &scope).unwrap();
+            let mut mask = [false; 2];
+            constraint
+                .allowed_next_tokens(
+                    &context,
+                    TokenCandidateSource::from_slice(&candidates),
+                    &mut mask,
+                    &mut prepared,
+                )
+                .unwrap();
+            assert_eq!(
+                mask,
+                [true, true],
+                "both original-canonical completions remain legal regardless of cache insertion order"
+            );
+        }
+        let finished = [6, 6, 6, 6, 5];
+        assert_eq!(original.decode(&finished, true).unwrap(), "7X");
+        assert!(
+            constraint
+                .can_finish(
+                    &ProcessorContext {
+                        generated_tokens: &finished,
+                        ..Default::default()
+                    },
+                    &scope
+                )
+                .unwrap()
+        );
+    }
+    #[test]
+    fn fallback_workspace_refusal_is_typed_unknown_and_larger_workspace_retries_same_language() {
+        let long = "a".repeat(256);
+        let (_directory, tokenizer, original) = contextual_test_tokenizer(
+            json!([{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"a+"},"content":"7"},{"type":"WordPiece","prefix":"##","cleanup":false}]),
+            &long,
+        );
+        assert_eq!(original.decode(&[6, 3], true).unwrap(), "7");
+        let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
+        let options = GenerateOptions {
+            max_new_tokens: 2,
+            max_constraint_bytes: 128,
+            max_decoder_workspace_bytes: Some(64),
+            eos_token_id: Some(3),
+            ..Default::default()
+        };
+        let source = [TokenCandidate {
+            token_id: 6,
+            text: "",
+            is_eos: false,
+        }];
+        for capacity in [64, 512] {
+            let mut options = options.clone();
+            options.max_decoder_workspace_bytes = Some(capacity);
+            assert_eq!(
+                options.max_constraint_bytes, 128,
+                "workspace retry must not change final output or grammar contract"
+            );
+            let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+                &tokenizer, &options, &scope,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                publication.contract().is_none(),
+                "exercise the real non-streaming canonical chain, never substitute a stream proof"
+            );
+            let constraint = ContentConstraint::text(
+                &tokenizer,
+                &crate::config::TextGrammar::Regex("7".into()),
+                ProjectionKind::Plain,
+                "",
+                options.max_constraint_bytes,
+                ConstraintTokens::decoded(
+                    vec![3],
+                    &Default::default(),
+                    Some(publication),
+                    options.max_new_tokens,
+                ),
+            )
+            .unwrap();
+            let context = ProcessorContext::default();
+            let mut prepared = constraint.prepare(&context, &scope).unwrap();
+            let mut mask = [false];
+            let result = constraint.allowed_next_tokens(
+                &context,
+                TokenCandidateSource::from_slice(&source),
+                &mut mask,
+                &mut prepared,
+            );
+            if capacity == 64 {
+                let error=result.expect_err("insufficient materialization capacity must not become Ok(false) language rejection");
+                assert!(
+                    error.is::<crate::contextual_decoder::DecoderResourceExceeded>(),
+                    "{error:#}"
+                );
+                assert!(format!("{error:#}").contains("max_decoder_workspace_bytes"));
+                assert!(crate::decoded_text_resource_limit(&error));
+                let error = crate::ProcessorConfigurationError::classify(error);
+                assert!(
+                    !error.is::<crate::ProcessorConfigurationError>(),
+                    "valid decoder syntax does not become invalid configuration when workspace is scarce"
+                );
+                let mut retry = constraint.prepare(&context, &scope).unwrap();
+                let error=constraint.allowed_next_tokens(&context,TokenCandidateSource::from_slice(&source),&mut mask,&mut retry).expect_err("failed preview must remain retryable with the same explicit resource refusal");
+                assert!(error.is::<crate::contextual_decoder::DecoderResourceExceeded>());
+            } else {
+                result.unwrap();
+                assert_eq!(mask, [true]);
+                assert!(
+                    constraint
+                        .can_finish(
+                            &ProcessorContext {
+                                generated_tokens: &[6],
+                                ..Default::default()
+                            },
+                            &scope
+                        )
+                        .unwrap()
+                );
+            }
+        }
     }
 }
 
