@@ -154,6 +154,20 @@ impl GroupedVisionPreprocessor {
         requests: &[MediaRequest<'_>],
     ) -> Result<GroupedVisionBundle, EncoderBatchingError> {
         let level_count = self.ownership_pairs.len();
+        // A shared aggregate is unambiguous for one logical request: every
+        // file belongs to that request and no split or broadcast is needed.
+        // Multiple request rows still require authored ownership companions.
+        let shared_aggregate = requests.len() == 1
+            && self
+                .outputs
+                .iter()
+                .filter(|output| !self.synthesized_output_names.contains(&output.name))
+                .all(|output| {
+                    output
+                        .contract
+                        .as_ref()
+                        .is_some_and(|contract| contract.batch_layout == BatchLayout::Shared)
+                });
         let mut flattened = Vec::<&[u8]>::new();
         let mut one_level_counts = Vec::with_capacity(requests.len());
         let mut nested_counts = Vec::with_capacity(requests.len());
@@ -162,7 +176,7 @@ impl GroupedVisionPreprocessor {
             one_level_counts.push(request.items.len());
             let mut request_nested = Vec::with_capacity(request.items.len());
             let expected_unpacked = self.request_factor.unwrap_or(1);
-            if level_count == 0 && request.items.len() != expected_unpacked {
+            if level_count == 0 && request.items.len() != expected_unpacked && !shared_aggregate {
                 return Err(EncoderBatchingError::UnsupportedExecution {
                     component: self.component.clone(),
                     detail: format!(
@@ -299,7 +313,7 @@ impl GroupedVisionPreprocessor {
             };
             let (axis, expected_extent) = match contract.batch_layout {
                 BatchLayout::Shared => {
-                    if request_count > 1 || physical_count > 1 {
+                    if request_count > 1 {
                         return Err(EncoderBatchingError::UnsupportedExecution {
                             component: self.component.clone(),
                             detail: format!(

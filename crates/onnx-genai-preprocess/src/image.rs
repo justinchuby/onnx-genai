@@ -1,6 +1,8 @@
 //! Metadata-driven RGB image preprocessing.
 
 mod config;
+mod decode;
+mod encoded;
 mod grouped;
 pub mod packed;
 
@@ -9,12 +11,14 @@ pub use config::{
     Normalization, ResizeMode, ThumbnailPosition, TileGrid, TilingMode, TokenExpansionConfig,
     expand_image_placeholders,
 };
+pub use encoded::{EncodedImageBatch, indexed_encoded_images};
 pub use grouped::{GroupedVisionBundle, GroupedVisionPreprocessor, MediaItem, MediaRequest};
 pub use packed::{
     ImageExpansionSummary, ImageTensorBundle, ImageTensorDType, ImageTensorData, NamedImageTensor,
 };
 const CHANNELS: usize = 3;
-pub(super) const MAX_IMAGE_COUNT: usize = 1_024;
+/// Maximum images in one preprocessing batch, checked before decoding files.
+pub const MAX_IMAGE_COUNT: usize = 1_024;
 pub(super) const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
 pub(super) const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_OUTPUTS: usize = 64;

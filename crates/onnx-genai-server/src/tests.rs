@@ -6149,6 +6149,52 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+mod workflow_tokenizer_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/build_workflow_tokenizer.rs"
+    ));
+}
+
+fn install_workflow_text_tokenizer(fixtures: &std::path::Path, package: &std::path::Path) {
+    let metadata: Value = serde_yaml::from_str(
+        &std::fs::read_to_string(package.join("inference_metadata.yaml")).unwrap(),
+    )
+    .unwrap();
+    let mut widths = std::collections::BTreeSet::new();
+    for component in metadata["pipeline"]["workflow"]["components"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        let Some(outputs) = component["ports"]["outputs"].as_object() else {
+            continue;
+        };
+        for (port, contract) in outputs {
+            if component["ports"]["roles"][port].as_str() == Some("logits") {
+                let width = contract["shape"]
+                    .as_array()
+                    .and_then(|shape| shape.last())
+                    .and_then(Value::as_u64)
+                    .expect("fixture semantic logits output declares its actual vocabulary");
+                widths.insert(usize::try_from(width).unwrap());
+            }
+        }
+    }
+    assert_eq!(
+        widths.len(),
+        1,
+        "fixture text outputs must declare one unambiguous vocabulary"
+    );
+    let width = *widths.first().unwrap();
+    workflow_tokenizer_fixture::install(fixtures, package, width).unwrap();
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(package.join("tokenizer.json")).unwrap();
+    assert!(
+        tokenizer.contiguous_token_id_prefix_len() >= width,
+        "all real graph output IDs must have tokenizer spellings"
+    );
+}
+
 /// An interpreted package's conversation survives the HTTP boundary.
 ///
 /// A session is what a client holds across requests, so the property has to be
@@ -6161,14 +6207,9 @@ fn workflow_session_package(scratch: &tempfile::TempDir) -> PathBuf {
     let source = fixtures.join("onnx_genai_workflows/decoder");
     let destination = scratch.path().join("package");
     copy_tree(&source, &destination);
-    // The conformance fixture ships no tokenizer because its conformance is
-    // about the workflow. An HTTP completion is text, so this borrows the tiny
-    // decoder's tokenizer — 32 ids, all inside the fixture's 128-wide vocab.
-    std::fs::copy(
-        fixtures.join("tiny-llm/tokenizer.json"),
-        destination.join("tokenizer.json"),
-    )
-    .expect("copy tokenizer");
+    // HTTP output must be decodable too, not only its prompt. Retain the tiny
+    // prompt IDs while covering the actual graph's complete output head.
+    install_workflow_text_tokenizer(&fixtures, &destination);
     destination
 }
 
@@ -7873,6 +7914,7 @@ fn capability_refusals_map_to_the_status_their_variant_means() {
     let dynamic = crate::driver::DriverFailure::from_engine_error(&anyhow::Error::from(
         PackageExecutionError::RuntimeSamplingUnavailable {
             field: "dynatemp_range".into(),
+            reason: onnx_genai_engine::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
         },
     ));
     let response = crate::routes::generation_failure(dynamic);
@@ -12602,11 +12644,7 @@ mod native_compat {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let package = scratch.path().join("vlm");
         copy_tree(&fixtures.join("onnx_genai_workflows/vlm"), &package);
-        std::fs::copy(
-            fixtures.join("tiny-llm/tokenizer.json"),
-            package.join("tokenizer.json"),
-        )
-        .unwrap();
+        install_workflow_text_tokenizer(&fixtures, &package);
         let tokenizer_path = package.join("tokenizer.json");
         let mut tokenizer: Value =
             serde_json::from_str(&std::fs::read_to_string(&tokenizer_path).unwrap()).unwrap();
@@ -13566,23 +13604,38 @@ mod native_slots_http {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
-        let (status, body) = call(
-            app(AppState::load_with_config(
-                &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
-                None,
-                ServerConfig {
-                    parallel: ParallelWorkerCount::ONE,
-                    engine_config: EngineConfig {
-                        decode_backend: EngineDecodeBackend::Ort,
-                        ..Default::default()
-                    },
+        let reference = app(AppState::load_with_config(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
+            None,
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Ort,
                     ..Default::default()
                 },
-            )
-            .unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap());
+        let (_, props) = call(reference.clone(), "GET", "/props", Value::Null).await;
+        assert_eq!(props["total_slots"], 1);
+        assert_eq!(props["endpoint_slots"], false);
+        let (status, _) = call(reference.clone(), "GET", "/slots", Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        let (status, body) = call(
+            reference.clone(),
             "POST",
             "/completion",
-            json!({"prompt":[0],"n_predict":1,"id_slot":0}),
+            json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"return_tokens":true,"id_slot":0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tokens"].as_array().unwrap().len(), 1, "{body}");
+        let (status, body) = call(
+            reference,
+            "POST",
+            "/completion",
+            json!({"prompt":[0],"n_predict":1,"id_slot":1}),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -13590,7 +13643,8 @@ mod native_slots_http {
             body["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("id_slot=0")
+                .contains("id_slot=1"),
+            "{body}"
         );
     }
 }

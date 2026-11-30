@@ -11,8 +11,22 @@ pub use crate::audio_input::{AudioInputSpec, AudioTensor, preprocess_audio, prep
 pub use crate::media_input::MAX_EXPANDED_PROMPT_TOKENS;
 
 #[derive(Debug, Clone)]
+enum EncodedImageBinding {
+    Single { input: String },
+    Indexed { input: String, offsets: String },
+}
+impl EncodedImageBinding {
+    fn input(&self) -> &str {
+        match self {
+            Self::Single { input } | Self::Indexed { input, .. } => input,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct VisionInputSpec {
-    input: String,
+    binding: EncodedImageBinding,
+    component: String,
     /// The prompt token the package expands into one image's token run.
     ///
     /// Declared as the `image_placeholder` special token. Without it the
@@ -66,20 +80,43 @@ pub fn admit_attachments(
     images: usize,
     audio: usize,
 ) -> anyhow::Result<()> {
-    if images > 1 {
+    if images > onnx_genai_preprocess::image::MAX_IMAGE_COUNT {
+        anyhow::bail!(
+            "workflow package '{model}' received {images} images, above the preprocessing limit of {}; split the request",
+            onnx_genai_preprocess::image::MAX_IMAGE_COUNT
+        );
+    }
+    if images > 1
+        && !specs
+            .and_then(|specs| specs.vision.as_ref())
+            .is_some_and(|vision| matches!(vision.binding, EncodedImageBinding::Indexed { .. }))
+    {
         anyhow::bail!(
             "workflow package '{model}' accepts one encoded media tensor per request; bind a \
              multi-image application tensor explicitly when the package declares one"
         );
     }
-    if audio > 1 || (images > 0 && audio > 0) {
-        anyhow::bail!("workflow package '{model}' accepts one media attachment per request");
+    if audio > 1 {
+        anyhow::bail!(
+            "workflow package '{model}' exposes one audio input; received {audio} audio attachments; send one recording or bind an explicitly declared aggregate input through the workflow API"
+        );
     }
     if images > 0 && specs.is_none_or(|specs| specs.vision.is_none()) {
         anyhow::bail!("workflow package '{model}' declares no typed image media input");
     }
     if audio > 0 && specs.is_none_or(|specs| specs.audio.is_none()) {
         anyhow::bail!("workflow package '{model}' declares no typed audio media input");
+    }
+    if images > 0
+        && audio > 0
+        && let Some(specs) = specs
+        && let (Some(vision), Some(audio)) = (&specs.vision, &specs.audio)
+    {
+        anyhow::ensure!(
+            vision.binding.input() != audio.endpoint,
+            "workflow package '{model}' maps image and audio to the same input '{}'; publish distinct media ports to accept both attachments together, or send only one modality",
+            vision.binding.input()
+        );
     }
     Ok(())
 }
@@ -99,6 +136,10 @@ enum PreparedTensor {
         name: String,
         bytes: Vec<u8>,
     },
+    ImageOffsets {
+        name: String,
+        offsets: Vec<i64>,
+    },
     Audio {
         name: String,
         data: Vec<f32>,
@@ -106,26 +147,76 @@ enum PreparedTensor {
     },
 }
 
+impl PreparedTensor {
+    fn name(&self) -> &str {
+        match self {
+            Self::EncodedImage { name, .. }
+            | Self::EncodedAudio { name, .. }
+            | Self::ImageOffsets { name, .. }
+            | Self::Audio { name, .. } => name,
+        }
+    }
+}
+
 impl MultimodalInput {
+    pub(crate) fn combine(mut self, other: Self) -> anyhow::Result<Self> {
+        {
+            let mut names = std::collections::BTreeSet::new();
+            for tensor in self.tensors.iter().chain(&other.tensors) {
+                anyhow::ensure!(
+                    names.insert(tensor.name()),
+                    "media attachments bind workflow input '{}' more than once; declare distinct image and audio endpoints instead of overwriting an admitted input",
+                    tensor.name()
+                );
+            }
+        }
+        self.tensors.extend(other.tensors);
+        Ok(self)
+    }
+
     pub fn from_images(
         spec: &VisionInputSpec,
         images: &[Vec<u8>],
         prompt_token_ids: &mut Vec<u32>,
         max_prompt_tokens: usize,
     ) -> anyhow::Result<Self> {
-        if images.len() != 1 {
-            anyhow::bail!("workflow image binding requires exactly one encoded image tensor");
-        }
-        expand_image_placeholders(spec, &images[0], prompt_token_ids)?;
-        if prompt_token_ids.len() > max_prompt_tokens {
-            anyhow::bail!("prompt exceeds the declared context budget");
-        }
-        Ok(Self {
-            tensors: vec![PreparedTensor::EncodedImage {
-                name: spec.input.clone(),
-                bytes: images[0].clone(),
-            }],
-        })
+        anyhow::ensure!(
+            !images.is_empty(),
+            "image binding requires at least one encoded image"
+        );
+        let tensors = match &spec.binding {
+            EncodedImageBinding::Single { input } => {
+                anyhow::ensure!(
+                    images.len() == 1,
+                    "single-file image binding requires exactly one encoded image; author image-preprocess@3 and explicit offsets for a batch"
+                );
+                vec![PreparedTensor::EncodedImage {
+                    name: input.clone(),
+                    bytes: images[0].clone(),
+                }]
+            }
+            EncodedImageBinding::Indexed { input, offsets } => {
+                let (bytes, boundaries) =
+                    onnx_genai_preprocess::image::EncodedImageBatch::from_images(
+                        images,
+                        std::num::NonZeroUsize::new(crate::media_input::MAX_ENCODED_MEDIA_BYTES)
+                            .context("encoded media byte budget must be nonzero")?,
+                    )?
+                    .into_parts();
+                vec![
+                    PreparedTensor::EncodedImage {
+                        name: input.clone(),
+                        bytes,
+                    },
+                    PreparedTensor::ImageOffsets {
+                        name: offsets.clone(),
+                        offsets: boundaries,
+                    },
+                ]
+            }
+        };
+        expand_image_placeholders(spec, images, prompt_token_ids, max_prompt_tokens)?;
+        Ok(Self { tensors })
     }
 
     pub fn from_audio_bytes(
@@ -200,6 +291,11 @@ impl MultimodalInput {
 
                 PreparedTensor::Audio { name, data, shape } => {
                     (name, Value::from_vec_f32(data, &shape)?)
+                }
+                PreparedTensor::ImageOffsets { name, offsets } => {
+                    let shape = [i64::try_from(offsets.len())
+                        .context("image boundary count exceeds int64")?];
+                    (name, Value::from_slice_i64(&offsets, &shape)?)
                 }
             };
             request = request.with_input(name, value);
@@ -346,8 +442,9 @@ fn image_placeholder_token_id(
 /// features into the token stream.
 fn expand_image_placeholders(
     spec: &VisionInputSpec,
-    encoded: &[u8],
+    images: &[Vec<u8>],
     prompt_token_ids: &mut Vec<u32>,
+    max_prompt_tokens: usize,
 ) -> anyhow::Result<()> {
     let placeholder = spec.placeholder_token_id.with_context(|| {
         "What: this package accepts an image but cannot place it in the prompt. \
@@ -366,13 +463,11 @@ fn expand_image_placeholders(
         .iter()
         .filter(|token| **token == placeholder)
         .count();
-    if occurrences != 1 {
-        anyhow::bail!(
-            "What: the prompt carries {occurrences} image placeholder token(s) but one image \
-             was attached. Why: each attached image is expanded from exactly one placeholder. \
-             How: include the model's image placeholder token once per image."
-        );
-    }
+    anyhow::ensure!(
+        occurrences == images.len(),
+        "prompt carries {occurrences} image placeholder token(s) for {} attached images; include exactly one declared placeholder per image in attachment order",
+        images.len()
+    );
     let pixels = program
         .outputs
         .iter()
@@ -389,30 +484,156 @@ fn expand_image_placeholders(
             TensorDimension::Symbol(_) | TensorDimension::Any => -1,
         })
         .collect::<Vec<_>>();
-    let bundle =
-        onnx_genai_preprocess::image::ImagePreprocessor::from_input_and_program(&shape, program)?
-            .preprocess_encoded([encoded])?;
-    let summary = bundle
-        .images
-        .first()
-        .context("image preprocessing produced no image summary")?;
-    let tokens = summary.image_token_count()?.context(
-        "What: the image's prompt token run could not be sized. \
-         Why: this package's image program emits tiles rather than a patch grid, and the \
-         tokens-per-tile count is a package fact preprocessing cannot recover. \
-         How: use a patchifying image program, or expand the placeholder before calling.",
-    )?;
-    let position = prompt_token_ids
-        .iter()
-        .position(|token| *token == placeholder)
-        .expect("placeholder occurrence counted above");
-    // One placeholder becomes `tokens` copies of itself: the embedding component
-    // matches on the token id to decide where the vision features land.
-    prompt_token_ids.splice(
-        position..position + 1,
-        std::iter::repeat_n(placeholder, tokens),
+    let bundle = onnx_genai_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
+        &spec.component,
+        &shape,
+        program,
+    )?
+    .preprocess_encoded(&[onnx_genai_preprocess::image::MediaRequest::new(
+        images
+            .iter()
+            .map(|image| onnx_genai_preprocess::image::MediaItem::single(image.as_slice())),
+    )])?
+    .tensors;
+    anyhow::ensure!(
+        bundle.images.len() == images.len(),
+        "image preprocessing summaries do not match the admitted file count; report the preprocessing contract failure"
     );
+    let mut runs = Vec::with_capacity(images.len());
+    let mut final_tokens = prompt_token_ids
+        .len()
+        .checked_sub(occurrences)
+        .context("image placeholder count exceeds prompt tokens")?;
+    for (index, summary) in bundle.images.iter().enumerate() {
+        let tokens = summary.image_token_count()?.with_context(|| format!("image {index} does not declare a recoverable patch-grid token count; author token expansion for its tile program"))?;
+        anyhow::ensure!(
+            tokens > 0,
+            "image {index} produces no image tokens; repair the preprocessing geometry"
+        );
+        final_tokens = final_tokens
+            .checked_add(tokens)
+            .context("expanded image prompt length overflows")?;
+        anyhow::ensure!(
+            final_tokens <= max_prompt_tokens,
+            "expanded image prompt needs {final_tokens} tokens, above its {max_prompt_tokens}-token context budget; reduce the images or output budget"
+        );
+        runs.push(tokens);
+    }
+    prompt_token_ids
+        .try_reserve(final_tokens.saturating_sub(prompt_token_ids.len()))
+        .context(
+            "allocate bounded expanded image prompt; reduce the image count or release Host memory",
+        )?;
+    let positions = prompt_token_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(index, token)| (*token == placeholder).then_some(index))
+        .collect::<Vec<_>>();
+    for (position, tokens) in positions.into_iter().zip(runs).rev() {
+        prompt_token_ids.splice(
+            position..position + 1,
+            std::iter::repeat_n(placeholder, tokens),
+        );
+    }
+
     Ok(())
+}
+
+// Resolve convenience authority from the actual preprocessing invocation, not
+// the first request tensor whose dtype happens to look like encoded bytes.
+fn encoded_preprocessing_endpoint<'a>(
+    workflow: &'a onnx_genai_metadata::WorkflowSpec,
+    identity: &str,
+    port: &str,
+    dtype: &str,
+) -> anyhow::Result<&'a str> {
+    use onnx_genai_metadata::{ComponentImplementation, WorkflowInputSource, WorkflowNode};
+    use std::collections::BTreeSet;
+    let mut components = BTreeSet::new();
+    for (name, component) in &workflow.components {
+        if let ComponentImplementation::Adapter { abi, version, .. } = &component.implementation
+            && abi == identity
+        {
+            onnx_genai_metadata::extensions::PreprocessingOutputScope::for_adapter(abi, version)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!("resolve encoded media adapter '{name}' using {identity}@{version}")
+                })?;
+            components.insert(name.as_str());
+        }
+    }
+    anyhow::ensure!(
+        !components.is_empty(),
+        "encoded media preprocessing '{identity}' has no declared workflow adapter; author its encoded input binding before using chat attachments"
+    );
+    fn collect<'a>(
+        node: &'a WorkflowNode,
+        components: &BTreeSet<&str>,
+        inputs: &mut BTreeSet<&'a str>,
+        port: &str,
+    ) {
+        match node {
+            WorkflowNode::Sequence { nodes } => {
+                for node in nodes {
+                    collect(node, components, inputs, port);
+                }
+            }
+            WorkflowNode::Loop { setup, body, .. } => {
+                collect(setup, components, inputs, port);
+                collect(body, components, inputs, port);
+            }
+            WorkflowNode::Branch { cases, default, .. } => {
+                for branch in cases.values() {
+                    collect(branch, components, inputs, port);
+                }
+                if let Some(branch) = default {
+                    collect(branch, components, inputs, port);
+                }
+            }
+            WorkflowNode::Invoke {
+                component,
+                inputs: bindings,
+                ..
+            } if components.contains(component.as_str()) => {
+                if let Some(value) = bindings.get(port) {
+                    inputs.insert(value.as_str());
+                }
+            }
+            WorkflowNode::Invoke { .. }
+            | WorkflowNode::Emit { .. }
+            | WorkflowNode::Transfer { .. }
+            | WorkflowNode::ExecutionIsland { .. } => {}
+        }
+    }
+    let compiled = onnx_genai_metadata::compile_workflow(workflow)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("resolve actual '{identity}' workflow attachment bindings"))?;
+    let mut endpoints = BTreeSet::new();
+    collect(&compiled.graph, &components, &mut endpoints, port);
+    anyhow::ensure!(
+        endpoints.len() == 1,
+        "encoded media preprocessing '{identity}' binds {} distinct values; one chat attachment requires one unambiguous request media endpoint; bind the complete input set through the workflow API for multi-attachment or conditional workflows",
+        endpoints.len()
+    );
+    let name = endpoints
+        .into_iter()
+        .next()
+        .context("encoded media endpoint disappeared after admission")?;
+    let (name, input) = workflow.inputs.get_key_value(name).with_context(|| format!(
+        "encoded media preprocessing '{identity}' consumes intermediate value '{name}', not a direct request media input; expose the encoded request binding or use the workflow API"))?;
+    anyhow::ensure!(
+        matches!(
+            input.role,
+            SemanticInputRole::Runtime {
+                role: RuntimeInputRole::Media,
+                ..
+            }
+        ) && matches!(input.source, WorkflowInputSource::Request)
+            && input.contract.dtype == dtype
+            && input.contract.rank() == 1,
+        "encoded media preprocessing '{identity}' port '{port}' endpoint '{name}' must be a request-sourced, versioned runtime Media {dtype} rank-one tensor; correct its role/source/contract"
+    );
+    Ok(name.as_str())
 }
 
 /// Bind the package's media workflow inputs to the server's media front ends.
@@ -446,14 +667,53 @@ fn derive_specs(
             audio: None,
         });
     }
-    let encoded_media = media_inputs
-        .iter()
-        .find(|(_, input)| input.contract.dtype == "uint8" && input.contract.rank() == 1);
     let vision = if let Some(program) = preprocessing.and_then(|p| p.image.as_ref()) {
-        let (name, _input) = encoded_media
-            .context("preprocessing.image requires a uint8 rank-1 media workflow input")?;
+        let name = encoded_preprocessing_endpoint(
+            workflow,
+            onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V1.identity,
+            "encoded",
+            "uint8",
+        )?;
+        let versions = workflow
+            .components
+            .iter()
+            .filter_map(|(name, component)| match &component.implementation {
+                onnx_genai_metadata::ComponentImplementation::Adapter { abi, version, .. }
+                    if abi == onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V1.identity =>
+                {
+                    Some((name.as_str(), version.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(component, version)] = versions.as_slice() else {
+            anyhow::bail!(
+                "image preprocessing requires exactly one declared adapter component; author one reusable program invocation"
+            );
+        };
+        let binding = if *version == onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V3.version {
+            let offsets = encoded_preprocessing_endpoint(
+                workflow,
+                onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V3.identity,
+                "offsets",
+                "int64",
+            )?;
+            anyhow::ensure!(
+                name != offsets,
+                "encoded image bytes and offsets require distinct request inputs"
+            );
+            EncodedImageBinding::Indexed {
+                input: name.to_owned(),
+                offsets: offsets.to_owned(),
+            }
+        } else {
+            EncodedImageBinding::Single {
+                input: name.to_owned(),
+            }
+        };
         Some(VisionInputSpec {
-            input: (*name).clone(),
+            binding,
+            component: (*component).to_owned(),
             placeholder_token_id,
             program: Some(Box::new(program.clone())),
         })
@@ -488,13 +748,14 @@ fn derive_specs(
             program,
         )?)
     } else if let Some(program) = preprocessing.and_then(|p| p.audio.as_ref()) {
-        anyhow::ensure!(
-            vision.is_none(),
-            "one encoded media endpoint cannot own both image and audio preprocessing; declare unambiguous inputs"
-        );
-        let (name, _) = encoded_media.context("preprocessing.audio requires a uint8 rank-1 media input or a declared float32 feature input")?;
+        let name = encoded_preprocessing_endpoint(
+            workflow,
+            onnx_genai_metadata::extensions::AUDIO_PREPROCESS_V1.identity,
+            "encoded",
+            "uint8",
+        )?;
         Some(AudioInputSpec::from_encoded_input(
-            (*name).clone(),
+            name.to_owned(),
             program,
         )?)
     } else {
@@ -528,6 +789,27 @@ mod media_binding_tests {
             "source": { "kind": "request" },
             "contract": contract,
         })
+    }
+
+    fn with_encoded_adapter(
+        workflow: WorkflowSpec,
+        endpoint: &str,
+        extension: onnx_genai_metadata::extensions::ExtensionId,
+        output: &str,
+        contract: serde_json::Value,
+    ) -> WorkflowSpec {
+        let mut value = serde_json::to_value(workflow).unwrap();
+        let encoded_contract = value["inputs"][endpoint]["contract"].clone();
+        value["manifest"]["adapter_abis"][extension.identity] =
+            serde_json::json!(extension.version);
+        value["components"]["preprocessor"] = serde_json::json!({
+            "implementation":{"kind":"adapter","abi":extension.identity,"version":extension.version},
+            "ports":{"inputs":{"encoded":encoded_contract},"outputs":{"processed":contract}}
+        });
+        value["steps"].as_array_mut().unwrap().push(serde_json::json!({
+            "kind":"invoke","component":"preprocessor","inputs":{"encoded":endpoint},"outputs":{"processed":output}
+        }));
+        serde_json::from_value(value).unwrap()
     }
 
     fn feature_program(endpoint: &str, bins: usize, frames: usize) -> PreprocessingSpec {
@@ -585,8 +867,14 @@ mod media_binding_tests {
 
     #[test]
     fn encoded_audio_admission_accepts_waveform_outputs_and_uses_program_windows() {
-        let workflow = workflow(
-            serde_json::json!({"recording":media(serde_json::json!({"dtype":"uint8","shape":["bytes"]}))}),
+        let workflow = with_encoded_adapter(
+            workflow(
+                serde_json::json!({"recording":media(serde_json::json!({"dtype":"uint8","shape":["bytes"]}))}),
+            ),
+            "recording",
+            onnx_genai_metadata::extensions::AUDIO_PREPROCESS_V1,
+            "wave",
+            serde_json::json!({"dtype":"float32","shape":[256]}),
         );
         let preprocessing:PreprocessingSpec=serde_json::from_value(serde_json::json!({"audio":{"transforms":[{"op":"decode","outputs":["raw"]},{"op":"resample","sample_rate":8000,"outputs":["resampled"]},{"op":"trim","target_length":256,"outputs":["wave"]}],"outputs":[{"name":"wave","source":"wave","content":"waveform","dtype":"float32"}]}})).unwrap();
         let audio = derive_specs(&workflow, Some(&preprocessing), None)
@@ -753,9 +1041,15 @@ mod media_binding_tests {
 
     #[test]
     fn an_image_package_binds_vision_and_leaves_audio_unbound() {
-        let workflow = workflow(serde_json::json!({
-            "image_bytes": media(serde_json::json!({ "dtype": "uint8", "shape": ["Any"] })),
-        }));
+        let workflow = with_encoded_adapter(
+            workflow(
+                serde_json::json!({"image_bytes":media(serde_json::json!({"dtype":"uint8","shape":["Any"]}))}),
+            ),
+            "image_bytes",
+            onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V1,
+            "image.pixel_values",
+            serde_json::json!({"dtype":"float32","shape":["height","width",3]}),
+        );
         let preprocessing: PreprocessingSpec = serde_json::from_value(serde_json::json!({
             "image": {
                 "transforms": [{ "op": "decode_rgb", "outputs": ["pixels"] }],
@@ -818,9 +1112,15 @@ mod media_binding_tests {
     }
 
     fn image_workflow() -> WorkflowSpec {
-        workflow(serde_json::json!({
-            "image_bytes": media(serde_json::json!({ "dtype": "uint8", "shape": ["Any"] })),
-        }))
+        with_encoded_adapter(
+            workflow(
+                serde_json::json!({"image_bytes":media(serde_json::json!({"dtype":"uint8","shape":["Any"]}))}),
+            ),
+            "image_bytes",
+            onnx_genai_metadata::extensions::IMAGE_PREPROCESS_V1,
+            "image.pixel_values",
+            serde_json::json!({"dtype":"float32","shape":["num_patches",1536]}),
+        )
     }
 
     /// A 64x64 solid PNG, small enough to inline and large enough to patchify.

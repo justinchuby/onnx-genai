@@ -125,28 +125,28 @@ fn the_constant_an_emitter_stamps_is_the_one_it_already_stamped() {
         INITIAL_SCHEMA_VERSION
     );
     assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.21");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.22");
 }
 
 #[test]
 fn a_newer_document_is_refused_by_version_rather_than_by_the_first_field_it_uses() {
     // This is the whole point of reading the version first. The document below
-    // is well formed at 1.22 and merely unreadable here; without the gate the
+    // is well formed at 1.23 and merely unreadable here; without the gate the
     // reader would report `unknown field` and send someone hunting for a typo.
     let document =
-        format!("schema_version: \"1.22\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
-    let error = parse_metadata(&document, Some("yaml")).expect_err("1.22 is newer than this build");
+        format!("schema_version: \"1.23\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
+    let error = parse_metadata(&document, Some("yaml")).expect_err("1.23 is newer than this build");
     let unsupported = match &error {
         MetadataError::UnsupportedSchema(unsupported) => unsupported,
         other => panic!("future schema must be typed unsupported, got {other:?}"),
     };
     assert_eq!(unsupported.family, SchemaFamily::InferenceMetadata);
-    assert_eq!(unsupported.observed, SchemaVersion::new(1, 22));
+    assert_eq!(unsupported.observed, SchemaVersion::new(1, 23));
     assert_eq!(unsupported.supported, SUPPORTED_SCHEMA_VERSIONS);
     assert_eq!(unsupported.document, SchemaDocumentContext::InMemory);
     let error = error.to_string();
     assert!(
-        error.contains("schema version v1.22") && error.contains("reads up to v1.21"),
+        error.contains("schema version v1.23") && error.contains("reads up to v1.22"),
         "{error}"
     );
     assert!(
@@ -530,10 +530,10 @@ fn the_gate_is_on_the_path_a_file_takes() {
     // the real file entry point rather than the string one.
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("inference_metadata.yaml");
-    std::fs::write(&path, with_version(PLAIN, Some("1.22"))).expect("write the document");
+    std::fs::write(&path, with_version(PLAIN, Some("1.23"))).expect("write the document");
     let error =
-        onnx_genai_metadata::load_metadata(&path).expect_err("1.22 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.21"), "{error}");
+        onnx_genai_metadata::load_metadata(&path).expect_err("1.23 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.22"), "{error}");
 
     std::fs::write(&path, with_version(PLAIN, Some("v1"))).expect("write the document");
     onnx_genai_metadata::load_metadata(&path).expect("an old spelling still loads from a file");
@@ -544,9 +544,9 @@ fn the_gate_is_on_the_path_a_document_built_in_memory_takes() {
     // A lowering that builds its own document is exactly as capable of stamping
     // a version it does not mean as a file on disk is.
     let mut document = serde_json::json!({ "model": { "vocab_size": 32000 } });
-    document["schema_version"] = serde_json::json!("1.22");
-    let error = parse_metadata_json(&document).expect_err("1.22 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.21"), "{error}");
+    document["schema_version"] = serde_json::json!("1.23");
+    let error = parse_metadata_json(&document).expect_err("1.23 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.22"), "{error}");
 
     document["schema_version"] = serde_json::json!(SCHEMA_VERSION);
     parse_metadata_json(&document).expect("the canonical base version parses");
@@ -633,7 +633,7 @@ fn the_canonical_spelling_of_a_new_batching_document_carries_the_v() {
     // the newer one would leave one schema with two house styles.
     assert_eq!(SCHEMA_VERSION, "v1");
     assert_eq!(version::BATCHING_SCHEMA_VERSION.to_string(), "v1.1");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.21");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.22");
 
     // And it is the spelling the document is *told* to write, not merely one the
     // reader tolerates.
@@ -707,4 +707,44 @@ fn multimodal_reranking_schema_floor_applies_to_yaml_json_and_typed_admission() 
         .unwrap_err()
         .join("; ");
     assert!(errors.contains("minimum schema version v1.12"), "{errors}");
+}
+
+#[test]
+fn image_feature_port_roles_require_their_exact_core_floor_without_an_optional_flag() {
+    let mut document: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/onnx_genai_workflows/mixed_media_decoder/inference_metadata.yaml"
+    )))
+    .unwrap();
+    document["schema_version"] = serde_json::json!("v1.21");
+    let metadata =
+        parse_metadata_json(&document).expect("known role parses into the current typed reader");
+    let errors =
+        validate_metadata(&metadata).expect_err("image_features cannot retain an older header");
+    let error = errors.join("\n");
+    assert!(
+        error.contains("image_features")
+            && error.contains("v1.22")
+            && error.contains("image_pixels"),
+        "{error}"
+    );
+    document["schema_version"] = serde_json::json!("v1.22");
+    validate_metadata(&parse_metadata_json(&document).unwrap())
+        .expect("truthful visual role header admits the actual mixed profile");
+    document["schema_version"] = serde_json::json!("v1.21");
+    document["pipeline"]["workflow"]["components"]["decoder"]["ports"]["roles"]
+        .as_object_mut()
+        .unwrap()
+        .remove("image_pixels");
+    validate_metadata(&parse_metadata_json(&document).unwrap())
+        .expect("absence of the new role does not force an old document to upgrade");
+    document["schema_version"] = serde_json::json!("v1.23");
+    document["future_nonexistent_field"] = serde_json::json!(true);
+    assert!(
+        matches!(
+            parse_metadata_json(&document).unwrap_err(),
+            MetadataError::UnsupportedSchema(_)
+        ),
+        "future version is rejected before a typed unknown-field error"
+    );
 }

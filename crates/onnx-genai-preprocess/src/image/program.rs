@@ -454,6 +454,7 @@ impl ImagePreprocessor {
         B: AsRef<[u8]>,
     {
         let mut decoded = Vec::new();
+        let mut decode_budget = super::decode::ImageDecodeBudget::new();
         for (image_index, bytes) in images.into_iter().enumerate() {
             if image_index == MAX_IMAGE_COUNT {
                 anyhow::bail!(
@@ -463,10 +464,7 @@ impl ImagePreprocessor {
             decoded
                 .try_reserve(1)
                 .context("failed to allocate decoded image batch")?;
-            decoded.push(
-                image::load_from_memory(bytes.as_ref())
-                    .with_context(|| format!("failed to decode image {image_index}"))?,
-            );
+            decoded.push(decode_budget.decode(bytes.as_ref(), image_index)?);
         }
         self.preprocess(&decoded)
     }

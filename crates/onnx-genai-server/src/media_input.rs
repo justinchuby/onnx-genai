@@ -3,19 +3,21 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-const MAX_ENCODED_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_ENCODED_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_EXPANDED_PROMPT_TOKENS: usize = 1024 * 1024;
 
 pub(crate) async fn fetch_images(urls: &[String]) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut images = Vec::with_capacity(urls.len());
+    let mut remaining = MAX_ENCODED_MEDIA_BYTES;
     for url in urls {
-        images.push(
-            fetch_image(
-                url,
-                std::num::NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES).unwrap(),
-            )
-            .await?,
-        );
+        let limit = std::num::NonZeroUsize::new(remaining).context(
+            "image attachments exhausted the aggregate encoded media budget; reduce the files",
+        )?;
+        let image = fetch_image(url, limit).await?;
+        remaining = remaining
+            .checked_sub(image.len())
+            .context("image fetch exceeded its admitted byte budget")?;
+        images.push(image);
     }
     Ok(images)
 }

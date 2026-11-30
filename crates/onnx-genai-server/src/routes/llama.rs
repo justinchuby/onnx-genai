@@ -506,7 +506,14 @@ pub(super) fn validate_slot_selection(
     handle: &ModelHandle,
 ) -> Result<(), ApiError> {
     if let Some(worker) = selected_slot(request)? {
-        handle.engine.slot_status(worker).map_err(|error| ApiError::invalid_request(format!("id_slot={} is unavailable for model '{}': {error:#}; list GET /slots or use id_slot=-1",worker.index(),handle.id)))?;
+        // Request routing selects an admitted processing owner. Retained KV
+        // snapshots are a separate capability, as declared by endpoint_slots.
+        handle.engine.workers.sender_for(worker).map_err(|error| {
+            ApiError::invalid_request(format!(
+                "id_slot={} is unavailable for model '{}': {error}; select an admitted worker below /props total_slots or use id_slot=-1",
+                worker.index(), handle.id
+            ))
+        })?;
     }
     Ok(())
 }
