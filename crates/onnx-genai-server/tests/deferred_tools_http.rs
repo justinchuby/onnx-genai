@@ -12,6 +12,7 @@ use onnx_genai_server::{AppState, ServerConfig, app};
 use serde_json::{Value, json};
 use std::path::Path;
 use tower::ServiceExt;
+
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -53,13 +54,13 @@ fn fixture_with_template(vision: bool, use_template: bool) -> (tempfile::TempDir
     let mut metadata: Value = serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     if vision {
         metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
-        tool_fixture::complete_tokenizer(root.path(), &metadata);
     }
     // Tool history is admitted only under an explicit package protocol. This
     // fixture supplies that contract; production must never infer one.
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] = json!([3]);
     metadata["schema_version"] = json!("v1.3");
     metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
+    tool_fixture::complete_tokenizer(root.path(), &mut metadata);
     std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
     // Assert source IDs before rendering, without inflating the tiny prompt.
     let template = r#"{% if messages[-1].role != 'tool' or messages[-1].tool_call_id != 'call_known' or messages[-2].tool_calls[0].id != 'call_known' %}{{ raise_exception('tool history identity changed') }}{% endif %}{% if tools | length != 2 or tools[0].function.name != 'read' or tools[0].function.defer_loading | default(false) or tools[1].function.name != 'lookup' or not tools[1].function.defer_loading %}{{ raise_exception('deferred definition or flag precedence changed') }}{% endif %}{% set content = messages[-1].content %}{% if content is string %}{{ content }}{% else %}{% if content[0].type != 'text' or content[0].text != 'world' or content[1].type != 'tool_reference' or content[1].name != tools[1].function.name or content[-1].type != 'text' or content[-1].text != '' %}{{ raise_exception('typed reference order or definition association changed') }}{% endif %}{% for part in content %}{% if part.type == 'text' or part.type == 'media_marker' %}{{ part.text }}{% endif %}{% endfor %}{% endif %}"#;

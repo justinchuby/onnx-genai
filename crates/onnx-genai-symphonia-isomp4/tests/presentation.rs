@@ -218,3 +218,46 @@ fn owned_mp4_packet_quota_rejects_before_read_retains_backing_and_releases_on_dr
     assert!(reader(fixture()).unwrap().next_owned_packet(&tiny).is_err());
     assert_eq!(tiny.live_bytes(), 0);
 }
+
+#[test]
+fn finite_mp4_edits_keep_media_clock_and_budget_retry_before_eof() {
+    use std::num::NonZeroUsize;
+    let source = fixture();
+    let bytes = support::edits(&source, &[(-1, 480), (2520, 1920), (120, 960)]);
+    let mut r = reader(bytes.clone()).unwrap();
+    let timeline = r.opus_timeline().unwrap();
+    assert_eq!(timeline.output_frames(), 3360);
+    assert_eq!(
+        r.default_track(TrackType::Audio).unwrap().num_frames,
+        Some(3360)
+    );
+    let original = reader(source).unwrap().next_packet().unwrap().unwrap();
+    let tiny = PacketBudget::new(PacketStagingLimit::new(
+        NonZeroUsize::new(original.data.len() - 1).unwrap(),
+    ));
+    let error = r.next_owned_packet(&tiny).err().unwrap().to_string();
+    assert!(error.contains("allocation has not started"), "{error}");
+    assert_eq!(tiny.live_bytes(), 0);
+    let quota = PacketBudget::new(PacketStagingLimit::APPLICATION_POLICY);
+    let mut frames = 0;
+    let mut count = 0;
+    while let Some(packet) = r.next_owned_packet(&quota).unwrap() {
+        if count == 0 {
+            assert_eq!(packet.packet().data, original.data);
+        }
+        assert_eq!(packet.packet().pts.get(), count * 960);
+        frames += packet.packet().dur.get();
+        count += 1;
+        drop(packet);
+        assert_eq!(quota.live_bytes(), 0);
+    }
+    assert_eq!(count, 13);
+    assert_eq!(frames, timeline.media_frames());
+    assert!(r.next_owned_packet(&quota).unwrap().is_none());
+    // Omit one declared packet without changing the edit list: EOF must fail
+    // even though every selected edit could have fit the surviving prefix.
+    let bad = support::rewrite(&bytes, b"stsz", |p| {
+        p[8..12].copy_from_slice(&12_u32.to_be_bytes());
+    });
+    assert!(reader(bad).is_err());
+}

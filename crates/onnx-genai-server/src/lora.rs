@@ -82,7 +82,7 @@ impl LoraState {
             capabilities,
             max_active: contract
                 .selection
-                .max_adapters
+                .max_adapters()
                 .min(contract.cache.max_entries),
             defaults: RwLock::new(Vec::new()),
         }))

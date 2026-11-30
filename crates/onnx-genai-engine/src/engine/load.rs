@@ -184,6 +184,8 @@ impl OrtEngineWorkerFactory {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            native_adapters: None,
+            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan: self.memory_strategy_plan.clone(),
             #[cfg(feature = "native-backend")]
@@ -627,7 +629,7 @@ impl Engine {
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Self> {
-        admit_ngram_map_backend(&config.speculative_mode, false)?;
+        admit_stateful_ngram_backend(&config.speculative_mode, false)?;
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required,
             "native_state_files requires a runtime-owned Native decoder; this package executes through interpreted workflow state, whose portable snapshot participant is not implemented"
@@ -706,7 +708,7 @@ impl Engine {
                 !metadata.graph_weights.is_empty(),
             )?
         };
-        admit_ngram_map_backend(
+        admit_stateful_ngram_backend(
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
         )?;
@@ -985,6 +987,8 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            native_adapters: None,
+            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan,
             #[cfg(feature = "native-backend")]
@@ -1058,7 +1062,7 @@ impl Engine {
         // decoders (no recurrent state pairs) yield no derived spec and keep their
         // existing load path unchanged. See #384 and the qwen3.5-27B enablement.
         maybe_fill_hybrid_io_from_graph(&mut metadata, &model_directory.model_path)?;
-        admit_inference_metadata(&metadata)?;
+        let native_adapter_service = admit_native_adapter_discovery(&metadata, &native_device)?;
         // Native MTP self-speculation seeds its draft head from a target hidden
         // output. The native decode session only records that hidden state when
         // the decode ABI names it, but the seed is declared by the MTP sidecar
@@ -1357,6 +1361,15 @@ impl Engine {
             )
             .map_err(|error| anyhow::anyhow!("Failed to initialize Resource Governor: {error}"))?
         });
+        let native_adapter_plan = native_adapter_service
+            .map(|service| {
+                crate::pipeline::NativeAdapterPlan::inspect(
+                    &model_directory.root,
+                    service,
+                    governor.memory(),
+                )
+            })
+            .transpose()?;
         let mut scheduler_config = config.scheduler.clone();
         // The native pool carries no per-layer geometry, so it holds only
         // bookkeeping. Its size is a fixed bound rather than a budget
@@ -1378,6 +1391,9 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
+                    parameter_overlay_sources: native_adapter_plan
+                        .as_ref()
+                        .map_or(&[], |plan| plan.sources()),
                     keyed_weight_files,
                     external_mapping_admission: fixed_mapping_admission.clone(),
                     cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
@@ -1401,6 +1417,15 @@ impl Engine {
             )
             .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?
         };
+        let native_adapters = native_adapter_plan
+            .map(|plan| {
+                let catalogue = plan.resolve(&native_session, governor.memory())?;
+                Ok::<_, anyhow::Error>(crate::pipeline::NativeAdapterRuntime::new(
+                    catalogue,
+                    std::rc::Rc::new(governor.memory().clone()),
+                ))
+            })
+            .transpose()?;
         let mut native_session = native_session;
         if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
             anyhow::ensure!(
@@ -1659,7 +1684,8 @@ impl Engine {
         let shared_kv_mode = match &config.speculative_mode {
             SpeculativeMode::PromptLookup { .. }
             | SpeculativeMode::NgramSimple(_)
-            | SpeculativeMode::NgramMap(_) => config.speculative_mode.clone(),
+            | SpeculativeMode::NgramMap(_)
+            | SpeculativeMode::NgramMod(_) => config.speculative_mode.clone(),
             _ => SpeculativeMode::None,
         };
         if matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
@@ -1753,6 +1779,7 @@ impl Engine {
             workflow_session_ids: SharedSessionIds::new(),
             session: None,
             native_session: Some(native_session),
+            native_adapters,
             weight_placement,
             memory_strategy_plan,
             native_sessions: HashMap::new(),
@@ -1943,6 +1970,51 @@ fn load_inference_metadata(model_directory: &ModelDirectory) -> anyhow::Result<I
 /// either would produce base-model output rather than the package semantics.
 /// The extension identity/version comes from the owning typed declaration, not
 /// from a second capability list.
+#[cfg(feature = "native-backend")]
+fn admit_native_adapter_discovery(
+    metadata: &InferenceMetadata,
+    device: &crate::native_decode::NativeDecodeDevice,
+) -> anyhow::Result<Option<Arc<onnx_genai_metadata::AdapterServiceContract>>> {
+    let Some(service) = &metadata.adapters else {
+        admit_inference_metadata(metadata)?;
+        return Ok(None);
+    };
+    let onnx_genai_metadata::AdapterTargetRequest::Discover { component, .. } = &service.targets
+    else {
+        admit_inference_metadata(metadata)?;
+        unreachable!("explicit bare adapter service is rejected by semantic admission")
+    };
+    onnx_genai_metadata::validate_metadata(metadata)
+        .map_err(|errors| anyhow::anyhow!("Invalid inference metadata: {errors:?}"))?;
+    anyhow::ensure!(
+        device == &crate::native_decode::NativeDecodeDevice::Cpu,
+        "automatic ordinary adapter discovery requires Native CPU's proved low-rank parameter input capability; select Native CPU or an executor implementing this provider contract"
+    );
+    let decoder = metadata.pipeline.as_ref().and_then(|pipeline| onnx_genai_metadata::classify_workflow(&pipeline.workflow).contracted_single_decoder()).context("automatic Native adapter discovery requires exactly one contracted decoder graph; use an admitted composite adapter executor for other topology")?;
+    anyhow::ensure!(
+        component == decoder,
+        "automatic Native adapter component {component:?} is not the admitted ordinary decoder component {decoder:?}; select that exact authored graph or use an adapter-aware composite workflow"
+    );
+    anyhow::ensure!(
+        onnx_genai_metadata::extensions::ADAPTERS_V1
+            .matches_wire_name(&service.application_capability),
+        "Native ordinary adapter executor does not implement required capability {:?}; use the declared capability's executor",
+        service.application_capability
+    );
+    if let Some(pipeline) = &metadata.pipeline {
+        for (name, component) in &pipeline.workflow.components {
+            anyhow::ensure!(
+                !matches!(
+                    &component.implementation,
+                    onnx_genai_metadata::ComponentImplementation::Adapter { .. }
+                ),
+                "ordinary Native adapter discovery cannot skip separately declared adapter component {name:?}; select its admitted workflow executor"
+            );
+        }
+    }
+    Ok(Some(Arc::new(service.clone())))
+}
+
 fn admit_inference_metadata(metadata: &InferenceMetadata) -> anyhow::Result<()> {
     onnx_genai_metadata::validate_metadata(metadata)
         .map_err(|errors| anyhow::anyhow!("Invalid inference metadata: {errors:?}"))?;
@@ -3453,21 +3525,23 @@ pipeline:
             r#"
 schema_version: v1
 adapters:
-  target_manifest:
-    targets:
-      - id: projection
-        component: model
-        initializer: projection.weight
-        layer_index: 0
-        node_name: projection
-        output_name: projection.output
-        activation_dtype: float32
-        input_features: 2
-        output_features: 2
-        rank: 2
-        alpha: 4.0
-  discovery_fallback: tooling_only
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: projection
+          component: model
+          initializer: projection.weight
+          layer_index: 0
+          node_name: projection
+          output_name: projection.output
+          activation_dtype: float32
+          input_features: 2
+          output_features: 2
+          rank: 2
+          alpha: 4.0
   selection:
+    kind: workflow_ports
     segments: request.lora_segments
     adapter_counts: request.lora_counts
     scales: request.lora_scales

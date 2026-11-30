@@ -6,10 +6,15 @@ GenAI content probe identifies MP4 before constructing this reader with an expli
 packet-copy budget; global registration is unchanged.
 
 The selected default Opus audio track admits complete nonfragmented files with
-one positive-duration, nonempty, unit-rate edit. Movie/media timescale conversion
+finite positive-duration unit-rate edits (at most 4096 entries). Movie/media timescale conversion
 must be sample-exact at 48 kHz. It converts big-endian dOps fields to canonical
 little-endian OpusHead, validates supported channel routing, and produces one
-raw-clock packet trim contract. The independent packet-copy quota is supplied
+raw-clock packet trim contract for a single media edit. General edit lists expose
+an owned `OpusTimeline`; decode complete media once, validate EOF, then consume
+the PCM backing through `render_interleaved`. Empty edits become silence;
+repeats/backward cuts do not seek the decoder. Its explicit PCM ceiling admits
+input Vec capacity plus output before allocation. Metadata, packet-copy and PCM
+bounds are independent. The independent packet-copy quota is supplied
 explicitly to `next_owned_packet`; its non-cloneable owner retains its permit
 until the original packet backing drops. The 512 KiB Opus sample cap is a
 separate format-profile bound, not a memory grant. Budgeted
@@ -21,7 +26,7 @@ not a second decoder header skip, owns full-file presentation. Only the final
 sample may declare fewer frames than its raw TOC. Preprocessing still decodes
 and charges raw packets, including discarded priming and padding.
 
-Multiple/empty/implicit-duration/rate/dwell edits, composition offsets,
+Implicit-duration/rate/dwell edits, composition offsets,
 fragmented/live movies and random-access pre-roll reject actionably. Unselected
 Opus timeline restrictions do not poison an existing legacy default audio track;
 AAC/ALAC/other codecs keep the upstream packet/seek path. This is a bounded

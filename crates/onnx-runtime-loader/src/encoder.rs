@@ -385,7 +385,9 @@ fn encode_graph_proto<'a>(
     for vid in &init_ids {
         let weight = &graph.initializers[vid];
         let iname = names.get(*vid).to_string();
-        initializer.push(encode_weight(iname, weight, weights)?);
+        let mut encoded = encode_weight(iname, weight, weights)?;
+        encoded.metadata_props = graph.value(*vid).initializer_metadata_props.clone();
+        initializer.push(encoded);
     }
 
     // 2. Graph inputs / outputs as ValueInfoProtos.
@@ -405,8 +407,19 @@ fn encode_graph_proto<'a>(
     let mut excluded: HashSet<ValueId> = HashSet::new();
     excluded.extend(graph.inputs.iter().copied());
     excluded.extend(graph.outputs.iter().copied());
-    excluded.extend(init_ids.iter().copied());
-    excluded.extend(graph.sparse_initializers.keys().copied());
+    excluded.extend(
+        init_ids
+            .iter()
+            .copied()
+            .filter(|&id| graph.value(id).metadata_props.is_empty()),
+    );
+    excluded.extend(
+        graph
+            .sparse_initializers
+            .keys()
+            .copied()
+            .filter(|&id| graph.value(id).metadata_props.is_empty()),
+    );
     let mut value_info = Vec::new();
     for (vid, _) in graph.values.iter() {
         if excluded.contains(&vid) {
@@ -700,6 +713,7 @@ fn encode_value_info(graph: &Graph, vid: ValueId, names: &GraphNames) -> ValueIn
     let value = graph.value(vid);
     ValueInfoProto {
         name: names.get(vid).to_string(),
+        metadata_props: value.metadata_props.clone(),
         r#type: value.declared_type.clone().or_else(|| {
             graph.value_type_is_known(vid).then(|| {
                 let mut tp = encode_tensor_type(graph, value.dtype, &value.shape);

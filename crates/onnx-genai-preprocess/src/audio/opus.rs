@@ -196,6 +196,7 @@ impl Presentation {
         params: &AudioCodecParameters,
         track: &symphonia::core::formats::Track,
         container: &str,
+        mp4_media_frames: Option<u64>,
     ) -> Result<Self, AudioPreprocessError> {
         match container {
             "ogg" => Ok(Self::Ogg(OggOpus::new(params, track)?)),
@@ -222,10 +223,11 @@ impl Presentation {
                 let info = header(params, "MP4")?;
                 require_sample_clock(track, "MP4")?;
                 let expected = track.num_frames.filter(|frames| track.duration.is_some_and(|duration| duration.get() == *frames))
-                    .ok_or_else(|| invalid("MP4 Opus requires an exact complete edit duration; use the maintained single-edit reader"))?;
+                    .ok_or_else(|| invalid("MP4 Opus requires an exact complete edit duration; use the maintained finite-edit reader"))?;
+                let expected = mp4_media_frames.unwrap_or(expected);
                 if track.start_ts.get() != 0 || track.delay.is_some() || track.padding.is_some() {
                     return Err(invalid(
-                        "MP4 Opus requires one normalized packet-trim authority without extra decoder delay/padding; use the maintained single-edit reader",
+                        "MP4 Opus requires one normalized packet-trim authority without extra decoder delay/padding; use the maintained finite-edit reader",
                     ));
                 }
                 Ok(Self::IsoMp4(IsoMp4Opus {
@@ -267,7 +269,7 @@ impl Presentation {
                     || start.checked_add(valid).and_then(|n| n.checked_add(end)) != Some(raw)
                 {
                     return Err(invalid(
-                        "MP4 Opus normalized packet timing/trims disagree with its raw TOC clock; repair the single-edit container",
+                        "MP4 Opus normalized packet timing/trims disagree with its raw TOC clock; repair the finite-edit container",
                     ));
                 }
                 Ok(PacketPlan {
@@ -339,7 +341,7 @@ impl Presentation {
                     Ok(())
                 } else {
                     Err(invalid(format!(
-                        "MP4 Opus presented {} frames, expected {}; supply a complete single-edit recording",
+                        "MP4 Opus presented {} frames, expected {}; supply a complete finite-edit recording",
                         owner.valid, owner.expected
                     )))
                 }
@@ -366,6 +368,9 @@ fn canonicalize(samples: &mut [f32], order: &[usize]) {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../onnx-genai-symphonia-isomp4/tests/support.rs"]
+mod mp4_test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,7 +408,8 @@ mod tests {
                 let id = track.id;
                 let params = track.codec_params.as_ref().unwrap().audio().unwrap();
                 let mut presentation =
-                    Presentation::new(params, track, format.format_info().short_name).unwrap();
+                    Presentation::new(params, track, format.format_info().short_name, None)
+                        .unwrap();
                 let mut options = AudioDecoderOptions::default();
                 options.gapless = false;
                 let mut decoder = symphonia_opus::OpusDecoder::try_new(params, &options).unwrap();
@@ -467,6 +473,83 @@ mod tests {
                     usize::from(count) * 120
                 ),
                 _ => assert!(OggOpus::packet_frames(&packet).is_err()),
+            }
+        }
+    }
+    #[test]
+    fn finite_mp4_edits_preserve_every_canonical_channel_against_libopus() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/audio/opus");
+        for (name, channels) in [("celt-2", 2), ("mapping1-3", 3), ("mapping1-6", 6)] {
+            let source = std::fs::read(root.join(format!("{name}.mp4"))).unwrap();
+            let bytes = super::mp4_test_support::edits(
+                &source,
+                &[(-1, 480), (2520, 1920), (120, 960), (-1, 240), (2520, 1920)],
+            );
+            let format = super::super::audio_probe()
+                .probe(
+                    &Hint::new(),
+                    MediaSourceStream::new(
+                        Box::new(std::io::Cursor::new(bytes)),
+                        Default::default(),
+                    ),
+                    FormatOptions::default(),
+                    MetadataOptions::default(),
+                )
+                .unwrap();
+            let mut format = super::super::audio_format::AudioFormat::new(
+                format,
+                super::super::Mp4PacketStagingLimit::APPLICATION_POLICY,
+            )
+            .unwrap();
+            let timeline = format.opus_timeline().unwrap();
+            assert_eq!(timeline.output_frames(), 5520);
+            let track = format.default_track(TrackType::Audio).unwrap();
+            let id = track.id;
+            let params = track.codec_params.as_ref().unwrap().audio().unwrap();
+            let mut presentation =
+                Presentation::new(params, track, "isomp4", Some(timeline.media_frames())).unwrap();
+            let mut options = AudioDecoderOptions::default();
+            options.gapless = false;
+            let mut decoder = symphonia_opus::OpusDecoder::try_new(params, &options).unwrap();
+            let mut raw = Vec::new();
+            while let Some(packet) = format.next_packet().unwrap() {
+                if packet.track_id != id {
+                    continue;
+                }
+                let plan = presentation.plan(&packet).unwrap();
+                let decoded = decoder.decode(&packet).unwrap();
+                assert_eq!(decoded.frames(), plan.raw_frames);
+                let mut samples = vec![0.0; decoded.samples_interleaved()];
+                decoded.copy_to_slice_interleaved(&mut samples);
+                presentation.canonicalize(&mut samples);
+                let range = presentation.present(plan.raw_frames, plan.range);
+                raw.extend_from_slice(&samples[range.start * channels..range.end * channels]);
+            }
+            presentation.finish().unwrap();
+            drop(decoder);
+            let actual = timeline
+                .render_interleaved(raw, channels, 1024 * 1024)
+                .unwrap();
+            let reference = std::fs::read(root.join(format!("{name}.reference.f32")))
+                .unwrap()
+                .chunks_exact(4)
+                .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            let mut expected = vec![0.0; 480 * channels];
+            expected.extend_from_slice(&reference[2400 * channels..4320 * channels]);
+            expected.extend_from_slice(&reference[..960 * channels]);
+            expected.resize(expected.len() + 240 * channels, 0.0);
+            expected.extend_from_slice(&reference[2400 * channels..4320 * channels]);
+            assert_eq!(actual.len(), expected.len());
+            for channel in 0..channels {
+                let error = actual[channel..]
+                    .iter()
+                    .step_by(channels)
+                    .zip(expected[channel..].iter().step_by(channels))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(error <= 1.0 / 32768.0, "{name} channel {channel}: {error}");
             }
         }
     }

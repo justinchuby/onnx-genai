@@ -1,9 +1,11 @@
 use super::{Entries, Entry, GgufMetadataValue, byte_len};
 use onnx_runtime_ir::DataType;
 use std::collections::{BTreeMap, HashSet};
+pub(super) mod header;
 
 struct Reader<'a> {
     rest: &'a [u8],
+    length: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -17,59 +19,27 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        header::u32(self).map_err(|error| error.to_string())
     }
-
     fn size(&mut self) -> Result<usize, String> {
-        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-            .map_err(|_| "GGUF size exceeds the host address space".into())
+        header::size(self).map_err(|error| error.to_string())
     }
-
     fn string(&mut self) -> Result<&'a str, String> {
-        let len = self.size()?;
-        std::str::from_utf8(self.take(len)?).map_err(|_| "invalid UTF-8 in GGUF string".into())
+        let length = self.size()?;
+        header::string(self.take(length)?)
     }
-
     fn metadata(&mut self, kind: u32, allow_array: bool) -> Result<(), String> {
-        if let Some(width) = scalar_width(kind) {
-            self.take(width)?;
-        } else {
-            match kind {
-                8 => {
-                    self.string()?;
-                }
-                9 if allow_array => {
-                    let element = self.u32()?;
-                    let count = self.size()?;
-                    if let Some(width) = scalar_width(element) {
-                        self.take(
-                            count
-                                .checked_mul(width)
-                                .ok_or("GGUF metadata array size overflows")?,
-                        )?;
-                    } else if element == 8 {
-                        for _ in 0..count {
-                            self.metadata(element, false)?;
-                        }
-                    } else {
-                        return Err(format!("invalid GGUF array element type {element}"));
-                    }
-                }
-                _ => return Err(format!("invalid GGUF metadata type {kind}")),
-            }
-        }
-        Ok(())
+        header::metadata(self, kind, allow_array).map_err(|error| error.to_string())
     }
 }
-
-fn scalar_width(kind: u32) -> Option<usize> {
-    Some(match kind {
-        0 | 1 | 7 => 1,
-        2 | 3 => 2,
-        4..=6 => 4,
-        10..=12 => 8,
-        _ => return None,
-    })
+impl header::GgufHeaderSource for Reader<'_> {
+    fn read_exact_bytes(&mut self, length: usize) -> std::io::Result<&[u8]> {
+        self.take(length)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+    fn position(&self) -> usize {
+        self.length - self.rest.len()
+    }
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
@@ -78,26 +48,27 @@ pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
 pub(super) fn parse_with_metadata(
     data: &[u8],
 ) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>), String> {
+    index_with_metadata(data, data.len() as u64)
+}
+
+/// The caller supplies a complete header and the actual opened-file length.
+/// Header parsing and payload-range validation are shared with full views;
+/// source length never authorizes a payload allocation or an unchecked read.
+pub(super) fn index_with_metadata(
+    data: &[u8],
+    file_len: u64,
+) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>), String> {
+    let file_len = usize::try_from(file_len)
+        .map_err(|_| "GGUF source length exceeds the host address space")?;
+    if data.len() > file_len {
+        return Err("GGUF supplied header exceeds the actual opened-file length".into());
+    }
     let mut adapter_metadata = BTreeMap::new();
-    let mut reader = Reader { rest: data };
-    match reader.take(4)? {
-        b"GGUF" => {}
-        b"FUGG" => {
-            return Err("big-endian GGUF is unsupported; convert to little-endian first".into());
-        }
-        _ => return Err("invalid GGUF magic".into()),
-    }
-    let version = reader.u32()?;
-    if matches!(version.swap_bytes(), 2 | 3) {
-        return Err("big-endian GGUF is unsupported; convert to little-endian first".into());
-    }
-    if !matches!(version, 2 | 3) {
-        return Err(format!(
-            "unsupported GGUF version {version}; use little-endian v2 or v3"
-        ));
-    }
-    let tensors = reader.size()?;
-    let metadata = reader.size()?;
+    let mut reader = Reader {
+        rest: data,
+        length: data.len(),
+    };
+    let (tensors, metadata) = header::prefix(&mut reader).map_err(|error| error.to_string())?;
     let mut alignment = 32usize;
     let mut quantization_version = None;
     let mut keys = HashSet::new();
@@ -152,9 +123,8 @@ pub(super) fn parse_with_metadata(
     for _ in 0..tensors {
         let key = reader.string()?;
         let rank = reader.u32()?;
-        if !(1..=4).contains(&rank) {
-            return Err(format!("GGUF tensor {key:?} has invalid rank {rank}"));
-        }
+        header::validate_rank(rank)
+            .map_err(|_| format!("GGUF tensor {key:?} has invalid rank {rank}"))?;
         let mut dims = (0..rank)
             .map(|_| reader.size())
             .collect::<Result<Vec<_>, _>>()?;
@@ -245,7 +215,7 @@ pub(super) fn parse_with_metadata(
             || entry
                 .offset
                 .checked_add(entry.len)
-                .is_none_or(|e| e > data.len())
+                .is_none_or(|e| e > file_len)
         {
             return Err(format!(
                 "GGUF tensor {key:?} overlaps or extends beyond the file"

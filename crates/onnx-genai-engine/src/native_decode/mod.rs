@@ -33,7 +33,12 @@ use hidden::NativeHidden;
 mod kv_commit;
 mod load;
 mod paged_gqa;
+mod parameter_bindings;
 mod request_bindings;
+pub(crate) use parameter_bindings::{
+    NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
+};
+pub(crate) use request_bindings::NativeParameterBindingCheckpoint;
 pub use request_bindings::{
     NativeConditioningIdentity, NativeRequestBindingScope, NativeRequestBindings,
     NativeRequestInputValues,
@@ -135,6 +140,9 @@ pub struct NativeDecodeSession {
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
     request_bindings: Option<NativeRequestBindings>,
+    // These ports are factory-created alongside this exact lowered graph.
+    // Their names alone never grant public routed-input override permission.
+    parameter_inputs: Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
     conditioning_identity: Option<NativeConditioningIdentity>,
     logits: String,
     hidden_output: Option<String>,

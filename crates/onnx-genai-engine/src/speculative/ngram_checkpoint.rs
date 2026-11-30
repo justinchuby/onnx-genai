@@ -1,24 +1,47 @@
 //! A sealed algorithm checkpoint is provisional until its physical turn commits.
-use super::checkpoint::MapCheckpoint;
+use super::ngram_map::checkpoint::MapCheckpoint;
+use super::ngram_mod::checkpoint::ModCheckpoint;
+
+/// The algorithm is part of the checkpoint identity. A modulo table must never
+/// be interpreted as a map table when a request changes strategy.
+#[derive(Clone)]
+pub(crate) enum NgramCheckpoint {
+    Map(MapCheckpoint),
+    Mod(ModCheckpoint),
+}
+impl NgramCheckpoint {
+    pub(crate) fn as_map(&self) -> Option<&MapCheckpoint> {
+        match self {
+            Self::Map(state) => Some(state),
+            Self::Mod(_) => None,
+        }
+    }
+    pub(crate) fn as_mod(&self) -> Option<&ModCheckpoint> {
+        match self {
+            Self::Mod(state) => Some(state),
+            Self::Map(_) => None,
+        }
+    }
+}
 use crate::engine::{NativeCommittedTurn, NativeTurnOutputAuthority};
 use crate::native_decode::NativeLogicalStateIdentity;
 
 /// Prepared state cannot be cloned or installed as a committed session cache.
-pub(crate) struct PreparedMapPublication {
-    checkpoint: MapCheckpoint,
+pub(crate) struct PreparedNgramPublication {
+    checkpoint: NgramCheckpoint,
     authority: NativeTurnOutputAuthority,
 }
 
 /// Immutable cache with an actual successful Native turn in its provenance.
 /// The generation identity prevents reuse after reset or in a sibling session.
 #[derive(Clone)]
-pub(crate) struct CommittedMapCheckpoint {
-    checkpoint: MapCheckpoint,
+pub(crate) struct CommittedNgramCheckpoint {
+    checkpoint: NgramCheckpoint,
     identity: NativeLogicalStateIdentity,
     physical_origin: std::sync::Arc<()>,
 }
-impl PreparedMapPublication {
-    pub(crate) fn new(checkpoint: MapCheckpoint, authority: NativeTurnOutputAuthority) -> Self {
+impl PreparedNgramPublication {
+    pub(crate) fn new(checkpoint: NgramCheckpoint, authority: NativeTurnOutputAuthority) -> Self {
         Self {
             checkpoint,
             authority,
@@ -28,27 +51,27 @@ impl PreparedMapPublication {
     pub(crate) fn commit(
         self,
         physical: &NativeCommittedTurn,
-    ) -> anyhow::Result<CommittedMapCheckpoint> {
+    ) -> anyhow::Result<CommittedNgramCheckpoint> {
         let identity = self.authority.logical_identity();
         anyhow::ensure!(
             self.authority.matches(physical),
-            "n-gram map checkpoint for Native session {} generation {} belongs to another physical turn; commit its exact admitted Native participant before publishing the map",
+            "n-gram checkpoint for Native session {} generation {} belongs to another physical turn; commit its exact admitted Native participant before publishing the proposer state",
             identity.session_id,
             identity.generation
         );
-        Ok(CommittedMapCheckpoint {
+        Ok(CommittedNgramCheckpoint {
             checkpoint: self.checkpoint,
             identity,
             physical_origin: self.authority.physical_origin().clone(),
         })
     }
 }
-impl CommittedMapCheckpoint {
+impl CommittedNgramCheckpoint {
     pub(crate) fn matching_checkpoint(
         &self,
         identity: NativeLogicalStateIdentity,
         native: &crate::native_decode::NativeDecodeSession,
-    ) -> Option<&MapCheckpoint> {
+    ) -> Option<&NgramCheckpoint> {
         (self.identity == identity
             && std::sync::Arc::ptr_eq(&self.physical_origin, native.physical_output_origin()))
         .then_some(&self.checkpoint)
@@ -75,7 +98,7 @@ mod tests {
             },
         )
     }
-    fn checkpoint() -> anyhow::Result<MapCheckpoint> {
+    fn checkpoint() -> anyhow::Result<NgramCheckpoint> {
         let scope = ProcessorAllocationScope::standalone(4 * 1024 * 1024);
         let history = TokenIds::copy_from_slices(
             scope.clone(),
@@ -89,7 +112,9 @@ mod tests {
             crate::NgramDraftWidth::new(2)?,
             crate::NgramMapMinHits::new(1)?,
         ));
-        WorkingMap::new(config, scope, 32, history.clone())?.seal(history)
+        WorkingMap::new(config, scope, 32, history.clone())?
+            .seal(history)
+            .map(NgramCheckpoint::Map)
     }
 
     #[test]
@@ -97,7 +122,7 @@ mod tests {
         let mut engine = engine()?;
         let own = engine.admit_native_cursor_test_turn()?;
         let identity = own.output_authority().logical_identity();
-        let staged = PreparedMapPublication::new(checkpoint()?, own.output_authority().clone());
+        let staged = PreparedNgramPublication::new(checkpoint()?, own.output_authority().clone());
         let unrelated = engine.admit_native_cursor_test_turn()?;
         let error = staged
             .commit(&unrelated.commit()?)
@@ -114,22 +139,22 @@ mod tests {
         )?;
         assert!(
             engine.native_sessions[&identity.session_id]
-                .ngram_map
+                .ngram_checkpoint
                 .is_none()
         );
 
         let retry = engine.admit_native_cursor_test_turn()?;
-        let staged = PreparedMapPublication::new(checkpoint()?, retry.output_authority().clone());
+        let staged = PreparedNgramPublication::new(checkpoint()?, retry.output_authority().clone());
         let committed = staged.commit(&retry.commit()?)?;
         engine
             .native_sessions
             .get_mut(&identity.session_id)
             .unwrap()
-            .ngram_map = Some(committed);
+            .ngram_checkpoint = Some(committed);
         let native = engine.native_session.as_ref().unwrap();
         assert!(
             engine.native_sessions[&identity.session_id]
-                .ngram_map
+                .ngram_checkpoint
                 .as_ref()
                 .unwrap()
                 .matching_checkpoint(identity, native)
@@ -142,12 +167,13 @@ mod tests {
     fn ngram_map_committed_cache_rejects_other_sessions_decoders_and_reset_generations()
     -> anyhow::Result<()> {
         fn send_sync<T: Send + Sync>() {}
-        send_sync::<CommittedMapCheckpoint>();
+        send_sync::<CommittedNgramCheckpoint>();
         let mut engine = engine()?;
         let sibling = engine.create_session()?;
         let turn = engine.admit_native_cursor_test_turn()?;
         let identity = turn.output_authority().logical_identity();
-        let candidate = PreparedMapPublication::new(checkpoint()?, turn.output_authority().clone());
+        let candidate =
+            PreparedNgramPublication::new(checkpoint()?, turn.output_authority().clone());
         let committed = candidate.commit(&turn.commit()?)?;
         let native = engine.native_session.as_ref().unwrap();
         assert!(committed.matching_checkpoint(identity, native).is_some());
@@ -183,11 +209,11 @@ mod tests {
             .native_sessions
             .get_mut(&identity.session_id)
             .unwrap()
-            .ngram_map = Some(committed);
+            .ngram_checkpoint = Some(committed);
         engine.reset_session(identity.session_id)?;
         assert!(
             engine.native_sessions[&identity.session_id]
-                .ngram_map
+                .ngram_checkpoint
                 .is_none()
         );
         assert_eq!(

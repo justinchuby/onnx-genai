@@ -34,7 +34,16 @@ fn strategy_arguments(strategy: &str) -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
-    if strategy != "none" {
+    if strategy == "ngram-mod" {
+        arguments.extend([
+            "--spec-ngram-mod-n-match".into(),
+            "1".into(),
+            "--spec-ngram-mod-n-min".into(),
+            "0".into(),
+            "--spec-ngram-mod-n-max".into(),
+            "2".into(),
+        ]);
+    } else if strategy != "none" {
         assert!(["ngram-simple", "ngram-map-k", "ngram-map-k4v"].contains(&strategy));
         arguments.extend([
             format!("--spec-{strategy}-size-n"),
@@ -92,7 +101,13 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
     )
     .unwrap();
     for stream in [false, true] {
-        for strategy in ["none", "ngram-simple", "ngram-map-k", "ngram-map-k4v"] {
+        for strategy in [
+            "none",
+            "ngram-simple",
+            "ngram-map-k",
+            "ngram-map-k4v",
+            "ngram-mod",
+        ] {
             let router = router(root.path(), strategy);
             let response = router
                 .clone()
@@ -122,6 +137,9 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
                 assert_eq!(details["min_hits"], 1);
                 assert_eq!(details["effective_u16_min_hits"], 1);
                 assert_eq!(details["uses_min_hits"], strategy == "ngram-map-k4v");
+            }
+            if strategy == "ngram-mod" {
+                assert_modulo_properties(&properties);
             }
             for native in [false, true] {
                 let body = if native {
@@ -193,7 +211,13 @@ async fn actual_ngram_flags_select_native_speculative_buffered_and_sse_without_w
     // Real non-neutral processing must stay on the ordinary path even at
     // temperature zero. A blanket argmax shortcut would emit tok22 instead.
     for stream in [false, true] {
-        for strategy in ["none", "ngram-simple", "ngram-map-k", "ngram-map-k4v"] {
+        for strategy in [
+            "none",
+            "ngram-simple",
+            "ngram-map-k",
+            "ngram-map-k4v",
+            "ngram-mod",
+        ] {
             let response=router(root.path(),strategy).oneshot(Request::post("/v1/chat/completions")
                 .header(header::CONTENT_TYPE,"application/json")
                 .body(Body::from(json!({"model":"ngram","messages":[{"role":"user","content":"tok22 tok22 tok22 tok22 tok22 tok22"}],"max_tokens":3,"temperature":0,"stream":stream,"timings_per_token":true,"logit_bias":{"23":100.0}}).to_string())).unwrap()).await.unwrap();
@@ -235,7 +259,7 @@ async fn native_ngram_map_parallel_owners_preserve_distinct_token_histories_and_
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
     )
     .unwrap();
-    for strategy in ["ngram-map-k", "ngram-map-k4v"] {
+    for strategy in ["ngram-map-k", "ngram-map-k4v", "ngram-mod"] {
         let config = Flags::try_parse_from(strategy_arguments(strategy))
             .unwrap()
             .engine
@@ -269,6 +293,9 @@ async fn native_ngram_map_parallel_owners_preserve_distinct_token_histories_and_
             props["default_generation_settings"]["params"]["speculative.types"],
             strategy
         );
+        if strategy == "ngram-mod" {
+            assert_modulo_properties(&props);
+        }
         let make_request = |slot: usize| {
             let prompt = cycle
                 .iter()
@@ -346,7 +373,7 @@ async fn native_ngram_tcp_sse_publishes_before_completion_and_disconnect_preserv
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_ngram_map_tcp_disconnect_preserves_real_committed_prefix_and_retry() {
-    for strategy in ["ngram-map-k", "ngram-map-k4v"] {
+    for strategy in ["ngram-map-k", "ngram-map-k4v", "ngram-mod"] {
         assert_tcp_stream_disconnect(strategy).await;
     }
 }
@@ -655,4 +682,20 @@ async fn default_metadata_mtp_http_stream_stays_plain_and_explicit_none_disables
             }
         }
     }
+}
+
+fn assert_modulo_properties(properties: &Value) {
+    let details = &properties["nxrt_capabilities"]["speculation"];
+    assert_eq!(details["type"], "ngram-mod");
+    assert_eq!(details["n_match"], 1);
+    assert_eq!(details["n_min"], 0);
+    assert_eq!(details["n_max"], 2);
+    assert_eq!(details["table_entries"], 4_194_304);
+    assert_eq!(details["table_payload_bytes"], 16_777_216);
+    assert_eq!(details["cache_scope"], "native-logical-session");
+    assert_eq!(
+        details["verification_requirements"],
+        json!({"greedy":true,"per_position_logits":true,
+            "logit_transforms":false,"constraints":false,"logprobs":false})
+    );
 }

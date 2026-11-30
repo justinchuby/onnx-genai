@@ -47,8 +47,10 @@ provenance fields can be present; a `general.architecture` label does not choose
 or construct an executable graph. The package author owns the exact source-to-
 graph mapping, including feature ordering.
 DoRA/aLoRA, other quantized formats, arbitrary embedding/norm
-adapters, automatic target/base-model discovery and device-fused execution
-remain unsupported. This is not bare-GGUF model import.
+adapters, base-model architecture discovery and device-fused execution
+remain unsupported. Ordinary Native CPU target discovery has its separate
+[metadata/topology-backed contract](AUTOMATIC_LORA_TARGETS.md); unsupported
+fused/composite targets still need an implemented explicit contract. This is not bare-GGUF model import.
 
 Native unity-scale tests cover all three storage types, independently calculated
 rank-two signed/zero row outputs, zero/missing header cache changes and rejection
@@ -64,8 +66,8 @@ provides explicit F32/F16/BF16 output formats. These references describe the for
 they do not establish parity with every upstream model or its float rounding.
 
 Loading reuses the same GGUF parser as graph initializer binding. File parsing,
-normalized live factors and transient copies retain governed leases before
-allocation. The loaded whole-container SHA-256 and byte length participate in
+normalized live factors retain governed leases before allocation. Binary
+factor vectors transfer into the cache without duplicating their backing. The loaded whole-container SHA-256 and byte length participate in
 cache planning. Each cached activation rechecks the actual file with an 8 KiB
 governed streaming scratch buffer; changing embedded alpha or factor bytes
 requires restoring the immutable source or reloading a new adapter version.
@@ -193,7 +195,7 @@ cache integrity, exact geometry/encoding/version/span, nonfinite rejection and
 real staging denial/retry. The Native HTTP K-factor case preserves catalogue,
 selection, generation and independent raw embedding goldens. These definitions
 require actual final-revision execution; other executable packed encodings,
-device-fused computation, automatic target discovery and broader source/model
+device-fused computation, unproved target semantics and broader source/model
 acceptance remain open.
 
 ### Signed static alpha

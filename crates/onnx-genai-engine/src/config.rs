@@ -1,8 +1,12 @@
 //! Public generation API types and configuration.
 
 mod ngram_map;
+mod ngram_mod;
 pub use ngram_map::{
     NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits,
+};
+pub use ngram_mod::{
+    NgramModConfig, NgramModMatchWidth, NgramModMaximumDraft, NgramModMinimumDraft,
 };
 
 use crate::logits::{LogitBias, StopSequence, TokenId};
@@ -505,6 +509,8 @@ pub enum SpeculativeMode {
     NgramSimple(NgramSimpleConfig),
     /// Stateful pinned llama.cpp map-k/map-k4v self-speculation on Native.
     NgramMap(NgramMapConfig),
+    /// Stateful pinned llama.cpp modulo-table self-speculation on Native.
+    NgramMod(NgramModConfig),
     /// Propose from a target hidden state with an external MTP head.
     Mtp(MtpConfig),
     /// Propose autoregressively from fused low/middle/high target hidden states.

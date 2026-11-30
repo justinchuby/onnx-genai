@@ -4,7 +4,12 @@
 //! model-free prompt lookup. All sources feed the same target verification,
 //! longest-prefix acceptance, correction-token, and KV rewind path.
 
+#[cfg(feature = "native-backend")]
+pub(crate) mod ngram_checkpoint;
+#[cfg(any(feature = "native-backend", test))]
 pub(crate) mod ngram_map;
+#[cfg(any(feature = "native-backend", test))]
+pub(crate) mod ngram_mod;
 
 use crate::logits_batch::{LogitsBatch, LogitsRow};
 
@@ -1820,7 +1825,7 @@ impl Engine {
             SpeculativeMode::DraftModel => self.draft.is_some(),
             SpeculativeMode::PromptLookup { ngram, max_tokens } => ngram > 0 && max_tokens > 0,
             SpeculativeMode::NgramSimple(_) => true,
-            SpeculativeMode::NgramMap(_) => true,
+            SpeculativeMode::NgramMap(_) | SpeculativeMode::NgramMod(_) => true,
             SpeculativeMode::Mtp(config) => {
                 self.mtp.as_ref().is_some_and(|mtp| mtp.config == config)
             }
@@ -2202,6 +2207,9 @@ impl Engine {
         let draft_width = match speculative_mode {
             SpeculativeMode::PromptLookup { max_tokens, .. } => *max_tokens,
             SpeculativeMode::NgramSimple(config) => config.size_m() + 1,
+            SpeculativeMode::NgramMod(_) => anyhow::bail!(
+                "ngram-mod requires the Native committed proposer; select --backend native or disable ngram-mod for the ORT reference path"
+            ),
             SpeculativeMode::NgramMap(config) => anyhow::bail!(
                 "{} requires the Native committed proposer; select --backend native or disable map speculation for the ORT reference path", config.kind().as_str()
             ),
@@ -2386,6 +2394,9 @@ impl Engine {
             SpeculativeMode::PromptLookup { ngram, max_tokens } => {
                 NgramProposer::new(*ngram, *max_tokens)?.propose(&proposer_context)?
             }
+            SpeculativeMode::NgramMod(_) => anyhow::bail!(
+                "ngram-mod requires the Native committed proposer; select --backend native or disable ngram-mod for the ORT reference path"
+            ),
             SpeculativeMode::NgramMap(config) => anyhow::bail!(
                 "{} cannot use the ORT proposer transaction; select --backend native or disable map speculation",
                 config.kind().as_str()
@@ -4289,6 +4300,7 @@ mod tests {
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
             SpeculativeMode::NgramSimple(_) => "ngram-simple",
             SpeculativeMode::NgramMap(_) => "ngram-map",
+            SpeculativeMode::NgramMod(_) => "ngram-mod",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "mtp");
@@ -4313,6 +4325,7 @@ mod tests {
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
             SpeculativeMode::NgramSimple(_) => "ngram-simple",
             SpeculativeMode::NgramMap(_) => "ngram-map",
+            SpeculativeMode::NgramMod(_) => "ngram-mod",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "eagle3");

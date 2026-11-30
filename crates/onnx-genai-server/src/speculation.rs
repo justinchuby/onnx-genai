@@ -1,5 +1,7 @@
 //! Small owner-resolved wire metadata; no cloned model paths or proposer state.
-use onnx_genai_engine::{NgramMapConfig, NgramMapKind, NgramSimpleConfig, SpeculativeMode};
+use onnx_genai_engine::{
+    NgramMapConfig, NgramMapKind, NgramModConfig, NgramSimpleConfig, SpeculativeMode,
+};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +11,7 @@ pub(crate) enum ResolvedSpeculation {
     PromptLookup,
     NgramSimple(NgramSimpleConfig),
     NgramMap(NgramMapConfig),
+    NgramMod(NgramModConfig),
     DraftMtp,
     DraftEagle3,
 }
@@ -20,6 +23,7 @@ impl ResolvedSpeculation {
             SpeculativeMode::PromptLookup { .. } => Self::PromptLookup,
             SpeculativeMode::NgramSimple(config) => Self::NgramSimple(*config),
             SpeculativeMode::NgramMap(config) => Self::NgramMap(*config),
+            SpeculativeMode::NgramMod(config) => Self::NgramMod(*config),
             SpeculativeMode::Mtp(_) => Self::DraftMtp,
             SpeculativeMode::Eagle3(_) => Self::DraftEagle3,
         }
@@ -31,6 +35,7 @@ impl ResolvedSpeculation {
             Self::PromptLookup => "prompt-lookup",
             Self::NgramSimple(_) => "ngram-simple",
             Self::NgramMap(config) => config.kind().as_str(),
+            Self::NgramMod(_) => "ngram-mod",
             Self::DraftMtp => "draft-mtp",
             Self::DraftEagle3 => "draft-eagle3",
         }
@@ -49,6 +54,16 @@ impl ResolvedSpeculation {
             value["min_hits"] = json!(config.min_hits().authored());
             value["effective_u16_min_hits"] = json!(config.min_hits().effective());
             value["uses_min_hits"] = json!(config.kind() == NgramMapKind::KeyFourValues);
+        }
+        if let Self::NgramMod(config) = self {
+            value["n_match"] = json!(config.key_width().get());
+            value["n_min"] = json!(config.minimum_draft().get());
+            value["n_max"] = json!(config.maximum_draft().get());
+            value["table_entries"] = json!(NgramModConfig::TABLE_ENTRIES);
+            value["table_payload_bytes"] = json!(NgramModConfig::TABLE_PAYLOAD_BYTES);
+            value["cache_scope"] = json!("native-logical-session");
+        }
+        if matches!(self, Self::NgramMap(_) | Self::NgramMod(_)) {
             value["verification_requirements"] = json!({"greedy":true,"per_position_logits":true,
                 "logit_transforms":false,"constraints":false,"logprobs":false});
         }

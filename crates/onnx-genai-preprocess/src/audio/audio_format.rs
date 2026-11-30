@@ -51,6 +51,14 @@ impl<'a> AudioFormat<'a> {
     pub(super) fn format_info(&self) -> &FormatInfo {
         self.reader().format_info()
     }
+    pub(super) fn opus_timeline(
+        &self,
+    ) -> Option<std::sync::Arc<onnx_genai_symphonia_isomp4::OpusTimeline>> {
+        match self {
+            Self::Mp4 { reader, .. } => reader.opus_timeline(),
+            Self::Standard(_) => None,
+        }
+    }
     pub(super) fn next_packet(&mut self) -> Result<Option<AudioPacket>> {
         match self {
             Self::Standard(reader) => reader.next_packet().map(|p| p.map(AudioPacket::Standard)),

@@ -163,6 +163,19 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
         errors.extend(error.errors);
     }
     if let Some(service) = &metadata.adapters {
+        if (matches!(
+            &service.targets,
+            crate::schema::AdapterTargetRequest::Discover { .. }
+        ) || matches!(
+            &service.selection,
+            crate::schema::AdapterSelectionContract::Request { .. }
+        )) && let Err(error) = crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::AutomaticAdapterTargets,
+            "adapters.targets/selection",
+        ) {
+            errors.push(error);
+        }
         let mut gate_alpha = |alpha: Option<f64>, path: &str| {
             if let Some(alpha) = alpha
                 && let Err(error) = crate::version::gate_signed_adapter_alpha(version, alpha, path)
@@ -170,8 +183,14 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
                 errors.push(error);
             }
         };
-        for (index, target) in service.target_manifest.targets.iter().enumerate() {
-            let path = format!("adapters.target_manifest.targets[{index}]");
+        for (index, target) in service
+            .targets
+            .explicit_manifest()
+            .into_iter()
+            .flat_map(|manifest| manifest.targets.iter())
+            .enumerate()
+        {
+            let path = format!("adapters.targets.manifest.targets[{index}]");
             gate_alpha(target.alpha, &format!("{path}.alpha"));
             if let Some(slice) = &target.output_slice {
                 gate_alpha(slice.alpha, &format!("{path}.output_slice.alpha"));
@@ -1770,72 +1789,130 @@ fn validate_adapter_service(
     if service.cache.max_entries == 0 {
         errors.push("adapters.cache.max_entries must be greater than zero".into());
     }
-    if service.selection.max_adapters == 0 {
+    if service.selection.max_adapters() == 0 {
         errors.push("adapters.selection.max_adapters must be greater than zero".into());
     }
     if service.artifacts.is_empty() {
         errors.push("adapters.artifacts must not be empty".into());
     }
-    if let Some(workflow) = workflow {
-        validate_adapter_selection_input(
-            workflow,
-            &service.selection.segments,
-            "int64",
-            2,
-            Some(service.selection.max_adapters),
-            Some(crate::schema::RuntimeInputRole::AdapterSegments),
-            "segments",
-            errors,
-        );
-        validate_adapter_selection_input(
-            workflow,
-            &service.selection.adapter_counts,
-            "int64",
-            1,
-            None,
-            Some(crate::schema::RuntimeInputRole::AdapterCounts),
-            "adapter_counts",
-            errors,
-        );
-        validate_adapter_selection_input(
-            workflow,
-            &service.selection.scales,
-            "float32",
-            2,
-            Some(service.selection.max_adapters),
-            Some(crate::schema::RuntimeInputRole::AdapterScales),
-            "scales",
-            errors,
-        );
-        if let Some(active) = &service.selection.active {
+    if let Some(selection) = service.selection.workflow_ports() {
+        if let Some(workflow) = workflow {
             validate_adapter_selection_input(
                 workflow,
-                active,
-                "bool",
-                1,
-                None,
-                Some(crate::schema::RuntimeInputRole::AdapterActive),
-                "active",
+                &selection.segments,
+                "int64",
+                2,
+                Some(selection.max_adapters),
+                Some(crate::schema::RuntimeInputRole::AdapterSegments),
+                "segments",
                 errors,
             );
-        }
-    } else {
-        for (field, value) in [
-            ("segments", service.selection.segments.as_str()),
-            ("adapter_counts", service.selection.adapter_counts.as_str()),
-            ("scales", service.selection.scales.as_str()),
-        ] {
-            if value.trim().is_empty() {
-                errors.push(format!("adapters.selection.{field} must not be empty"));
+            validate_adapter_selection_input(
+                workflow,
+                &selection.adapter_counts,
+                "int64",
+                1,
+                None,
+                Some(crate::schema::RuntimeInputRole::AdapterCounts),
+                "adapter_counts",
+                errors,
+            );
+            validate_adapter_selection_input(
+                workflow,
+                &selection.scales,
+                "float32",
+                2,
+                Some(selection.max_adapters),
+                Some(crate::schema::RuntimeInputRole::AdapterScales),
+                "scales",
+                errors,
+            );
+            if let Some(active) = &selection.active {
+                validate_adapter_selection_input(
+                    workflow,
+                    active,
+                    "bool",
+                    1,
+                    None,
+                    Some(crate::schema::RuntimeInputRole::AdapterActive),
+                    "active",
+                    errors,
+                );
             }
+        } else {
+            for (field, value) in [
+                ("segments", selection.segments.as_str()),
+                ("adapter_counts", selection.adapter_counts.as_str()),
+                ("scales", selection.scales.as_str()),
+            ] {
+                if value.trim().is_empty() {
+                    errors.push(format!("adapters.selection.{field} must not be empty"));
+                }
+            }
+        }
+    }
+    if let crate::schema::AdapterTargetRequest::Discover {
+        component,
+        source_identity,
+        source_storage,
+    } = &service.targets
+    {
+        if component.trim().is_empty() {
+            errors.push("adapters.targets.component must name the exact decoder component".into());
+        }
+        if let Some(workflow) = workflow
+            && !workflow.components.contains_key(component)
+        {
+            errors.push(format!(
+                "adapters.targets.component {component:?} is absent from the declared workflow"
+            ));
+        }
+        if let crate::schema::AdapterSourceParameterIdentity::OriginalParameterNames {
+            metadata_property,
+        } = source_identity
+            && metadata_property.trim().is_empty()
+        {
+            errors.push("adapters.targets.source_identity.metadata_property must be nonempty; declare the importer-provided original-parameter property".into());
+        }
+        if let crate::schema::AdapterSourceParameterStorage::MetadataProperty { metadata_property } =
+            source_storage
+            && metadata_property.trim().is_empty()
+        {
+            errors.push("adapters.targets.source_storage.metadata_property must be nonempty; declare the per-initializer out_in/in_out storage property".into());
+        }
+        if workflow.is_none() && component != "model" {
+            errors
+                .push("adapters.targets.component must be 'model' for bare-model metadata".into());
+        }
+        if !matches!(
+            &service.selection,
+            crate::schema::AdapterSelectionContract::Request { .. }
+        ) {
+            errors.push("runtime adapter discovery requires adapters.selection.kind: request; workflow SSA selection ports are a different execution contract".into());
+        }
+        if service.portable_fallback {
+            errors.push("runtime adapter discovery cannot set portable_fallback; select an executor that resolves and applies the declared target catalogue".into());
+        }
+        if service
+            .artifacts
+            .values()
+            .any(|artifact| !artifact.bindings.is_empty())
+        {
+            errors.push("runtime adapter discovery must not include manual artifact.bindings; preserve source identities so the runtime derives all target bindings".into());
         }
     }
     let mut identities = BTreeSet::new();
     let mut indices = BTreeSet::new();
     let mut manifest_targets = BTreeMap::new();
     let mut resolved_targets = BTreeSet::new();
-    for (index, target) in service.target_manifest.targets.iter().enumerate() {
-        let path = format!("adapters.target_manifest.targets[{index}]");
+    for (index, target) in service
+        .targets
+        .explicit_manifest()
+        .into_iter()
+        .flat_map(|manifest| manifest.targets.iter())
+        .enumerate()
+    {
+        let path = format!("adapters.targets.manifest.targets[{index}]");
         if target.id.trim().is_empty()
             || target.component.trim().is_empty()
             || target.initializer.trim().is_empty()
@@ -1932,8 +2009,12 @@ fn validate_adapter_service(
             _ => {}
         }
     }
-    if service.target_manifest.targets.is_empty() {
-        errors.push("adapters.target_manifest.targets must not be empty".into());
+    if service
+        .targets
+        .explicit_manifest()
+        .is_some_and(|manifest| manifest.targets.is_empty())
+    {
+        errors.push("adapters.targets.manifest.targets must not be empty".into());
     }
     for (name, artifact) in &service.artifacts {
         let path = format!("adapters.artifacts.{name}");
@@ -2064,7 +2145,7 @@ fn validate_adapter_service(
                 ));
             }
         }
-        if artifact.bindings.is_empty() {
+        if artifact.bindings.is_empty() && service.targets.explicit_manifest().is_some() {
             errors.push(format!("{path}.bindings must not be empty"));
         }
         let mut local_targets = BTreeSet::new();
@@ -2096,7 +2177,7 @@ fn validate_adapter_service(
             }
             let Some(target) = manifest_targets.get(&binding.target) else {
                 errors.push(format!(
-                    "{target_path}.target '{}' is absent from adapters.target_manifest",
+                    "{target_path}.target '{}' is absent from adapters.targets.manifest",
                     binding.target
                 ));
                 continue;
@@ -2210,9 +2291,14 @@ fn validate_adapter_service(
         }
         if let (Some(target_component), Some(target_parameter)) =
             (target_component, target_parameter)
-            && !service.target_manifest.targets.iter().any(|target| {
-                target.component == target_component && target.initializer == target_parameter
-            })
+            && !service
+                .targets
+                .explicit_manifest()
+                .into_iter()
+                .flat_map(|manifest| manifest.targets.iter())
+                .any(|target| {
+                    target.component == target_component && target.initializer == target_parameter
+                })
         {
             errors.push(format!(
                 "workflow parameter overlay component '{name}' targets undeclared adapter parameter '{target_component}.{target_parameter}'"

@@ -86,20 +86,23 @@ fn workflow_manifest_rejects_facts_owned_by_schema_and_onnx_artifacts() {
 const MULTIMODAL_ADAPTER_WORKFLOW: &str = r#"
 schema_version: v1.1
 adapters:
-  target_manifest:
-    targets:
-      - id: projection
-        component: decoder
-        initializer: projection
-        layer_index: 0
-        node_name: projection
-        output_name: projection.output
-        activation_dtype: float32
-        input_features: 2
-        output_features: 2
-        rank: 1
-        alpha: 1.0
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: projection
+          component: decoder
+          initializer: projection
+          layer_index: 0
+          node_name: projection
+          output_name: projection.output
+          activation_dtype: float32
+          input_features: 2
+          output_features: 2
+          rank: 1
+          alpha: 1.0
   selection:
+    kind: workflow_ports
     segments: request.adapter_segments
     adapter_counts: request.adapter_counts
     scales: request.adapter_scales
@@ -1240,7 +1243,10 @@ fn every_row_scoped_carrier_survives_batch_compaction() {
 
     // LoRA selection is request-aligned, so it permutes with everything else.
     let adapters = metadata.adapters.as_ref().expect("adapters");
-    let selection = &adapters.selection;
+    let selection = adapters
+        .selection
+        .workflow_ports()
+        .expect("workflow selection ports");
     for input in [&selection.segments, &selection.scales] {
         let contract = &workflow.inputs[input.as_str()].contract;
         assert_eq!(

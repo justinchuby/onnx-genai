@@ -37,6 +37,7 @@ pub enum SpeculationType {
     NgramMapK,
     #[value(name = "ngram-map-k4v")]
     NgramMapK4v,
+    NgramMod,
 }
 
 /// Backend, device and memory-ceiling flags.
@@ -71,6 +72,16 @@ pub struct EngineArgs {
     /// Minimum map-k4v continuation hits; values above 65535 wrap as upstream uint16 (default: 1).
     #[arg(long, overrides_with = "spec_ngram_map_k4v_min_hits", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
     pub spec_ngram_map_k4v_min_hits: Option<u32>,
+
+    /// ngram-mod lookup width (default: 24).
+    #[arg(long, overrides_with = "spec_ngram_mod_n_match", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_mod_n_match: Option<u16>,
+    /// Minimum continuation before an early lookup miss; zero is valid (default: 48).
+    #[arg(long, overrides_with = "spec_ngram_mod_n_min", value_parser = clap::value_parser!(u16).range(0..=1024))]
+    pub spec_ngram_mod_n_min: Option<u16>,
+    /// Maximum continuation length; zero disables draft work (default: 64).
+    #[arg(long, overrides_with = "spec_ngram_mod_n_max", value_parser = clap::value_parser!(u16).range(0..=1024))]
+    pub spec_ngram_mod_n_max: Option<u16>,
 
     /// Decoder backend: native by default; ort/auto are reference test modes.
     #[arg(
@@ -228,9 +239,15 @@ impl EngineArgs {
             self.spec_ngram_map_k4v_size_m.unwrap_or(48),
             self.spec_ngram_map_k4v_min_hits.unwrap_or(1),
         )?;
+        let modulo = onnx_genai_engine::NgramModConfig::new(
+            onnx_genai_engine::NgramModMatchWidth::new(self.spec_ngram_mod_n_match.unwrap_or(24))?,
+            onnx_genai_engine::NgramModMinimumDraft::new(self.spec_ngram_mod_n_min.unwrap_or(48))?,
+            onnx_genai_engine::NgramModMaximumDraft::new(self.spec_ngram_mod_n_max.unwrap_or(64))?,
+        );
         config.auto_enable_mtp = !matches!(self.spec_type, Some(SpeculationType::None));
         config.speculative_mode = match self.spec_type {
             None | Some(SpeculationType::None) => onnx_genai_engine::SpeculativeMode::None,
+            Some(SpeculationType::NgramMod) => onnx_genai_engine::SpeculativeMode::NgramMod(modulo),
             Some(SpeculationType::NgramSimple) => {
                 onnx_genai_engine::SpeculativeMode::NgramSimple(simple)
             }
@@ -314,6 +331,64 @@ mod tests {
     struct NgramCli {
         #[command(flatten)]
         engine: EngineArgs,
+    }
+    #[test]
+    fn pinned_modulo_flags_keep_zero_inverted_limits_and_last_scalar() -> anyhow::Result<()> {
+        use clap::Parser;
+        let default = NgramCli::try_parse_from(["test", "--spec-type", "ngram-mod"])?;
+        let onnx_genai_engine::SpeculativeMode::NgramMod(config) =
+            default.engine.to_config()?.speculative_mode
+        else {
+            panic!("actual modulo flag must select its execution configuration");
+        };
+        assert_eq!(config, onnx_genai_engine::NgramModConfig::default());
+        let parsed = NgramCli::try_parse_from([
+            "test",
+            "--spec-type",
+            "ngram-mod",
+            "--spec-ngram-mod-n-match",
+            "1",
+            "--spec-ngram-mod-n-match",
+            "1024",
+            "--spec-ngram-mod-n-min",
+            "1024",
+            "--spec-ngram-mod-n-max",
+            "0",
+        ])?;
+        let onnx_genai_engine::SpeculativeMode::NgramMod(config) =
+            parsed.engine.to_config()?.speculative_mode
+        else {
+            panic!("actual modulo flags must retain their typed configuration");
+        };
+        assert_eq!(config.key_width().get(), 1024);
+        assert_eq!(config.minimum_draft().get(), 1024);
+        assert_eq!(config.maximum_draft().get(), 0);
+        let inactive = NgramCli::try_parse_from(["test", "--spec-ngram-mod-n-min", "0"])?;
+        assert_eq!(
+            inactive.engine.to_config()?.speculative_mode,
+            onnx_genai_engine::SpeculativeMode::None
+        );
+        for (flag, value) in [
+            ("--spec-ngram-mod-n-match", "0"),
+            ("--spec-ngram-mod-n-match", "1025"),
+            ("--spec-ngram-mod-n-min", "1025"),
+            ("--spec-ngram-mod-n-max", "1025"),
+            ("--spec-ngram-mod-n-max", "-1"),
+        ] {
+            assert!(
+                NgramCli::try_parse_from(["test", flag, value]).is_err(),
+                "{flag}={value}"
+            );
+        }
+        let bypassed = EngineArgs {
+            spec_ngram_mod_n_match: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            bypassed.to_config().is_err(),
+            "programmatic inactive fields remain validated"
+        );
+        Ok(())
     }
     #[test]
     fn pinned_ngram_map_flags_keep_typed_domains_defaults_wrap_and_inactive_parameters()

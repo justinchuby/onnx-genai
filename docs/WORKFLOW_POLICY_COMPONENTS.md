@@ -602,31 +602,33 @@ workflow steps or `run_once` nodes. Composite packages reference request SSA inp
 
 ```yaml
 adapters:
-  target_manifest:
-    targets:
-      - id: decoder.layers.0.q_proj
-        component: decoder
-        initializer: layers.0.attention.q_proj.weight
-        layer_index: 0
-        node_name: /model/layers.0/attention/q_proj/MatMul
-        output_name: layers.0.attention.q_proj.output
-        activation_dtype: float16
-        input_features: 4096
-        output_features: 4096
-        rank: 8
-        alpha: 16.0
-        output_slice:                # optional resolved fused-output range
-          role: query
-          offset: 0
-          width: 4096
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: decoder.layers.0.q_proj
+          component: decoder
+          initializer: layers.0.attention.q_proj.weight
+          layer_index: 0
+          node_name: /model/layers.0/attention/q_proj/MatMul
+          output_name: layers.0.attention.q_proj.output
+          activation_dtype: float16
+          input_features: 4096
+          output_features: 4096
           rank: 8
           alpha: 16.0
-        graph_inputs:                 # Phase-1 portable graph-native seam
-          a: lora.layers.0.q_proj.a
-          b: lora.layers.0.q_proj.b
-          scale: lora.layers.0.q_proj.scale # optional dynamic scale
-  discovery_fallback: disabled        # or tooling_only; execution never guesses
+          output_slice:                # optional resolved fused-output range
+            role: query
+            offset: 0
+            width: 4096
+            rank: 8
+            alpha: 16.0
+          graph_inputs:                 # Phase-1 portable graph-native seam
+            a: lora.layers.0.q_proj.a
+            b: lora.layers.0.q_proj.b
+            scale: lora.layers.0.q_proj.scale # optional dynamic scale
   selection:
+    kind: workflow_ports
     segments: request.lora_segments    # int64[batch,max_adapters]
     adapter_counts: request.lora_counts # int64[batch]
     scales: request.lora_scales        # float32[batch,max_adapters]
@@ -666,6 +668,26 @@ adapters:
           weight_key: layers.0.attention.q_proj
 ```
 
+### Runtime target discovery intent (schema v1.22)
+
+`targets.kind: discover` declares an unresolved source contract, with the exact decoder
+`component`, `source_identity` (`exact_initializer_names` or
+`original_parameter_names` with a named metadata property), and `source_storage`
+(`out_in`, `in_out`, or a named per-initializer `metadata_property`). The storage
+property must state `out_in` or `in_out`; it does not authorize an inference from
+matrix dimensions, module suffixes, or model identity. Source names can match
+unchanged initializer names only when the chosen original-name property is absent.
+Conflicting or ambiguous provenance is an error.
+
+Discovery uses `selection.kind: request` with `max_adapters`, with no fabricated
+workflow SSA ports, manual artifact bindings, or portable fallback. Accepting
+this metadata is separate from admitting an executor. Execution requires a
+separately resolved catalogue tied to the loaded graph, its ordinary linear
+uses, actual private factor ports, and physical owner. An executor that cannot
+prove those contracts must refuse the package; it must not expose the authored
+request as an executable target manifest. Explicit workflows retain
+`targets.kind: explicit` and `selection.kind: workflow_ports`.
+
 ### Durable contract integrated from PRs #318 and #374
 
 This matrix audits Phase 1 at `813a9b53` and Phase 2 at `326fddcf`.
@@ -678,7 +700,7 @@ This matrix audits Phase 1 at `813a9b53` and Phase 2 at `326fddcf`.
 | ORT FlatBuffer loader | #374 `engine/lora/format.rs::load_onnx_adapter` and `adapter_schema.fbs` | **Reuse ABI, separate implementation** | `AdapterWeightFormat::OrtGenai` maps to upstream `TORT` version 1; Mobius may emit PEFT instead |
 | Canonical loaded artifact | #318/#374 `engine/lora/format.rs::LoadedAdapter`, `LoadedAdapterModule` | **Adapt** | all declared source formats normalize to `AdapterArtifact` + manifest-keyed `AdapterTargetBinding`; format-specific names never reach execution planning |
 | Phase-1 delta branch | #318 `runtime-session/lora_inject.rs::inject`, `LoraInjection`, `OverrideFeed` | **Reuse** | manifest `graph_inputs.a/b` identifies overridable optional inputs; base-only binds neither input and remains bit-identical |
-| Graph discovery | #318 `build_manifest`; #374 declared-primary `build_manifest(..., declared_manifest)` | **Adapt** | `target_manifest` is authoritative; `discovery_fallback: tooling_only` permits importer/load tooling to produce it, never runtime execution guessing |
+| Graph discovery | #318 `build_manifest`; #374 declared-primary `build_manifest(..., declared_manifest)` | **Adapt** | `targets.kind: explicit` carries authored mappings; `targets.kind: discover` is unresolved intent requiring a separately proved runtime catalogue, never model-name or shape guessing |
 | Per-row routing | #374 `GroupedLoraInjection.segments_input`, `NativeBatchedDecodeSession::set_lora_routes` | **Adapt** | `selection.segments[B,K]` is the Phase-2 segment ID generalized to ordered K-way composition and carried with semantic slot ID+epoch |
 | Adapter/module alignment | #374 `inject_grouped_multi` / `AdapterModuleSetMismatch` | **Reuse invariant** | artifacts bind stable target IDs from one manifest; missing targets contribute zero, duplicate target bindings fail, and every referenced target must resolve |
 | Paged pool and budget | #374 `LoraWeightPool`, `BudgetedLoraPool`, shared `ByteBudget`, `LoraPoolRegistration` | **Reuse, separate implementation** | metadata keeps cache/budget-independent lifecycle policy; pool, registry teardown, and device residency remain generic runtime PR surfaces |

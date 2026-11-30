@@ -105,6 +105,11 @@ pub struct Value {
     /// Optional name (graph inputs/outputs and initializers are named; interior
     /// SSA values may be anonymous).
     pub name: Option<String>,
+    /// ONNX ValueInfo metadata, independent of inferred type/shape facts.
+    pub metadata_props: Vec<crate::onnx::StringStringEntryProto>,
+    /// ONNX TensorProto metadata attached to this initializer. Keeping its
+    /// original owner location preserves source identity through round trips.
+    pub initializer_metadata_props: Vec<crate::onnx::StringStringEntryProto>,
     /// Full declared ONNX type, before tensor inference. This retains recursive
     /// containers, opaque types, denotations and absent rank/dimension fields.
     /// `dtype`/`shape` below are tensor inference facts, not substitutes for this
@@ -134,6 +139,8 @@ impl Value {
         Self {
             id,
             name: None,
+            metadata_props: Vec::new(),
+            initializer_metadata_props: Vec::new(),
             declared_type: None,
             dtype,
             shape,

@@ -105,7 +105,11 @@
         "generic_metrics_cancel_http",
         "generic_metrics_recurrent_actual",
         "generic_metrics_stateless_actual",
-        "generic_metrics_target_row_taint"
+        "generic_metrics_target_row_taint",
+        "jinja_replace_count",
+        "jinja_replace_arguments",
+        "jinja_replace_bool",
+        "jinja_replace_filter"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -175,7 +179,12 @@
         "replay_reader_server_configuration",
         "generic_metrics_abort_rates",
         "generic_metrics_bad_output_http",
-        "generic_metrics_cancel_http"
+        "generic_metrics_cancel_http",
+        "ngram_mod_clone_quota",
+        "ngram_mod_clone_preflight",
+        "ngram_mod_callback_commit",
+        "ngram_mod_pressure",
+        "ngram_mod_http_disconnect"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -458,7 +467,20 @@
         "ngram_map_cli_config",
         "ngram_map_http_cancel",
         "ngram_map_http_owners",
-        "ngram_map_native_quota"
+        "ngram_map_native_quota",
+        "ngram_mod_cpp_oracle",
+        "ngram_mod_cli",
+        "ngram_mod_switch",
+        "ngram_mod_clone_quota",
+        "ngram_mod_clone_preflight",
+        "ngram_mod_callback_commit",
+        "ngram_mod_reset_zero",
+        "ngram_mod_ort_refusal",
+        "ngram_mod_pressure",
+        "ngram_mod_http",
+        "ngram_mod_http_owners",
+        "ngram_mod_http_disconnect",
+        "native_conditioning_workspace_order"
       ],
       "remaining": [
         "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
@@ -563,11 +585,35 @@
         "native_parallel_props_total_slots",
         "audio_state_file_identity",
         "audio_state_file_mismatch",
-        "audio_state_file_http"
+        "audio_state_file_http",
+        "lora_auto_native_axes",
+        "lora_auto_native_authority",
+        "lora_auto_native_quota",
+        "lora_auto_native_half",
+        "lora_auto_native_source_identity",
+        "lora_auto_native_f64",
+        "lora_auto_native_underflow",
+        "lora_auto_native_multiple",
+        "lora_auto_native_index_quota",
+        "lora_auto_native_ambiguity",
+        "lora_auto_http_owners",
+        "lora_auto_http_sse",
+        "lora_auto_http_ort_refusal",
+        "lora_auto_http_typed_source",
+        "lora_auto_http_audio",
+        "lora_auto_http_cancel",
+        "lora_auto_http_gguf",
+        "lora_auto_http_state_file",
+        "lora_auto_http_audio_cancel",
+        "lora_auto_peft_collision",
+        "lora_auto_peft_order",
+        "lora_auto_sparse_reference_quota",
+        "lora_auto_http_peft_collision",
+        "lora_auto_http_ngram_maps"
       ],
       "remaining": [
-        "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Automatic target discovery, composite/nonordinary adapters and broader model/storage/computation/state permutations remain required work.",
-        "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching, discovery and broader model/storage permutations remain open. Linked definitions require fresh revision-bound execution."
+        "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, packed base matrices, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
+        "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching and broader model/storage permutations remain open; ordinary Native discovery consumes saved pairs rather than interpreting those unsupported PEFT module-selection forms. Linked definitions require fresh revision-bound execution."
       ]
     },
     {
@@ -719,12 +765,17 @@
         "image_batch_count_admission",
         "image_batch_metadata",
         "image_batch_metadata_reject",
-        "image_batch_adapter_scope"
+        "image_batch_adapter_scope",
+        "mp4_finite_edits_pcm",
+        "mp4_finite_edits_peak",
+        "mp4_finite_edits_channels",
+        "mp4_finite_edits_packet_retry",
+        "mp4_finite_edits_metadata"
       ],
       "remaining": [
-        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
-        "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
+        "MP4 Opus source definitions cover complete nonfragmented sample-exact finite unit-rate edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
         "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
         "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity."
       ]
@@ -6927,6 +6978,512 @@
       "execution_contract": "Real Native CPU forward plus held canonical external Host reservation under a 32MiB ceiling; no large backing allocation or RSS claim",
       "assertions": "Both map kinds and named/cached owners exhaust real canonical Host headroom after verifier work; no batch or speculative map checkpoint publishes, exact physical/logical baseline restores, releasing real pressure permits a healthy retry with positive verification/acceptance and matching committed map authority.",
       "source_markers": []
+    },
+    "ngram_mod_cpp_oracle": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/speculative/ngram_mod/mod.rs",
+      "target": "lib",
+      "test": "speculative::ngram_mod::tests::modulo_state_matches_actual_upstream_cpp_transitions",
+      "execution_contract": "Pure proposer against actual pinned upstream C++ table and unmodified proposer class; no inference claim",
+      "assertions": "Twenty cases and 84 transitions cover wrapping hash, collisions, strict update boundary, occupancy resets, draft bounds and acceptance feedback.",
+      "source_markers": []
+    },
+    "ngram_mod_cli": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/runtime_args.rs",
+      "target": "lib",
+      "test": "runtime_args::tests::pinned_modulo_flags_keep_zero_inverted_limits_and_last_scalar",
+      "execution_contract": "Actual clap parser and typed EngineConfig; no live HTTP claim",
+      "assertions": "Match/minimum/maximum use distinct domains; zero/inverted limits, last scalar and inactive validation preserve explicit configuration.",
+      "source_markers": []
+    },
+    "ngram_mod_switch": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_ngram_strategy_changes_keep_algorithm_and_physical_history_bound",
+      "execution_contract": "Real Native CPU target and retained owner; map and modulo modes",
+      "assertions": "Three strategy changes retain exact token history and matching algorithm-specific checkpoint while actual proposals are verified.",
+      "source_markers": []
+    },
+    "ngram_mod_clone_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_modulo_clone_quota_error_preserves_history_and_plain_retry",
+      "execution_contract": "Real Native CPU with a committed 16MiB modulo table under a 32MiB governed Host ceiling",
+      "assertions": "The next table clone refuses contextually before physical mutation; exact KV, logical history and active owner survive, and ordinary retry agrees with an independent target.",
+      "source_markers": []
+    },
+    "ngram_mod_clone_preflight": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_modulo_clone_quota_preflight_preserves_named_and_streamed_physical_state",
+      "execution_contract": "Real named buffered and named/cached streaming Native CPU; cold and retained streaming variants",
+      "assertions": "Quota rejection precedes queue reservation; exact KV/history/active owner/statistics and healthy checkpoint remain unchanged; plain retry matches target.",
+      "source_markers": []
+    },
+    "ngram_mod_callback_commit": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_cold_postcommit_callback_error_keeps_committed_cache_and_checkpoint",
+      "execution_contract": "Real cold Native CPU generation followed by a failing postcommit callback",
+      "assertions": "A callback error cannot discard durable committed history, active state or matching modulo checkpoint; continuation remains correct.",
+      "source_markers": []
+    },
+    "ngram_mod_reset_zero": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_ngram_mod_reset_none_and_zero_maximum_keep_ordinary_selection",
+      "execution_contract": "Real named Native CPU and explicit zero-maximum configuration",
+      "assertions": "Reset retires checkpoint, and explicit none or zero maximum preserves ordinary target output without fabricated speculative statistics.",
+      "source_markers": []
+    },
+    "ngram_mod_ort_refusal": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::modulo_ort_request_refuses_before_admission_and_keeps_ordinary_retry",
+      "execution_contract": "Actual ORT reference backend; not a Native inference claim",
+      "assertions": "Explicit unsupported modulo request refuses before admission and ordinary retry remains usable.",
+      "source_markers": []
+    },
+    "ngram_mod_pressure": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_ngram_mod_intermediate_budget_refusal_restores_state_and_verifies_healthy_retry",
+      "execution_contract": "Actual Native CPU verifier plus governed external Host reservation",
+      "assertions": "After-forward real quota refusal publishes no batch/checkpoint, restores physical/logical state, and releasing pressure permits positive verified retry.",
+      "source_markers": []
+    },
+    "ngram_mod_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/ngram_stream_http.rs",
+      "target": "test:ngram_stream_http",
+      "test": "actual_ngram_flags_select_native_speculative_buffered_and_sse_without_wire_extension",
+      "execution_contract": "Actual Native CPU HTTP native completion and chat, buffered and SSE",
+      "assertions": "Modulo CLI flags reach props dimensions/table/scope and verified raw-greedy generation; processed requests preserve ordinary selection without adding a wire field.",
+      "source_markers": []
+    },
+    "ngram_mod_http_owners": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/ngram_stream_http.rs",
+      "target": "test:ngram_stream_http",
+      "test": "native_ngram_map_parallel_owners_preserve_distinct_token_histories_and_props",
+      "execution_contract": "Two actual Native CPU owners and concurrent HTTP requests; no throughput claim",
+      "assertions": "Modulo props and explicit slot identities remain visible; distinct histories retain correct verified tokens.",
+      "source_markers": []
+    },
+    "ngram_mod_http_disconnect": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/ngram_stream_http.rs",
+      "target": "test:ngram_stream_http",
+      "test": "native_ngram_map_tcp_disconnect_preserves_real_committed_prefix_and_retry",
+      "execution_contract": "Real TCP HTTP/SSE modulo Native CPU; no browser/GPU claim",
+      "assertions": "A committed token is observable before completion; held producer causes queue-full refusal, disconnect retains usable committed prefix and same-slot retry verifies actual proposals.",
+      "source_markers": []
+    },
+    "lora_auto_native_axes": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_factors_execute_both_square_storage_axes_and_restore_media_frame",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Non-symmetric square weights execute both declared physical axes and four floating base dtypes; scoped public media backing is retained and restored after low-rank factor removal.",
+      "source_markers": []
+    },
+    "lora_auto_native_authority": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_factors_refuse_foreign_owner_and_public_shadowing_and_skip_disabled",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Foreign decoder proofs and public private-port shadowing reject; all-disabled terms avoid factor backing.",
+      "source_markers": []
+    },
+    "lora_auto_native_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Real Host pressure rejects before U/V packing; finite-range errors refund partial backing; released pressure permits retry.",
+      "source_markers": []
+    },
+    "lora_auto_native_half": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_half_base_preserves_small_f32_adapter_factors",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "F16/BF16 bases retain small canonical F32 factors instead of prematurely narrowing them to zero.",
+      "source_markers": []
+    },
+    "lora_auto_native_source_identity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_changed_header_before_retry",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Saved PEFT identities resolve to actual factory parameters without authored target mappings; changed source header refuses before publishing bindings and original-source retry succeeds.",
+      "source_markers": []
+    },
+    "lora_auto_native_f64": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_double_base_preserves_large_and_small_scaled_products",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Real Native F64 forwards retain extreme signed request-scale products and both physical storage axes; F64 arithmetic is not narrowed through an F32 weight cache.",
+      "source_markers": []
+    },
+    "lora_auto_native_underflow": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_f32_refuses_scaled_underflow_before_publishing_and_retries",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Nonzero request scaling that cannot be represented in F32 rejects before frame installation and a valid retry remains usable.",
+      "source_markers": []
+    },
+    "lora_auto_native_multiple": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Two actual MatMul targets use exact retained exporter provenance, execute independently calculated combined low-rank results, then restore base results; missing/wrong-policy queries reject.",
+      "source_markers": []
+    },
+    "lora_auto_native_index_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_and_retries",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "One borrowed multi-target index reserves its exact descriptor backing before allocation, refunds after refusal/drop, and retries without changing decoder position.",
+      "source_markers": []
+    },
+    "lora_auto_native_ambiguity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_parameter_index_refuses_queried_ambiguous_provenance",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Two physical parameters with the same queried original identity reject before any generation rather than picking the first.",
+      "source_markers": []
+    },
+    "lora_auto_http_owners": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_http_real_source_selection_defaults_empty_and_two_owners",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Actual HTTP defaults, signed scales, per-request overrides, explicit empty selection and invalid-ID recovery execute selected source weights on two distinct physical Native owners.",
+      "source_markers": []
+    },
+    "lora_auto_http_sse": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_http_committed_stream_has_one_terminal_and_selected_ids",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "Real Native SSE reports the selected IDs, actual token deltas/usage and exactly one terminal.",
+      "source_markers": []
+    },
+    "lora_auto_http_ort_refusal": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_rejects_explicit_ort_before_base_output",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "The explicit ORT reference refuses unresolved automatic Native application before emitting unadapted base output.",
+      "source_markers": []
+    },
+    "lora_auto_http_typed_source": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_uses_a_later_declared_supported_dtype_source_on_both_owners",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "F16 and BF16 saved PEFT sources execute on both owners; a preceding explicitly unsupported half JSON representation is not opened or advertised, and selected malformed-source fallback is not introduced.",
+      "source_markers": []
+    },
+    "lora_auto_http_audio": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_audio_frames_compose_on_two_owners_and_match_fresh_oracles",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "True WAV preprocessing and private LoRA frames compose on both owners, change results causally, preserve same-prompt waveform switching and match independent fresh oracles.",
+      "source_markers": []
+    },
+    "lora_auto_http_cancel": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_cancel_releases_one_owner_keeps_inflight_defaults_and_retries",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "After actual committed-token gates overlap on two owners, closing one real TCP stream is positively observed as cancellation; the other keeps its admitted defaults while new defaults govern retry and empty selections match fresh owners.",
+      "source_markers": []
+    },
+    "lora_auto_http_gguf": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_gguf_only_saved_factors_execute_on_both_owners_and_restart",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "GGUF-only scalar and Q4_0-A/F32-B factors execute signed selections on two owners across complete reload; original PEFT files are deleted, and inactive output matches independent owners.",
+      "source_markers": []
+    },
+    "lora_auto_http_state_file": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_slot_file_restores_conditioning_across_source_owner_reload",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "After actual graceful HTTP teardown releases slot storage, NXRTST02 conditioning survives fresh owner reload and restore onto both physical lanes; positive/negative/empty selections match fresh oracles.",
+      "source_markers": []
+    },
+    "lora_auto_http_audio_cancel": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_audio_cancel_preserves_inflight_frames_and_retries_changed_conditioning",
+      "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
+      "assertions": "True WAV preprocessing and private LoRA frames compose on both owners, change results causally, preserve same-prompt waveform switching and match independent fresh oracles.",
+      "source_markers": []
+    },
+    "lora_auto_peft_collision": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/adapters/peft/inventory.rs",
+      "target": "lib",
+      "test": "pipeline::adapters::peft::inventory::tests::peft_discovery_rejects_canonical_wrapper_collisions_and_refunds_before_retry",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required. No universal model/device claim.",
+      "assertions": "Ambiguous wrapped/unwrapped saved pairs reject with both raw prefixes, canonical identity and repair; actual Host descriptor credit refunds and corrected inspection retries.",
+      "source_markers": []
+    },
+    "lora_auto_peft_order": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/adapters/peft/inventory.rs",
+      "target": "lib",
+      "test": "pipeline::adapters::peft::inventory::tests::peft_discovery_preserves_raw_header_order_for_distinct_canonical_parameters",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required. No universal model/device claim.",
+      "assertions": "Distinct Unicode and prefix-related identities preserve the actual raw A-header BTree order after collision validation.",
+      "source_markers": []
+    },
+    "lora_auto_sparse_reference_quota": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_host_credit",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required. No universal model/device claim.",
+      "assertions": "Two real sparse JSON artifacts resolve two physical Native targets; one-byte-short reference credit refuses and refunds, exact actual-factor credit retries and executes analytical composition/base results.",
+      "source_markers": []
+    },
+    "lora_auto_http_peft_collision": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_rejects_ambiguous_peft_lazy_load_before_publication_and_retries",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required. No universal model/device claim.",
+      "assertions": "Actual malformed PEFT lazy-load HTTP rejects before engine publication, keeps unrelated Native model usable and retries both physical owners after repairing the saved file.",
+      "source_markers": []
+    },
+    "lora_auto_http_ngram_maps": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_ngram_maps_verify_conditioning_changes_on_two_owners_and_streams",
+      "execution_contract": "Real Native CPU HTTP with both typed n-gram map strategies, two physical owners, buffered and committed SSE, ordinary discovered LoRA factors and an independent no-speculation oracle.",
+      "assertions": "Signed and empty adapter selections change and restore conditioning without stale KV/map output; every request matches the no-speculation owner and signed selections match authored token math. Fresh active owner/wire cases require positive draft work and the initial positive prefix must accept proposals; later cached responses may honor pinned feedback suppression. Cold inactive oracle rows without any observed key must not report fabricated draft/accept work. Each response has exactly one terminal.",
+      "source_markers": []
+    },
+    "native_conditioning_workspace_order": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_conditioning_changes_precede_workspace_on_all_engine_entry_paths",
+      "execution_contract": "Actual Native CPU audio-conditioned decoder; eight Engine entry paths and three alternating media frames against independent fresh physical decode_with_step_inputs oracle",
+      "assertions": "Cold/cached/named buffered, cold/cached/named committed streaming, teacher-forced audit and prefill establish each scoped conditioning before workspace input validation. Real target IDs change with the media frame and return to the first result after switching back; no arbitrary device or rollback-byte claim.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_pcm": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edits_order_repeat_and_silence_have_independent_pcm",
+      "execution_contract": "Actual encoded mono/stereo/surround with independent libopus PCM and authored multi/empty edits; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Leading/middle/only silence, repeated/backward same-packet cuts and exact independent media/movie clocks preserve sample order.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_peak": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edit_output_expansion_is_admitted_and_retryable",
+      "execution_contract": "Actual full media decode then governed owned movie PCM assembly; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Repeated output expansion rejects simultaneous raw-media/output peak before allocation; valid retry and 4097-entry refusal preserve existing single-edit result.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_channels": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/src/audio/opus.rs",
+      "target": "lib",
+      "test": "audio::opus::tests::finite_mp4_edits_preserve_every_canonical_channel_against_libopus",
+      "execution_contract": "Actual complete encoded packets through libopus and canonical multichannel timeline; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Every canonical stereo/three/six channel agrees with independently decoded libopus source cuts and digital silence; no mono-only cancellation oracle.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_packet_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "finite_mp4_edits_keep_media_clock_and_budget_retry_before_eof",
+      "execution_contract": "Real MP4 reader and actual PacketBudget ownership; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Movie output duration remains distinct from complete-media packet clock; same-reader pre-read quota refusal retries first packet and releases permit, EOF and sample count remain strict.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact",
+      "execution_contract": "Real finite edit tables over original encoded MP4; source definition until fresh execution",
+      "assertions": "4096 explicit empty edits render exact silence; invalid later media/rate/implicit duration and v1 overflow refuse with indexed errors, then valid same-input retry remains exact.",
+      "source_markers": []
+    },
+    "jinja_replace_count": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_count_matches_python_for_positional_and_keyword_calls",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser, arbitrary-template parity or global memory-ownership claim.",
+      "assertions": "Production ChatTemplate renderer matches independent Python literal expectations for positional/keyword zero, omitted/positive/negative/large count, empty old and Unicode character boundaries.",
+      "source_markers": []
+    },
+    "jinja_replace_arguments": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_rejects_duplicate_unknown_and_noninteger_counts",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser, arbitrary-template parity or global memory-ownership claim.",
+      "assertions": "Production method rejects duplicate/unknown/None/noninteger counts including whole-valued floats; both method/filter reject positive and negative signed-64-bit overflow with count/range context. Positional-only method old/new misuse refuses; unrelated pycompat upper remains usable.",
+      "source_markers": []
+    },
+    "jinja_replace_bool": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "python_string_replace_accepts_boolean_count_as_python_integer",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser or arbitrary-template parity claim.",
+      "assertions": "Actual production render accepts true/false as Python integer counts in positional and keyword method calls.",
+      "source_markers": []
+    },
+    "jinja_replace_filter": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "jinja_replace_filter_count_preserves_defaults_conversions_and_unicode",
+      "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser or arbitrary-template parity claim.",
+      "assertions": "Actual production filter renders positional/keyword zero, positive/negative, None, bool and empty-old Unicode outputs; preserves omitted-count numeric stringify and safe-input behavior; rejects integral/fractional floats.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -7106,7 +7663,9 @@
         "model_props_source_path",
         "mixed_media_invalid_native_http",
         "physical_worker_slot_selection",
-        "startup_constraint_native_http"
+        "startup_constraint_native_http",
+        "ngram_mod_http",
+        "ngram_mod_http_owners"
       ],
       "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -7291,7 +7850,10 @@
         "reasoning_defaults_ort_http",
         "reasoning_defaults_native_http",
         "startup_constraint_native_http",
-        "startup_constraint_native_presence"
+        "startup_constraint_native_presence",
+        "ngram_mod_http",
+        "ngram_mod_http_owners",
+        "ngram_mod_http_disconnect"
       ],
       "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -7501,7 +8063,9 @@
       "evidence": [
         "props_ack",
         "mixed_media_invalid_native_http",
-        "physical_worker_slot_selection"
+        "physical_worker_slot_selection",
+        "ngram_mod_http",
+        "ngram_mod_http_owners"
       ],
       "assertions": "Explicit enable gate and acknowledgement-only contract.",
       "remaining": [
@@ -7690,7 +8254,8 @@
         "image_batch_metadata_reject",
         "image_batch_adapter_scope",
         "browser_official_image_batch_upload",
-        "startup_constraint_native_http"
+        "startup_constraint_native_http",
+        "ngram_mod_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [

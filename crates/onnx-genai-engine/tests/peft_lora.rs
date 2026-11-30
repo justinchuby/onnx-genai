@@ -68,7 +68,7 @@ fn package() -> tempfile::TempDir {
     artifact["bindings"][0]["weight_key"] = serde_yaml::Value::String(MODULE.into());
     metadata["adapters"]["artifacts"] = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     metadata["adapters"]["artifacts"]["peft"] = artifact;
-    metadata["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(2.0).unwrap();
     std::fs::create_dir_all(temp.path().join("adapters/peft")).unwrap();
     std::fs::write(
@@ -309,9 +309,9 @@ fn native_peft_rank_two_preserves_independent_row_compositions() {
     .unwrap();
     metadata["adapters"]["artifacts"]["peft"]["rank"] = serde_yaml::to_value(2).unwrap();
     metadata["adapters"]["artifacts"]["peft"]["alpha"] = serde_yaml::to_value(4.0).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["rank"] =
         serde_yaml::to_value(2).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(4.0).unwrap();
     std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
     let mut cfg = config();
@@ -363,9 +363,9 @@ fn pattern_binding(root: &Path, rank: usize, alpha: f64, prefix: &str) {
     binding["rank"] = serde_yaml::to_value(rank).unwrap();
     binding["alpha"] = serde_yaml::to_value(alpha).unwrap();
     binding["weight_key"] = serde_yaml::to_value(prefix).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["rank"] =
         serde_yaml::to_value(rank).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
     std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
 }
@@ -701,9 +701,9 @@ fn half_package(dtype: &str, a: &[u16], b: &[u16]) -> tempfile::TempDir {
     );
     metadata["adapters"]["artifacts"]["peft"]["rank"] = serde_yaml::to_value(2).unwrap();
     metadata["adapters"]["artifacts"]["peft"]["alpha"] = serde_yaml::to_value(4.0).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["rank"] =
         serde_yaml::to_value(2).unwrap();
-    metadata["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    metadata["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(4.0).unwrap();
     let capacity = json!({"budgets":[{"dimensions":["batch"],"max_total":2}]});
     for component in ["decoder", "overlay"] {
@@ -1007,7 +1007,7 @@ fn signed_peft_package(alpha: f64) -> tempfile::TempDir {
     doc["adapters"]["artifacts"]["peft"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"]["peft"]["bindings"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
     std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
     let mut cfg = config();

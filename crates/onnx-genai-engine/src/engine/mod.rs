@@ -53,7 +53,8 @@ pub use crate::config::{
     LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
     MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
     MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramDraftWidth, NgramKeyWidth, NgramMapConfig,
-    NgramMapKind, NgramMapMinHits, NgramSimpleConfig, PrefillRequest, PrefillResult,
+    NgramMapKind, NgramMapMinHits, NgramModConfig, NgramModMatchWidth, NgramModMaximumDraft,
+    NgramModMinimumDraft, NgramSimpleConfig, PrefillRequest, PrefillResult,
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
     SessionCheckpoint, SessionId, SessionPosition, SpeculativeMode, TokenLogprob, ToolCallPolicy,
@@ -242,6 +243,8 @@ mod tests {
             session: None,
             #[cfg(feature = "native-backend")]
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            native_adapters: None,
             #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),

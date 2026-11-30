@@ -447,10 +447,10 @@ impl PendingNativeQuantum {
         );
         let map = match self.cursor.speculation.take() {
             Some(execution) => {
-                let (execution, checkpoint) = execution.seal_map(history.clone())?;
+                let (execution, checkpoint) = execution.seal_ngram(history.clone())?;
                 self.cursor.speculation = Some(execution);
                 checkpoint.map(|checkpoint| {
-                    crate::speculative::ngram_map::publication::PreparedMapPublication::new(
+                    crate::speculative::ngram_checkpoint::PreparedNgramPublication::new(
                         checkpoint,
                         self.physical_authority.clone(),
                     )
@@ -470,7 +470,7 @@ impl PendingNativeQuantum {
 pub(crate) struct PreparedNativeQuantum {
     pending: PendingNativeQuantum,
     history: crate::TokenIds,
-    map: Option<crate::speculative::ngram_map::publication::PreparedMapPublication>,
+    map: Option<crate::speculative::ngram_checkpoint::PreparedNgramPublication>,
 }
 impl PreparedNativeQuantum {
     /// Identity checks and owner moves only: every fallible token materializer,
@@ -564,7 +564,7 @@ impl NativeResponseCommit {
 
 pub(crate) struct CommittedNativeQuantum {
     history: crate::TokenIds,
-    map: Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+    map: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
     continuation: NativeQuantumContinuation,
     events: crate::CommittedTokenBatch,
 }
@@ -573,7 +573,7 @@ impl CommittedNativeQuantum {
         self,
     ) -> (
         crate::TokenIds,
-        Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+        Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
         crate::CommittedTokenBatch,
         NativeQuantumContinuation,
     ) {
@@ -769,7 +769,7 @@ mod tests {
         )?;
         let mut emitted = Vec::new();
         let mut saw_block = false;
-        let mut cache: Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint> =
+        let mut cache: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint> =
             None;
         let (result, stats) = loop {
             let quantum = authority.begin_quantum()?;

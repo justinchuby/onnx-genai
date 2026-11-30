@@ -424,3 +424,64 @@ fn signed_alpha_core_floor_has_valid_fixture_and_explicit_semantic_obligations()
     .unwrap();
     onnx_genai_metadata::validate_metadata(&metadata).unwrap();
 }
+
+#[test]
+fn automatic_target_intent_has_explicit_identity_axes_and_resolved_execution_obligations() {
+    let floor = onnx_genai_metadata::AUTOMATIC_ADAPTER_TARGETS_SCHEMA_VERSION;
+    let row = CORE_CONFORMANCE
+        .iter()
+        .find_map(|(version, row)| (*version == floor).then_some(*row))
+        .unwrap();
+    for obligation in [
+        "unresolved",
+        "Source identity",
+        "stored factor axes",
+        "no workflow SSA",
+        "separately resolved execution catalogue",
+        "ambiguity",
+        "composites fail closed",
+    ] {
+        assert!(row.contains(obligation), "{obligation}: {row}");
+    }
+    let metadata = parse_metadata(
+        include_str!("fixtures/automatic_adapter_targets_v1_22.json"),
+        Some("json"),
+    )
+    .unwrap();
+    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
+}
+
+#[test]
+fn shared_v1_22_floor_preserves_both_image_and_adapter_core_obligations() {
+    use onnx_genai_metadata::version::SchemaFeature;
+    let floor = SchemaVersion::new(1, 22);
+    for feature in [
+        SchemaFeature::AutomaticAdapterTargets,
+        SchemaFeature::ImageFeaturePorts,
+    ] {
+        assert_eq!(feature.minimum_version(), floor);
+    }
+    let rows = CORE_CONFORMANCE
+        .iter()
+        .filter(|(version, _)| *version == floor)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a shared schema floor has one complete core row"
+    );
+    for obligation in [
+        "image_features",
+        "opaque carried state",
+        "unresolved ordinary-linear discovery",
+        "Source identity",
+        "stored factor axes",
+        "separately resolved execution catalogue",
+    ] {
+        assert!(
+            rows[0].1.contains(obligation),
+            "{obligation}: {}",
+            rows[0].1
+        );
+    }
+}

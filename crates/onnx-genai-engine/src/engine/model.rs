@@ -81,6 +81,8 @@ pub struct Engine {
     /// by the server's fallback driver in this first milestone.
     #[cfg(feature = "native-backend")]
     pub(crate) native_session: Option<crate::native_decode::NativeDecodeSession>,
+    #[cfg(feature = "native-backend")]
+    pub(crate) native_adapters: Option<crate::pipeline::NativeAdapterRuntime>,
     /// Load-time static device/host placement plan for pageable weight layers.
     #[cfg(feature = "native-backend")]
     pub(crate) weight_placement: Option<WeightPlacementReport>,
@@ -201,6 +203,8 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            native_adapters: None,
+            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan,
             #[cfg(feature = "native-backend")]
@@ -246,8 +250,8 @@ pub(crate) struct NativeSessionState {
     /// Full token history of this session (prompt + generated tokens from all turns).
     pub(crate) tokens: TokenIds,
     /// A verified immutable Host proposer cache, never provisional feedback.
-    pub(crate) ngram_map:
-        Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+    pub(crate) ngram_checkpoint:
+        Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
     /// Monotonically increasing access stamp, used to pick an LRU victim.
     pub(crate) last_access: u64,
     /// Reset advances this generation while retaining the public session id.

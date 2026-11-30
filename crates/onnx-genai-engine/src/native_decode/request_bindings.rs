@@ -72,9 +72,41 @@ impl NativeRequestInputValues {
 pub struct NativeRequestBindings {
     origin: Arc<()>,
     identity: Option<NativeConditioningIdentity>,
-    pub(super) inputs: Vec<(String, Tensor)>,
+    pub(super) inputs: Vec<(String, Arc<Tensor>)>,
 }
 impl NativeRequestBindings {
+    /// Only Native factories can seal already admitted immutable backing.
+    /// Source payloads may not escape through this constructor's private input.
+    pub(super) fn from_frozen_inputs(
+        origin: Arc<()>,
+        mut inputs: Vec<(String, Arc<Tensor>)>,
+    ) -> anyhow::Result<Self> {
+        inputs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut digest = Sha256::new();
+        digest.update(b"nxrt.native.request-static.v1\0");
+        for (index, (name, tensor)) in inputs.iter().enumerate() {
+            anyhow::ensure!(
+                index == 0 || inputs[index - 1].0 != *name,
+                "duplicate frozen Native input '{name}'; compose each exact public/private port once"
+            );
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
+            digest.update([tensor.dtype as u8]);
+            digest.update((tensor.shape.len() as u64).to_le_bytes());
+            for &extent in &tensor.shape {
+                digest.update((extent as u64).to_le_bytes());
+            }
+            digest.update((tensor.as_bytes().len() as u64).to_le_bytes());
+            digest.update(tensor.as_bytes());
+        }
+        let identity =
+            (!inputs.is_empty()).then(|| NativeConditioningIdentity(digest.finalize().into()));
+        Ok(Self {
+            origin,
+            identity,
+            inputs,
+        })
+    }
     // The binding factory sorts and seals these names once; no per-step scan
     // across all request tensors or an extra cloned-name index is needed.
     pub(super) fn contains_input(&self, name: &str) -> bool {
@@ -86,6 +118,13 @@ impl NativeRequestBindings {
     pub fn identity(&self) -> Option<NativeConditioningIdentity> {
         self.identity
     }
+}
+
+/// A private-factor extension retains the exact outer frame for restoration.
+/// It is not a KV snapshot and never authorizes resetting/restoring decoder state.
+pub(crate) struct NativeParameterBindingCheckpoint {
+    origin: Arc<()>,
+    previous: Option<NativeRequestBindings>,
 }
 
 /// Exclusive request scope. A dropped/cancelled scope releases its input owners;
@@ -122,6 +161,11 @@ impl Drop for NativeRequestBindingScope<'_> {
 }
 
 impl NativeDecodeSession {
+    pub(super) fn has_request_static_inputs(&self) -> bool {
+        self.request_bindings
+            .as_ref()
+            .is_some_and(|frame| !frame.inputs.is_empty())
+    }
     /// Resolve exact public graph port names, dtype, rank, static extents and
     /// repeated symbols before allocating any payload. Generated/KV ports cannot
     /// be shadowed. CUDA requires its own explicit static binding capability.
@@ -142,6 +186,16 @@ impl NativeDecodeSession {
             anyhow::ensure!(
                 index == 0 || inputs[index - 1].name != *name,
                 "duplicate request-static Native input '{name}'; provide one value per exact graph port"
+            );
+            anyhow::ensure!(
+                !self.parameter_inputs.iter().any(|ports| [
+                    ports.active(),
+                    ports.left_factor(),
+                    ports.right_factor(),
+                    ports.output_mask()
+                ]
+                .contains(&name.as_str())),
+                "request-static Native input '{name}' is a private parameter-overlay port; select an admitted adapter through the request adapter service instead of overriding generated factor inputs"
             );
             anyhow::ensure!(
                 self.step_inputs.iter().any(|binding| binding.name == *name
@@ -195,29 +249,12 @@ impl NativeDecodeSession {
         }
         let allocator = self.session.host_tensor_allocator()?;
         let mut frozen = Vec::with_capacity(inputs.len());
-        let mut digest = Sha256::new();
-        digest.update(b"nxrt.native.request-static.v1\0");
         for input in inputs {
             let name = &input.name;
             let tensor = allocator.from_raw(input.dtype, input.shape.clone(), input.bytes()?).with_context(|| format!("admit immutable request-static Native input '{name}'; release Host owners or increase the Host budget"))?;
-            digest.update((name.len() as u64).to_le_bytes());
-            digest.update(name.as_bytes());
-            digest.update([tensor.dtype as u8]);
-            digest.update((tensor.shape.len() as u64).to_le_bytes());
-            for &extent in &tensor.shape {
-                digest.update((extent as u64).to_le_bytes());
-            }
-            digest.update((tensor.as_bytes().len() as u64).to_le_bytes());
-            digest.update(tensor.as_bytes());
-            frozen.push((name.clone(), tensor));
+            frozen.push((name.clone(), Arc::new(tensor)));
         }
-        let identity =
-            (!frozen.is_empty()).then(|| NativeConditioningIdentity(digest.finalize().into()));
-        Ok(NativeRequestBindings {
-            origin: Arc::clone(&self.physical_output_origin),
-            identity,
-            inputs: frozen,
-        })
+        NativeRequestBindings::from_frozen_inputs(Arc::clone(&self.physical_output_origin), frozen)
     }
 
     /// Enter before Engine prompt/KV preparation, including for an empty request.
@@ -248,6 +285,55 @@ impl NativeDecodeSession {
         );
         self.request_bindings = Some(bindings);
         Ok(())
+    }
+
+    /// Extend the active public-media frame with factory-owned private factors.
+    /// Existing immutable payload owners are shared, never copied per quantum.
+    /// No physical KV changes occur here: preparation stays inside its admitted
+    /// turn after the old-state checkpoint has been captured.
+    pub(crate) fn push_parameter_bindings(
+        &mut self,
+        bindings: NativeRequestBindings,
+    ) -> anyhow::Result<NativeParameterBindingCheckpoint> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&bindings.origin, &self.physical_output_origin),
+            "Native parameter factors belong to another decoder owner; bind on the actual request worker"
+        );
+        anyhow::ensure!(
+            bindings
+                .inputs
+                .iter()
+                .all(|(name, _)| self.parameter_inputs.iter().any(|ports| [
+                    ports.active(),
+                    ports.left_factor(),
+                    ports.right_factor(),
+                    ports.output_mask()
+                ]
+                .contains(&name.as_str()))),
+            "Native parameter extension contains a public/unknown port; preserve the outer media frame and bind only factory-created parameter inputs"
+        );
+        let mut inputs = self
+            .request_bindings
+            .as_ref()
+            .map_or_else(Vec::new, |outer| outer.inputs.clone());
+        inputs.extend(bindings.inputs);
+        let combined = NativeRequestBindings::from_frozen_inputs(
+            Arc::clone(&self.physical_output_origin),
+            inputs,
+        )?;
+        let previous = self.request_bindings.replace(combined);
+        Ok(NativeParameterBindingCheckpoint {
+            origin: Arc::clone(&self.physical_output_origin),
+            previous,
+        })
+    }
+
+    pub(crate) fn pop_parameter_bindings(&mut self, checkpoint: NativeParameterBindingCheckpoint) {
+        // An Engine replacement may discard the participant while a closure is
+        // active. Never install saved owners into a different physical decoder.
+        if Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) {
+            self.request_bindings = checkpoint.previous;
+        }
     }
 
     pub(crate) fn leave_request_bindings(&mut self) {

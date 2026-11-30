@@ -1,9 +1,21 @@
+#[cfg(feature = "native-backend")]
+mod discovery;
 mod factor_storage;
 mod gguf;
+#[cfg(feature = "native-backend")]
+mod header_source;
+#[cfg(feature = "native-backend")]
+mod json_inventory;
 mod peft;
+#[cfg(any(feature = "native-backend", test))]
+mod source_inventory;
+#[cfg(feature = "native-backend")]
+pub(crate) use discovery::{NativeAdapterPlan, NativeAdapterRuntime};
+mod binding_view;
 use super::row_state::{RowScopedState, gather_rows};
 use crate::engine::memory_plan::Holder;
 use anyhow::Context;
+use binding_view::AdapterBindings;
 use onnx_genai_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
@@ -18,14 +30,75 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Select the first declared container format implemented by the portable
-/// adapter executor. This does not validate contents or promise device support.
+/// A workflow can consume only an explicit target/SSA selection contract.
+/// Native discovery intent must pass its separate physical catalogue factory.
+pub(crate) struct WorkflowAdapterService(AdapterServiceContract);
+impl WorkflowAdapterService {
+    pub(super) fn check_declaration(service: &AdapterServiceContract) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            service.targets.explicit_manifest().is_some()
+                && service.selection.workflow_ports().is_some(),
+            "workflow adapter execution requires targets.kind: explicit and selection.kind: workflow_ports; unresolved Native targets.kind: discover/selection.kind: request cannot be advertised as an executable service. Load a supported ordinary Native decoder through Engine or supply an explicitly mapped composite workflow"
+        );
+        Ok(())
+    }
+    pub(super) fn admit(service: AdapterServiceContract) -> anyhow::Result<Self> {
+        Self::check_declaration(&service)?;
+        Ok(Self(service))
+    }
+}
+impl std::ops::Deref for WorkflowAdapterService {
+    type Target = AdapterServiceContract;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn portable_source_refusal(
+    artifact: &AdapterArtifact,
+    weight: &AdapterWeightArtifact,
+) -> Option<&'static str> {
+    use factor_storage::FactorStorage;
+    let Some(storage) = FactorStorage::parse(&artifact.dtype) else {
+        return Some("saved factor dtype requires F32, F16 or BF16 storage");
+    };
+    match weight.format {
+        AdapterWeightFormat::Json if matches!(storage, FactorStorage::F32) => None,
+        AdapterWeightFormat::Json => Some(
+            "JSON adapter normalization requires float32; declare F32 JSON or a typed saved PEFT/GGUF source",
+        ),
+        AdapterWeightFormat::HfPeft | AdapterWeightFormat::Gguf => None,
+        _ => Some("this source format requires a different declared executor/loader capability"),
+    }
+}
+fn validate_portable_source(
+    artifact: &AdapterArtifact,
+    weight: &AdapterWeightArtifact,
+) -> anyhow::Result<()> {
+    if let Some(reason) = portable_source_refusal(artifact, weight) {
+        anyhow::bail!(
+            "adapter {}@{} source {:?} ({:?}, dtype {:?}) is not implemented by this portable executor: {reason}",
+            artifact.identity,
+            artifact.version,
+            weight.location,
+            weight.format,
+            artifact.dtype
+        );
+    }
+    Ok(())
+}
+
+/// Select the first declared representation with an actual portable format and
+/// dtype capability. All consumers, including advertisement, use this decision.
 pub fn select_portable_adapter_source(
     artifact: &AdapterArtifact,
 ) -> anyhow::Result<&AdapterWeightArtifact> {
-    artifact.weights.iter().find(|weight| matches!(weight.format,AdapterWeightFormat::Json|AdapterWeightFormat::HfPeft|AdapterWeightFormat::Gguf))
-        .with_context(||format!("adapter {}@{} has no portable source; declare a supported JSON, HF PEFT or unquantized GGUF LoRA artifact, or choose an executor implementing its loader capability",artifact.identity,artifact.version))
+    artifact.weights.iter().find(|weight|portable_source_refusal(artifact,weight).is_none()).with_context(|| {
+        let reasons=artifact.weights.iter().map(|weight|format!("{:?} {:?}: {}",weight.format,weight.location,portable_source_refusal(artifact,weight).unwrap_or("supported"))).collect::<Vec<_>>().join("; ");
+        format!("adapter {}@{} has no implemented portable source for dtype {:?}: {reasons}; declare a supported F32 JSON, typed saved HF PEFT/GGUF source, or choose an executor implementing the required loader capability",artifact.identity,artifact.version,artifact.dtype)
+    })
 }
+
 fn content_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -78,7 +151,8 @@ impl AdapterSelection {
             !self.rows.is_empty(),
             "adapter selection needs at least one request row"
         );
-        let width = service.selection.max_adapters;
+        let ports = service.selection.workflow_ports().context("workflow adapter selection requires kind: workflow_ports; Native request selections must be bound by the admitted Native adapter service")?;
+        let width = ports.max_adapters;
         let slots = self
             .rows
             .len()
@@ -126,25 +200,25 @@ impl AdapterSelection {
         let width = i64::try_from(width)?;
         let mut result = HashMap::from([
             (
-                service.selection.segments.clone(),
+                ports.segments.clone(),
                 governed_value(
                     Value::from_vec_i64(ids, &[batch, width])?,
                     Arc::clone(&lease),
                 )?,
             ),
             (
-                service.selection.adapter_counts.clone(),
+                ports.adapter_counts.clone(),
                 governed_value(Value::from_vec_i64(counts, &[batch])?, Arc::clone(&lease))?,
             ),
             (
-                service.selection.scales.clone(),
+                ports.scales.clone(),
                 governed_value(
                     Value::from_vec_f32(scales, &[batch, width])?,
                     Arc::clone(&lease),
                 )?,
             ),
         ]);
-        if let Some(active) = &service.selection.active {
+        if let Some(active) = &ports.active {
             result.insert(
                 active.clone(),
                 governed_value(
@@ -166,7 +240,7 @@ pub(super) fn selection_from_inputs(
     values: &HashMap<String, Value>,
     batch_rows: usize,
 ) -> anyhow::Result<AdapterSelection> {
-    let selection = &service.selection;
+    let selection = service.selection.workflow_ports().context("workflow adapter tensor parsing requires selection.kind: workflow_ports; use an admitted Native request selector for kind: request")?;
     let max_adapters = selection.max_adapters;
     let segments = values
         .get(&selection.segments)
@@ -265,6 +339,30 @@ pub struct AdapterLifecycleDiagnostic {
     pub portable_fallback: bool,
 }
 
+/// Source normalization geometry. This deliberately carries no invented graph
+/// node/output identity: executable topology proof belongs to its own catalogue.
+#[derive(Debug, Clone)]
+pub(super) struct AdapterTargetGeometry {
+    pub id: Arc<str>,
+    pub component: Arc<str>,
+    pub initializer: Arc<str>,
+    pub input_features: usize,
+    pub output_features: usize,
+    pub output_slice: Option<onnx_genai_metadata::LoraTargetSlice>,
+}
+impl From<&onnx_genai_metadata::LoraTargetDescriptor> for AdapterTargetGeometry {
+    fn from(target: &onnx_genai_metadata::LoraTargetDescriptor) -> Self {
+        Self {
+            id: Arc::from(target.id.as_str()),
+            component: Arc::from(target.component.as_str()),
+            initializer: Arc::from(target.initializer.as_str()),
+            input_features: target.input_features,
+            output_features: target.output_features,
+            output_slice: target.output_slice.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AdapterTargetWeights {
     pub input_features: usize,
@@ -278,9 +376,13 @@ pub(super) struct AdapterTargetWeights {
 }
 
 struct LoadedAdapter {
-    targets: HashMap<(String, String), Vec<AdapterTargetWeights>>,
+    targets: HashMap<Arc<str>, HashMap<Arc<str>, Vec<AdapterTargetWeights>>>,
+    #[cfg(feature = "native-backend")]
+    _catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     _lease: MemoryLease,
     source_identity: AdapterSourceIdentity,
+    #[cfg(feature = "native-backend")]
+    source_header_digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +398,8 @@ struct JsonTarget {
 
 #[derive(Default)]
 pub(super) struct AdapterCache {
+    #[cfg(feature = "native-backend")]
+    catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     entries: HashMap<String, LoadedAdapter>,
     authority: Option<Rc<dyn MemoryGovernor>>,
     lru: VecDeque<String>,
@@ -480,6 +584,16 @@ impl AdapterCache {
         artifact: &AdapterArtifact,
     ) -> anyhow::Result<()> {
         if let Some(loaded) = self.entries.get(name) {
+            #[cfg(feature = "native-backend")]
+            if let Some(catalogue) = &self.catalogue {
+                catalogue.verify_source(name, loaded)?;
+            }
+            #[cfg(feature = "native-backend")]
+            let weight = match &self.catalogue {
+                Some(catalogue) => catalogue.weight(name)?,
+                None => select_portable_adapter_source(artifact)?,
+            };
+            #[cfg(not(feature = "native-backend"))]
             let weight = select_portable_adapter_source(artifact)?;
             match loaded.source_identity {
                 AdapterSourceIdentity::Json => {}
@@ -488,9 +602,9 @@ impl AdapterCache {
                         .authority
                         .as_deref()
                         .context("PEFT cache requires host-memory authority")?;
-                    let (configuration, _lease) = peft::configuration(root, weight, authority)?;
+                    let configuration = peft::configuration(root, weight, authority)?;
                     anyhow::ensure!(
-                        content_digest(&configuration) == expected,
+                        content_digest(configuration.bytes()) == expected,
                         "PEFT adapter {name:?} configuration changed after loading; restore its immutable config or reload the package with a new adapter version before selecting it"
                     );
                 }
@@ -520,7 +634,24 @@ impl AdapterCache {
             }
         }
         let authority=self.authority.as_deref().context("adapter weight cache has no host-memory authority; construct the runtime with its model governor")?;
-        let loaded = load_adapter(root, service, artifact, authority)?;
+        #[cfg(feature = "native-backend")]
+        let loaded = if let Some(catalogue) = &self.catalogue {
+            let mut loaded = load_adapter(
+                root,
+                &catalogue.geometry,
+                artifact,
+                AdapterBindings::Resolved(&catalogue.artifacts(name)?.bindings),
+                catalogue.weight(name)?,
+                authority,
+            )?;
+            catalogue.verify_source(name, &loaded)?;
+            loaded._catalogue = Some(Rc::clone(catalogue));
+            loaded
+        } else {
+            load_declared_adapter(root, service, artifact, authority)?
+        };
+        #[cfg(not(feature = "native-backend"))]
+        let loaded = load_declared_adapter(root, service, artifact, authority)?;
         if !self.previously_loaded.insert(name.to_string()) {
             self.diagnostic.reloads += 1;
         }
@@ -551,7 +682,8 @@ impl AdapterCache {
         // preserve the actual base output rather than inventing a zero result.
         Ok(loaded
             .targets
-            .get(&(component.to_string(), parameter.to_string()))
+            .get(component)
+            .and_then(|targets| targets.get(parameter))
             .map(Vec::as_slice)
             .unwrap_or(&[]))
     }
@@ -633,21 +765,102 @@ pub(super) fn apply_parameter_overlay(
     Ok((result, output_features))
 }
 
-fn load_adapter(
+/// A sorted borrowed index uses exactly one admitted reference slot per graph
+/// target, with no repeated source-name copies or unbounded hash-table sizing.
+struct GeometryIndex<'a> {
+    sorted: Vec<&'a AdapterTargetGeometry>,
+    _lease: MemoryLease,
+}
+impl<'a> GeometryIndex<'a> {
+    fn new(
+        geometry: &'a [AdapterTargetGeometry],
+        authority: &dyn MemoryGovernor,
+    ) -> anyhow::Result<Self> {
+        let bytes = geometry
+            .len()
+            .checked_mul(std::mem::size_of::<&AdapterTargetGeometry>())
+            .context("adapter geometry index byte overflow")?;
+        let lease = authority
+            .reserve(
+                onnx_runtime_memory_api::Tier::Host,
+                u64::try_from(bytes)?,
+                Holder::CpuDerivedWeights.role(),
+                Holder::CpuDerivedWeights.id(),
+            )
+            .context("admit adapter geometry lookup index before allocation")?;
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(geometry.len())
+            .context("allocate admitted adapter geometry lookup index")?;
+        sorted.extend(geometry);
+        sorted.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        anyhow::ensure!(
+            !sorted.windows(2).any(|pair| pair[0].id == pair[1].id),
+            "adapter geometry catalogue contains duplicate target identities; reload a catalogue with one proven matrix per target"
+        );
+        Ok(Self {
+            sorted,
+            _lease: lease,
+        })
+    }
+    fn get(&self, id: &str) -> Option<&'a AdapterTargetGeometry> {
+        self.sorted
+            .binary_search_by(|target| target.id.as_ref().cmp(id))
+            .ok()
+            .map(|index| self.sorted[index])
+    }
+}
+
+fn load_declared_adapter(
     root: &Path,
     service: &AdapterServiceContract,
     artifact: &AdapterArtifact,
     authority: &dyn MemoryGovernor,
 ) -> anyhow::Result<LoadedAdapter> {
-    let weight = select_portable_adapter_source(artifact)?;
-    anyhow::ensure!(
-        weight.format != AdapterWeightFormat::Json
-            || matches!(artifact.dtype.as_str(), "float32" | "fp32"),
-        "portable JSON adapter normalization requires float32, but {}@{} declares {}; use F32 JSON factors or an explicitly typed HF PEFT safetensors or unquantized GGUF artifact",
-        artifact.identity,
-        artifact.version,
-        artifact.dtype
-    );
+    let descriptors = service.targets.explicit_manifest().context("workflow adapter loading requires an explicit target manifest; resolve runtime discovery through an admitted Native decoder")?;
+    let bytes = descriptors
+        .targets
+        .iter()
+        .try_fold(0usize, |n, target| {
+            n.checked_add(target.id.len())
+                .and_then(|n| n.checked_add(target.component.len()))
+                .and_then(|n| n.checked_add(target.initializer.len()))
+                .and_then(|n| {
+                    n.checked_add(
+                        std::mem::size_of::<AdapterTargetGeometry>()
+                            + 6 * std::mem::size_of::<usize>(),
+                    )
+                })
+        })
+        .context("authored adapter geometry descriptor size overflow")?;
+    let _geometry_lease = authority
+        .reserve(
+            onnx_runtime_memory_api::Tier::Host,
+            u64::try_from(bytes)?,
+            Holder::CpuDerivedWeights.role(),
+            Holder::CpuDerivedWeights.id(),
+        )
+        .context("admit temporary authored adapter geometry before cloning its source names")?;
+    let geometry = service.targets.explicit_manifest().context("workflow adapter loading requires an explicit target manifest; resolve runtime discovery through an admitted Native decoder")?.targets.iter().map(AdapterTargetGeometry::from).collect::<Vec<_>>();
+    load_adapter(
+        root,
+        &geometry,
+        artifact,
+        AdapterBindings::Authored(&artifact.bindings),
+        select_portable_adapter_source(artifact)?,
+        authority,
+    )
+}
+
+fn load_adapter(
+    root: &Path,
+    geometry: &[AdapterTargetGeometry],
+    artifact: &AdapterArtifact,
+    bindings: AdapterBindings<'_>,
+    weight: &AdapterWeightArtifact,
+    authority: &dyn MemoryGovernor,
+) -> anyhow::Result<LoadedAdapter> {
+    validate_portable_source(artifact, weight)?;
     let package_root = root
         .canonicalize()
         .with_context(|| format!("failed to resolve package root '{}'", root.display()))?;
@@ -694,19 +907,15 @@ fn load_adapter(
                 path.display()
             )
         })?;
+    let geometry_index = GeometryIndex::new(geometry, authority)?;
     let mut live_bytes = 0_u64;
-    for binding in &artifact.bindings {
-        let target = service
-            .target_manifest
-            .targets
-            .iter()
-            .find(|target| target.id == binding.target)
-            .with_context(|| {
-                format!(
-                    "adapter binding targets undeclared projection '{}'",
-                    binding.target
-                )
-            })?;
+    for binding in bindings.iter() {
+        let target = geometry_index.get(binding.target).with_context(|| {
+            format!(
+                "adapter binding targets undeclared projection '{}'",
+                binding.target
+            )
+        })?;
         let rank = u64::try_from(binding.rank.unwrap_or(artifact.rank))?;
         let weights = u64::try_from(target.input_features)?
             .checked_add(u64::try_from(
@@ -718,10 +927,16 @@ fn load_adapter(
             .and_then(|n| n.checked_mul(rank))
             .and_then(|n| n.checked_mul(4))
             .context("adapter target tensor byte count overflow")?;
-        let names = u64::try_from(target.component.len())?
-            .checked_add(u64::try_from(target.initializer.len())?)
-            .and_then(|n| n.checked_add(512))
-            .context("adapter target descriptor size overflow")?;
+        // Resolved names retain their already-funded catalogue owner. Authored
+        // geometry owns fresh names, transferred into the loaded cache below.
+        let names = if bindings.names_are_catalogue_owned() {
+            512
+        } else {
+            u64::try_from(target.component.len())?
+                .checked_add(u64::try_from(target.initializer.len())?)
+                .and_then(|n| n.checked_add(512))
+                .context("adapter target descriptor byte overflow")?
+        };
         live_bytes = live_bytes
             .checked_add(weights)
             .and_then(|n| n.checked_add(names))
@@ -761,7 +976,7 @@ fn load_adapter(
         "adapter artifact '{}' changed size while loading; replace model artifacts atomically between loads",
         path.display()
     );
-    let (bundles, source_identity) = match weight.format {
+    let (mut bundles, source_identity) = match weight.format {
         AdapterWeightFormat::Json => {
             let bundle: JsonBundle = serde_json::from_slice(&bytes).with_context(|| {
                 format!("adapter artifact '{}' is invalid JSON", path.display())
@@ -769,12 +984,19 @@ fn load_adapter(
             (bundle.targets, AdapterSourceIdentity::Json)
         }
         AdapterWeightFormat::HfPeft => {
-            let (targets, identity) =
-                peft::load(root, weight, artifact, service, &bytes, authority)?;
+            let (targets, identity) = peft::load(
+                root,
+                weight,
+                artifact,
+                bindings,
+                &geometry_index,
+                &bytes,
+                authority,
+            )?;
             (targets, AdapterSourceIdentity::PeftConfig(identity))
         }
         AdapterWeightFormat::Gguf => {
-            let targets = gguf::load(artifact, service, weight, &bytes)?;
+            let targets = gguf::load(artifact, bindings, &geometry_index, weight, &bytes)?;
             (
                 targets,
                 AdapterSourceIdentity::GgufContainer(gguf::ContainerIdentity {
@@ -786,19 +1008,14 @@ fn load_adapter(
         _ => unreachable!("supported artifact format selected above"),
     };
     let mut targets = HashMap::new();
-    for binding in &artifact.bindings {
-        let target = service
-            .target_manifest
-            .targets
-            .iter()
-            .find(|target| target.id == binding.target)
-            .with_context(|| {
-                format!(
-                    "adapter {}@{} binding references undeclared target '{}'",
-                    artifact.identity, artifact.version, binding.target
-                )
-            })?;
-        let tensors = bundles.get(&binding.weight_key).with_context(|| {
+    for binding in bindings.iter() {
+        let target = geometry_index.get(binding.target).with_context(|| {
+            format!(
+                "adapter {}@{} binding references undeclared target '{}'",
+                artifact.identity, artifact.version, binding.target
+            )
+        })?;
+        let tensors = bundles.get(binding.weight_key).with_context(|| {
             format!(
                 "adapter {}@{} artifact has no target key '{}'",
                 artifact.identity, artifact.version, binding.weight_key
@@ -837,13 +1054,32 @@ fn load_adapter(
             AdapterScaleEncoding::Baked => 1.0,
         };
         anyhow::ensure!(
-            factor.is_finite() && tensors.a.iter().chain(&tensors.b).all(|n| n.is_finite()),
-            "adapter target '{}.{}' contains non-finite weights or alpha/rank factor; normalize finite tensors and scaling before loading",
+            factor.is_finite()
+                && factor != 0.0
+                && tensors.a.iter().chain(&tensors.b).all(|n| n.is_finite()),
+            "adapter target '{}.{}' contains non-finite weights or alpha/rank factor (including nonzero source scaling that underflows canonical F32); normalize representable finite tensors/scaling before loading",
             target.component,
             target.initializer
         );
+        // Binary normalizers prove each saved factor pair is used exactly
+        // once. Move that same backing into its retained owner rather than
+        // allocating a second pair. JSON retains its documented repeated-key
+        // binding behavior until its separate shared-use path is implemented.
+        let JsonTarget { a, b } = if weight.format == AdapterWeightFormat::Json {
+            JsonTarget {
+                a: tensors.a.clone(),
+                b: tensors.b.clone(),
+            }
+        } else {
+            bundles.remove(binding.weight_key).with_context(|| format!(
+                "adapter {}@{} source pair {:?} was already consumed; preserve unique exact binary bindings",
+                artifact.identity, artifact.version, binding.weight_key
+            ))?
+        };
         targets
-            .entry((target.component.clone(), target.initializer.clone()))
+            .entry(target.component.clone())
+            .or_insert_with(HashMap::new)
+            .entry(target.initializer.clone())
             .or_insert_with(Vec::new)
             .push(AdapterTargetWeights {
                 input_features: target.input_features,
@@ -852,14 +1088,39 @@ fn load_adapter(
                 output_width,
                 rank,
                 factor,
-                a: tensors.a.clone(),
-                b: tensors.b.clone(),
+                a,
+                b,
             });
     }
+    #[cfg(feature = "native-backend")]
+    let source_header_digest = if weight.format == AdapterWeightFormat::HfPeft {
+        let prefix: [u8; 8] = bytes
+            .get(..8)
+            .context("PEFT loaded source has no header length")?
+            .try_into()?;
+        let end = usize::try_from(u64::from_le_bytes(prefix))?
+            .checked_add(8)
+            .context("PEFT loaded header length overflow")?;
+        Some(content_digest(
+            bytes
+                .get(..end)
+                .context("PEFT loaded header exceeds source length")?,
+        ))
+    } else if weight.format == AdapterWeightFormat::Gguf {
+        Some(header_source::digest(&bytes)?)
+    } else if weight.format == AdapterWeightFormat::Json {
+        Some(content_digest(&bytes))
+    } else {
+        None
+    };
     Ok(LoadedAdapter {
         targets,
         _lease: lease,
         source_identity,
+        #[cfg(feature = "native-backend")]
+        source_header_digest,
+        #[cfg(feature = "native-backend")]
+        _catalogue: None,
     })
 }
 
@@ -867,9 +1128,10 @@ fn load_adapter(
 mod tests {
     use super::*;
     use onnx_genai_metadata::{
-        AdapterCacheContract, AdapterDiscoveryFallback, AdapterEvictionPolicy,
-        AdapterPlanningContract, AdapterProvenance, AdapterScaleEncoding, AdapterSelectionContract,
-        AdapterTargetBinding, AdapterWeightArtifact, LoraTargetDescriptor, LoraTargetManifest,
+        AdapterCacheContract, AdapterEvictionPolicy, AdapterPlanningContract, AdapterProvenance,
+        AdapterScaleEncoding, AdapterSelectionContract, AdapterTargetBinding, AdapterTargetRequest,
+        AdapterWeightArtifact, AdapterWorkflowSelectionPorts, LoraTargetDescriptor,
+        LoraTargetManifest,
     };
 
     fn test_cache() -> AdapterCache {
@@ -909,31 +1171,32 @@ mod tests {
 
     fn service_contract(red: &[u8], blue: &[u8], max_entries: usize) -> AdapterServiceContract {
         AdapterServiceContract {
-            target_manifest: LoraTargetManifest {
-                targets: vec![LoraTargetDescriptor {
-                    id: "projection".to_string(),
-                    component: "decoder".to_string(),
-                    initializer: "projection".to_string(),
-                    layer_index: None,
-                    node_name: "projection".to_string(),
-                    output_name: "projection.output".to_string(),
-                    activation_dtype: "float32".to_string(),
-                    input_features: 2,
-                    output_features: 2,
-                    rank: Some(1),
-                    alpha: Some(1.0),
-                    output_slice: None,
-                    graph_inputs: None,
-                }],
+            targets: AdapterTargetRequest::Explicit {
+                manifest: LoraTargetManifest {
+                    targets: vec![LoraTargetDescriptor {
+                        id: "projection".to_string(),
+                        component: "decoder".to_string(),
+                        initializer: "projection".to_string(),
+                        layer_index: None,
+                        node_name: "projection".to_string(),
+                        output_name: "projection.output".to_string(),
+                        activation_dtype: "float32".to_string(),
+                        input_features: 2,
+                        output_features: 2,
+                        rank: Some(1),
+                        alpha: Some(1.0),
+                        output_slice: None,
+                        graph_inputs: None,
+                    }],
+                },
             },
-            discovery_fallback: AdapterDiscoveryFallback::Disabled,
-            selection: AdapterSelectionContract {
+            selection: AdapterSelectionContract::WorkflowPorts(AdapterWorkflowSelectionPorts {
                 segments: "request.adapter_segments".to_string(),
                 adapter_counts: "request.adapter_counts".to_string(),
                 scales: "request.adapter_scales".to_string(),
                 active: None,
                 max_adapters: 2,
-            },
+            }),
             application_capability: "onnx-genai.adapters@1".to_string(),
             portable_fallback: true,
             artifacts: std::collections::BTreeMap::from([
@@ -966,7 +1229,11 @@ mod tests {
         fs::write(root.path().join("adapters/red/adapter.json"), red)?;
         fs::write(root.path().join("adapters/blue/adapter.json"), blue)?;
         let mut service = service_contract(red, blue, 2);
-        let target = &mut service.target_manifest.targets[0];
+        let target = &mut service
+            .targets
+            .explicit_manifest_mut()
+            .expect("explicit fixture targets")
+            .targets[0];
         target.output_features = 3;
         target.output_slice = Some(onnx_genai_metadata::LoraTargetSlice {
             role: "first".into(),
@@ -985,7 +1252,12 @@ mod tests {
         other.node_name = "other".into();
         other.output_name = "other.output".into();
         other.output_slice = None;
-        service.target_manifest.targets.extend([tail, other]);
+        service
+            .targets
+            .explicit_manifest_mut()
+            .expect("explicit fixture targets")
+            .targets
+            .extend([tail, other]);
         let artifact = service.artifacts.get_mut("red").unwrap();
         artifact.bindings[0].weight_key = "head".into();
         artifact.bindings.push(AdapterTargetBinding {
@@ -1120,7 +1392,12 @@ mod tests {
     fn overlay_uses_actual_non_identity_non_square_base_projection() -> anyhow::Result<()> {
         let red = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0,3.0]}}}"#;
         let mut service = service_contract(red, red, 2);
-        service.target_manifest.targets[0].output_features = 3;
+        service
+            .targets
+            .explicit_manifest_mut()
+            .expect("explicit fixture targets")
+            .targets[0]
+            .output_features = 3;
         let directory = tempfile::tempdir()?;
         let root = directory.path().to_path_buf();
         fs::create_dir_all(root.join("adapters/red"))?;
@@ -1172,22 +1449,32 @@ mod tests {
         fs::write(root.join("adapters/red/adapter.json"), red).expect("write adapter");
 
         let mut service = service_contract(red, blue, 1);
-        service.target_manifest.targets[0].alpha = Some(2.0);
-        service.target_manifest.targets.push(LoraTargetDescriptor {
-            id: "projection_2".to_string(),
-            component: "decoder".to_string(),
-            initializer: "projection_2".to_string(),
-            layer_index: Some(1),
-            node_name: "projection_2".to_string(),
-            output_name: "projection_2.output".to_string(),
-            activation_dtype: "float32".to_string(),
-            input_features: 2,
-            output_features: 2,
-            rank: Some(2),
-            alpha: Some(6.0),
-            output_slice: None,
-            graph_inputs: None,
-        });
+        service
+            .targets
+            .explicit_manifest_mut()
+            .expect("explicit fixture targets")
+            .targets[0]
+            .alpha = Some(2.0);
+        service
+            .targets
+            .explicit_manifest_mut()
+            .expect("explicit fixture targets")
+            .targets
+            .push(LoraTargetDescriptor {
+                id: "projection_2".to_string(),
+                component: "decoder".to_string(),
+                initializer: "projection_2".to_string(),
+                layer_index: Some(1),
+                node_name: "projection_2".to_string(),
+                output_name: "projection_2.output".to_string(),
+                activation_dtype: "float32".to_string(),
+                input_features: 2,
+                output_features: 2,
+                rank: Some(2),
+                alpha: Some(6.0),
+                output_slice: None,
+                graph_inputs: None,
+            });
         let artifact = service.artifacts.get_mut("red").expect("red artifact");
         artifact.bindings[0].alpha = Some(2.0);
         artifact.bindings.push(AdapterTargetBinding {
@@ -1498,5 +1785,86 @@ mod tests {
             .expect_err("shape mismatch must fail");
         assert!(error.to_string().contains("shape mismatch"));
         fs::remove_dir_all(root).expect("remove adapter test directory");
+    }
+    #[test]
+    fn native_discovery_intent_cannot_be_workflow_service_authority() {
+        let mut service = service_contract(b"{}", b"{}", 2);
+        assert!(WorkflowAdapterService::admit(service.clone()).is_ok());
+        service.targets = onnx_genai_metadata::AdapterTargetRequest::Discover {
+            component: "actual.decoder".into(),
+            source_identity:
+                onnx_genai_metadata::AdapterSourceParameterIdentity::ExactInitializerNames,
+            source_storage: onnx_genai_metadata::AdapterSourceParameterStorage::InOut,
+        };
+        service.selection =
+            onnx_genai_metadata::AdapterSelectionContract::Request { max_adapters: 2 };
+        let error = WorkflowAdapterService::admit(service)
+            .err()
+            .expect("unresolved intent must not mint workflow authority");
+        assert!(
+            error
+                .to_string()
+                .contains("unresolved Native targets.kind: discover"),
+            "{error:#}"
+        );
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn unresolved_discovery_workflow_is_rejected_before_loading_a_real_decoder() {
+        mod fixture {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/build_automatic_lora_decoder.rs"
+            ));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let tokens = fixture::build(root.path(), &source).unwrap();
+        assert_ne!(tokens.positive, tokens.negative);
+        let error = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
+            root.path(),
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            onnx_genai_ort::SessionOptions::default(),
+        )
+        .err()
+        .expect("raw workflow must not advertise unresolved Native discovery intent");
+        assert!(
+            format!("{error:#}").contains("unresolved Native targets.kind: discover"),
+            "{error:#}"
+        );
+    }
+    #[test]
+    fn canonical_adapter_scale_refuses_nonzero_f64_underflow_without_cache_credit_leak()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("adapters/red"))?;
+        let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
+        fs::write(root.path().join("adapters/red/adapter.json"), data)?;
+        let mut service = service_contract(data, data, 2);
+        service.artifacts.get_mut("red").unwrap().alpha = f64::MIN_POSITIVE;
+        let authority = Rc::new(LedgerGovernor::new(LeaseLedger::new(0, 1024 * 1024, 0)));
+        let mut cache = AdapterCache::new(authority.clone());
+        let selection = AdapterSelection::default().with_row([AdapterActivation::new("red", 1.0)]);
+        let error = cache
+            .prepare(root.path(), &service, &selection, &[true])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("underflows canonical F32"),
+            "{error:#}"
+        );
+        assert_eq!(authority.used(Tier::Host), 0);
+        assert_eq!(cache.diagnostic().loads, 0);
+        service.artifacts.get_mut("red").unwrap().alpha = 1.0;
+        cache.prepare(root.path(), &service, &selection, &[true])?;
+        assert_eq!(cache.diagnostic().loads, 1);
+        drop(cache);
+        assert_eq!(authority.used(Tier::Host), 0);
+        Ok(())
     }
 }
