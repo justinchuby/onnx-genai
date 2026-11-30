@@ -419,3 +419,40 @@ fn benchmark_adapter_rebinds_the_same_nbits_kernel_in_its_decode_context() {
             assert_eq!(output.to_f32(), vec![16.; n]);
         });
 }
+
+#[test]
+fn benchmark_adapter_funds_and_offers_preferred_even_when_minimum_is_zero() {
+    struct PreferredOnly;
+    impl Kernel for PreferredOnly {
+        fn workspace_requirement(
+            &self,
+            _: &[TensorMetadata],
+            _: &[OutputMetadata],
+        ) -> Result<WorkspacePreparation> {
+            Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
+                capacity: onnx_runtime_ep_api::CapacityRange::new(0, 80).unwrap(),
+                alignment: 4,
+                ..WorkspaceRequirement::NONE
+            }))
+        }
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> Result<()> {
+            panic!("the benchmark must offer its funded optional workspace")
+        }
+        fn execute_with_workspace(
+            &self,
+            _: &[TensorView],
+            _: &mut [TensorMut],
+            workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        ) -> Result<()> {
+            let view = workspace.expect("zero minimum does not erase preferred capacity");
+            assert_eq!(view.bytes(), 80);
+            assert!(!view.ptr().0.is_null());
+            Ok(())
+        }
+    }
+    let provider = CpuExecutionProvider::new();
+    let mut prepared = PreparedKernel::new(&provider, Box::new(PreferredOnly), &[], &[]);
+    for _ in 0..3 {
+        prepared.execute(&[], &mut []).unwrap();
+    }
+}

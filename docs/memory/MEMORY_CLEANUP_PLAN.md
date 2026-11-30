@@ -4395,3 +4395,24 @@ removed. All still-live entry points share one compute recipe during caller migr
 requires its separate verified capability/grain decision. No latency, first-
 touch/NUMA or zero-overhead claim follows from storage ownership or equality of
 numerical outputs.
+
+### Gemm NN capacity tiers use the same operation phase
+
+Gemm preserves its dynamic-transpose minimum and places optional native NN
+packing in the final preferred phase, mutually exclusive with blocked-half
+packing. A baseline-only offer explicitly runs the panel-free Generic GEMM;
+a funded preferred offer retains native NN's original grid and microkernel.
+This is a low-capacity arithmetic tier, not a claim of bitwise equality or equal
+latency across backends. The normal alpha/beta, bias, ND, aliasing and half
+routes remain part of the same operation. Full binding precedes conversions;
+no low-capacity branch may redispatch to the owning native NN driver.
+
+Optional packed-A/aggregate capacity overflow retains executable baseline.
+Ordinary non-native NN and M1 direct paths retain their existing boundary.
+The GEMM ledger now reports Scalar for Generic/placeholder arithmetic and
+AVX2/FMA for the actual SimdX86 implementation rather than host maximum ISA.
+
+Benchmark fixtures explicitly fund preferred capacity, including zero-minimum
+requests, and offer their actual fixed backing. Minimum-tier measurements must
+provide separate explicit offers. Their scratch remains fixture-owned and is
+not evidence of Session admission, quota overhead or whole-operation allocation.
