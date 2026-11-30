@@ -338,10 +338,6 @@ pub struct PreparedProcessorChain {
 
 /// Ordered chain of logit processors.
 struct ProcessorChainIdentity;
-enum PublicationDecoderSource {
-    Bounded(std::sync::Arc<crate::byte_stream::ByteStreamContract>),
-    Prepared(std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>),
-}
 pub struct ProcessorChain {
     identity: std::sync::Arc<ProcessorChainIdentity>,
     allocation_scope: ProcessorAllocationScope,
@@ -351,50 +347,37 @@ pub struct ProcessorChain {
     track_candidate_ids: bool,
     optional_start: Option<usize>,
     selection_feedback: bool,
-    publication_decoder: Option<PublicationDecoderSource>,
+    publication_preparation:
+        Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
 }
 
 impl ProcessorChain {
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.allocation_scope
     }
-    pub(crate) fn bind_publication_decoder(
-        &mut self,
-        decoder: Option<std::sync::Arc<crate::byte_stream::ByteStreamContract>>,
-    ) {
-        self.publication_decoder = decoder.map(PublicationDecoderSource::Bounded);
-    }
     pub(crate) fn publication_preparation(
         &self,
     ) -> Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
-        match self.publication_decoder.as_ref() {
-            Some(PublicationDecoderSource::Prepared(prepared)) => Some(prepared),
-            _ => None,
-        }
+        self.publication_preparation.as_ref()
     }
     pub(crate) fn publication_decoder(
         &self,
     ) -> Option<&std::sync::Arc<crate::byte_stream::ByteStreamContract>> {
-        self.publication_decoder
+        self.publication_preparation
             .as_ref()
-            .map(|decoder| match decoder {
-                PublicationDecoderSource::Bounded(contract) => contract,
-                PublicationDecoderSource::Prepared(prepared) => prepared.contract(),
-            })
+            .and_then(|prepared| prepared.contract())
     }
     pub(crate) fn bind_publication_preparation(
         &mut self,
         decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
     ) {
-        if let Some(decoder) = decoder {
-            self.publication_decoder = Some(PublicationDecoderSource::Prepared(decoder));
-        }
+        self.publication_preparation = decoder;
     }
     pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
             identity: std::sync::Arc::new(ProcessorChainIdentity),
             allocation_scope,
-            publication_decoder: None,
+            publication_preparation: None,
             processors: Vec::new(),
             device_transforms: Some(Vec::new()),
             track_candidates: false,
@@ -5985,6 +5968,7 @@ mod tests {
                 vec![eos],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();

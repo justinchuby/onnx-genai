@@ -16,6 +16,10 @@ members = [
     "crates/onnx-genai-paged-attention",
     "crates/onnx-genai-scheduler",
     "crates/onnx-genai-engine",
+    "crates/onnx-genai-regex-automata",
+    "crates/onnx-genai-fancy-regex",
+    "crates/onnx-genai-tokenizers",
+    "crates/onnx-genai-toktrie-hf-tokenizers",
     "crates/onnx-genai-ort",
     "crates/onnx-genai-server",
     "crates/onnx-genai-cache-fs",
@@ -268,14 +272,12 @@ onnx-runtime-memory-testplugin = { path = "crates/onnx-runtime-memory-testplugin
 onnx-runtime-ort-testkit = { path = "crates/onnx-runtime-ort-testkit" }
 
 # External
-# `default` pulls `onig` (a vendored C regex engine), `esaxx_fast` (a C++ suffix
-# array), and `progressbar` (indicatif). None are reachable from how this
-# workspace uses tokenizers, and the two native builds cost more than the Rust
-# crate itself. `fancy-regex` is the pure-Rust regex backend, which is what
-# llguidance's `toktrie_hf_tokenizers` already selects. Its older tokenizer
-# requirement is isolated behind its public JSON interface; runtime decoding
-# uses this workspace version.
-tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+# Production tokenizer, grammar adapter and matcher use one private source/type
+# authority. Registry aliases used by tests remain independent canonical oracles.
+tokenizers = { package = "onnx-genai-tokenizers", path = "crates/onnx-genai-tokenizers", version = "=0.1.0-dev.6", default-features = false, features = ["fancy-regex"] }
+toktrie_hf_tokenizers = { package = "onnx-genai-toktrie-hf-tokenizers", path = "crates/onnx-genai-toktrie-hf-tokenizers", version = "=0.1.0-dev.6" }
+regex-automata = { package = "onnx-genai-regex-automata", path = "crates/onnx-genai-regex-automata", version = "=0.1.0-dev.6" }
+
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-stream = "0.1"
 async-trait = "0.1"

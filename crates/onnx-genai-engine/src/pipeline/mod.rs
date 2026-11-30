@@ -275,6 +275,37 @@ impl GenerationControl {
             .is_ok()
     }
 
+    /// Poll only the existing request lifecycle. Matcher loops must not fire
+    /// user checkpoints millions of times or create a second cancellation flag.
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        if let Some(streaming) = &self.streaming {
+            if let Some(cancelled) = streaming.resolved_observation() {
+                return cancelled;
+            }
+            if self
+                .cancellation_probe
+                .as_ref()
+                .is_some_and(|probe| probe())
+            {
+                streaming.cancel();
+            }
+            return streaming.execution_cancelled();
+        }
+        match self.state.load(Ordering::Acquire) {
+            GENERATION_CANCELLED => return true,
+            GENERATION_COMMITTING | GENERATION_COMMITTED => return false,
+            _ => {}
+        }
+        if self
+            .cancellation_probe
+            .as_ref()
+            .is_some_and(|probe| probe())
+        {
+            self.cancel();
+        }
+        self.state.load(Ordering::Acquire) == GENERATION_CANCELLED
+    }
+
     pub(crate) fn observe(&self, boundary: GenerationBoundary) -> anyhow::Result<bool> {
         if let Some(streaming) = &self.streaming {
             if let Some(cancelled) = streaming.resolved_observation() {

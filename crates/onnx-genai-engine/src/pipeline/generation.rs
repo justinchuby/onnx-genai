@@ -851,17 +851,17 @@ impl GenerationOutputObserver {
             let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
                 &crate::GenerateOptions {
-                    // This observer previously used the low-level decoder's own
-                    // raw-stream guard, not the constraint/logical-output limit.
+                    // Retain the actual request clock and declared decoder
+                    // policy. Only this observer's historical raw byte guard differs.
                     max_constraint_bytes: crate::tokenization::DEFAULT_STREAM_BYTE_LIMIT,
-                    preserved_tokens: options.effective_preserved_tokens(),
-                    ..Default::default()
+                    ..options.clone()
                 },
                 &scope,
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
                 &options.effective_preserved_tokens(),
+                &scope,
             );
             if let Some(prepared) = prepared {
                 decoder.bind_preparation(prepared);
@@ -1145,8 +1145,12 @@ pub(crate) fn run_declared_generation(
     {
         request.request.options.validate_preserved_tokens(tokenizer.context("preserved_tokens requires a package tokenizer; declare one before preserving output tokens")?)?;
     }
-    let output_options =
-        (request.request.options.minimum_indent > 0).then(|| request.request.options.clone());
+    let contextual = tokenizer
+        .map(crate::contextual_decoder::ContextualDecoderPlan::required)
+        .transpose()?
+        .unwrap_or(false);
+    let output_options = (request.request.options.minimum_indent > 0 || contextual)
+        .then(|| request.request.options.clone());
     let preserved_tokens = request.request.options.effective_preserved_tokens();
     let output = if core.is_none() {
         GenerationOutputObserver::new(
@@ -1159,7 +1163,7 @@ pub(crate) fn run_declared_generation(
     } else {
         None
     };
-    let prepared_publication = core
+    let mut prepared_publication = core
         .as_deref()
         .and_then(GenerationCore::publication_preparation)
         .cloned()
@@ -1170,6 +1174,15 @@ pub(crate) fn run_declared_generation(
                 .and_then(crate::tokenization::TokenTextDecoder::publication_preparation)
                 .cloned()
         });
+    if prepared_publication.is_none()
+        && let Some(tokenizer) = tokenizer
+    {
+        prepared_publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer,
+            &request.request.options,
+            &scope,
+        )?;
+    }
     let prepare_probability_text = core
         .as_deref()
         .is_some_and(GenerationCore::has_probability_reporting);
@@ -1981,4 +1994,51 @@ fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
     let mut collected = Vec::new();
     collect(steps, &mut collected);
     collected
+}
+
+#[cfg(test)]
+mod publication_clock_tests {
+    use super::*;
+    #[test]
+    fn output_observer_retains_actual_request_clock_over_default_and_finishes_canonical_text()
+    -> anyhow::Result<()> {
+        let tokenizer = crate::publication_decoder::test_budget_regex_tokenizer()?;
+        let options = GenerateOptions {
+            max_new_tokens: 512,
+            max_constraint_bytes: 4096,
+            stop_sequences: vec![crate::logits::StopSequence::Text("unreachable-stop".into())],
+            ..Default::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let mut observer = GenerationOutputObserver::new(
+            &options,
+            Some(&tokenizer),
+            OutputObservationMode::GenericLoop,
+            scope,
+        )?
+        .unwrap();
+        let ids: Vec<_> = (0..options.max_new_tokens)
+            .map(|index| (index % 2) as u32)
+            .collect();
+        for &id in &ids {
+            observer.observe(Some(&tokenizer), &[id], &options)?;
+        }
+        observer.finish(Some(&tokenizer), &options)?;
+        let original = upstream_tokenizers::Tokenizer::from_bytes(
+            tokenizer
+                .inner()
+                .to_string(false)
+                .map_err(anyhow::Error::from_boxed)?
+                .as_bytes(),
+        )
+        .map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(
+            observer.history.text(),
+            original
+                .decode(&ids, true)
+                .map_err(anyhow::Error::from_boxed)?
+        );
+        assert_eq!(observer.history.tokens().len(), ids.len());
+        Ok(())
+    }
 }

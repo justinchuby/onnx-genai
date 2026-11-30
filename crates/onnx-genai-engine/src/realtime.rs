@@ -243,13 +243,13 @@ impl RealtimeSession<'_> {
             preserved_tokens: preserved.clone(),
             ..Default::default()
         };
+        let scope = self.engine.processor_allocation_scope()?;
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer,
-            &options,
-            &self.engine.processor_allocation_scope()?,
+            tokenizer, &options, &scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved);
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved, &scope);
         decoder.set_byte_limit(max_bytes.get())?;
         if let Some(prepared) = preparation {
             decoder.bind_preparation(prepared);
@@ -299,9 +299,10 @@ impl RealtimeSession<'_> {
             let decoder_workspace = self
                 .engine
                 .reserve_literal_decoder_workspace(tokenizer, &options)?;
-            let decoder = crate::byte_stream::prepare_literal_output(
+            let decoder = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
-                &options.effective_preserved_tokens(),
+                &options,
+                &self.engine.processor_allocation_scope()?,
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let text = |grammar: &crate::config::TextGrammar, prefix: &str| {
@@ -315,6 +316,7 @@ impl RealtimeSession<'_> {
                         endings.clone(),
                         &options.effective_preserved_tokens(),
                         decoder.clone(),
+                        options.max_new_tokens,
                     ),
                 )
             };
@@ -329,6 +331,7 @@ impl RealtimeSession<'_> {
                         endings.clone(),
                         &options.effective_preserved_tokens(),
                         decoder.clone(),
+                        options.max_new_tokens,
                     ),
                 )
             };
@@ -344,6 +347,7 @@ impl RealtimeSession<'_> {
                             endings.clone(),
                             &options.effective_preserved_tokens(),
                             decoder.clone(),
+                            options.max_new_tokens,
                         ),
                     )?,
                 ),

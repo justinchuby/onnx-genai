@@ -208,6 +208,10 @@ jobs:
           publish_crate onnx-runtime-protocol-trace
           publish_crate onnx-genai-scheduler
           publish_crate onnx-genai-ort
+          publish_crate onnx-genai-regex-automata
+          publish_crate onnx-genai-fancy-regex
+          publish_crate onnx-genai-tokenizers
+          publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
           publish_crate onnx-genai-engine
           publish_crate onnx-genai
@@ -364,6 +368,10 @@ jobs:
           python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
           python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory dist
+          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory dist
+          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory dist
+          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory dist
+          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
       - name: Publish onnx-genai source distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -472,6 +480,10 @@ jobs:
           python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
           python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
           python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7

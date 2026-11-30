@@ -612,18 +612,19 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
-        let memory_overload = error.chain().any(|source| {
-            matches!(
-                source.downcast_ref::<SchedulerAdmissionError>(),
-                Some(SchedulerAdmissionError::ByteBudget { .. })
-            ) || matches!(
-                source.downcast_ref::<onnx_runtime_memory_api::MemoryError>(),
-                Some(
-                    onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-                        | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+        let memory_overload = onnx_genai_engine::decoded_text_resource_limit(error)
+            || error.chain().any(|source| {
+                matches!(
+                    source.downcast_ref::<SchedulerAdmissionError>(),
+                    Some(SchedulerAdmissionError::ByteBudget { .. })
+                ) || matches!(
+                    source.downcast_ref::<onnx_runtime_memory_api::MemoryError>(),
+                    Some(
+                        onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+                            | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+                    )
                 )
-            )
-        });
+            });
         let capability = onnx_genai_engine::package_execution_error(error);
         Self {
             // Anyhow's Display shows only the outermost context, which for a

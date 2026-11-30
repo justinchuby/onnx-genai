@@ -1670,6 +1670,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let control = self.generation_control.clone();
+        let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         if let Some(control) = control.as_ref() {
             let mut controlled = ControlledWorkflowHost {
                 inner: host,

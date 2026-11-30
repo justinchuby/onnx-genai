@@ -130,6 +130,9 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     #[cfg(test)]
     pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
         self.inner.memory.as_ref()

@@ -110,6 +110,7 @@ libc = "0.2"
 
 [dev-dependencies]
 half = { workspace = true }
+upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 onnx-runtime-loader = { workspace = true }
 prost = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false, features = ["test-output-staging"] }
