@@ -50,7 +50,7 @@ pub fn build(root: &Path, fixtures: &Path) -> anyhow::Result<()> {
         .unwrap()
         .retain(|k, _| matches!(k.as_str(), Some("blue" | "red")));
     service["artifacts"]["red"]["index"] = yaml(serde_json::json!(1));
-    let target = &mut service["target_manifest"]["targets"][0];
+    let target = &mut service["targets"]["manifest"]["targets"][0];
     target["component"] = yaml(serde_json::json!("adapter_projection"));
     target["node_name"] = yaml(serde_json::json!("project"));
     target["output_name"] = yaml(serde_json::json!("base"));

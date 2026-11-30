@@ -79,21 +79,6 @@
       },
       "type": "object"
     },
-    "AdapterDiscoveryFallback": {
-      "oneOf": [
-        {
-          "enum": [
-            "disabled"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "tooling_only",
-          "description": "Tooling/load-time graph discovery may produce a resolved manifest; execution may not guess.",
-          "type": "string"
-        }
-      ]
-    },
     "AdapterEvictionPolicy": {
       "enum": [
         "lru"
@@ -196,41 +181,70 @@
       ]
     },
     "AdapterSelectionContract": {
-      "additionalProperties": false,
-      "properties": {
-        "active": {
-          "description": "Optional bool[batch]; inactive rows never load or apply adapters.",
-          "type": [
-            "string",
-            "null"
-          ]
+      "description": "Native request selections do not invent workflow SSA ports.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "request",
+              "type": "string"
+            },
+            "max_adapters": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "max_adapters"
+          ],
+          "type": "object"
         },
-        "adapter_counts": {
-          "description": "Int64[batch] number of valid adapter IDs in each row.",
-          "type": "string"
-        },
-        "max_adapters": {
-          "description": "Fixed second dimension of segments and scales.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "scales": {
-          "description": "Float32[batch,max_adapters] effective request scales.",
-          "type": "string"
-        },
-        "segments": {
-          "description": "Int64[batch,max_adapters] segment IDs in composition order.",
-          "type": "string"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "active": {
+              "description": "Optional bool[batch]; inactive rows never load or apply adapters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "adapter_counts": {
+              "description": "Int64[batch] number of valid adapter IDs in each row.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "workflow_ports",
+              "type": "string"
+            },
+            "max_adapters": {
+              "description": "Fixed second dimension of segments and scales.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scales": {
+              "description": "Float32[batch,max_adapters] effective request scales.",
+              "type": "string"
+            },
+            "segments": {
+              "description": "Int64[batch,max_adapters] segment IDs in composition order.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "segments",
+            "adapter_counts",
+            "scales",
+            "max_adapters"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "segments",
-        "adapter_counts",
-        "scales",
-        "max_adapters"
-      ],
-      "type": "object"
+      ]
     },
     "AdapterServiceContract": {
       "additionalProperties": false,
@@ -253,11 +267,6 @@
             "max_entries": 16
           }
         },
-        "discovery_fallback": {
-          "$ref": "#/$defs/AdapterDiscoveryFallback",
-          "default": "disabled",
-          "description": "Explicit load-time tooling fallback. Runtime execution never guesses targets."
-        },
         "planning": {
           "$ref": "#/$defs/AdapterPlanningContract",
           "default": {
@@ -274,17 +283,103 @@
           "$ref": "#/$defs/AdapterSelectionContract",
           "description": "Request-scoped adapter-set inputs. These are immutable SSA inputs for one request."
         },
-        "target_manifest": {
-          "$ref": "#/$defs/LoraTargetManifest",
-          "description": "Authoritative, architecture-neutral bindings resolved by producer/import tooling."
+        "targets": {
+          "$ref": "#/$defs/AdapterTargetRequest",
+          "description": "Authored explicit mapping or an unresolved runtime discovery request.\nOnly the executor's separate resolved catalogue is execution authority."
         }
       },
       "required": [
-        "target_manifest",
+        "targets",
         "selection",
         "application_capability"
       ],
       "type": "object"
+    },
+    "AdapterSourceParameterIdentity": {
+      "description": "Literal source identities; no module/family/shape-based matching is allowed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "exact_initializer_names",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "original_parameter_names",
+              "type": "string"
+            },
+            "metadata_property": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "metadata_property"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AdapterSourceParameterStorage": {
+      "description": "Proven physical weight axes relative to the source A/B feature axes.\nThis is an importer contract, not an inference from square/non-square shape.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Stored delta is B@A in [output_features,input_features] axes.",
+          "properties": {
+            "kind": {
+              "const": "out_in",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stored delta is A.T@B.T in [input_features,output_features] axes.",
+          "properties": {
+            "kind": {
+              "const": "in_out",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Each initializer declares exactly out_in or in_out under this property.\nMixed exported orientations need no module-name/family heuristic.",
+          "properties": {
+            "kind": {
+              "const": "metadata_property",
+              "type": "string"
+            },
+            "metadata_property": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "metadata_property"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "AdapterTargetBinding": {
       "additionalProperties": false,
@@ -331,6 +426,53 @@
         "weight_key"
       ],
       "type": "object"
+    },
+    "AdapterTargetRequest": {
+      "description": "Target selection is authored intent, not proof that an executor can apply it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "explicit",
+              "type": "string"
+            },
+            "manifest": {
+              "$ref": "#/$defs/LoraTargetManifest"
+            }
+          },
+          "required": [
+            "kind",
+            "manifest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "component": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "discover",
+              "type": "string"
+            },
+            "source_identity": {
+              "$ref": "#/$defs/AdapterSourceParameterIdentity"
+            },
+            "source_storage": {
+              "$ref": "#/$defs/AdapterSourceParameterStorage"
+            }
+          },
+          "required": [
+            "kind",
+            "component",
+            "source_identity",
+            "source_storage"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "AdapterWeightArtifact": {
       "additionalProperties": false,

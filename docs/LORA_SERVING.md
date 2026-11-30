@@ -3,7 +3,7 @@
 The server implements llama.cpp's `GET /lora-adapters`, `POST /lora-adapters`
 and per-request `lora: [{"id": 0, "scale": 0.5}]` selection. Adapter IDs and paths
 come from the loaded package's `adapters.artifacts` contract. IDs select
-package-declared files; returned catalog objects can be posted back unchanged. This is not a GGUF adapter loader.
+package-declared supported JSON, saved PEFT or GGUF adapter files; returned catalog objects can be posted back unchanged. This does not import a bare GGUF base model.
 
 GET returns every declared adapter as `{id, path, scale}`. POST replaces the
 model's default composition; omitted IDs and zero scales disable an adapter.
@@ -26,12 +26,25 @@ rejects nonempty selections.
 
 ## Executed contract
 
-The current portable executor reads declared float32 JSON adapter bundles.
-Each target maps to explicit workflow component/initializer metadata. JSON
+Two execution contracts are distinct. An ordinary Native CPU decoder can use
+`targets.kind: discover` with `selection.kind: request`: saved source pairs
+resolve against actual initializer provenance and proven linear topology, then
+execute through request-owned low-rank bindings. No handwritten target manifest
+or replacement decoder workflow is required. See
+[automatic ordinary-linear targets](AUTOMATIC_LORA_TARGETS.md) for schema 1.22,
+source identity/storage-axis proof, supported base dtypes and capability limits.
+
+Explicit workflows use `targets.kind: explicit` and
+`selection.kind: workflow_ports`. Their declared JSON, saved PEFT or GGUF
+factors map to explicit component/initializer metadata. JSON
 `targets.<weight_key>.a` is row-major `[rank, input_features]`; `b` is row-major
-`[output_features, rank]` (or `[output_slice.width, rank]` for a declared fused slice). The static factor follows the declared
-`alpha_over_rank` or `baked` encoding. Alternative HF PEFT, safetensors and ORT
-GenAI source loaders and device-fused application remain unfinished. Selection applies to generation routes, including Responses and Messages, and embedding routes backed by an embedding v1 workflow profile.
+`[output_features, rank]` (or `[output_slice.width, rank]` for a declared fused
+slice). JSON remains F32-only; saved PEFT and GGUF have their separately
+implemented storage contracts. The static factor follows the declared
+`alpha_over_rank` or `baked` encoding. ORT GenAI source loading and device-fused
+application remain unfinished. Selection applies to admitted generation routes,
+including Responses and Messages, and to separately admitted explicit embedding
+workflows.
 
 `onnx-genai.parameter-overlay@1` requires separate `input`, `base`, and `output`
 contract bindings. `input` is the source activation; `base` is the actual base
@@ -43,7 +56,7 @@ The workflow executes the base graph itself, so non-identity and non-square
 projections retain their declared semantics. Sparse target bindings leave other
 projections unchanged. Multiple declared fused-output slices add only into their
 explicit ranges, preserving untouched columns. Base weights are immutable.
-A bare decoder without an adapter-aware workflow refuses a nonempty selection.
+A model without either admitted Native discovery or an adapter-aware explicit workflow refuses a nonempty selection.
 Native host execution, including tensor ownership and views, does not load ORT.
 ORT remains an explicitly selected reference backend.
 
@@ -56,7 +69,12 @@ variants are bounded by the declared cache capacity.
 
 ## Sessions
 
-A workflow can switch adapters across named turns when its only retained state
+Native ordinary-core requests combine actual media/LoRA conditioning identity with
+KV and prompt-cache reuse. Changing that conditioning invalidates incompatible
+state; private factors retain their real owners through completion or cancellation.
+Every physical Native worker resolves and applies its own admitted target proofs.
+
+An explicit workflow can switch adapters across named turns when its only retained state
 is declared token history and it rebuilds dependent tensors by replaying that
 history. This preserves the conversation and recomputes it under the new
 composition. Workflows retaining other session-scoped tensors currently require
