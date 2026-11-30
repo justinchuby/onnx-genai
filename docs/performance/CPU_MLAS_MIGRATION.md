@@ -192,11 +192,13 @@ configuration. Native dense unary loops and the optional Relu/Clip references
 share the Host-span and typed-slice eligibility guard. Dense permutations are
 accepted, but nontrivial reversed axes and unaligned origins use the ordinary
 strided conversion. Empty storage never forms a typed dense slice. Half/bfloat
-overlap uses the caller's complete snapshot; f32 retains its existing snapshot.
-These are correctness guards, not graduation or latency/RSS evidence. Exact
-half in-place execution still needs a separately verified primitive accepting
-one mutable slice to avoid the whole-tensor snapshot without aliasing Rust
-references. No additional quota operation or public EP API is introduced.
+shifted overlap uses the caller's complete snapshot; f32 retains its existing
+snapshot. Exact half/bfloat origins now use one mutable slice with bounded
+stack staging. ARM f16 reuses the existing 16/4/scalar conversion groups through
+a 16-element stack snapshot; F16C and bf16 use at most 1024-element f32 staging.
+No disjoint-slice primitive receives aliased references. These are allocation
+and correctness mechanisms, not graduation or latency/RSS evidence. No
+additional quota operation or public EP API is introduced.
 
 ### QLinearMatMul reference packing ownership
 

@@ -109,7 +109,8 @@ fn clip_execute<T: NumericElem + PartialOrd>(
 ///
 /// Accepts forward dense permutations, not just row-major contiguous layout.
 /// The shared walker validates Host spans, alignment and slice exclusivity;
-/// reversed, unaligned and overlapping half storage use the typed snapshot.
+/// reversed, unaligned and shifted half overlaps use the typed snapshot;
+/// exact half origins use a single mutable borrow.
 ///
 /// Handles f32, f16, and bf16 inputs. Bounds are read as f32 regardless of
 /// their homogeneous storage dtype after validation; half bounds widen to the
@@ -205,14 +206,9 @@ fn clip_contiguous_f32(
             "Clip: min must not exceed max".into(),
         ));
     }
-    if !super::dense_elementwise::dense_storage::<f32>(&inputs[0], output)? {
-        return Ok(false);
-    }
-    let input_start = inputs[0].data_ptr::<u8>() as usize;
-    let input_end = input_start.saturating_add(inputs[0].byte_size());
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(output.byte_size());
-    if output_start < input_end && input_start < output_end {
+    if super::dense_elementwise::dense_storage::<f32>(&inputs[0], output)?
+        != Some(super::dense_elementwise::DenseAliasing::Disjoint)
+    {
         return Ok(false);
     }
     let input = to_dense_f32_widen("Clip", &inputs[0])?;
@@ -1018,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_half_overlap_uses_a_complete_snapshot_and_preserves_empty_validation() {
+    fn clip_half_overlap_preserves_values_and_empty_validation() {
         let kernel = ClipKernel {
             min: Some(0.),
             max: Some(1.),
@@ -1159,6 +1155,57 @@ mod tests {
                 _ => output.to_bf16_as_f32(),
             };
             assert_eq!(actual, [0., 0.5, 1., 0., 77., 77., 77., 77.]);
+        }
+    }
+
+    #[test]
+    fn clip_exact_half_origin_reads_bound_inputs_before_mutation() {
+        let kernel = ClipKernel {
+            min: None,
+            max: None,
+        };
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let encode = |value| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(value).to_bits()
+                } else {
+                    half::bf16::from_f32(value).to_bits()
+                }
+            };
+            let mut values = [0.25, -2., 3., 0.75].map(encode);
+            let ptr = values.as_mut_ptr();
+            let x = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+                dtype,
+                &[4],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let minimum = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+                dtype,
+                &[],
+                &[],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let maximum = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(ptr.wrapping_add(3).cast()),
+                dtype,
+                &[],
+                &[],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let output = TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
+                dtype,
+                &[4],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            kernel
+                .execute(&[x, minimum, maximum], &mut [output])
+                .unwrap();
+            assert_eq!(values, [0.25, 0.25, 0.75, 0.75].map(encode));
         }
     }
 

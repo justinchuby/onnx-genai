@@ -10,12 +10,13 @@
 //! and aligned Host origins, regardless of logical axis order. Dense reversed
 //! views still require strided conversion from their logical origin.
 //!
-//! Three tiers:
+//! Dispatch paths:
 //! 1. **Dense SIMD** — input & output are both dense with matching strides.
 //!    Process the entire backing buffer with NEON/scalar bulk loops.
-//! 2. **Snapshot/strided** — gaps, reversed axes, unaligned origins or half
-//!    overlap use the caller's generic path. Non-dense gaps are counted.
-//! 3. **Scalar fallback** — last resort (covered by caller's widen path).
+//! 2. **Exact in-place half** — a single mutable slice uses bounded stack staging.
+//! 3. **Snapshot/strided** — gaps, reversed axes, unaligned origins or shifted
+//!    half overlap use the caller's generic path. Non-dense gaps are counted.
+//! 4. **Scalar fallback** — last resort (covered by caller's widen path).
 //!
 //! ## Dtype coverage
 //!
@@ -86,7 +87,8 @@ pub trait ElementwiseOp {
 /// - Dtype is f32, f16, or bf16.
 /// - Nonempty, Host-accessible, representable spans with aligned origins.
 /// - Nontrivial axes have forward strides; reversed layouts use strided conversion.
-/// - Half/bfloat storage is disjoint; f32 overlap uses the existing snapshot.
+/// - Half/bfloat storage is disjoint or exactly identical; shifted overlap
+///   uses the caller's snapshot. F32 overlap retains its existing snapshot.
 pub fn try_dense_elementwise(
     op: &dyn ElementwiseOp,
     input: &TensorView,
@@ -111,26 +113,42 @@ pub fn try_dense_elementwise(
     // Dtype dispatch.
     match (input.dtype, output.dtype) {
         (DataType::Float32, DataType::Float32) => {
-            if !dense_storage::<f32>(input, output)? {
+            let Some(aliasing) = dense_storage::<f32>(input, output)? else {
                 return Ok(false);
-            }
-            dispatch_dense_f32(op, input, output)?;
+            };
+            dispatch_dense_f32(op, input, output, aliasing)?;
             DENSE_ELEM_F32_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
         (DataType::Float16, DataType::Float16) => {
-            if !dense_storage::<half::f16>(input, output)? {
-                return Ok(false);
+            match dense_storage::<half::f16>(input, output)? {
+                Some(DenseAliasing::Disjoint) => dispatch_dense_f16(op, input, output)?,
+                Some(DenseAliasing::SameOrigin) => {
+                    // SAFETY: the layout guard proves nonempty aligned Host
+                    // storage and exact aliasing. Borrow only the output.
+                    let values = unsafe {
+                        std::slice::from_raw_parts_mut(output.data_ptr_mut::<u16>(), output.numel())
+                    };
+                    f16_in_place(op, values);
+                }
+                Some(DenseAliasing::Shifted) | None => return Ok(false),
             }
-            dispatch_dense_f16(op, input, output)?;
             DENSE_ELEM_F16_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
         (DataType::BFloat16, DataType::BFloat16) => {
-            if !dense_storage::<half::bf16>(input, output)? {
-                return Ok(false);
+            match dense_storage::<half::bf16>(input, output)? {
+                Some(DenseAliasing::Disjoint) => dispatch_dense_bf16(op, input, output)?,
+                Some(DenseAliasing::SameOrigin) => {
+                    // SAFETY: the layout guard proves nonempty aligned Host
+                    // storage and exact aliasing. Borrow only the output.
+                    let values = unsafe {
+                        std::slice::from_raw_parts_mut(output.data_ptr_mut::<u16>(), output.numel())
+                    };
+                    bf16_in_place(op, values);
+                }
+                Some(DenseAliasing::Shifted) | None => return Ok(false),
             }
-            dispatch_dense_bf16(op, input, output)?;
             DENSE_ELEM_BF16_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
@@ -140,14 +158,21 @@ pub fn try_dense_elementwise(
 
 /// Raw dense slices require their physical span to start at an aligned origin.
 /// A dense reversed view has no holes but its origin is at the far end; ordinary
-/// strided conversion must handle it. Half loops additionally require disjoint
-/// storage, while the f32 loop already snapshots overlapping input.
+/// strided conversion must handle it. Aliasing selects an operation-specific
+/// borrow: disjoint slices, one exact in-place slice, or a complete snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DenseAliasing {
+    Disjoint,
+    SameOrigin,
+    Shifted,
+}
+
 // Callers establish equal shapes and either matching dense strides or
 // row-major contiguity for both views before using this shared slice guard.
 pub(super) fn dense_storage<T: crate::dtype::NumericElem>(
     input: &TensorView,
     output: &TensorMut,
-) -> Result<bool> {
+) -> Result<Option<DenseAliasing>> {
     let source =
         crate::strided::validate_host_storage::<T>("CPU dense elementwise", "input", input)?;
     let target = TensorView::new(
@@ -160,15 +185,24 @@ pub(super) fn dense_storage<T: crate::dtype::NumericElem>(
     .with_byte_offset(output.byte_offset);
     let destination =
         crate::strided::validate_host_storage::<T>("CPU dense elementwise", "output", &target)?;
-    Ok(source.elements() != 0
-        && input
+    if source.elements() == 0
+        || input
             .shape
             .iter()
             .zip(input.strides)
-            .all(|(&dim, &stride)| dim <= 1 || stride >= 0)
-        && input.data_ptr::<T>().is_aligned()
-        && target.data_ptr::<T>().is_aligned()
-        && (T::DTYPE == DataType::Float32 || !source.overlaps(destination)))
+            .any(|(&dim, &stride)| dim > 1 && stride < 0)
+        || !input.data_ptr::<T>().is_aligned()
+        || !target.data_ptr::<T>().is_aligned()
+    {
+        return Ok(None);
+    }
+    Ok(Some(if !source.overlaps(destination) {
+        DenseAliasing::Disjoint
+    } else if input.data_ptr::<T>() == target.data_ptr::<T>() {
+        DenseAliasing::SameOrigin
+    } else {
+        DenseAliasing::Shifted
+    }))
 }
 
 // ─── f32 dispatch ───────────────────────────────────────────────────────────
@@ -177,15 +211,11 @@ fn dispatch_dense_f32(
     op: &dyn ElementwiseOp,
     input: &TensorView,
     output: &mut TensorMut,
+    aliasing: DenseAliasing,
 ) -> Result<()> {
     let len = numel(input.shape);
 
-    // Overlap guard.
-    let input_start = input.data_ptr::<u8>() as usize;
-    let input_end = input_start.saturating_add(input.byte_size());
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(output.byte_size());
-    if output_start < input_end && input_start < output_end {
+    if aliasing != DenseAliasing::Disjoint {
         let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), len) }.to_vec();
         let dst = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), len) };
         op.apply_f32_bulk(&src, dst);
@@ -239,15 +269,107 @@ fn dispatch_dense_f16(
 /// Number of elements converted per staging pass.
 ///
 /// Two `f32` staging buffers of this length are stack-allocated per call
-/// (8 KiB total at 1024), which stays inside L1 and inside the smaller stacks
-/// ORT's intra-op worker threads run on. Anything larger stops paying for
-/// itself: the conversion is memory-bound and the buffers must survive a call
-/// through `apply_f32_bulk`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const F16_STAGE_CHUNK: usize = 1024;
+/// (8 KiB of buffer payload at 1024), independent of tensor size. This keeps
+/// the existing vector-conversion staging limit when reusing it for in-place
+/// processing; it is a bounded resource policy, not a cross-device timing claim.
+const HALF_STAGE_CHUNK: usize = 1024;
+
+/// Widen a complete chunk before any store to its single mutable slice.
+/// Conversion closures reborrow the chunk sequentially; no aliased pair of
+/// input/output slices is ever passed to the existing disjoint primitives.
+fn staged_half_in_place(
+    op: &dyn ElementwiseOp,
+    values: &mut [u16],
+    widen: impl Fn(&[u16], &mut [f32]),
+    narrow: impl Fn(&[f32], &mut [u16]),
+) {
+    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
+    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
+    for chunk in values.chunks_mut(HALF_STAGE_CHUNK) {
+        let len = chunk.len();
+        widen(chunk, &mut widened[..len]);
+        op.apply_f32_bulk(&widened[..len], &mut applied[..len]);
+        narrow(&applied[..len], chunk);
+    }
+}
+
+fn f16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Preserve the existing 16/4/scalar NEON grouping. The tiny source
+        // snapshot is disjoint from each mutable output chunk and lives only
+        // on the stack; SIMD conversion/arithmetic remains the existing code.
+        let mut source = [0u16; 16];
+        for chunk in values.chunks_mut(source.len()) {
+            let len = chunk.len();
+            source[..len].copy_from_slice(chunk);
+            // SAFETY: NEON is available and the equally sized slices are disjoint.
+            unsafe { elementwise_f16_neon(op, &source[..len], chunk) };
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if crate::dtype::f16c::available() {
+            staged_half_in_place(
+                op,
+                values,
+                |src, dst| {
+                    // SAFETY: runtime gating proved f16c/avx2; staging supplies
+                    // equally sized disjoint input and output slices.
+                    unsafe { crate::dtype::f16c::widen(src, dst) }
+                },
+                |src, dst| {
+                    // SAFETY: the same gate and chunk-size proof apply.
+                    unsafe { crate::dtype::f16c::narrow(src, dst) }
+                },
+            );
+            return;
+        }
+        for value in values {
+            *value =
+                half::f16::from_f32(op.apply_f32_scalar(half::f16::from_bits(*value).to_f32()))
+                    .to_bits();
+        }
+    }
+}
+
+fn bf16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::dtype::bf16x::available() {
+        staged_half_in_place(
+            op,
+            values,
+            |src, dst| {
+                // SAFETY: runtime gating proved avx2; staging supplies
+                // equally sized disjoint input and output slices.
+                unsafe { crate::dtype::bf16x::widen_quieting(src, dst) }
+            },
+            |src, dst| {
+                // SAFETY: the same gate and chunk-size proof apply.
+                unsafe { crate::dtype::bf16x::narrow(src, dst) }
+            },
+        );
+        return;
+    }
+    staged_half_in_place(
+        op,
+        values,
+        |src, dst| {
+            for (src, dst) in src.iter().zip(dst) {
+                *dst = half::bf16::from_bits(*src).to_f32();
+            }
+        },
+        |src, dst| {
+            for (src, dst) in src.iter().zip(dst) {
+                *dst = half::bf16::from_f32(*src).to_bits();
+            }
+        },
+    );
+}
 
 /// x86 f16 path: F16C widen 8 f16→f32, apply the op's f32 bulk kernel, F16C
-/// narrow back, in `F16_STAGE_CHUNK`-element passes.
+/// narrow back, in `HALF_STAGE_CHUNK`-element passes.
 ///
 /// This replaces a scalar loop that called `half::f16::from_bits(..).to_f32()`
 /// and `half::f16::from_f32(..)` per element — software conversion that made
@@ -268,11 +390,11 @@ const F16_STAGE_CHUNK: usize = 1024;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe fn elementwise_f16_f16c(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
     debug_assert_eq!(src.len(), dst.len(), "f16 staging needs equal lengths");
-    let mut widened = [0.0f32; F16_STAGE_CHUNK];
-    let mut applied = [0.0f32; F16_STAGE_CHUNK];
+    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
+    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
     for (src_chunk, dst_chunk) in src
-        .chunks(F16_STAGE_CHUNK)
-        .zip(dst.chunks_mut(F16_STAGE_CHUNK))
+        .chunks(HALF_STAGE_CHUNK)
+        .zip(dst.chunks_mut(HALF_STAGE_CHUNK))
     {
         let len = src_chunk.len();
         // SAFETY: caller guarantees f16c+avx2; the slices are equal length.
@@ -413,11 +535,11 @@ fn dispatch_dense_bf16(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe fn elementwise_bf16_avx2(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
     debug_assert_eq!(src.len(), dst.len(), "bf16 staging needs equal lengths");
-    let mut widened = [0.0f32; F16_STAGE_CHUNK];
-    let mut applied = [0.0f32; F16_STAGE_CHUNK];
+    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
+    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
     for (src_chunk, dst_chunk) in src
-        .chunks(F16_STAGE_CHUNK)
-        .zip(dst.chunks_mut(F16_STAGE_CHUNK))
+        .chunks(HALF_STAGE_CHUNK)
+        .zip(dst.chunks_mut(HALF_STAGE_CHUNK))
     {
         let len = src_chunk.len();
         // SAFETY: caller guarantees avx2; the slices are equal length.
@@ -588,8 +710,147 @@ pub fn clamp_nan_propagating(x: f32, minimum: f32, maximum: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn half_ops() -> Vec<Box<dyn ElementwiseOp>> {
+        let mut ops: Vec<Box<dyn ElementwiseOp>> = vec![Box::new(ReluOp)];
+        for (minimum, maximum) in [
+            (-1., 1.),
+            (0.12345, 6.789),
+            (-0., 0.),
+            (0., f32::INFINITY),
+            (f32::NAN, 1.),
+            (-1., f32::NAN),
+        ] {
+            ops.push(Box::new(ClipOp { minimum, maximum }));
+        }
+        ops
+    }
+
+    fn compare_half_in_place(op: &dyn ElementwiseOp, dtype: DataType, source: &[u16]) {
+        let shape = [source.len()];
+        let strides = [1];
+        let mut expected = vec![0u16; source.len()];
+        let input = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(source.as_ptr().cast()),
+            dtype,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let mut target = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(expected.as_mut_ptr().cast()),
+            dtype,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        assert_eq!(
+            try_dense_elementwise(op, &input, &mut target).unwrap(),
+            !source.is_empty()
+        );
+        let mut actual = source.to_vec();
+        let ptr = actual.as_mut_ptr();
+        let input = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+            dtype,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let mut target = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
+            dtype,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        assert_eq!(
+            try_dense_elementwise(op, &input, &mut target).unwrap(),
+            !source.is_empty()
+        );
+        assert_eq!(actual, expected, "{dtype:?}, len={}", source.len());
+    }
+
     #[test]
-    fn dense_storage_declines_half_overlap_and_empty_views() {
+    fn half_in_place_preserves_every_storage_bit_pattern_and_tail() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let mut lengths: Vec<usize> = (0..=33).collect();
+        for base in [HALF_STAGE_CHUNK, 2 * HALF_STAGE_CHUNK] {
+            for delta in 0..=17 {
+                lengths.extend([base - delta, base + delta]);
+            }
+        }
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for op in half_ops() {
+                compare_half_in_place(op.as_ref(), dtype, &all);
+                for &len in &lengths {
+                    // Rotate special encodings through vector and scalar tails.
+                    for seed in [0usize, 0x7bfe, 0x7ffe, 0x8000, 0xfbfe, 0xfffe] {
+                        let source: Vec<u16> =
+                            (0..len).map(|i| all[(seed + i) % all.len()]).collect();
+                        compare_half_in_place(op.as_ref(), dtype, &source);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_in_place_uses_actual_origins_in_dense_permuted_views() {
+        let shape = [2, 3, 5];
+        let strides = [1, 10, 2];
+        let count = 30;
+        let prefix = 7;
+        let source: Vec<u16> = (0..count).map(|i| (i as u16).wrapping_mul(2701)).collect();
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for op in half_ops() {
+                let mut expected = vec![0u16; count];
+                let input = TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(source.as_ptr().cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                );
+                let mut output = TensorMut::new(
+                    onnx_runtime_ep_api::DevicePtrMut(expected.as_mut_ptr().cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                );
+                assert!(try_dense_elementwise(op.as_ref(), &input, &mut output).unwrap());
+                let mut actual = vec![0x1357u16; prefix + count + 9];
+                actual[prefix..prefix + count].copy_from_slice(&source);
+                let ptr = actual.as_mut_ptr();
+                let input = TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                )
+                .with_byte_offset(prefix * 2);
+                let mut output = TensorMut::new(
+                    onnx_runtime_ep_api::DevicePtrMut(ptr.wrapping_add(prefix).cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    onnx_runtime_ir::DeviceId::cpu(),
+                );
+                assert!(try_dense_elementwise(op.as_ref(), &input, &mut output).unwrap());
+                assert_eq!(&actual[prefix..prefix + count], &expected);
+                assert!(
+                    actual[..prefix]
+                        .iter()
+                        .chain(&actual[prefix + count..])
+                        .all(|&bits| bits == 0x1357)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_storage_accepts_exact_half_alias_but_declines_shifted_or_empty() {
         for dtype in [DataType::Float16, DataType::BFloat16] {
             let mut storage = [0u16; 5];
             let ptr = storage.as_mut_ptr();
@@ -610,8 +871,8 @@ mod tests {
                 )
                 .with_byte_offset(offset);
                 assert!(
-                    !try_dense_elementwise(&ReluOp, &input, &mut output).unwrap(),
-                    "half overlap must reach the caller's snapshot path"
+                    try_dense_elementwise(&ReluOp, &input, &mut output).unwrap() == (offset == 0),
+                    "only identical origins may use the single-slice half path"
                 );
             }
         }
@@ -956,7 +1217,7 @@ mod x86_stage_tests {
         }
         let pattern: Vec<u16> = (0..=u16::MAX).step_by(7).collect();
         let mut lengths: Vec<usize> = (0..=17).collect();
-        for base in [F16_STAGE_CHUNK, 2 * F16_STAGE_CHUNK] {
+        for base in [HALF_STAGE_CHUNK, 2 * HALF_STAGE_CHUNK] {
             for d in 0..=8 {
                 lengths.push(base - d);
                 lengths.push(base + d);

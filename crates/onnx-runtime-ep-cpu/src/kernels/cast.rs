@@ -558,7 +558,7 @@ fn write_float6<const WIDTH: usize>(
 
 /// Number of elements converted per staging batch. Sized so the `Num` staging
 /// buffer (16 B/element) stays inside L1 alongside the source and destination
-/// windows, the same shape of trade-off as `dense_elementwise::F16_STAGE_CHUNK`.
+/// windows, the same shape of trade-off as `dense_elementwise::HALF_STAGE_CHUNK`.
 const CAST_STAGE_CHUNK: usize = 1024;
 
 /// Marker types naming an ONNX element type for the monomorphised conversion

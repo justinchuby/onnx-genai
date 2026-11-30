@@ -386,7 +386,7 @@ fn binary_contiguous_typed<T: NumericElem>(
 /// Elements converted per staged pass when a 16-bit float binary op runs
 /// through the `f32` compute domain. The two `f32` staging buffers of this
 /// length are 8 KiB total, so a pass stays resident in L1 next to the 16-bit
-/// chunks. Matches `F16_STAGE_CHUNK` in `dense_elementwise`, which stages the
+/// chunks. Matches `HALF_STAGE_CHUNK` in `dense_elementwise`, which stages the
 /// unary paths the same way.
 ///
 /// Only the x86 staging path consumes this; on other targets `try_half_binary`
