@@ -36,6 +36,55 @@ fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     encoded.into_inner()
 }
 
+#[test]
+fn one_request_shared_aggregate_keeps_all_files_and_cannot_broadcast_across_requests() {
+    let mut declared = program(IMAGE_PROGRAM, "image");
+    declared
+        .outputs
+        .retain(|output| !matches!(output.content.as_str(), "pack_offsets" | "pack_owner"));
+    declared
+        .outputs
+        .iter_mut()
+        .find(|output| output.content == "pixels")
+        .unwrap()
+        .contract
+        .as_mut()
+        .unwrap()
+        .batch_layout = onnx_genai_metadata::BatchLayout::Shared;
+    let processor = GroupedVisionPreprocessor::from_input_and_program(
+        "shared_image_bundle",
+        &[-1, -1, 3],
+        &declared,
+    )
+    .unwrap();
+    let red = png(2, 2, [255, 0, 0]);
+    let blue = png(2, 2, [0, 0, 255]);
+    for (images, expected) in [
+        ([&red, &blue], [[1., 0., 0.], [0., 0., 1.]]),
+        ([&blue, &red], [[0., 0., 1.], [1., 0., 0.]]),
+    ] {
+        let bundle = processor
+            .preprocess_encoded(&[MediaRequest::new(
+                images.map(|bytes| MediaItem::single(bytes)),
+            )])
+            .unwrap();
+        assert!(bundle.ownership.is_none());
+        assert_eq!(bundle.tensors.images.len(), 2);
+        let pixels = bundle.tensors.tensor("media.pixels").unwrap();
+        assert_eq!(pixels.shape, [2, 8, 3]);
+        let data = pixels.data.as_f32_slice().unwrap();
+        assert_eq!(data[..3], expected[0]);
+        assert_eq!(data[24..27], expected[1]);
+    }
+    let error = processor
+        .preprocess_encoded(&[
+            MediaRequest::new([MediaItem::single(&red)]),
+            MediaRequest::new([MediaItem::single(&blue)]),
+        ])
+        .unwrap_err();
+    assert!(error.to_string().contains("shared layout"), "{error}");
+}
+
 const IMAGE_PROGRAM: &str = r#"
 preprocessing:
   image:

@@ -1,0 +1,9 @@
+# Mixed media decoder fixture
+
+Derived from the tracked audio reasoning decoder. The authored workflow binds two independent request media ports: encoded uint8 image bytes and float32 audio features. Its actual image-preprocessing adapter decodes and normalizes a 2x2 RGB image into four patch vectors and feeds those pixels to the decoder. The transcription prompt declares the image token once before four-token expansion. Two authored ONNX helper graphs initialize empty KV from the declared state ports and produce masks/positions from each forward's actual token and past extents. The loop consumes the carried token sequence; no external application mask or position tensor is required.
+
+The decoder consumes both real preprocessed modalities. Black/silence prefers world, black/signal prefers hello, white/silence prefers tok24, and white/signal prefers tok25. These original synthetic PNGs exercise independent numerical conditioning, not vision or speech recognition quality. The image placeholder and optional user conditioning precede the declared assistant response anchor; they do not become assistant prefix content.
+
+The actual KV outputs store a joint signed image/audio identity: black uses magnitude one, white uses magnitude two, and audio selects the sign. Each forward compares the real past sum with this identity times the real tensor size; empty past is accepted without guessing a shape. The mismatch token tok21 exposes stale image or audio conditioning. HTTP tests change each independently on the same physical worker, with three generated tokens so later forwards read nonempty actual KV. Workflow KV cells have invocation lifetime; this fixture does not establish persistent cross-request KV or generic workflow snapshot support.
+
+Run generate.py with numpy, onnx, PyYAML and protobuf installed to reproduce the seven runtime assets. ONNX checker acceptance alone does not establish metadata validation, Native execution or HTTP compatibility.

@@ -776,7 +776,7 @@ async fn prepare_chat_input(
     }
     crate::lora::apply_request(request, handle, &mut prepared.request.options, has_session)?;
     prepared.request.options.max_constraint_bytes = config.replay_buffer_bytes;
-    let pipeline_input = if !image_urls.is_empty() {
+    let mut pipeline_input = if !image_urls.is_empty() {
         Some(
             preprocess_chat_images(
                 &image_urls,
@@ -795,11 +795,18 @@ async fn prepare_chat_input(
             )
             .await?,
         )
-    } else if let Some(audio) = input_audio.first() {
-        Some(preprocess_chat_audio(audio, handle, config.max_decoded_audio_bytes).await?)
     } else {
         None
     };
+    if let Some(audio) = input_audio.first() {
+        let audio = preprocess_chat_audio(audio, handle, config.max_decoded_audio_bytes).await?;
+        pipeline_input = Some(match pipeline_input {
+            Some(image) => image.combine(audio).map_err(|error| {
+                ApiError::invalid_request(format!("combine declared media inputs: {error:#}"))
+            })?,
+            None => audio,
+        });
+    }
     Ok(PreparedChatInput {
         prepared,
         pipeline_input,

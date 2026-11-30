@@ -265,6 +265,7 @@ pub(crate) trait DecodeLoopBackend {
 /// split exists to avoid.
 pub(crate) struct ForwardOutcome {
     rate: Option<crate::execution_metrics::RateStepObservation>,
+    processor_preparation: Option<crate::PreparedProcessorChain>,
     /// Token the device picked, when a fast path applied.
     pub(crate) device_token: Option<TokenId>,
     /// Host logits, when no fast path applied. Moved into the caller.
@@ -274,6 +275,25 @@ pub(crate) struct ForwardOutcome {
     pub(crate) rng_value: Option<f32>,
     /// Preview draw is committed only after host processor admission succeeds.
     rng_after: Option<SamplingRng>,
+}
+
+impl ForwardOutcome {
+    /// Interpreted graphs already executed their physical forward. Selection
+    /// consumes its actual logits without inventing another metrics step.
+    pub(crate) fn from_supplied_logits(
+        logits: LogitsRow,
+        processor_preparation: Option<crate::PreparedProcessorChain>,
+        rate: Option<crate::execution_metrics::RateStepObservation>,
+    ) -> Self {
+        Self {
+            rate,
+            processor_preparation,
+            device_token: None,
+            logits: Some(logits),
+            rng_value: None,
+            rng_after: None,
+        }
+    }
 }
 
 /// Run one decoder forward pass, taking the device fast path when it applies.
@@ -323,6 +343,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         let _span = onnx_genai_ort::prof_span!("loop.next_logits");
         return Ok(ForwardOutcome {
             rate: None,
+            processor_preparation: None,
             device_token: Some(backend.next_token_greedy()?),
             logits: None,
             rng_value: None,
@@ -354,6 +375,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
                 state.rng = preview_rng;
                 return Ok(ForwardOutcome {
                     rate: None,
+                    processor_preparation: None,
                     device_token: Some(token),
                     logits: None,
                     rng_value: Some(params.rng_value),
@@ -370,6 +392,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
     };
     Ok(ForwardOutcome {
         rate: None,
+        processor_preparation: None,
         device_token: None,
         logits: Some(logits),
         rng_value: sampled_params.as_ref().map(|params| params.rng_value),
@@ -389,7 +412,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
     options: &GenerateOptions,
     chain: &ProcessorChain,
     tokenizer: &Tokenizer,
-    forward: ForwardOutcome,
+    mut forward: ForwardOutcome,
     callback: Option<&mut GenerateTokenCallback<'_>>,
 ) -> anyhow::Result<(TokenId, Option<FinishReason>)> {
     let _rate_binding = forward.rate.as_ref().map(|rate| rate.enter());
@@ -421,7 +444,10 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                 let _span = onnx_genai_ort::prof_span!("loop.sampling");
                 // Prepare every Host processor before committing the preview
                 // draw used by a failed/non-applicable device sampling attempt.
-                let mut prepared = chain.prepare(logits.len(), &context)?;
+                let mut prepared = match forward.processor_preparation.take() {
+                    Some(prepared) => prepared,
+                    None => chain.prepare(logits.len(), &context)?,
+                };
                 // Model probability snapshots may share this row. Acquire its
                 // writable replacement before committing any RNG preview/draw.
                 let writable_logits = logits.try_mut()?;
@@ -1134,6 +1160,7 @@ mod tests {
                     let preview_value = preview_rng.value_for(&options);
                     let forward = ForwardOutcome {
                         rate: None,
+                        processor_preparation: None,
                         device_token: None,
                         logits: Some(logits),
                         rng_value: preview.then_some(preview_value),

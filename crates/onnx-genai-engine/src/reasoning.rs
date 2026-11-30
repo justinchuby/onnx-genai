@@ -678,6 +678,7 @@ mod tests {
             vocab.remove(&old);
             assert!(vocab.insert(piece.into(), json!(id)).is_none());
         }
+        value["added_tokens"] = json!([{"id":3,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
         value["model"] = json!({"type":"BPE","vocab":value["model"]["vocab"],"merges":[],"unk_token":"<unk>","byte_fallback":true});
         value["decoder"] = if strip {
             json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Strip","content":"é","start":1,"stop":0}]})

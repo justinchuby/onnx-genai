@@ -1,0 +1,182 @@
+ir_version: 14
+graph {
+  node {
+    input: "tokens"
+    output: "init.token_shape"
+    op_type: "Shape"
+  }
+  node {
+    input: "init.token_shape"
+    input: "init.batch_axis"
+    output: "init.batch"
+    op_type: "Gather"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "init.batch"
+    input: "init.extent.0.1"
+    input: "init.extent.0.2"
+    input: "init.extent.0.3"
+    output: "init.shape.0"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "init.shape.0"
+    output: "cache_0"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 1
+        float_data: 0.0
+        name: "zero"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "init.batch"
+    input: "init.extent.1.1"
+    input: "init.extent.1.2"
+    input: "init.extent.1.3"
+    output: "init.shape.1"
+    op_type: "Concat"
+    attribute {
+      name: "axis"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "init.shape.1"
+    output: "cache_1"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 1
+        float_data: 0.0
+        name: "zero"
+      }
+      type: TENSOR
+    }
+  }
+  name: "empty_declared_kv"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.batch_axis"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.0.1"
+    raw_data: "\002\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.0.2"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.0.3"
+    raw_data: "\010\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.1.1"
+    raw_data: "\002\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.1.2"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "init.extent.1.3"
+    raw_data: "\010\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "tokens"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence_len"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "cache_0"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 0
+          }
+          dim {
+            dim_value: 8
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "cache_1"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 0
+          }
+          dim {
+            dim_value: 8
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 17
+}

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "prompt_template": "tok31{% if prompt %} {{ prompt }}{% endif %} hello tok22",
+  "prompt_conditioning": true,
+  "response_template": {
+    "version": 1,
+    "start_anchor": "hello",
+    "fields": {
+      "reasoning_content": {
+        "open": "tok22",
+        "close": "tok23"
+      },
+      "content": {}
+    }
+  }
+}

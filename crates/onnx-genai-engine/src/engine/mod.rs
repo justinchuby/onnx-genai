@@ -95,7 +95,10 @@ mod session_fork;
 pub(crate) mod session_state;
 mod speculative_load;
 mod workflow_api;
-pub use execution_error::{PackageExecutionError, SessionPrefillCarry, package_execution_error};
+pub use execution_error::{
+    PackageExecutionError, RuntimeSamplingUnavailableReason, SessionPrefillCarry,
+    package_execution_error,
+};
 pub use metadata::graph_port_contracts;
 
 pub(crate) use decode_backend::*;
@@ -219,6 +222,8 @@ mod tests {
         Ok(Engine {
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(crate::pipeline::generation::test_decoder_runtime()?),
             decode_backend: EngineDecodeBackend::Ort,

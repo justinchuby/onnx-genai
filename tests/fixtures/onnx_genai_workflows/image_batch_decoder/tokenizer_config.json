@@ -1,0 +1,14 @@
+{
+  "response_template": {
+    "version": 1,
+    "start_anchor": "hello",
+    "fields": {
+      "reasoning_content": {
+        "open": "tok22",
+        "close": "tok23"
+      },
+      "content": {}
+    }
+  },
+  "chat_template": "{% for message in messages %}{{ message['content'] }} {% endfor %}hello tok22"
+}

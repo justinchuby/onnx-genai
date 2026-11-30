@@ -1723,6 +1723,85 @@ results but never invokes a declared function.
 
 ---
 
+### 15.2 Logical decoder execution observation
+
+Core schema v1.22 adds `image_features` to `ComponentPorts.roles` for prepared
+visual inputs consumed by a decoder. Packages using this role MUST declare
+v1.22 or newer. Shapes, dtype, patch geometry, batching and placement remain
+explicit tensor/program facts; the role never guesses a model architecture or
+pixel layout. This is core reader conformance, not an optional capability flag.
+
+`onnx-genai.auxiliary-compute@1.0` is a separate exact component-contract
+extension. An ONNX component declares `parameters.purpose` from
+`input_preparation`, `feature_encoding`, or `state_initialization`. It declares
+non-decoder work, never output-token selection or an autoregressive logits
+producer, and MUST NOT own a causal decoder state transition. Input preparation
+may produce token IDs for a later decoder, which is distinct from selecting
+emitted generation. Unsupported versions/purposes, conflicting roles, bindings,
+or causal-state claims fail metadata admission with the component and repair.
+A package using the extension requires core schema v1.7 or newer.
+For `input_preparation` and `feature_encoding`, version 1.0 additionally promises
+that derived values preserve any inherited causal logical-history identity and
+length. These purposes MUST NOT append, erase, rewind or reset materialized
+decoder history. Changing physical cache layout or its valid prefix does not
+change the inherited full-history length. `state_initialization` instead
+invalidates inherited history authority, including when its inputs derive from
+an earlier decoder. Initialization can restore or prefill state; its purpose
+alone proves no empty history. Only `state_initialization` may additionally
+promise `parameters.state_history: empty`. This exact declaration certifies
+fresh state containing no materialized causal history. It MUST NOT be used for
+restored/prefilled state or a truncated window, including a window of length
+zero. Other values, types, purposes and extra parameters fail admission. The
+runtime publishes the typed empty-history receipt only after that initializer's
+actual provider succeeds; failed providers create no state history authority.
+A state transformation that cannot satisfy these semantics
+MUST NOT claim this extension; it remains unclassified until a typed history
+transformation contract is implemented.
+
+The runtime's llama-compatible compute counters describe logical autoregressive
+decoder executions and selections. Explicit auxiliary graphs are excluded from
+those counters; their real invocations remain workflow telemetry. A graph with
+no resolved semantic contract remains unclassified, and a graph-owned sampler
+or constant/auxiliary-only generation stream remains incompletely covered.
+Absence of a decoder contract is never proof of auxiliary status.
+
+A supported interpreted decoder observation uses actual invocation-bound token
+positions and request-local causal state receipts. Declared state-group logical
+lengths prove the graph-visible valid cache prefix, not the full request context.
+Only the separately declared, successfully executed fresh-empty initializer can
+seed a zero-history receipt; neither valid-prefix zero nor physical extent zero
+is sufficient. Successful decoder state outputs carry the observed full context through actual
+SSA aliases and loop carries. Physical fixed capacity, recurrent carry size and
+truncated window extent MUST NOT substitute for logical request context. Without
+a full logical-context receipt, restored, replacing, compressed,
+recurrent and sliding-window state remain uncovered. Stateless execution is
+covered only while its actual input prefix includes previously selected positions;
+feeding a single token after a longer prefix cannot claim a complete history. A successful provider is
+observed before fallible KV/output parsing; rollback and cancellation retain
+already executed work. One rate owner follows actual causal logits/hidden-state
+SSA provenance into the canonical selection, crosses yields without an entered
+thread-local binding, and atomically flushes its pending compute/output pair on
+selection or abort. Only actual decoder outputs declared `logits` establish a
+direct target-row proof. Hidden-state rows and rows computed by an auxiliary
+graph do not automatically have transparent target semantics, even if their
+bytes match logits. Sampling them remains functional, while coverage is
+incomplete and no logical-rate output step is attributed to the earlier known
+decoder cost. Pure aliases/transfers preserve target proof; a subsequent proved
+decoder can establish a fresh direct logits proof. Loop carries copy history from the actual new body value;
+inactive rows retain the old receipt, while an unproved mixed-row merge
+invalidates scalar history. Independently owned ambiguous joins remain uncovered.
+Execution failure is distinct from unknown accounting: known provider work
+followed by output/KV failure or cancellation before selection retains its cost
+and zero output steps without inventing an incomplete observation. An entered
+decoder or unclassified provider that itself returns an error has unknown
+partial work: mark coverage incomplete without inventing a completed forward,
+tokens or duration. Declared non-decoder auxiliary work remains outside these
+logical decoder counters by its contract. A successful
+committed output with no proved generation chain, an unknown provider or an
+uncovered real selection still prevents complete coverage. Fused islands need
+their own decoder/shape/history observation ABI and remain unclassified until
+that proof exists; counting components is not counting physical forwards.
+
 ## 16. Distributed execution
 
 Metadata declares **legal** sharding facts:

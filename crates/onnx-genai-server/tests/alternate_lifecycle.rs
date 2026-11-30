@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
+use base64::Engine as _;
 use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use onnx_genai_server::{AppState, ServerConfig, app};
 use serde_json::{Value, json};
@@ -173,6 +174,12 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
         for col in 0..32 {
             values.push_str(if col == target {
                 " float_data: 14"
+            } else if col == 26 {
+                // The declared terminal is the unique fallback when a forced
+                // tool grammar masks the second authored call. Other specials
+                // can decode to no text, so a flat tie would test token-index
+                // ordering rather than the analytical transition oracle.
+                " float_data: 0"
             } else {
                 " float_data: -14"
             });
@@ -459,6 +466,49 @@ async fn tool_lifecycle(protocol: Protocol) {
         // Required constrains one canonical call. Auto permits both authored
         // calls; do not confuse a valid single required call with parallel auto.
         let call_count = if required { 1 } else { 2 };
+        // Independently observe actual selected IDs, including structural
+        // endings and skipped specials that the final tool text cannot reveal.
+        let oracle = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":5,"temperature":0,"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}},{"type":"function","function":{"name":"time","parameters":{"type":"object"}}}],"tool_choice":if required {"required"}else{"auto"},"logprobs":true,"top_logprobs":0});
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oracle.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let selected: Value = serde_json::from_slice(&bytes).unwrap();
+        let ids = selected["workflow_outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|output| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(output["payload"]["bytes"].as_str().unwrap())
+                    .unwrap();
+                i64::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .expect("one actual selected int64 per forward"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            if required {
+                vec![5, 26]
+            } else {
+                vec![5, 15, 26]
+            },
+            "{selected}"
+        );
+        assert_eq!(selected["usage"]["completion_tokens"], call_count + 1);
         let body = protocol.body(true, required);
         let (status, _, wire) = request(router.clone(), protocol, body.clone()).await;
         assert_eq!(
@@ -469,7 +519,11 @@ async fn tool_lifecycle(protocol: Protocol) {
         let buffered: Value = serde_json::from_str(&wire).unwrap();
         // The transition head selects each complete call once, then EOS.
         // Required masks the second call; auto selects both before EOS.
-        assert_eq!(buffered["usage"]["output_tokens"], call_count + 1);
+        assert_eq!(
+            buffered["usage"]["output_tokens"],
+            call_count + 1,
+            "{protocol:?} required={required}: {wire}"
+        );
         if matches!(protocol, Protocol::Anthropic) {
             assert_actual_transport_timings(&buffered["timings"], &buffered["usage"]);
         } else {

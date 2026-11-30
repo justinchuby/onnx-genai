@@ -49,6 +49,16 @@ def source_path(root: Path, name: str) -> Path:
     return path
 
 
+def required_feature_args(case: dict) -> list[str]:
+    """Per-package test gates are part of evidence, never ambient Cargo state."""
+    features = case.get("required_features", [])
+    if (not isinstance(features, list) or any(not isinstance(feature, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_-]*", feature) for feature in features)
+            or len(features) != len(set(features))):
+        raise ValueError("required_features must contain unique declared package feature names")
+    return ["--features", ",".join(features)] if features else []
+
+
 def package_target(root: Path, case: dict, identity: str) -> Path:
     package = case.get("package")
     manifest_name = case.get("package_manifest")
@@ -65,6 +75,10 @@ def package_target(root: Path, case: dict, identity: str) -> Path:
         raise ValueError(f"{identity}: package_manifest must name a local Cargo.toml")
     package_root = manifest.parent.resolve()
     document = tomllib.loads(manifest.read_text())
+    required_feature_args(case)
+    missing_features = set(case.get("required_features", [])) - set(document.get("features", {}))
+    if missing_features:
+        raise ValueError(f"{identity}: required_features are not declared by {package}: {sorted(missing_features)}; use actual local package features")
     if document.get("package", {}).get("name") != package:
         raise ValueError(
             f"{identity}: package {package!r} does not match {manifest_name}"
@@ -705,6 +719,7 @@ def run(inventory: dict, args: argparse.Namespace, root: Path = ROOT) -> None:
                 "package_manifest": case["package_manifest"],
                 "target": case["target"],
                 "execution_contract": case["execution_contract"],
+                "required_features": case.get("required_features", []),
                 "status": "running",
             }
             result["cases"].append(entry)
@@ -718,6 +733,7 @@ def run(inventory: dict, args: argparse.Namespace, root: Path = ROOT) -> None:
                     "-p",
                     case["package"],
                     *target_args(case),
+                    *required_feature_args(case),
                     case["test"],
                     "--",
                     *tail,

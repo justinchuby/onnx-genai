@@ -3492,6 +3492,11 @@
           "const": "audio_features",
           "description": "Encoded audio features consumed by a speech decoder.",
           "type": "string"
+        },
+        {
+          "const": "image_features",
+          "description": "Prepared image features consumed by a multimodal decoder.",
+          "type": "string"
         }
       ]
     },

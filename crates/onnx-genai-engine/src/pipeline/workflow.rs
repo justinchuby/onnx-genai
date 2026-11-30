@@ -289,6 +289,7 @@ pub struct WorkflowExecutionPlan<'a> {
 
 #[derive(Default)]
 pub(crate) struct WorkflowRunTelemetry {
+    execution: super::execution_observation::WorkflowExecutionObservation,
     started: Option<std::time::Instant>,
     first_emit_ns: Option<u128>,
     emit_timestamps_ns: Vec<u128>,
@@ -358,12 +359,12 @@ fn preprocessing_output_scope(
     component: &str,
     declaration: &onnx_genai_metadata::WorkflowComponent,
 ) -> anyhow::Result<onnx_genai_metadata::extensions::PreprocessingOutputScope> {
-    let ComponentImplementation::Adapter { version, .. } = &declaration.implementation else {
+    let ComponentImplementation::Adapter { abi, version, .. } = &declaration.implementation else {
         anyhow::bail!(
             "preprocessing component '{component}' must declare an adapter implementation"
         );
     };
-    onnx_genai_metadata::extensions::PreprocessingOutputScope::for_version(version)
+    onnx_genai_metadata::extensions::PreprocessingOutputScope::for_adapter(abi, version)
         .map_err(anyhow::Error::msg)
 }
 
@@ -379,6 +380,10 @@ fn workflow_adapter_registry()
             ),
             (
                 ("onnx-genai.image-preprocess", "2"),
+                WorkflowRuntime::run_image_preprocess_adapter as WorkflowAdapterExecutor,
+            ),
+            (
+                ("onnx-genai.image-preprocess", "3"),
                 WorkflowRuntime::run_image_preprocess_adapter as WorkflowAdapterExecutor,
             ),
             (
@@ -957,7 +962,7 @@ impl WorkflowRuntime {
     /// session, or a package declaring no continuation, is returned untouched —
     /// stateless generation is the same execution it always was, and this is
     /// where that is guaranteed rather than in each caller.
-    fn continue_session_prompt(
+    pub(super) fn continue_session_prompt(
         &self,
         request: GenerateRequest,
         session_id: Option<&str>,
@@ -1647,7 +1652,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         &mut self,
         host: &mut Option<&mut dyn WorkflowNodeHost>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        self.execute_retained_with_host_before_commit(host, |_, _, _| Ok(()))
+        self.execute_retained_with_host_before_commit(host, |_, _, _, _| Ok(()))
     }
 
     /// Execute a pass and run its fallible consumer validation while its
@@ -1661,6 +1666,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &PipelineTensors,
             &BTreeMap<String, Vec<String>>,
             bool,
+            Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let control = self.generation_control.clone();
@@ -1682,6 +1688,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &PipelineTensors,
             &BTreeMap<String, Vec<String>>,
             bool,
+            Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
@@ -1689,6 +1696,15 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // One named owner for everything this pass alone holds (§3.3): its id
         // and the telemetry it accumulates. Both end with the pass.
         let mut pass = engine.begin_pass(self.max_iterations_only);
+        #[cfg(feature = "workflow-test-support")]
+        {
+            pass.telemetry.execution.test_observer = engine.plan.provider_test_observer.clone();
+        }
+        if host.as_deref().is_some_and(|host| {
+            host.generation_execution_coverage() == GenerationExecutionCoverage::InterpretedReceipts
+        }) {
+            pass.telemetry.execution.require_generation_chain();
+        }
         pass.telemetry.generation_output = self.generation_output.clone();
         for island in &engine.backend.execution_islands {
             island.begin_execution(pass.id);
@@ -2032,6 +2048,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &values,
                 &pass.telemetry.row_outputs,
                 pass.telemetry.loop_ended_by_predicate,
+                host.as_deref(),
             )?;
             if let Some(host) = host.as_deref_mut() {
                 host.before_turn_commit(&transaction)?;
@@ -2216,7 +2233,8 @@ impl WorkflowRuntime {
     /// as one driven to completion — including `loop_ended_by_predicate`, which
     /// is how a caller learns whether generation stopped at its own EOS or ran
     /// out of budget.
-    fn publish_workflow_telemetry(&self, telemetry: WorkflowRunTelemetry) {
+    fn publish_workflow_telemetry(&self, mut telemetry: WorkflowRunTelemetry) {
+        telemetry.execution.mark_committed();
         let elapsed_ns = telemetry
             .started
             .map_or(0, |started| started.elapsed().as_nanos());
@@ -2273,6 +2291,16 @@ pub(crate) enum WorkflowLoopHostOutcome {
     Stop(super::GenerationStopReason),
 }
 
+/// The generation host's proven accounting boundary, not component presence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GenerationExecutionCoverage {
+    Unknown,
+    /// Physical provider/selection ownership is held by the decode core.
+    ExecutionSide,
+    /// The interpreted pass must consume actual causal provider receipts.
+    InterpretedReceipts,
+}
+
 /// A runtime-supplied executor for a workflow node the package does not ship a
 /// graph for.
 ///
@@ -2310,6 +2338,11 @@ pub(crate) trait WorkflowNodeHost {
         false
     }
 
+    /// State which owner must prove the complete generation accounting chain.
+    fn generation_execution_coverage(&self) -> GenerationExecutionCoverage {
+        GenerationExecutionCoverage::Unknown
+    }
+
     /// Observe the admitted generic workflow transaction before execution.
     fn begin_turn(&mut self, _turn: &TurnTransaction) -> anyhow::Result<()> {
         Ok(())
@@ -2318,6 +2351,17 @@ pub(crate) trait WorkflowNodeHost {
     /// Observe an authored control boundary while the generic transaction is
     /// still provisional.
     fn observe_boundary(&mut self, _boundary: GenerationBoundary) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// A generation consumer validates its materialized stream before state,
+    /// effects or output can commit. Opaque graph-only hosts have no Rust
+    /// selection history and retain their ordinary consumer contract.
+    fn validate_generation_tokens(
+        &self,
+        _output: &str,
+        _tokens: &[crate::TokenId],
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -2389,6 +2433,13 @@ struct ControlledWorkflowHost<'a, 'b> {
 }
 
 impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
+    fn generation_execution_coverage(&self) -> GenerationExecutionCoverage {
+        self.inner.as_deref().map_or(
+            GenerationExecutionCoverage::Unknown,
+            WorkflowNodeHost::generation_execution_coverage,
+        )
+    }
+
     fn hosted_contracts(&self) -> &'static [&'static str] {
         self.inner
             .as_deref()
@@ -2404,6 +2455,16 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         self.inner
             .as_deref()
             .is_some_and(|host| host.hosts_invocation(component, inputs, outputs))
+    }
+
+    fn validate_generation_tokens(
+        &self,
+        output: &str,
+        tokens: &[crate::TokenId],
+    ) -> anyhow::Result<()> {
+        self.inner.as_deref().map_or(Ok(()), |host| {
+            host.validate_generation_tokens(output, tokens)
+        })
     }
 
     fn begin_turn(&mut self, turn: &TurnTransaction) -> anyhow::Result<()> {
@@ -2568,6 +2629,7 @@ pub(crate) struct WorkflowNodeRequest<'a> {
     /// The invocation's value environment.
     pub(crate) values: &'a mut PipelineTensors,
     /// The ordinary S4 journal owned by the enclosing generic turn.
+    pub(crate) execution: &'a mut super::execution_observation::WorkflowExecutionObservation,
     pub(crate) publication_journal: &'a mut Option<OutputPublicationJournal>,
 }
 
@@ -2663,6 +2725,7 @@ impl WorkflowRuntime {
                             let request_count = prepared.request_count;
                             drop(prepared.resolved);
                             let handled = match host.execute_contract_node(WorkflowNodeRequest {
+                                execution: &mut telemetry.execution,
                                 contract: contract.unwrap_or(""),
                                 component,
                                 inputs,
@@ -2755,6 +2818,17 @@ impl WorkflowRuntime {
                             &component_symbols,
                             &component_dynamic_symbols,
                         );
+                        let observation = telemetry.execution.provider(
+                            workflow,
+                            (component, selected_component),
+                            selected_declaration,
+                            &resolved,
+                            &selected_inputs,
+                            values,
+                        );
+                        telemetry
+                            .execution
+                            .invalidate(selected_outputs.values().map(String::as_str));
                         let produced = self.invoke_onnx_component(
                             workflow,
                             component,
@@ -2764,7 +2838,15 @@ impl WorkflowRuntime {
                             &resolved,
                             &selected_outputs,
                             &component_output_shapes,
+                            Some(&observation),
                         )?;
+                        telemetry.execution.publish_provider_outputs(
+                            &observation,
+                            selected_declaration,
+                            &selected_outputs,
+                            workflow,
+                            selected_component,
+                        );
                         drop(resolved);
                         validate_and_publish_component_outputs(
                             selected_component,
@@ -2808,6 +2890,7 @@ impl WorkflowRuntime {
                             (Some(contract), Some(host)) => {
                                 let handled =
                                     match host.execute_contract_node(WorkflowNodeRequest {
+                                        execution: &mut telemetry.execution,
                                         contract,
                                         component,
                                         inputs,
@@ -2865,6 +2948,9 @@ impl WorkflowRuntime {
                                     format!("binding source value '{source}' is unavailable")
                                 })?;
                                 produced.push((port.clone(), clone_value(tensor)?));
+                                if let Some(destination) = outputs.get(port) {
+                                    telemetry.execution.alias(source, destination);
+                                }
                             }
                             validate_and_publish_component_outputs(
                                 component,
@@ -3102,6 +3188,7 @@ impl WorkflowRuntime {
                         )
                     })?;
                     values.insert(output.clone(), clone_value(value)?);
+                    telemetry.execution.alias(source, output);
                     for (cell, state_ref) in &branch_state_refs {
                         if state_ref == source {
                             final_state_refs.insert(cell.clone(), output.clone());
@@ -3365,6 +3452,7 @@ impl WorkflowRuntime {
                     .get(input)
                     .with_context(|| format!("workflow transfer value '{input}' is unavailable"))?;
                 values.insert(output.clone(), clone_value(tensor)?);
+                telemetry.execution.alias(input, output);
             }
             WorkflowNode::ExecutionIsland { id } => {
                 let stage_started = std::time::Instant::now();
@@ -3399,7 +3487,15 @@ impl WorkflowRuntime {
                     format!("workflow references unknown execution island {id}")
                 })?;
                 telemetry.component_invocations += island.component_count() as u64;
+                tracing::debug!(
+                    island = id,
+                    components = island.component_count(),
+                    "workflow execution island has no proved decoder observation ABI; metrics remain uncovered"
+                );
+                telemetry.execution.clear_provenance();
+                let active = super::execution_observation::ProviderObservation::Unknown.start();
                 island.run(values, component_overrides)?;
+                active.completed();
                 telemetry.record_stage(format!("island:{id}"), stage_started.elapsed().as_nanos());
             }
         }
@@ -3638,6 +3734,7 @@ impl WorkflowRuntime {
             inputs,
             outputs,
             &output_shapes,
+            None,
         )?;
         for (port, tensor) in &produced {
             if let Some(contract) = declaration.ports.outputs.get(port) {
@@ -3685,6 +3782,7 @@ impl WorkflowRuntime {
         resolved: &[(&str, &Value)],
         selected_outputs: &std::collections::BTreeMap<String, String>,
         output_shapes: &std::collections::BTreeMap<String, Vec<usize>>,
+        observation: Option<&super::execution_observation::ProviderObservation>,
     ) -> anyhow::Result<Vec<(String, Value)>> {
         match self.plan.decode_backend {
             EngineDecodeBackend::Native => {
@@ -3702,6 +3800,7 @@ impl WorkflowRuntime {
                         resolved,
                         selected_outputs,
                         output_shapes,
+                        observation,
                     )
                 }
                 #[cfg(not(feature = "native-backend"))]
@@ -3715,6 +3814,7 @@ impl WorkflowRuntime {
                         resolved,
                         selected_outputs,
                         output_shapes,
+                        observation,
                     );
                     unreachable!(
                         "validate_pipeline_backend_request rejects Native without the \
@@ -3746,11 +3846,17 @@ impl WorkflowRuntime {
                         selected_outputs,
                     )
                 } else {
+                    let active =
+                        observation.map(super::execution_observation::ProviderObservation::start);
+                    let produced = session.run(resolved)?;
+                    if let Some(active) = active {
+                        active.completed();
+                    }
                     Ok(session
                         .output_names()
                         .iter()
                         .cloned()
-                        .zip(session.run(resolved)?)
+                        .zip(produced)
                         .collect())
                 }
             }
@@ -3796,11 +3902,14 @@ impl WorkflowRuntime {
                     resolve_workflow_shape(contract, component_symbols).is_err()
                 })
         }) {
+            let active = super::execution_observation::ProviderObservation::Unknown.start();
+            let produced = session.run(resolved)?;
+            active.completed();
             let mut values = session
                 .output_names()
                 .iter()
                 .cloned()
-                .zip(session.run(resolved)?)
+                .zip(produced)
                 .collect::<HashMap<_, _>>();
             return selected_outputs
                 .keys()
@@ -3870,10 +3979,14 @@ impl WorkflowRuntime {
                 if !stable.captured {
                     session.synchronize_device()?;
                 }
+                let active = super::execution_observation::ProviderObservation::Unknown.start();
                 session.run_with_binding_graph(&stable.binding, stable.graph_id.get())?;
+                active.completed();
                 stable.captured = true;
             } else {
+                let active = super::execution_observation::ProviderObservation::Unknown.start();
                 session.run_with_binding(&stable.binding)?;
+                active.completed();
             }
             return stable_component_outputs(stable);
         }
@@ -4046,9 +4159,13 @@ impl WorkflowRuntime {
         if session.graph_capture() {
             // Warm the final fixed-address binding without capturing. The next
             // equal-shape invocation owns the non-negative graph id.
+            let active = super::execution_observation::ProviderObservation::Unknown.start();
             session.run_with_binding_graph(&binding, GraphCaptureId::UNCAPTURED.get())?;
+            active.completed();
         } else {
+            let active = super::execution_observation::ProviderObservation::Unknown.start();
             session.run_with_binding(&binding)?;
+            active.completed();
         }
         // One id per binding, from the worker's own allocator. It used to be
         // the length of this map, which is the same number only for as long as
@@ -4289,10 +4406,49 @@ impl WorkflowRuntime {
                 program,
             )?;
         let encoded_bytes = encoded.as_raw_bytes()?;
+        let indexed = matches!(
+            &declaration.implementation,
+            ComponentImplementation::Adapter { version, .. } if version == "3"
+        );
+        let encoded_images = if indexed {
+            let offsets_ref = inputs.get("offsets").with_context(|| {
+                format!("image preprocessing adapter '{component}' version 3 requires its explicit 'offsets' input binding")
+            })?;
+            let offsets = values.get(offsets_ref).with_context(|| {
+                format!("image preprocessing byte-boundary value '{offsets_ref}' is unavailable")
+            })?;
+            let contract = declaration.ports.inputs.get("offsets").with_context(|| {
+                format!("image preprocessing adapter '{component}' must declare its int64 offsets contract")
+            })?;
+            validate_workflow_value(
+                offsets_ref,
+                offsets,
+                contract,
+                component_symbols,
+                &component_dynamic_symbols,
+            )?;
+            anyhow::ensure!(
+                offsets.dtype() == DataType::Int64
+                    && offsets.is_host_resident()?
+                    && matches!(offsets.shape(), [count] if *count >= 2 && usize::try_from(*count).is_ok_and(|count| count <= onnx_genai_preprocess::image::MAX_IMAGE_COUNT + 1)),
+                "image preprocessing adapter '{component}' offsets '{offsets_ref}' must be one int64 boundary vector for 1 through {} images; observed {:?} {:?}",
+                onnx_genai_preprocess::image::MAX_IMAGE_COUNT,
+                offsets.dtype(),
+                offsets.shape()
+            );
+            let boundaries = offsets.to_vec_i64().with_context(|| {
+                format!("read image byte boundaries '{offsets_ref}' on their explicitly declared Host input")
+            })?;
+            onnx_genai_preprocess::image::indexed_encoded_images(encoded_bytes, &boundaries)?
+        } else {
+            vec![encoded_bytes]
+        };
         let mut tensors = processor
-            .preprocess_encoded(&[onnx_genai_preprocess::image::MediaRequest::new([
-                onnx_genai_preprocess::image::MediaItem::single(encoded_bytes),
-            ])])?
+            .preprocess_encoded(&[onnx_genai_preprocess::image::MediaRequest::new(
+                encoded_images
+                    .into_iter()
+                    .map(onnx_genai_preprocess::image::MediaItem::single),
+            )])?
             .tensors
             .tensors
             .into_iter()
@@ -8062,6 +8218,7 @@ steps:
         };
         let mut publication_journal = None;
         let request = WorkflowNodeRequest {
+            execution: &mut Default::default(),
             contract: "onnx-genai.token-policy",
             component: "token_policy",
             inputs: &BTreeMap::new(),
@@ -8094,6 +8251,7 @@ steps:
 
         let handled = host
             .execute_contract_node(WorkflowNodeRequest {
+                execution: &mut Default::default(),
                 contract: "onnx-genai.token-policy",
                 component: "token_policy",
                 inputs: &inputs,
@@ -9322,7 +9480,8 @@ impl WorkflowRuntime {
             let state = workflow.state.get(&carry.cell).with_context(|| {
                 format!("workflow loop carries undeclared state '{}'", carry.cell)
             })?;
-            let restored = values.get(&session_state_value_name(&carry.cell));
+            let restored_name = session_state_value_name(&carry.cell);
+            let restored = values.get(&restored_name);
             let current = values.get(&carry.current);
             let setup_value = values.get(&carry.body_input);
             let seeded = match carry.current_source {
@@ -9368,6 +9527,18 @@ impl WorkflowRuntime {
                 dynamic_symbols,
             )?;
             let initial_value = clone_value(initializer)?;
+            let source = if !matches!(
+                carry.current_source,
+                onnx_genai_metadata::WorkflowLoopCarrySource::PriorState
+            ) && restored.is_some()
+            {
+                restored_name.as_str()
+            } else if current.is_some() {
+                carry.current.as_str()
+            } else {
+                carry.body_input.as_str()
+            };
+            telemetry.execution.alias(source, &carry.next);
             values.insert(carry.next.clone(), initial_value);
             final_state_refs.insert(carry.cell.clone(), carry.next.clone());
         }
@@ -9469,6 +9640,7 @@ impl WorkflowRuntime {
                 .get(&carry.next)
                 .with_context(|| format!("workflow loop value '{}' is unavailable", carry.next))?;
             values.insert(carry.body_input.clone(), clone_value(current)?);
+            telemetry.execution.alias(&carry.next, &carry.body_input);
         }
         self.run_workflow_node(
             body,
@@ -9539,6 +9711,17 @@ impl WorkflowRuntime {
                         )
                     })?
                 };
+            if active_rows.iter().all(|active| !*active) {
+                // An inactive lane retains the actual old row even when a
+                // runtime service supplies the backing of the new value.
+                telemetry.execution.alias(&carry.body_input, &carry.next);
+            } else if active_rows.iter().all(|active| *active) || state.service_group.is_some() {
+                telemetry.execution.alias(&carry.body_output, &carry.next);
+            } else {
+                // Merging old/new rows cannot be represented by one scalar
+                // history receipt. Do not choose a row or map iteration order.
+                telemetry.execution.invalidate([carry.next.as_str()]);
+            }
             values.insert(carry.next.clone(), next_value);
             final_state_refs.insert(carry.cell.clone(), carry.next.clone());
         }

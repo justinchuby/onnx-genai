@@ -9,6 +9,8 @@ keywords = ["onnx", "llm", "inference", "server"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
+# Test-only provider-return/selection gate; no HTTP or CLI surface.
+workflow-test-support = ["onnx-genai-engine/workflow-test-support"]
 default = ["metrics", "cuda-13000", "native-backend"]
 # Exposes the allocation-free atomic registry at GET /metrics in Prometheus format.
 metrics = []

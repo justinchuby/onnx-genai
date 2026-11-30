@@ -5,6 +5,9 @@
 //! the proposer receives the runtime-built anchor/mask block and produces every
 //! candidate in one invocation.  No test replaces either component output.
 
+#[path = "support/canonical_token_policy_oracle.rs"]
+mod canonical_token_policy_oracle;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2180,5 +2183,332 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
         engine.generate_in_session(session, base)?.token_ids,
         expected
     );
+    Ok(())
+}
+
+// Keep this processor fixture's actual greedy proposals and exported q in
+// agreement across anchors; the broader conditioning fixtures remain unchanged.
+fn hosted_policy_dflash_package() -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    // An offset-one proposal remains genuinely conditioned on every required
+    // DFlash semantic input, while differing from the repeated target token.
+    let root = package("1", true, &[1; 8])?;
+    let path = root.join("proposer.onnx.textproto");
+    let graph = fs::read_to_string(&path)?;
+    let start = graph
+        .find("  node {\n    output: \"proposal_probabilities\"")
+        .context("fixture probability node")?;
+    let end = graph[start..]
+        .find("  name: \"dflash_proposer\"")
+        .context("fixture graph boundary")?
+        + start;
+    let probabilities = r#"  node {input: "candidate_tokens" input: "q_depth" input: "q_values" output: "proposal_probabilities" op_type: "OneHot" attribute {name: "axis" i: -1 type: INT}}
+  initializer {name: "q_depth" data_type: 7 int64_data: 4}
+  initializer {name: "q_values" data_type: 1 dims: 2 float_data: 0 float_data: 1}
+"#;
+    fs::write(
+        path,
+        format!("{}{}{}", &graph[..start], probabilities, &graph[end..]),
+    )?;
+    Ok(root)
+}
+
+#[test]
+fn hosted_policy_dflash_masks_actual_anchor_and_verify_against_truthful_proposer_q()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::GenerateConstraint;
+    let root = hosted_policy_dflash_package()?;
+    install_tool_protocol_tokenizer(&root, 1, "world")?;
+    for greedy in [true, false] {
+        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let request = GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![1]),
+            options: GenerateOptions {
+                greedy,
+                temperature: 1.,
+                seed: Some(41),
+                max_new_tokens: 3,
+                stop_on_eos: false,
+                constraint: Some(GenerateConstraint::Regex {
+                    pattern: "world(?: world)*".into(),
+                    prefix: String::new(),
+                }),
+                ..Default::default()
+            },
+        };
+        let (_oracle_root, mut oracle) =
+            canonical_token_policy_oracle::plain_engine(&[0.; 4], &root.join("tokenizer.json"))?;
+        let expected = oracle.generate(request.clone())?;
+        let result = engine.generate(request)?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert!(
+            oracle
+                .contract_executions()
+                .get("onnx-genai.autoregressive-decode")
+                .is_some_and(|count| *count > 0)
+        );
+        assert_eq!(result.token_ids.as_slice(), [1, 1, 1]);
+        assert_eq!(
+            &*result.text, "world world world",
+            "constraint must match final detokenized content"
+        );
+        let traces = engine.take_dflash_block_traces();
+        assert_eq!(traces.len(), 2);
+        assert_eq!(
+            traces[0].verification_rows, 4,
+            "anchor plus all three real proposals were physically verified"
+        );
+        assert_eq!(traces[1].verification_rows, 2);
+        assert_eq!(
+            traces[0].proposer_candidates.len(),
+            3,
+            "physical verifier must receive anchor plus all three real proposals"
+        );
+        assert_eq!(
+            traces[0].proposer_candidates.as_slice(),
+            [2, 2, 2],
+            "actual proposal tokens and OneHot q must both preserve the real conditioned provider result"
+        );
+        assert_eq!(
+            traces[0].accepted, 0,
+            "actual conditioned q proposes forbidden token two; rewriting q to target p would counterfeit acceptance"
+        );
+        assert_eq!(traces[0].committed_tokens, [1, 1]);
+        assert_eq!(traces[1].committed_tokens, [1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn hosted_policy_dflash_reasoning_budget_zero_one_and_manual_end_commit_exact_protocol()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::reasoning::{ReasoningBudget, ReasoningBudgetSpec};
+    let root = hosted_policy_dflash_package()?;
+    install_tool_protocol_tokenizer(&root, 1, "OPEN")?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for greedy in [true, false] {
+        for (limit, manual, expected) in [
+            (Some(0), false, vec![2, 3, 0]),
+            (Some(1), false, vec![0, 2, 3]),
+            (None, true, vec![2, 3, 0]),
+        ] {
+            let budget = ReasoningBudget::resolve(
+                &tokenizer,
+                ReasoningBudgetSpec {
+                    start_sequences: vec![vec![1]],
+                    initially_active: false,
+                    end_sequences: vec![vec![2, 3]],
+                    forced_tokens: vec![],
+                    prefix_tokens: vec![1],
+                    max_tokens: limit,
+                },
+            )?;
+            if manual {
+                budget.control().request_end()?;
+            }
+            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let request = GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![1]),
+                options: GenerateOptions {
+                    greedy,
+                    temperature: 1.,
+                    seed: Some(41),
+                    max_new_tokens: 3,
+                    stop_on_eos: false,
+                    reasoning_budget: Some(budget),
+                    logit_bias: std::collections::BTreeMap::from([(
+                        0,
+                        onnx_genai_engine::logits::LogitBias::Add(1000.),
+                    )]),
+                    ..Default::default()
+                },
+            };
+            let (_oracle_root, mut oracle) = canonical_token_policy_oracle::plain_engine(
+                &[0.; 4],
+                &root.join("tokenizer.json"),
+            )?;
+            let oracle_result = oracle.generate(request.clone())?;
+            let result = engine.generate(request)?;
+            assert_eq!(result.token_ids, oracle_result.token_ids);
+            assert_eq!(
+                result.token_ids.as_slice(),
+                expected,
+                "greedy={greedy}, limit={limit:?}, manual={manual}"
+            );
+            assert!(
+                engine
+                    .take_dflash_block_traces()
+                    .iter()
+                    .all(|trace| !trace.proposer_candidates.is_empty())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hosted_policy_dflash_utf8_budget_closes_only_after_complete_character_and_matches_plain()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        GenerateConstraint,
+        reasoning::{ReasoningBudget, ReasoningBudgetSpec},
+    };
+    let root = hosted_policy_dflash_package()?;
+    canonical_token_policy_oracle::byte_tokenizer(&root, 4)?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for greedy in [true, false] {
+        let budget = ReasoningBudget::resolve(
+            &tokenizer,
+            ReasoningBudgetSpec {
+                start_sequences: vec![],
+                initially_active: true,
+                end_sequences: vec![vec![2, 3]],
+                forced_tokens: vec![],
+                prefix_tokens: vec![],
+                max_tokens: Some(1),
+            },
+        )?;
+        let request = GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![1]),
+            options: GenerateOptions {
+                greedy,
+                temperature: 1.,
+                seed: Some(41),
+                max_new_tokens: 4,
+                stop_on_eos: true,
+                reasoning_budget: Some(budget),
+                constraint: Some(GenerateConstraint::Gbnf {
+                    grammar: "root ::= \"éENDTAIL\"".into(),
+                    activation: None,
+                }),
+                ..Default::default()
+            },
+        };
+        let (_oracle_root, mut oracle) =
+            canonical_token_policy_oracle::plain_engine(&[0.; 4], &root.join("tokenizer.json"))?;
+        let expected = oracle.generate(request.clone())?;
+        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let result = engine.generate(request)?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert_eq!(result.token_ids.as_slice(), [0, 1, 2, 3]);
+        assert_eq!(&*result.text, "éENDTAIL");
+        assert!(
+            engine
+                .take_dflash_block_traces()
+                .iter()
+                .all(|trace| trace.verification_rows == trace.proposer_candidates.len() + 1)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workflow-test-support")]
+#[test]
+fn hosted_policy_dflash_live_end_after_real_target_and_cancel_before_selection_roll_back()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        WorkflowSelectionTestGate,
+        reasoning::{ReasoningBudget, ReasoningBudgetSpec},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let root = hosted_policy_dflash_package()?;
+    install_tool_protocol_tokenizer(&root, 1, "OPEN")?;
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    for cancel in [false, true] {
+        let budget = ReasoningBudget::resolve(
+            &tokenizer,
+            ReasoningBudgetSpec {
+                start_sequences: vec![vec![1]],
+                initially_active: false,
+                end_sequences: vec![vec![2, 3]],
+                forced_tokens: vec![],
+                prefix_tokens: vec![1],
+                max_tokens: None,
+            },
+        )?;
+        let end = budget.control();
+        let generation = GenerationControl::new();
+        let cancellation = generation.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let observed = seen.clone();
+        let mut config = ort_config();
+        config.workflow_selection_test_gate =
+            Some(WorkflowSelectionTestGate::new(move |step, actual| {
+                if step == 0 && !observed.swap(true, Ordering::AcqRel) {
+                    assert!(
+                        actual.is_some(),
+                        "gate must observe the request's actual control after provider completion"
+                    );
+                    if cancel {
+                        assert!(cancellation.cancel());
+                    } else {
+                        end.request_end().expect("active reasoning authority");
+                    }
+                }
+            }));
+        let mut engine = Engine::from_dir(&root, config)?;
+        let mut request = GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![1]),
+            options: GenerateOptions {
+                greedy: true,
+                max_new_tokens: 3,
+                stop_on_eos: false,
+                ..Default::default()
+            },
+        };
+        request.options.reasoning_budget = Some(budget);
+        request
+            .options
+            .logit_bias
+            .insert(0, onnx_genai_engine::logits::LogitBias::Add(1000.));
+        let mut delivered = Vec::new();
+        let result = engine.generate_with_control_callbacks(
+            request.clone(),
+            generation,
+            None,
+            Some(&mut |token: onnx_genai_engine::GenerateToken| {
+                delivered.push(token.token_id);
+                Ok(())
+            }),
+        );
+        assert!(
+            seen.load(Ordering::Acquire),
+            "actual target selection boundary must execute"
+        );
+        if cancel {
+            assert!(
+                result.is_err(),
+                "actual cancellation must abort before selection/commit"
+            );
+            assert!(
+                delivered.is_empty(),
+                "provisional output must not escape aborted transaction"
+            );
+            assert!(
+                engine.take_dflash_block_traces().is_empty(),
+                "cancelled physical work must not create a committed trace"
+            );
+            request.options.reasoning_budget = None;
+            let retried = engine.generate(request)?;
+            assert_eq!(
+                retried.token_ids.as_slice(),
+                [0, 0, 0],
+                "same engine must refund/restore after aborted actual target"
+            );
+        } else {
+            let result = result?;
+            assert_eq!(result.token_ids.as_slice(), [2, 3, 0]);
+            assert_eq!(delivered, result.token_ids);
+            let traces = engine.take_dflash_block_traces();
+            assert!(
+                !traces.is_empty(),
+                "successful live end must commit actual verification evidence"
+            );
+            assert!(traces.iter().all(|block| block.verification_rows > 0));
+        }
+    }
     Ok(())
 }

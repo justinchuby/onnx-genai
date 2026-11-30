@@ -18,6 +18,7 @@ pub const SCHEMA_VERSION: &str = "v1";
 pub mod cache;
 mod decoder_abi;
 pub mod decoder_workflow;
+pub mod execution_semantics;
 pub mod extensions;
 mod graph_cardinality;
 pub mod identity;

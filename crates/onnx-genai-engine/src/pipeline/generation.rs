@@ -624,6 +624,18 @@ fn bool_row(value: bool) -> anyhow::Result<Value> {
 }
 
 impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, '_, B> {
+    fn generation_execution_coverage(&self) -> super::workflow::GenerationExecutionCoverage {
+        super::workflow::GenerationExecutionCoverage::ExecutionSide
+    }
+
+    fn validate_generation_tokens(
+        &self,
+        output: &str,
+        tokens: &[crate::TokenId],
+    ) -> anyhow::Result<()> {
+        assert_streams_agree(output, tokens, &self.state.generated_tokens)
+    }
+
     fn hosted_contracts(&self) -> &'static [&'static str] {
         DECODE_CORE_CONTRACTS
     }
@@ -756,13 +768,56 @@ pub(super) enum OutputObservationMode {
     AcceptedPrefix,
 }
 
+/// The logical text bound belongs to output controls independently of which
+/// executor advances their canonical processor chain. Keep the same admission
+/// and EOF rule for observed graph output and runtime-hosted selection.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "generation output observer exceeds max_constraint_bytes={limit} at {current} bytes plus {additional}; shorten generated output or increase its explicit byte budget"
+)]
+pub(super) struct GenerationOutputTextBudgetExceeded {
+    limit: usize,
+    current: usize,
+    additional: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GenerationOutputTextBudget(usize);
+impl GenerationOutputTextBudget {
+    pub(super) fn for_controls(options: &GenerateOptions) -> Option<Self> {
+        (options
+            .max_prediction_time
+            .is_some_and(|limit| !limit.is_zero())
+            || options.minimum_indent > 0
+            || options
+                .stop_sequences
+                .iter()
+                .any(|stop| matches!(stop, crate::StopSequence::Text(text) if !text.is_empty())))
+        .then_some(Self(options.max_constraint_bytes))
+    }
+    pub(super) fn check_append(self, before: usize, additional: usize) -> anyhow::Result<()> {
+        if before
+            .checked_add(additional)
+            .is_none_or(|size| size > self.0)
+        {
+            return Err(GenerationOutputTextBudgetExceeded {
+                limit: self.0,
+                current: before,
+                additional,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct GenerationOutputObserver {
     chain: crate::logits::ProcessorChain,
     decoder: Option<crate::tokenization::TokenTextDecoder>,
     history: crate::processor_history::ProcessorHistory,
     step: usize,
     max_tokens: usize,
-    max_bytes: usize,
+    text_budget: GenerationOutputTextBudget,
     stop_reason: Option<GenerationStopReason>,
 }
 impl GenerationOutputObserver {
@@ -773,24 +828,18 @@ impl GenerationOutputObserver {
         scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
         use crate::logits::{ProcessorChain, StopSequence};
-        let time = options.max_prediction_time.filter(|limit| !limit.is_zero());
-        let text_stops = options
-            .stop_sequences
-            .iter()
-            .any(|stop| matches!(stop, StopSequence::Text(text) if !text.is_empty()));
+        let text_budget = GenerationOutputTextBudget::for_controls(options);
         let token_stops = options
             .stop_sequences
             .iter()
             .any(|stop| matches!(stop, StopSequence::Tokens(tokens) if !tokens.is_empty()));
         if matches!(mode, OutputObservationMode::AcceptedPrefix)
-            && options.minimum_indent == 0
-            && time.is_none()
-            && !text_stops
+            && text_budget.is_none()
             && !token_stops
         {
             return Ok(None);
         }
-        let needs_text = time.is_some() || text_stops || options.minimum_indent > 0;
+        let needs_text = text_budget.is_some();
         anyhow::ensure!(
             !needs_text || tokenizer.is_some(),
             "text stops, indentation and prediction time limits require the package tokenizer; declare one before requesting these controls"
@@ -831,20 +880,13 @@ impl GenerationOutputObserver {
             ),
             step: 0,
             max_tokens: options.max_new_tokens,
-            max_bytes: options.max_constraint_bytes,
+            text_budget: GenerationOutputTextBudget(options.max_constraint_bytes),
             stop_reason: None,
         }))
     }
     fn append_text(&mut self, text: &str, options: &GenerateOptions) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.history
-                .text()
-                .len()
-                .checked_add(text.len())
-                .is_some_and(|size| size <= self.max_bytes),
-            "generation output observer exceeds max_constraint_bytes={}; shorten generated output or increase its explicit byte budget",
-            self.max_bytes
-        );
+        self.text_budget
+            .check_append(self.history.text().len(), text.len())?;
         self.history.append_text(text)?;
         if (self.stop_reason.is_none()
             || matches!(
@@ -1057,6 +1099,35 @@ pub(crate) fn run_declared_generation(
     mut callback: Option<&mut GenerateTokenCallback<'_>>,
     scope: crate::ProcessorAllocationScope,
 ) -> anyhow::Result<GenerateResult> {
+    if core.is_none() {
+        let hostable = !super::token_policy::declared_policies(runtime.workflow_spec())?.is_empty();
+        super::token_policy::require_hostable_controls(
+            &request.request.options,
+            hostable,
+            crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
+        )?;
+        if hostable {
+            let prepared = super::token_policy::prepare_interpreted_generation(
+                runtime, tokenizer, request, scope,
+            )?;
+            return super::token_policy::run_prepared_interpreted_generation(
+                runtime,
+                tokenizer,
+                prepared,
+                staged_output_observer,
+                callback,
+            );
+        }
+    }
+    if core.as_deref().map_or(
+        super::workflow::GenerationExecutionCoverage::Unknown,
+        |core| core.generation_execution_coverage(),
+    ) == super::workflow::GenerationExecutionCoverage::Unknown
+    {
+        // A graph-owned/constant generation stream has no canonical selected-
+        // token lifecycle, even when all its ONNX helpers declare auxiliaries.
+        crate::execution_metrics::uncovered_operation();
+    }
     // Commit-only output is delivered to callbacks below, after the workflow
     // turn has committed. A disconnected or backpressured consumer is then a
     // delivery error only; it cannot retract state or output that belongs to a
@@ -1111,7 +1182,6 @@ pub(crate) fn run_declared_generation(
         .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
         .map(|(name, _)| name)
         .context("generation requires one package output with role: tokens")?;
-    let generic_execution = core.is_none();
     let mut prepared_token_ids = None;
     let mut prepared_text = None;
     let mut prepared_fragments = None;
@@ -1145,12 +1215,10 @@ pub(crate) fn run_declared_generation(
         };
         let (values, row_outputs) = plan.execute_retained_with_host_before_commit(
             &mut host,
-            |values, row_outputs, _ended_by_predicate| {
+            |values, row_outputs, _ended_by_predicate, host| {
                 let tokens = prepare_generation_token_output(runtime, values, row_outputs, &scope)?;
-                if generic_execution {
-                    tokenizer
-                        .map(|tokenizer| tokenizer.decode(tokens.as_slice()))
-                        .transpose()?;
+                if let Some(host) = host {
+                    host.validate_generation_tokens(output_name, &tokens)?;
                 }
                 prepared_text = Some(match tokenizer {
                     Some(tokenizer) => match output_options.as_ref() {
@@ -1469,7 +1537,7 @@ pub(crate) fn verify_emitted_tokens(
     assert_streams_agree("tokens", &emitted, committed)
 }
 
-fn assert_streams_agree(
+pub(super) fn assert_streams_agree(
     output: &str,
     emitted: &[crate::TokenId],
     committed: &[crate::TokenId],
@@ -1869,7 +1937,14 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         onnx_genai_ort::PipelineModels::hosted(
             directory,
             onnx_genai_ort::SessionOptions::default(),
-            None,
+            // This fixture delegates token selection to the runtime. Supply
+            // the real vocabulary before admission, exactly as a loaded
+            // hostable package must; its intentionally missing KV producer
+            // still exercises execution failure and scheduler refunds.
+            Some(onnx_genai_ort::Tokenizer::from_file(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
+            )?),
         ),
         None,
     )

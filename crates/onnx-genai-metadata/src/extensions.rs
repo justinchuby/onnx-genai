@@ -219,6 +219,8 @@ const V1: SchemaVersion = INITIAL_SCHEMA_VERSION;
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
 pub const ATEM_XML_V1: ExtensionId = ExtensionId::new("atem-xml", "v1");
 pub const TOKEN_CONTEXT_V1: ExtensionId = ExtensionId::new("onnx-genai.token-context", "1");
+pub const AUXILIARY_COMPUTE_V1: ExtensionId =
+    ExtensionId::new("onnx-genai.auxiliary-compute", "1.0");
 pub const SPECULATIVE_V1: ExtensionId = ExtensionId::new("onnx-genai.speculative", "1");
 pub const DFLASH_FLAT_BLOCK_V1: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "1");
 pub const DFLASH_FLAT_BLOCK_V2: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "2");
@@ -227,6 +229,8 @@ pub const TELEMETRY_V1: ExtensionId = ExtensionId::new("onnx-genai.telemetry", "
 pub const PARAMETER_OVERLAY_V1: ExtensionId = ExtensionId::new("onnx-genai.parameter-overlay", "1");
 pub const IMAGE_PREPROCESS_V1: ExtensionId = ExtensionId::new("onnx-genai.image-preprocess", "1");
 pub const IMAGE_PREPROCESS_V2: ExtensionId = ExtensionId::new("onnx-genai.image-preprocess", "2");
+/// Ordered encoded images with explicit int64 byte boundaries and local outputs.
+pub const IMAGE_PREPROCESS_V3: ExtensionId = ExtensionId::new("onnx-genai.image-preprocess", "3");
 
 /// Whether program output names belong to the workflow or the invoked component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,12 +239,18 @@ pub enum PreprocessingOutputScope {
     ComponentPort,
 }
 impl PreprocessingOutputScope {
-    pub fn for_version(version: &str) -> Result<Self, String> {
-        match version {
-            "1" => Ok(Self::WorkflowValue),
-            "2" => Ok(Self::ComponentPort),
+    pub fn for_adapter(abi: &str, version: &str) -> Result<Self, String> {
+        match (abi, version) {
+            (
+                "onnx-genai.image-preprocess"
+                | "onnx-genai.audio-preprocess"
+                | "onnx-genai.video-preprocess",
+                "1",
+            ) => Ok(Self::WorkflowValue),
+            ("onnx-genai.image-preprocess" | "onnx-genai.audio-preprocess", "2")
+            | ("onnx-genai.image-preprocess", "3") => Ok(Self::ComponentPort),
             _ => Err(format!(
-                "preprocessing adapter version '{version}' has no supported output-name scope; select a registered adapter version"
+                "preprocessing adapter '{abi}@{version}' has no supported output-name scope; select a registered adapter version"
             )),
         }
     }
@@ -270,6 +280,16 @@ pub const KV_CHECKPOINT_V1: ExtensionId = ExtensionId::new("onnx-genai.kv-checkp
 /// They are neither a catalogue of core schema semantics nor a hardware/backend
 /// feature list.
 pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
+    ExtensionDescriptor {
+        id: AUXILIARY_COMPUTE_V1,
+        surface: ExtensionSurface::ComponentContract,
+        schema_floor: PUBLICATION_MODE_SCHEMA_VERSION,
+        declaration: "pipeline.workflow.components.<name>.contract + parameters.purpose + optional state_history: empty on state_initialization",
+        normative_reference: "§15: logical decoder execution observation",
+        admission_consumer: "onnx_genai_metadata::execution_semantics::auxiliary_compute_contract",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
     ExtensionDescriptor {
         id: TAGGED_JSON_V1,
         surface: ExtensionSurface::ToolProtocol,
@@ -375,6 +395,16 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         surface: ExtensionSurface::ComponentAdapter,
         schema_floor: crate::version::MULTIMODAL_RERANKING_SCHEMA_VERSION,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
+        normative_reference: "§10.5, §15",
+        admission_consumer: "onnx_genai_engine::pipeline::workflow",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: IMAGE_PREPROCESS_V3,
+        surface: ExtensionSurface::ComponentAdapter,
+        schema_floor: crate::version::MULTIMODAL_RERANKING_SCHEMA_VERSION,
+        declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }; encoded:uint8[bytes], offsets:int64[images+1]",
         normative_reference: "§10.5, §15",
         admission_consumer: "onnx_genai_engine::pipeline::workflow",
         fallback: FallbackClass::SemanticRequired,
@@ -581,6 +611,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
     (
         crate::version::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
         "Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid.",
+    ),
+    (
+        crate::version::IMAGE_FEATURE_PORT_SCHEMA_VERSION,
+        "Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features.",
     ),
 ];
 

@@ -725,6 +725,23 @@ Responses and Messages share the chat tool/package capability checks. Stateful
 Responses continuation/storage and hosted tools are rejected. Streaming adapters preserve reasoning, tool argument deltas, usage and
 termination, and report upstream stream failures as errors.
 
+Chat can bind one image and one audio recording together when the package
+provides independent typed media inputs and an authored prompt protocol. Encoded
+inputs resolve from each registered preprocessing adapter's actual invocation
+binding, including separate encoded image/audio ports; input spelling and
+lexical order confer no authority. Its
+image preprocessing adapter and audio feature program remain model metadata;
+the server combines their owned inputs and refuses duplicate endpoint binding.
+Request `id_slot` selects an admitted physical processing owner as counted by
+`total_slots`. Native cache inspection and persistence are separate capabilities
+reported by `endpoint_slots`; generic workflow snapshot participants remain
+additional work.
+Multiple images, multiple recordings and media-history aggregation still require
+further implementation. The synthetic mixed-media decoder exercises actual
+pixel/audio conditioning and joint stale-state detection, not recognition
+quality. Source-linked HTTP and official-browser drivers require matching
+runtime receipts before they establish acceptance.
+
 Native `/tts` accepts `input` or `prompt`, optional model, and the package's
 bounded WAV workflow. `raw_prompt=true` bypasses text assembly and requires empty
 `instructions`; token and output-unit limits still apply. Voice cloning,
@@ -890,6 +907,17 @@ login, and check private byte-exact replay. A fresh browser context must still
 require a key. The script uses an ephemeral loopback port and removes its
 synthetic key file, browser and server on exit.
 
+
+## Authored workflow token selection
+
+An explicit runtime `onnx-genai.token-policy@1.0` binding can apply the canonical
+grammar/reasoning chain while the interpreter still executes decoder and
+computed-media graphs. Candidate-tree and DFlash target processing retains the
+actual proposal distribution and advances only accepted output. See
+[the contract, publication boundaries and remaining profile limits](HOSTED_TOKEN_POLICY.md).
+Graph-owned samplers without that boundary remain explicitly unsupported for
+Rust masks; early refusal is not full compatibility evidence. These acceptance
+definitions still require a fresh final-source runtime receipt.
 
 ## Raw GBNF and llguidance constraints
 

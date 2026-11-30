@@ -30,6 +30,22 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("not fresh passing results", report)
         self.assertIn("destructive native-cache rollback", report)
 
+    def test_required_package_features_are_explicit_and_fail_closed(self):
+        case = next(value for value in self.inventory["evidence"].values()
+                    if value["kind"] == "rust" and value["package"] == "onnx-genai-engine")
+        case = copy.deepcopy(case)
+        case["required_features"] = ["native-backend", "workflow-test-support"]
+        audit.package_target(audit.ROOT, case, "feature_gate")
+        self.assertEqual(audit.required_feature_args(case),
+                         ["--features", "native-backend,workflow-test-support"])
+        for invalid in ["workflow-test-support", ["--release"], ["native-backend", "native-backend"], [None]]:
+            case["required_features"] = invalid
+            with self.assertRaisesRegex(ValueError, "required_features"):
+                audit.package_target(audit.ROOT, case, "feature_gate")
+        case["required_features"] = ["does-not-exist"]
+        with self.assertRaisesRegex(ValueError, "not declared"):
+            audit.package_target(audit.ROOT, case, "feature_gate")
+
     def test_missing_route_cannot_hide_behind_registration_audit(self):
         self.inventory["routes"].pop()
         with self.assertRaisesRegex(ValueError, "missing="):

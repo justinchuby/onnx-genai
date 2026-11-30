@@ -2128,6 +2128,7 @@ impl Engine {
     /// Whether this runtime can execute ordered sampling stages itself.
     pub fn supports_runtime_sampling(&self) -> bool {
         self.holds_decode_core()
+            || crate::pipeline::token_policy::supports_runtime_sampling(&self.workflow)
     }
 
     /// Whether this runtime holds the fused decode session that implements the
@@ -7951,9 +7952,11 @@ mod tests {
             ModelKvConfig::known(10, 1),
             0,
         )?;
-        Ok(Engine {
+        let mut engine = Engine {
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(match shape {
                 crate::pipeline::generation::TestSessionShape::Stateless => {
@@ -8003,13 +8006,28 @@ mod tests {
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
             _environment: None,
-        })
+        };
+        // This fixture's actual hosted workflow is ORT reference and owns no
+        // Native components. Prove the mismatched Native claim is rejected,
+        // then use its declared backend for scheduler acceptance/error tests.
+        let error = engine.processor_allocation_scope().err().context(
+            "a Native claim without loaded Native components must refuse processor allocation",
+        )?;
+        anyhow::ensure!(
+            format!("{error:#}").contains("require loaded Native components"),
+            "{error:#}"
+        );
+        engine.decode_backend = EngineDecodeBackend::Ort;
+        Ok(engine)
     }
 
     #[cfg(feature = "native-backend")]
     #[test]
     fn native_generate_rejects_over_kv_byte_budget_before_backend_run() -> anyhow::Result<()> {
         let mut engine = interpreted_engine_with_byte_budget(10)?;
+        // This refusal deliberately requests Native without loading a decoder:
+        // the scheduler must reject before touching that unavailable provider.
+        engine.decode_backend = EngineDecodeBackend::Native;
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1]));
         request.options.max_new_tokens = 1;
         request.options.stop_on_eos = false;
@@ -8197,7 +8215,7 @@ mod tests {
             }
             if admitted == refuse {
                 wrong.push(format!(
-                    "{label}: on_admitted() {} the scheduler {} this turn",
+                    "{label}: on_admitted() {} the scheduler {} this turn; generation result: {error}",
                     if admitted {
                         "fired although"
                     } else {
@@ -8569,6 +8587,8 @@ mod tests {
         let mut engine = Engine {
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
+            #[cfg(feature = "workflow-test-support")]
+            workflow_selection_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(crate::pipeline::generation::test_decoder_runtime()?),
             workflow_sessions: HashMap::new(),

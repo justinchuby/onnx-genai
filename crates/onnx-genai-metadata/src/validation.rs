@@ -269,6 +269,35 @@ fn validate_schema_version(metadata: &InferenceMetadata, errors: &mut Vec<String
         errors.push(error);
     }
     validate_output_protocol_version(metadata, declared, errors);
+    if let Some(workflow) = metadata
+        .pipeline
+        .as_ref()
+        .map(|pipeline| &pipeline.workflow)
+    {
+        for (component, declaration) in &workflow.components {
+            for (port, role) in &declaration.ports.roles {
+                if *role == crate::schema::PortRole::ImageFeatures
+                    && let Err(error) = crate::version::gate_feature_use(
+                        declared,
+                        crate::version::SchemaFeature::ImageFeaturePorts,
+                        &format!("pipeline.workflow.components.{component}.ports.roles.{port}"),
+                    )
+                {
+                    errors.push(error);
+                }
+            }
+        }
+    }
+    if metadata.pipeline.as_ref().is_some_and(|pipeline| {
+        pipeline.workflow.components.values().any(|component| {
+            component.contract.as_ref().is_some_and(|contract| {
+                contract.id == crate::extensions::AUXILIARY_COMPUTE_V1.identity
+            })
+        })
+    }) && declared < crate::version::PUBLICATION_MODE_SCHEMA_VERSION
+    {
+        errors.push(format!("onnx-genai.auxiliary-compute@1.0 requires schema_version '{}' or newer so its explicit non-decoder purpose is not silently ignored; update the package schema_version or remove the coverage declaration",crate::version::PUBLICATION_MODE_SCHEMA_VERSION));
+    }
     let has_special_tokens = metadata
         .package
         .as_ref()
@@ -1391,7 +1420,7 @@ fn validate_preprocessing_program(
             if component_abi != abi {
                 return None;
             }
-            let scope = match PreprocessingOutputScope::for_version(version) {
+            let scope = match PreprocessingOutputScope::for_adapter(component_abi, version) {
                 Ok(scope) => scope,
                 Err(error) => {
                     errors.push(format!(
@@ -1475,6 +1504,22 @@ fn validate_preprocessing_program(
         return;
     }
     let (adapter_name, adapter, scope, version) = adapters[0];
+    if abi == crate::extensions::IMAGE_PREPROCESS_V3.identity && version == "3" {
+        if adapter.ports.inputs.len() != 2 {
+            errors.push(format!(
+                "workflow image preprocessing adapter '{adapter_name}' version 3 requires exactly 'encoded' and 'offsets' inputs; declare its explicit indexed-file contract"
+            ));
+        }
+        match adapter.ports.inputs.get("offsets") {
+            Some(contract)
+                if contract.dtype == "int64"
+                    && contract.rank() == 1
+                    && !matches!(contract.shape[0], crate::schema::TensorDimension::Fixed(extent) if extent < 2) => {}
+            _ => errors.push(format!(
+                "workflow image preprocessing adapter '{adapter_name}' version 3 requires int64 rank-one 'offsets' with at least two boundaries; bind the ordered starts and final encoded-byte end"
+            )),
+        }
+    }
     match adapter.ports.inputs.get("encoded") {
         Some(contract) if contract.dtype == "uint8" && contract.rank() == 1 => {}
         Some(contract) => errors.push(format!(
@@ -2608,6 +2653,11 @@ fn validate_workflow(
                 contract,
                 errors,
             );
+        }
+        if let Err(error) =
+            crate::execution_semantics::auxiliary_compute_contract(workflow, name, component)
+        {
+            errors.push(error);
         }
         if let Some(contract) = &component.contract {
             if contract.id.trim().is_empty() || contract.version.trim().is_empty() {
@@ -9105,6 +9155,7 @@ fn port_role_name(role: crate::schema::PortRole) -> &'static str {
         crate::schema::PortRole::HiddenStates => "hidden_states",
         crate::schema::PortRole::EncoderHiddenStates => "encoder_hidden_states",
         crate::schema::PortRole::AudioFeatures => "audio_features",
+        crate::schema::PortRole::ImageFeatures => "image_features",
     }
 }
 

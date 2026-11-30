@@ -55,6 +55,22 @@ pub(crate) enum BytePieceKind {
     Skipped,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TokenEventTextIdentityUnavailable {
+    #[error(
+        "Lark model-token terminals require a byte decoder without contextual Strip/Replace transforms; use textual grammar rules or a token-event-aware projection executor"
+    )]
+    ContextTransform,
+    #[error(
+        "Lark model-token terminal vocabulary token {token_id} has incomplete or invalid UTF-8 bytes ({source}); canonical fallback replacement needs a synchronized UTF-8/token-event executor, so use textual grammar rules for this decoder"
+    )]
+    NonUtf8Piece {
+        token_id: usize,
+        #[source]
+        source: std::str::Utf8Error,
+    },
+}
+
 pub(crate) struct ByteStreamContract {
     pub(crate) pieces: Vec<Vec<u8>>,
     pub(crate) kinds: Vec<BytePieceKind>,
@@ -866,6 +882,26 @@ pub(crate) fn reserve_workspace(
 }
 
 impl ByteStreamContract {
+    /// Token-event grammars can share canonical text only when the declared
+    /// byte decoder has no cross-token text transforms and every vocabulary
+    /// piece is complete UTF-8. Invalid/partial fallback runs and Strip/Replace
+    /// require a synchronized token-event/projection executor.
+    pub(crate) fn require_token_event_text_identity(&self) -> anyhow::Result<()> {
+        if !self.transforms.iter().all(|stage| {
+            matches!(
+                stage,
+                StreamTransformSpec::Fallback | StreamTransformSpec::Utf8
+            )
+        }) {
+            return Err(TokenEventTextIdentityUnavailable::ContextTransform.into());
+        }
+        for (token_id, piece) in self.pieces.iter().enumerate() {
+            std::str::from_utf8(piece).map_err(|source| {
+                TokenEventTextIdentityUnavailable::NonUtf8Piece { token_id, source }
+            })?;
+        }
+        Ok(())
+    }
     /// Raw grammars consume vocabulary pieces before publication-only stripping.
     /// Only an already resolved contract can produce this identity codec.
     pub(crate) fn into_raw(mut self) -> Self {

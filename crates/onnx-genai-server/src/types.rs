@@ -748,12 +748,11 @@ impl ChatCompletionRequest {
             .collect()
     }
 
-    pub(crate) fn input_audio(&self) -> Vec<InputAudio> {
+    pub(crate) fn input_audio(&self) -> Vec<&InputAudio> {
         self.messages
             .iter()
             .filter_map(|message| message.content.as_ref())
             .flat_map(ChatMessageContent::input_audio)
-            .cloned()
             .collect()
     }
 }

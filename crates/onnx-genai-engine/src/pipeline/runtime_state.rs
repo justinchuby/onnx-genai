@@ -115,6 +115,8 @@ pub(crate) type EmbeddingTableKey = (String, String, i32, Option<u32>);
 /// that keeps it true — a mutable cell added here would fail the build rather
 /// than quietly making the plan unshareable.
 pub(crate) struct WorkflowPlan {
+    #[cfg(feature = "workflow-test-support")]
+    pub(crate) provider_test_observer: Option<crate::WorkflowProviderTestObserver>,
     /// Directory the package was loaded from.
     pub(crate) package_root: PathBuf,
     /// The workflow this runtime executes.

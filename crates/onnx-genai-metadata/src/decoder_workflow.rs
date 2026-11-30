@@ -383,7 +383,7 @@ pub fn decoder_workflow(
         },
         contract: Some(crate::schema::ComponentContract {
             id: TOKEN_POLICY_CONTRACT.to_string(),
-            version: CONTRACT_VERSION.to_string(),
+            version: ITERATION_CONTRACT_VERSION.to_string(),
             equivalence: crate::schema::EquivalenceClass::default(),
             bindings: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -430,7 +430,7 @@ pub fn decoder_workflow(
         },
         contract: Some(crate::schema::ComponentContract {
             id: AUTOREGRESSIVE_DECODE_CONTRACT.to_string(),
-            version: CONTRACT_VERSION.to_string(),
+            version: ITERATION_CONTRACT_VERSION.to_string(),
             equivalence: crate::schema::EquivalenceClass::default(),
             bindings: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -673,7 +673,7 @@ pub fn iteration_variant(
         },
         contract: Some(crate::schema::ComponentContract {
             id: contract.to_string(),
-            version: CONTRACT_VERSION.to_string(),
+            version: ITERATION_CONTRACT_VERSION.to_string(),
             equivalence: block_equivalence(policy),
             bindings: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -904,7 +904,7 @@ impl Builder {
             WorkflowInput {
                 contract,
                 role: SemanticInputRole::Runtime {
-                    version: CONTRACT_VERSION.to_string(),
+                    version: ITERATION_CONTRACT_VERSION.to_string(),
                     role,
                 },
                 source: WorkflowInputSource::Request,
@@ -1261,8 +1261,8 @@ const REQUEST_MAX_ITERATIONS: &str = "request.max_iterations";
 const STATE_SEED_INPUT: &str = "package.state_seed";
 /// Iteration bound used when the package declares no sequence limit.
 const DEFAULT_MAX_ITERATIONS: usize = 4096;
-/// Version both canonical contracts are declared at.
-const CONTRACT_VERSION: &str = "1.0";
+/// Version of the canonical decoder/selection iteration contracts.
+pub const ITERATION_CONTRACT_VERSION: &str = "1.0";
 /// Component name the runtime's token policy is bound to.
 pub const POLICY_COMPONENT: &str = "token_policy";
 /// Contract identifying the runtime-implemented token policy.

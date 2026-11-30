@@ -30,7 +30,7 @@ The supported surface and explicit limitations are documented in
 - [ ] Responses and Anthropic Messages, including tools and streamed event contracts.
 - [ ] Generation controls/sampling and reporting needed by the upstream frontend.
 - [ ] Capability-backed ranking, adapter and slot/state operations; audit the engine boundary before introducing transport support.
-- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download, resume and deletion are implemented; GGUF import and sidecar selection remain open.
+- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download/resume/deletion, GGUF artifact and sidecar management, explicit Hub file selection and lazy preset catalogues are implemented. Bare GGUF executable graph import and broader model/audio acceptance remain open; see [managed model contracts](MODEL_MANAGEMENT.md).
 - [ ] Full compatibility matrix and executable conformance tests.
 - [ ] Fresh full checks, adversarial self-review, PR description update and merge (CI is currently blocked; user authorized merging after local verification).
 
@@ -1933,6 +1933,29 @@ runtime Media roles, independently of task-owned application inputs. See
 [reranking](RERANKING.md) for the public contract and native fixture.
 
 
+### Multiple images in one chat request
+
+`onnx-genai.image-preprocess@3` declares ordered encoded files with two explicit
+component inputs: `encoded: uint8[bytes]` and `offsets: int64[images+1]`. Offsets
+start at zero, strictly increase through nonempty files, and end at the exact
+encoded byte extent. Outputs use component-local port names. The transport never
+finds file boundaries by codec signatures or tensor-port iteration order.
+
+Chat and input-token-count routes bind all image attachments in content order.
+Each placeholder expands using that image's actual preprocessing summary. A
+single logical request may own Shared aggregate patch/grid outputs; independent
+requests still need declared ownership companions. ABI1/2 continue to carry one
+encoded file per invocation and reject multiple chat attachments.
+
+Admission bounds the complete encoded image batch to20MiB and1024files, checks
+decoded image headers against the retained batch budget before decoding, and
+bounds expanded tokens against the package context. Invalid offsets, malformed
+files and missing placeholders produce actionable request errors. The
+`image_batch_decoder` witness uses real ordered pixel-dependent logits and
+media-dependent KV; source definitions and reference execution alone are not
+Native HTTP or official-browser acceptance.
+
+
 ## Ordered image decisions
 
 Decision v2 uses core schema v1.14 to declare ordered image endpoints and a
@@ -2888,7 +2911,9 @@ so global reader pressure returns actionable HTTP 429 without starting work.
 These limits bound replay reader ownership and its retained conversation data;
 they are not a whole-process RSS or transport allocator budget. Source-linked
 regressions cover completed unread bodies, retained frame clones, evicted slow
-readers, pre-route refusal, disconnect/retry, and offset-error refunds. Default Native macOS arm64 validation completed the full Server unit suite:
+readers, pre-route refusal, disconnect/retry, and offset-error refunds. The replay-reader change was validated in [PR #2937](https://github.com/justinchuby/onnx-genai/pull/2937)
+on its own frozen runtime source. Default Native macOS arm64 validation completed
+the full Server unit suite:
 771 passed and two existing external-model cases were ignored. This includes
 all 11 replay cases and the separate configuration guard. Server all-target Clippy with `-D warnings` also passed.
 Broader browser, device-state rollback and retention-pressure combinations

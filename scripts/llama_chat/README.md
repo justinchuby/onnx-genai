@@ -5,6 +5,12 @@ The frontend and route inventory are pinned to llama.cpp nightly `b12843`
 0.4.0. The latest stable release checked during this refresh was v1.1.0
 (2026-11-26). Nightly source and stable release versions are distinct.
 
+A [source comparison from b12843 to b12855](https://github.com/ggml-org/llama.cpp/compare/b12843...b12855)
+contains no changes under `tools/server/webui/`. The embedded assets therefore
+retain their actual b12843 provenance. The newer server changes apply startup
+JSON Schema to chat parsing and add Anthropic response timings; source review
+alone does not establish browser acceptance of the integrated server.
+
 The application reads its upstream `config.json` before starting. Embedded
 assets contain `{}`, so APIs remain on the nxrt server origin. A static host
 can supply:
@@ -82,3 +88,19 @@ model output, displayed SSE text and actual selected-token metrics. It uses the
 maintained synthetic audio model, unmodified frontend assets and an explicit
 Native CPU worker. History, multiple attachments, live recording, recognition
 quality and other model/device/browser combinations require separate acceptance.
+
+Mixed image/audio attachment acceptance has a separate driver:
+
+```sh
+node scripts/test_llama_mixed_media_ui.mjs /path/to/playwright/index.mjs \
+  /path/to/onnx-genai /tmp/mixed-ui-receipt.json /tmp/mixed-ui
+```
+
+It uses the official multiple-file chooser to upload one original small PNG
+and one original WAV/MP3 recording in each of four fresh conversations. The
+actual workflow image adapter and audio feature program feed a decoder with
+four observable outputs. The driver checks both `/props` modality flags, real
+wire bytes, rendered SSE and selected-token metrics. It uses no inference
+interception, tool runtime or bias. A source definition is not a passing browser
+receipt; media history, multiple attachments of one modality, other devices and
+recognition quality remain separate acceptance work.

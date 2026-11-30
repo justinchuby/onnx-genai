@@ -38,6 +38,8 @@
         "native_parallel_cli",
         "native_parallel_auto",
         "browser_official_audio_upload",
+        "browser_official_mixed_media_upload",
+        "browser_official_image_batch_upload",
         "startup_constraint_cli",
         "startup_constraint_files",
         "startup_constraint_short_file",
@@ -81,11 +83,34 @@
         "audio_wav_features",
         "audio_handle_media",
         "audio_prompt_reasoning",
-        "model_props_source_path"
+        "model_props_source_path",
+        "mixed_media_invalid_native_http",
+        "mixed_media_input_counts",
+        "physical_worker_slot_selection",
+        "image_batch_input_counts",
+        "image_batch_count_admission",
+        "generic_metrics_ssa_rates",
+        "generic_metrics_abort_rates",
+        "generic_metrics_context_proof",
+        "generic_metrics_missing_receipt_phase",
+        "generic_metrics_unknown_provider",
+        "generic_metrics_no_generation_chain",
+        "generic_metrics_graph_owned",
+        "generic_metrics_aux_purposes",
+        "generic_metrics_aux_refusal",
+        "generic_metrics_image_core_floor",
+        "generic_metrics_actual_http",
+        "generic_metrics_unknown_http",
+        "generic_metrics_bad_output_http",
+        "generic_metrics_cancel_http",
+        "generic_metrics_recurrent_actual",
+        "generic_metrics_stateless_actual",
+        "generic_metrics_target_row_taint"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
-        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity."
+        "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
+        "Generic workflow execution observation definitions require fresh final-source Native CPU and explicit ORT receipts, including provider-before-output failure, actual rate-window cancellation and honest unknown helper/graph-owned coverage. Device timing, multi-row layouts, opaque/replacing/recurrent/sliding state without a logical context receipt and ambiguous causal joins remain explicitly uncovered; this focused support does not establish complete arbitrary-workflow/GPU parity."
       ]
     },
     {
@@ -134,12 +159,23 @@
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
         "audio_invalid_native_http",
+        "hosted_policy_live_rollback",
+        "hosted_policy_http_live",
+        "hosted_policy_http_cancel",
+        "hosted_policy_prefix_admission",
+        "mixed_media_native_http",
+        "mixed_media_invalid_native_http",
+        "mixed_shared_endpoint_refusal",
+        "physical_worker_slot_selection",
         "replay_reader_body_lifetime",
         "replay_reader_global_pressure",
         "replay_reader_offset_refund",
         "replay_reader_capacity_config",
         "replay_reader_refused_replacement",
-        "replay_reader_server_configuration"
+        "replay_reader_server_configuration",
+        "generic_metrics_abort_rates",
+        "generic_metrics_bad_output_http",
+        "generic_metrics_cancel_http"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
@@ -226,6 +262,9 @@
         "deferred_native_http",
         "deferred_native_refusal",
         "tool_history_content_schema",
+        "hosted_policy_budget",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_live",
         "anthropic_timings_buffered_adapter",
         "anthropic_timings_sse_adapter",
         "anthropic_timings_buffered_http",
@@ -357,6 +396,35 @@
         "audio_native_budget_http",
         "audio_native_stream_http",
         "audio_native_template_stream_http",
+        "hosted_policy_computed_media",
+        "hosted_policy_budget",
+        "hosted_policy_prefix_admission",
+        "hosted_policy_live_rollback",
+        "hosted_policy_graph_owned_refusal",
+        "hosted_policy_native_without_ort",
+        "hosted_policy_candidate_grammar",
+        "hosted_policy_candidate_budget",
+        "hosted_policy_candidate_utf8",
+        "hosted_policy_dflash_grammar",
+        "hosted_policy_dflash_budget",
+        "hosted_policy_dflash_utf8",
+        "hosted_policy_http_grammar",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_admission",
+        "hosted_policy_http_live",
+        "hosted_policy_http_cancel",
+        "hosted_policy_candidate_live_rollback",
+        "hosted_policy_dflash_live_rollback",
+        "hosted_policy_final_http_content",
+        "hosted_policy_mandatory_abi",
+        "hosted_policy_vocab_authority",
+        "hosted_policy_branch_authority",
+        "hosted_policy_cached_token_ids",
+        "hosted_policy_model_token_authority",
+        "generic_metrics_ssa_rates",
+        "generic_metrics_missing_receipt_phase",
+        "generic_metrics_no_generation_chain",
+        "generic_metrics_actual_http",
         "anthropic_timings_buffered_http",
         "anthropic_timings_sse_http",
         "protocol_timing_publication",
@@ -373,7 +441,8 @@
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
         "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Primitive probability/top-K numeric payloads have bounded source-linked owners and pre-sampler admission. Decoder/projection metadata, record-handle vectors, transport JSON and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
         "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
-        "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending."
+        "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending.",
+        "Runtime-hosted workflow selection definitions require fresh final-source acceptance; arbitrary graph-owned samplers, GPU Rust processors and multirow policies remain unsupported and are not completed by early refusal. Lark model-token terminals combined with invalid/incomplete UTF-8 vocabulary pieces, contextual Strip/Replace or response projection still require a synchronized tagged-token/text executor; explicit capability refusal is not completed support for that cross-product."
       ]
     },
     {
@@ -607,13 +676,32 @@
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
         "audio_invalid_native_http",
-        "browser_official_audio_upload"
+        "browser_official_audio_upload",
+        "hosted_policy_http_grammar",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_admission",
+        "hosted_policy_http_live",
+        "hosted_policy_http_cancel",
+        "mixed_media_native_http",
+        "mixed_media_invalid_native_http",
+        "browser_official_mixed_media_upload",
+        "mixed_encoded_media_native_http",
+        "mixed_shared_endpoint_refusal",
+        "mixed_media_input_counts",
+        "image_batch_native_order",
+        "image_batch_native_retry",
+        "image_batch_input_counts",
+        "image_batch_count_admission",
+        "image_batch_metadata",
+        "image_batch_metadata_reject",
+        "image_batch_adapter_scope"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
         "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
-        "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints."
+        "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
+        "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity."
       ]
     },
     {
@@ -5304,6 +5392,588 @@
         "browserErrors"
       ]
     },
+    "hosted_policy_computed_media": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Two actual Neg graphs force interpretation; explicit Native CPU and ORT reference produce raw token4, while greedy/sampling grammar selects real token5 before output.",
+      "source_markers": [
+        "interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax"
+      ]
+    },
+    "hosted_policy_budget": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::interpreted_policy_budget_zero_one_and_live_end_force_actual_selection",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual interpreted selection applies exact 0/1 budgets and independent manual-end authority to forced multi-token closer and subsequent content.",
+      "source_markers": [
+        "interpreted_policy_budget_zero_one_and_live_end_force_actual_selection"
+      ]
+    },
+    "hosted_policy_prefix_admission": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Eight invalid prefixes never acknowledge admission or run a graph/publish output; constrained scheduler budget remains available for exact valid same-runtime retry.",
+      "source_markers": [
+        "invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries"
+      ]
+    },
+    "hosted_policy_live_rollback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Live end after actual target forward masks next selection; a later real-graph failure publishes nothing, retains committed effect cursor and fresh turn ignores aborted prior authority.",
+      "source_markers": [
+        "live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation"
+      ]
+    },
+    "hosted_policy_graph_owned_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual graph-owned ArgMax remains executable; Rust masks reject with typed GraphOwnedSampler before admission/nodes and valid same-runtime retry remains exact. Refusal is explicitly incomplete coverage.",
+      "source_markers": [
+        "graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission"
+      ]
+    },
+    "hosted_policy_native_without_ort": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::native_interpreted_policy_executes_after_real_ort_load_refusal_in_fresh_process",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Fresh exact-test child first proves real explicit ORT library load refusal, then real Native interpreted graph execution plus token mask; named positive outcome and marker disallow empty/fallback proof.",
+      "source_markers": [
+        "native_interpreted_policy_executes_after_real_ort_load_refusal_in_fresh_process"
+      ]
+    },
+    "hosted_policy_candidate_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/candidate_tree_execution.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:candidate_tree_execution",
+      "test": "hosted_policy_masks_real_candidate_target_and_leave_rejected_proposals_out_of_history",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual target winner is grammar-forbidden in greedy/sampling modes; output matches ordinary decode-core ONNX oracle, rejected tree paths never enter history, all six candidates/seven physical target rows remain observed.",
+      "source_markers": [
+        "hosted_policy_masks_real_candidate_target_and_leave_rejected_proposals_out_of_history"
+      ]
+    },
+    "hosted_policy_candidate_budget": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/candidate_tree_execution.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:candidate_tree_execution",
+      "test": "hosted_policy_candidate_budget_zero_one_and_manual_end_advance_only_accepted_tokens",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Greedy/stochastic actual proposer/verifier execute 0/1 budgets and manual closer; exact output matches independent ordinary ONNX decode oracle and retains full candidate width.",
+      "source_markers": [
+        "hosted_policy_candidate_budget_zero_one_and_manual_end_advance_only_accepted_tokens"
+      ]
+    },
+    "hosted_policy_candidate_utf8": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/candidate_tree_execution.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:candidate_tree_execution",
+      "test": "hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_matches_plain",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual two-token UTF-8 character completes before forced closer under budget1 and raw grammar; greedy/sampling exact tokens/text match ordinary decode core, full target rows survive.",
+      "source_markers": [
+        "hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_matches_plain"
+      ]
+    },
+    "hosted_policy_dflash_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/dflash_flat_block.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:dflash_flat_block",
+      "test": "hosted_policy_dflash_masks_actual_anchor_and_verify_against_truthful_proposer_q",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Real anchor and target masks match ordinary ONNX oracle; original q proposes forbidden token0, acceptance remains zero rather than counterfeit q, physical target width4/2 survives correction/termination.",
+      "source_markers": [
+        "hosted_policy_dflash_masks_actual_anchor_and_verify_against_truthful_proposer_q"
+      ]
+    },
+    "hosted_policy_dflash_budget": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/dflash_flat_block.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:dflash_flat_block",
+      "test": "hosted_policy_dflash_reasoning_budget_zero_one_and_manual_end_commit_exact_protocol",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual DFlash greedy/sampling target/proposer applies 0/1 budget and manual closer with independent ordinary decode-core oracle; accepted-only state includes anchor/correction/bonus and truthful proposal rows.",
+      "source_markers": [
+        "hosted_policy_dflash_reasoning_budget_zero_one_and_manual_end_commit_exact_protocol"
+      ]
+    },
+    "hosted_policy_dflash_utf8": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/dflash_flat_block.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:dflash_flat_block",
+      "test": "hosted_policy_dflash_utf8_budget_closes_only_after_complete_character_and_matches_plain",
+      "required_features": [],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual DFlash target completes split UTF-8 character before budget closer, with raw grammar and plain decode-core differential; verification rows equal full actual proposal plus anchor/bonus.",
+      "source_markers": [
+        "hosted_policy_dflash_utf8_budget_closes_only_after_complete_character_and_matches_plain"
+      ]
+    },
+    "hosted_policy_http_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Real WAV\u2192features\u2192Neg\u2192Neg\u2192decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
+      "source_markers": [
+        "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection"
+      ]
+    },
+    "hosted_policy_http_budget": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "computed_audio_reasoning_defaults_zero_one_and_message_override_use_actual_interpreted_masks",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual computed-media Native/ORT buffered/SSE enforces operator1/-1inherit/0/empty-message override in both prompt paths with exact reasoning/content, terminal and usage.",
+      "source_markers": [
+        "computed_audio_reasoning_defaults_zero_one_and_message_override_use_actual_interpreted_masks"
+      ]
+    },
+    "hosted_policy_http_admission": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "computed_audio_invalid_owned_grammar_is_json_400_before_sse_and_same_router_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Invalid driver-owned grammar returns JSON400 before any SSE frame; exact valid same-router computed-media Native retry executes and publishes one real token.",
+      "source_markers": [
+        "computed_audio_invalid_owned_grammar_is_json_400_before_sse_and_same_router_retries"
+      ]
+    },
+    "hosted_policy_http_live": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "live_control::computed_audio_http_control_reaches_active_selection_before_gate_release_and_cleans_turn",
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; workflow-test-support observes actual provider output before selection; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Public SSE obtains real active id, actual provider-return gate holds its inference owner, HTTP reasoning_end succeeds before release and does not cancel; exact forced closer/content/usage, completed-id cleanup and fresh-turn isolation follow.",
+      "source_markers": [
+        "computed_audio_http_control_reaches_active_selection_before_gate_release_and_cleans_turn"
+      ]
+    },
+    "hosted_policy_http_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "live_control::computed_audio_sse_disconnect_cancels_actual_provisional_turn_before_retry",
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; workflow-test-support observes actual provider output before selection; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Dropping actual SSE body positively observes the same live GenerationControl cancellation while gate remains unreleased; no provisional selected output leaks, active id releases and changed-waveform retry is exact.",
+      "source_markers": [
+        "computed_audio_sse_disconnect_cancels_actual_provisional_turn_before_retry"
+      ]
+    },
+    "hosted_policy_candidate_live_rollback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/candidate_tree_execution.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:candidate_tree_execution",
+      "test": "hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selection_roll_back",
+      "required_features": [
+        "workflow-test-support"
+      ],
+      "execution_contract": "Real declared provider execution before the selection gate; exact nonignored final-revision runtime receipt required.",
+      "assertions": "Live reasoning_end reaches the active actual target before selection; actual generation cancellation rolls back provisional output and permits the same-engine retry; physical target calls and committed verification width remain explicit.",
+      "source_markers": [
+        "hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selection_roll_back"
+      ]
+    },
+    "hosted_policy_dflash_live_rollback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/dflash_flat_block.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:dflash_flat_block",
+      "test": "hosted_policy_dflash_live_end_after_real_target_and_cancel_before_selection_roll_back",
+      "required_features": [
+        "workflow-test-support"
+      ],
+      "execution_contract": "Real declared provider execution before the selection gate; exact nonignored final-revision runtime receipt required.",
+      "assertions": "Live reasoning_end reaches the active actual target before selection; actual generation cancellation rolls back provisional output and permits the same-engine retry; physical target calls and committed verification width remain explicit.",
+      "source_markers": [
+        "hosted_policy_dflash_live_end_after_real_target_and_cancel_before_selection_roll_back"
+      ]
+    },
+    "hosted_policy_final_http_content": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:hosted_token_policy_http",
+      "test": "computed_audio_multitoken_constraints_match_final_http_content_and_raw_abi_refuses_early",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
+      "assertions": "Actual Native CPU and ORT computed audio two-token JSON/GBNF buffered and SSE content equals valid parsed final JSON string; contextual decoder raw grammar refuses JSON400 before first frame, without implying completion for unsupported byte ABI.",
+      "source_markers": [
+        "computed_audio_multitoken_constraints_match_final_http_content_and_raw_abi_refuses_early"
+      ]
+    },
+    "hosted_policy_mandatory_abi": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Exact nonignored discovery and fresh complete final-revision command/log/source receipt required; definitions do not claim runtime acceptance.",
+      "assertions": "Actual Native CPU/ORT default greedy without tokenizer rejects before admission or any graph; typed off-Host capability classification only, without claiming GPU execution.",
+      "source_markers": [
+        "declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls"
+      ]
+    },
+    "hosted_policy_vocab_authority": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Exact nonignored discovery and fresh complete final-revision command/log/source receipt required; definitions do not claim runtime acceptance.",
+      "assertions": "Actual same-vocabulary multi-policy ordered selections share canonical history and one real provider call; distinct valid provider/fixed vocab conflict rejects before admission; actual dynamic width failure leaks no output/state/effect and permits same-owner/quota retry. A conditional duplicate emit is rejected before semantic commit with zero callback leakage and unchanged effect cursor, followed by same-session retry. Fixed output heads remain valid with extra tokenizer input IDs; smaller covered dynamic rows prepare their actual width rather than reusing the maximum-width fingerprint.",
+      "source_markers": [
+        "multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority"
+      ]
+    },
+    "hosted_policy_branch_authority": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Exact nonignored discovery and fresh complete final-revision command/log/source receipt required; definitions do not claim runtime acceptance.",
+      "assertions": "Both real Native CPU/ORT owned branches execute canonical masks; mixed graph/host output authority refuses before admission for either request branch. Unused Binding declarations do not grant capability or alter real graph-owned execution.",
+      "source_markers": [
+        "mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths"
+      ]
+    },
+    "hosted_policy_cached_token_ids": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer::tokenization_policy_tests::cached_token_id_prefix_handles_aliases_and_input_only_sparse_ids",
+      "required_features": [],
+      "execution_contract": "Fresh exact nonignored final-revision execution receipt required; source definition does not claim runtime acceptance.",
+      "assertions": "The immutable tokenizer caches the actual contiguous known-ID prefix once: aliases do not inflate it, sparse input-only IDs do not cause a large scan, clone authority stays unchanged after a file edit, and a newly loaded tokenizer reflects new IDs. Hosted request admission reads this fact without cloning token strings.",
+      "source_markers": [
+        "cached_token_id_prefix_handles_aliases_and_input_only_sparse_ids"
+      ]
+    },
+    "hosted_policy_model_token_authority": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/processors.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "processors::lark_prefill_tests::lark_prefill_keeps_explicit_special_token_transitions",
+      "execution_contract": "Actual tokenizer and model-token matcher operations with final-source nonignored runtime required; no model-forward or GPU execution claim.",
+      "assertions": "Numeric model ID1024 and a real named special token share exact high-ID/continuation/EOS masks and canonical text; recognizer-only prefix/EOF cells cannot become model IDs; actual named special identity survives absent EOS roles. Invalid/incomplete UTF8 and contextual transforms remain explicitly uncompleted combinations.",
+      "source_markers": [
+        "lark_prefill_keeps_explicit_special_token_transitions"
+      ]
+    },
+    "mixed_media_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/mixed_media_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:mixed_media_http",
+      "test": "native_chat_independent_image_and_audio_change_buffered_and_sse_logits",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP. Fresh exact-revision runtime receipt required; a source marker alone is not execution acceptance.",
+      "assertions": "Real Native CPU same-slot buffered/SSE chat binds independent image bytes and authored audio features. Four synthetic image/audio combinations yield distinct actual output tokens; real joint KV conditioning detects stale image or audio state. No browser, device, recognition-quality, multiple-same-modality or media-history aggregation claim.",
+      "source_markers": [
+        "native_chat_independent_image_and_audio_change_buffered_and_sse_logits"
+      ]
+    },
+    "mixed_media_invalid_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/mixed_media_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:mixed_media_http",
+      "test": "native_chat_bad_mixed_media_refuses_before_sse_and_allows_retry",
+      "execution_contract": "Source-defined real Native CPU in-process HTTP. Fresh exact-revision runtime receipt required; a source marker alone is not execution acceptance.",
+      "assertions": "The loaded model advertises both modalities in /props. Malformed image or audio and duplicate same-modality attachments reject with actionable JSON HTTP400 before SSE; same-slot valid mixed input retries produce actual Native output.",
+      "source_markers": [
+        "native_chat_bad_mixed_media_refuses_before_sse_and_allows_retry"
+      ]
+    },
+    "browser_official_mixed_media_upload": {
+      "kind": "browser",
+      "source": "scripts/test_llama_mixed_media_ui.mjs",
+      "execution_contract": "Real Chrome official embedded application, physical multiple-file chooser, unmodified assets and explicit Native CPU composite workflow. Fresh clean source/binary/assets/browser receipt required; source linkage alone is not runtime acceptance. No interception, tools, media-history, multiple-same-modality, device or recognition-quality claim.",
+      "assertions": "Four fresh conversations upload original black/white PNG with silence WAV or signal MP3. Both props modalities and exact one-image/one-audio wire bytes are checked. Actual normalized image pixels and authored audio features determine four distinct model outputs, rendered from real SSE; metrics observe four selected tokens and return to zero processing.",
+      "source_markers": [
+        "chooser.isMultiple()",
+        "imageBytes.equals(item.image)",
+        "imageParts.length",
+        "actualSelectedTokens",
+        "officialUi",
+        "browserErrors"
+      ]
+    },
+    "mixed_encoded_media_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/mixed_media_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:mixed_media_http",
+      "execution_contract": "Real Native CPU in-process HTTP on the selected physical worker; fresh exact-source execution receipt required. No generic workflow snapshot or NativeCacheCore claim.",
+      "test": "native_chat_encoded_media_follow_adapter_bindings_not_input_order",
+      "assertions": "A validated package with distinct encoded image/audio inputs deliberately orders the recording before the picture. Actual ABI invocation edges determine binding; both real preprocessing adapters feed four distinguishable three-token outputs in buffered/SSE Native generation.",
+      "source_markers": [
+        "native_chat_encoded_media_follow_adapter_bindings_not_input_order"
+      ]
+    },
+    "mixed_shared_endpoint_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/mixed_media_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:mixed_media_http",
+      "execution_contract": "Real Native CPU in-process HTTP on the selected physical worker; fresh exact-source execution receipt required. No generic workflow snapshot or NativeCacheCore claim.",
+      "test": "native_chat_shared_encoded_media_endpoint_refuses_before_sse",
+      "assertions": "A validated package routes both registered media adapters to one encoded request input. A mixed attachment request rejects with actionable JSON400 before either URL fetch or decode, naming the shared endpoint.",
+      "source_markers": [
+        "native_chat_shared_encoded_media_endpoint_refuses_before_sse"
+      ]
+    },
+    "mixed_media_input_counts": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/mixed_media_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:mixed_media_http",
+      "execution_contract": "Real Native CPU in-process HTTP on the selected physical worker; fresh exact-source execution receipt required. No generic workflow snapshot or NativeCacheCore claim.",
+      "test": "native_mixed_media_input_count_aliases_match_actual_expanded_prompt",
+      "assertions": "Both chat input-count aliases equal actual Native prompt usage, including four image patches, for external audio features and separately encoded audio. Duplicate recordings reject on both counting routes.",
+      "source_markers": [
+        "native_mixed_media_input_count_aliases_match_actual_expanded_prompt"
+      ]
+    },
+    "physical_worker_slot_selection": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::native_slots_http::explicit_slot_selection_requires_an_actual_lane",
+      "execution_contract": "Source-defined Native/reference HTTP worker selection and cache-capability separation; exact-source discovery/execution required. No new workflow state participant.",
+      "assertions": "Request id_slot selects a real admitted processing owner, consistently with /props total_slots. Unknown/invalid IDs reject. The real ORT reference owner accepts id0 while advertising endpoint_slots false and refusing GET /slots; Native cache state APIs retain their separate authority.",
+      "source_markers": [
+        "explicit_slot_selection_requires_an_actual_lane"
+      ]
+    },
+    "image_batch_native_order": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/image_batch_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:image_batch_http",
+      "test": "native_ordered_images_change_logits_for_each_file_and_order_buffered_and_sse",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "Real Native CPU one-worker HTTP crosses every ordered black/white combination for one, two and three images with silence/signal audio and buffered/SSE. Every file and order affects actual logits; completion usage and unique terminal/usage events remain exact.",
+      "source_markers": [
+        "native_ordered_images_change_logits_for_each_file_and_order_buffered_and_sse"
+      ]
+    },
+    "image_batch_native_retry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/image_batch_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:image_batch_http",
+      "test": "native_bad_second_image_refuses_before_sse_then_same_worker_retries",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "Malformed second file rejects as JSON HTTP400 before SSE; valid ordered two-image request retries through the same worker with actual Native output for authored token id6, using its real tokenizer spelling.",
+      "source_markers": [
+        "native_bad_second_image_refuses_before_sse_then_same_worker_retries"
+      ]
+    },
+    "image_batch_input_counts": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/image_batch_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:image_batch_http",
+      "test": "native_ordered_image_count_aliases_match_real_expanded_inference_usage",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "Both chat input-token-count aliases equal actual Native prompt usage for one, two and three ordered images, including every real four-patch expansion.",
+      "source_markers": [
+        "native_ordered_image_count_aliases_match_real_expanded_inference_usage"
+      ]
+    },
+    "image_batch_count_admission": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/image_batch_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:image_batch_http",
+      "test": "too_many_images_refuse_before_any_fetch_and_allow_valid_same_worker_retry",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "1025 invalid remote image URLs reject by explicit1024-file limit before any fetch on chat/count aliases; valid same-worker retry still produces actual output.",
+      "source_markers": [
+        "too_many_images_refuse_before_any_fetch_and_allow_valid_same_worker_retry"
+      ]
+    },
+    "image_batch_metadata": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/image_batch_contract.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:image_batch_contract",
+      "test": "indexed_images_keep_declared_boundaries_and_component_local_output_scope",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "The authored ABI3 package validates and compiles with explicit byte boundaries and component-local output scope.",
+      "source_markers": [
+        "indexed_images_keep_declared_boundaries_and_component_local_output_scope"
+      ]
+    },
+    "image_batch_metadata_reject": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/image_batch_contract.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:image_batch_contract",
+      "test": "indexed_image_offsets_reject_missing_wrong_dtype_rank_short_extent_and_extra_port",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "Missing/wrong dtype/wrong rank/too-short offsets and undeclared extra input reject with actionable version3 contract errors.",
+      "source_markers": [
+        "indexed_image_offsets_reject_missing_wrong_dtype_rank_short_extent_and_extra_port"
+      ]
+    },
+    "image_batch_adapter_scope": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/image_batch_contract.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:image_batch_contract",
+      "test": "output_scope_uses_the_registered_adapter_pair_without_inventing_other_abis",
+      "execution_contract": "Source-defined behavioral contract; fresh positively discovered exact-source runtime receipt required. Not a passing runtime claim.",
+      "assertions": "Output scope resolves exact registered identity/version pairs; unknown audio/video/image ABI versions reject without guessed compatibility.",
+      "source_markers": [
+        "output_scope_uses_the_registered_adapter_pair_without_inventing_other_abis"
+      ]
+    },
+    "browser_official_image_batch_upload": {
+      "kind": "browser",
+      "source": "scripts/test_llama_image_batch_ui.mjs",
+      "execution_contract": "Source-defined real official Chrome file-chooser acceptance. Requires clean source/binary/assets and completed actual browser receipt; source linkage is not a passing claim.",
+      "assertions": "Five fresh official conversations upload ordered original PNG pairs with real WAV/MP3, check every original byte and chooser order on the actual wire, independently vary either image/audio, render actual model SSE and require complete physical execution metrics with four selected tokens.",
+      "source_markers": [
+        "chooser.isMultiple()",
+        "item.images.map",
+        "bytes.equals(item.images[index])",
+        "actualSelectedTokens",
+        "officialUi",
+        "browserErrors"
+      ]
+    },
     "replay_reader_body_lifetime": {
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/replay.rs",
@@ -5370,148 +6040,269 @@
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     },
-    "anthropic_timings_buffered_adapter": {
+    "generic_metrics_ssa_rates": {
       "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "routes::transports::transport_tests::anthropic_buffered_timings_preserve_real_source_fields_and_unset_absence",
-      "execution_contract": "Adapter unit definition only; fixed upstream b12855 9a278b02b83d476d7c9758c8c91e32392f896e66; fresh exact-revision execution required.",
-      "assertions": "Messages copies every actual source timing field verbatim, omits unset/null measurements and leaves Responses unchanged.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "test": "pipeline::execution_observation::tests::logits_aliases_consume_one_rate_owner_and_scrapes_do_not_split_the_pair",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Owner/alias unit proof: one rate identity is consumed once; lifetime work is immediately visible while scrape numerator/denominator remain atomic across the real selection owner boundary.",
+      "source_markers": [
+        "logits_aliases_consume_one_rate_owner_and_scrapes_do_not_split_the_pair"
+      ]
     },
-    "anthropic_timings_sse_adapter": {
+    "generic_metrics_abort_rates": {
       "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "routes::transports::transport_tests::anthropic_sse_timings_use_only_committed_final_sample_and_never_message_stop",
-      "execution_contract": "Adapter unit definition only; no synthetic values constitute runtime measurement evidence.",
-      "assertions": "Only committed finish statistics reach message_delta; partial-only/unset timings remain absent; message_stop is exactly its type and never carries timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "test": "pipeline::execution_observation::tests::aborted_or_unused_logits_flush_real_work_without_an_output_step",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Owner unit proof: overwritten/unused/error-drop receipts flush retained generation ns with zero output steps and never roll back completed work.",
+      "source_markers": [
+        "aborted_or_unused_logits_flush_real_work_without_an_output_step"
+      ]
     },
-    "anthropic_timings_buffered_http": {
+    "generic_metrics_context_proof": {
       "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "anthropic_buffered_copies_actual_native_and_reference_generation_timings",
-      "execution_contract": "Real Native CPU and explicit ORT router test definition; source-only until a fresh receipt executes this revision.",
-      "assertions": "Real transformer/KV and authored deterministic head produce three visible world tokens; measured prompt/cache/prediction counts match usage and durations are finite actual samples.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timings_sse_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_partial_blocks",
-      "execution_contract": "Real Native CPU and explicit ORT router test definition; ordinary and per-token-stat streams; fresh runtime receipt still required.",
-      "assertions": "Final message_delta has actual measured timings and correct usage/content, while message_stop and partial/content/start events contain no timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "protocol_timing_publication": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/sse.rs",
+      "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "sse::measured_delta_tests::measured_deltas_publish_immediately_with_only_the_last_actual_chunk_measured",
-      "execution_contract": "Unit sender definition; no model inference or synthetic sample is runtime evidence.",
-      "assertions": "Actual reasoning/text batches publish immediately, only the final actual chunk carries its sample, unset stays absent and no delta never creates a timing-only frame.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "test": "pipeline::execution_observation::tests::fixed_sliding_and_recurrent_storage_never_counterfeit_logical_context",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Actual tensor resolver refuses capacity16 Replace/sliding/recurrent and raw validprefix2 or0; an emptied physical sliding window also stays Unknown. Only separately validated fresh-empty/full-history receipts prove context1/3, never zero-shape inference.",
+      "source_markers": [
+        "fixed_sliding_and_recurrent_storage_never_counterfeit_logical_context"
+      ]
     },
-    "responses_sse_timings_adapter": {
+    "generic_metrics_missing_receipt_phase": {
       "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "routes::transports::transport_tests::responses_sse_timings_belong_to_last_actual_partial_and_completed_event_data",
-      "execution_contract": "Adapter definition against fixed 9a278b02 server-task.cpp; fresh exact-revision execution required.",
-      "assertions": "Partial stats appear only on the last actual event; completed stats stay at event data top level, never in response; unset/null/partial-only data do not fabricate terminal statistics.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "test": "pipeline::execution_observation::tests::uncovered_real_selection_advances_phase_and_cannot_claim_complete",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Missing receipt advances actual selection phase; committed zero-chain output remains incomplete. Known completed provider work that aborts before selection retains positive cost and zero output steps without manufacturing unknown coverage.",
+      "source_markers": [
+        "uncovered_real_selection_advances_phase_and_cannot_claim_complete"
+      ]
     },
-    "responses_sse_timings_http": {
+    "generic_metrics_unknown_provider": {
       "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "responses_sse_copies_real_native_and_reference_timings_at_event_data_only",
-      "execution_contract": "Real Native CPU and explicit ORT HTTP definition, ordinary/per-token and buffered/SSE; runtime receipt pending.",
-      "assertions": "Three authored visible tokens produce measured counts1/2/3 on real text deltas, actual final statistics and proper finite-budget terminal; buffered response and nested response never gain timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_single_token_channel_timings": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_one_selected_token_measures_only_the_last_reasoning_and_text_delta",
-      "execution_contract": "Real Native transformer/KV fixture with one authored combined reasoning/text token then EOS; fresh execution required.",
-      "assertions": "One selected token emits reasoning then text; only the last real text event carries its predicted_n1 sample; actual completed timings count2 and no EOS-only/timing-only event appears.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_tool_timings_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
-      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
-      "assertions": "Actual buffered and final message_delta measurements match usage for one/two committed calls; message_stop and partial blocks stay unmeasured.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_tool_timings_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_required_and_auto_tools_preserve_typed_lifecycle",
-      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
-      "assertions": "Actual tool batch sample is on the last arguments delta, terminal sample is on completed data top level, and buffered/nested response remain without timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_timing_live_cancel": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_live_cancel_releases_worker_without_success_terminal",
-      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
-      "assertions": "First real reasoning delta already carries actual positive selected count while worker remains live; cancellation emits no success terminal, releases ownership and permits same-worker retry.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timing_live_cancel": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_anthropic_live_cancel_releases_worker_without_success_terminal",
-      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
-      "assertions": "Timed source deltas remain promptly observable, but cancelled Messages emits no final message_delta/message_stop success or fabricated terminal timings and permits healthy retry.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "protocol_tool_timing_sender": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "routes::completions::measured_tool_delivery_tests::committed_tool_delivery_preserves_final_measurement_and_unset_absence",
-      "execution_contract": "Unit committed tool sender definition; synthetic measurements are not runtime evidence.",
-      "assertions": "Tool final chunk always retains the actual optional measurement; only requested final actual arguments delta carries a partial batch sample, prefix/name chunks stay unmeasured and absent source remains absent.",
-      "source_markers": [],
+      "test": "pipeline::execution_observation::tests::unknown_success_is_unclassified_and_failed_execution_invents_no_forward",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Unknown actual successful providers are unclassified, failed providers invent no forward, and explicit auxiliaries invent no decoder count. Auxiliary v1.0 single-source history preservation keeps identity/length; conflicting history joins remain Unknown; state initialization discards even conflicting inherited authorities and overwrites stale output provenance.",
+      "source_markers": [
+        "unknown_success_is_unclassified_and_failed_execution_invents_no_forward"
+      ]
+    },
+    "generic_metrics_no_generation_chain": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT: constant+Binding stream executes no provider; explicit input-preparation identity really executes but its direct token Emit is still not a complete decoder/selection chain. Actual token4 output and Native physical invocation0/1 are preserved.",
+      "source_markers": [
+        "constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics"
+      ]
+    },
+    "generic_metrics_graph_owned": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real authored ONNX sampler still selects actual tokens and refuses unsupported Rust masks; actual execution retains unclassified/incomplete coverage rather than advertising complete counters.",
+      "source_markers": [
+        "graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission"
+      ]
+    },
+    "generic_metrics_aux_purposes": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/src/execution_semantics.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "lib",
+      "test": "execution_semantics::tests::non_decoder_purposes_are_explicit_and_unknown_declarations_stay_unknown",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Exact ONNX auxiliary purpose admission; state_history: empty is a separately validated promise only for state_initialization, absent claims retain unproven history. Unknown contracts stay Unknown.",
+      "source_markers": [
+        "non_decoder_purposes_are_explicit_and_unknown_declarations_stay_unknown"
+      ]
+    },
+    "generic_metrics_aux_refusal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/src/execution_semantics.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "lib",
+      "test": "execution_semantics::tests::false_or_ambiguous_auxiliary_claims_are_actionable_admission_errors",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Actionable admission rejects unknown version/purpose/keys, Binding/logits/causal-state false auxiliary claims, wrong state_history values/types and any history claim on other purposes.",
+      "source_markers": [
+        "false_or_ambiguous_auxiliary_claims_are_actionable_admission_errors"
+      ]
+    },
+    "generic_metrics_image_core_floor": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/schema_version.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:schema_version",
+      "test": "image_feature_port_roles_require_their_exact_core_floor_without_an_optional_flag",
+      "required_features": [],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "image_features is core v1.22, not an optional flag: v1.21 misuse rejects by exact role path, truthful v1.22 accepts, absent role preserves older admission and v1.23 rejects before unknown fields.",
+      "source_markers": [
+        "image_feature_port_roles_require_their_exact_core_floor_without_an_optional_flag"
+      ]
+    },
+    "generic_metrics_actual_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/generic_workflow_metrics_http.rs",
       "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:generic_workflow_metrics_http",
+      "test": "declared_native_and_ort_provider_phases_tokens_context_and_rate_match_real_http",
+      "required_features": [
+        "native-backend",
+        "metrics",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT HTTP and SSE: independent raw provider input-shape probe proves 5,1,1 physical widths and KV0,5,6 from hello+4 image patches; prompt5/generated3/forward3/busy3/context7/rate2 and finalworld3 are exact.",
+      "source_markers": [
+        "declared_native_and_ort_provider_phases_tokens_context_and_rate_match_real_http"
+      ]
+    },
+    "generic_metrics_unknown_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/generic_workflow_metrics_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:generic_workflow_metrics_http",
+      "test": "unknown_actual_helper_keeps_outputs_and_decoder_work_but_refuses_complete_coverage",
+      "required_features": [
+        "native-backend",
+        "metrics",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT outputs remain world3. Unknown actual helper retains known decoder3 plus unclassified helper work; the same graph without an explicit fresh-history claim executes decoder3 as unclassified, with no fabricated prompt/context/complete coverage.",
+      "source_markers": [
+        "unknown_actual_helper_keeps_outputs_and_decoder_work_but_refuses_complete_coverage"
+      ]
+    },
+    "generic_metrics_bad_output_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/generic_workflow_metrics_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:generic_workflow_metrics_http",
+      "test": "actual_provider_success_before_bad_output_keeps_work_and_rolls_back_for_same_owner_retry",
+      "required_features": [
+        "native-backend",
+        "metrics",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT distinguishes successful32/31-wide provider then failed declared-output validation (retained completed work,0selection, complete accounting) from data-dependent out-of-range Gather run failure (no invented completed forward/tokens/ns, explicit unknown partial observation). Both SSE errors expose no provisional content and the same router/owner retries healthy with exact provider input/context traces; retry does not erase earlier unknown work.",
+      "source_markers": [
+        "actual_provider_success_before_bad_output_keeps_work_and_rolls_back_for_same_owner_retry"
+      ]
+    },
+    "generic_metrics_cancel_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/generic_workflow_metrics_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:generic_workflow_metrics_http",
+      "test": "live_actual_provider_selection_gap_cancel_flushes_zero_output_rate_and_retries_cleanly",
+      "required_features": [
+        "native-backend",
+        "metrics",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real second provider/generic selection gate: lifetime forward2 is visible mid-forward while rate pair stays withheld; actual SSE disconnect cancels same GenerationControl without manual release, flushes ns/zero output steps, and changed-waveform same-owner retry proves KV/conditioning rollback.",
+      "source_markers": [
+        "live_actual_provider_selection_gap_cancel_flushes_zero_output_rate_and_retries_cleanly"
+      ]
+    },
+    "generic_metrics_recurrent_actual": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT recurrent accumulator consumes prompt3 then token1 and updates a fixed scalar carry; actual decoder2 plus preparation1 execute, hello2 output remains valid, and absent logical-context receipt stays explicitly unclassified/incomplete instead of reporting physical carry1 as logical context4.",
+      "source_markers": [
+        "real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered"
+      ]
+    },
+    "generic_metrics_stateless_actual": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3\u21924 (hello/world, complete context4) from forgotten history3\u21921 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
+      "source_markers": [
+        "stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage"
+      ]
+    },
+    "generic_metrics_target_row_taint": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
+      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder\u2192HiddenStates or declared Aux row\u2192Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep\u2192decoder Logits\u2192selection case remains complete.",
+      "source_markers": [
+        "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
+      ]
     },
     "startup_constraint_cli": {
       "kind": "rust",
@@ -5759,6 +6550,149 @@
       "source_markers": [
         "startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry"
       ]
+    },
+    "anthropic_timings_buffered_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_buffered_timings_preserve_real_source_fields_and_unset_absence",
+      "execution_contract": "Adapter unit definition only; fixed upstream b12855 9a278b02b83d476d7c9758c8c91e32392f896e66; fresh exact-revision execution required.",
+      "assertions": "Messages copies every actual source timing field verbatim, omits unset/null measurements and leaves Responses unchanged.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_sse_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_sse_timings_use_only_committed_final_sample_and_never_message_stop",
+      "execution_contract": "Adapter unit definition only; no synthetic values constitute runtime measurement evidence.",
+      "assertions": "Only committed finish statistics reach message_delta; partial-only/unset timings remain absent; message_stop is exactly its type and never carries timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_buffered_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "anthropic_buffered_copies_actual_native_and_reference_generation_timings",
+      "execution_contract": "Real Native CPU and explicit ORT router test definition; source-only until a fresh receipt executes this revision.",
+      "assertions": "Real transformer/KV and authored deterministic head produce three visible world tokens; measured prompt/cache/prediction counts match usage and durations are finite actual samples.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_sse_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_partial_blocks",
+      "execution_contract": "Real Native CPU and explicit ORT router test definition; ordinary and per-token-stat streams; fresh runtime receipt still required.",
+      "assertions": "Final message_delta has actual measured timings and correct usage/content, while message_stop and partial/content/start events contain no timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "protocol_timing_publication": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/sse.rs",
+      "target": "lib",
+      "test": "sse::measured_delta_tests::measured_deltas_publish_immediately_with_only_the_last_actual_chunk_measured",
+      "execution_contract": "Unit sender definition; no model inference or synthetic sample is runtime evidence.",
+      "assertions": "Actual reasoning/text batches publish immediately, only the final actual chunk carries its sample, unset stays absent and no delta never creates a timing-only frame.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_sse_timings_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::responses_sse_timings_belong_to_last_actual_partial_and_completed_event_data",
+      "execution_contract": "Adapter definition against fixed 9a278b02 server-task.cpp; fresh exact-revision execution required.",
+      "assertions": "Partial stats appear only on the last actual event; completed stats stay at event data top level, never in response; unset/null/partial-only data do not fabricate terminal statistics.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_sse_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "responses_sse_copies_real_native_and_reference_timings_at_event_data_only",
+      "execution_contract": "Real Native CPU and explicit ORT HTTP definition, ordinary/per-token and buffered/SSE; runtime receipt pending.",
+      "assertions": "Three authored visible tokens produce measured counts1/2/3 on real text deltas, actual final statistics and proper finite-budget terminal; buffered response and nested response never gain timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_single_token_channel_timings": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_one_selected_token_measures_only_the_last_reasoning_and_text_delta",
+      "execution_contract": "Real Native transformer/KV fixture with one authored combined reasoning/text token then EOS; fresh execution required.",
+      "assertions": "One selected token emits reasoning then text; only the last real text event carries its predicted_n1 sample; actual completed timings count2 and no EOS-only/timing-only event appears.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_tool_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
+      "assertions": "Actual buffered and final message_delta measurements match usage for one/two committed calls; message_stop and partial blocks stay unmeasured.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_tool_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
+      "assertions": "Actual tool batch sample is on the last arguments delta, terminal sample is on completed data top level, and buffered/nested response remain without timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_timing_live_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
+      "assertions": "First real reasoning delta already carries actual positive selected count while worker remains live; cancellation emits no success terminal, releases ownership and permits same-worker retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timing_live_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
+      "assertions": "Timed source deltas remain promptly observable, but cancelled Messages emits no final message_delta/message_stop success or fabricated terminal timings and permits healthy retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "protocol_tool_timing_sender": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "target": "lib",
+      "test": "routes::completions::measured_tool_delivery_tests::committed_tool_delivery_preserves_final_measurement_and_unset_absence",
+      "execution_contract": "Unit committed tool sender definition; synthetic measurements are not runtime evidence.",
+      "assertions": "Tool final chunk always retains the actual optional measurement; only requested final actual arguments delta carries a partial batch sample, prefix/name chunks stay unmeasured and absent source remains absent.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -5936,12 +6870,14 @@
         "reasoning_defaults_native_http",
         "native_parallel_props_total_slots",
         "model_props_source_path",
+        "mixed_media_invalid_native_http",
+        "physical_worker_slot_selection",
         "startup_constraint_native_http"
       ],
       "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim."
       ]
     },
     {
@@ -6074,11 +7010,24 @@
         "chat",
         "tool_roundtrip",
         "grammar_native",
-        "tool_history_content_schema"
+        "tool_history_content_schema",
+        "hosted_policy_http_grammar",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_admission",
+        "hosted_policy_http_cancel",
+        "image_batch_native_order",
+        "image_batch_native_retry",
+        "image_batch_input_counts",
+        "image_batch_count_admission",
+        "image_batch_metadata",
+        "image_batch_metadata_reject",
+        "image_batch_adapter_scope",
+        "browser_official_image_batch_upload"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output.",
       "remaining": [
-        "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations."
+        "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations.",
+        "Fresh exact-source ABI3 multiple-image Native HTTP and official chooser execution remains required; source-linked contracts and synthetic reference execution are not runtime acceptance."
       ]
     },
     {
@@ -6087,7 +7036,10 @@
       "scope": "server",
       "evidence": [
         "aliases_counts",
-        "counts_media"
+        "counts_media",
+        "mixed_media_input_counts",
+        "image_batch_input_counts",
+        "image_batch_count_admission"
       ],
       "assertions": "Alias/canonical counters equal Native inference preparation, including linked declared-image checks.",
       "remaining": [
@@ -6110,7 +7062,7 @@
       "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Continuous batching progress and full parameter/backend acceptance.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim."
       ]
     },
     {
@@ -6313,7 +7265,9 @@
       "path": "/props",
       "scope": "server",
       "evidence": [
-        "props_ack"
+        "props_ack",
+        "mixed_media_invalid_native_http",
+        "physical_worker_slot_selection"
       ],
       "assertions": "Explicit enable gate and acknowledgement-only contract.",
       "remaining": [
@@ -6483,12 +7437,32 @@
         "audio_opus_mp3_native_http",
         "audio_invalid_native_http",
         "browser_official_audio_upload",
+        "hosted_policy_http_grammar",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_admission",
+        "hosted_policy_http_cancel",
+        "mixed_media_native_http",
+        "mixed_media_invalid_native_http",
+        "browser_official_mixed_media_upload",
+        "mixed_encoded_media_native_http",
+        "mixed_shared_endpoint_refusal",
+        "mixed_media_input_counts",
+        "physical_worker_slot_selection",
+        "image_batch_native_order",
+        "image_batch_native_retry",
+        "image_batch_input_counts",
+        "image_batch_count_admission",
+        "image_batch_metadata",
+        "image_batch_metadata_reject",
+        "image_batch_adapter_scope",
+        "browser_official_image_batch_upload",
         "startup_constraint_native_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations.",
-        "Fresh final-source reasoning/default/media cross-product acceptance remains required; source linkage is not a passing receipt or general parity claim."
+        "Fresh final-source reasoning/default/media cross-product acceptance remains required; source linkage is not a passing receipt or general parity claim.",
+        "Fresh exact-source ABI3 multiple-image Native HTTP and official chooser execution remains required; source-linked contracts and synthetic reference execution are not runtime acceptance."
       ]
     },
     {
@@ -6496,7 +7470,8 @@
       "path": "/v1/chat/completions/control",
       "scope": "server",
       "evidence": [
-        "control"
+        "control",
+        "hosted_policy_http_live"
       ],
       "assertions": "Correct model/ID routing without loading idle models.",
       "remaining": [
@@ -6509,7 +7484,10 @@
       "scope": "server",
       "evidence": [
         "aliases_counts",
-        "counts_media"
+        "counts_media",
+        "mixed_media_input_counts",
+        "image_batch_input_counts",
+        "image_batch_count_admission"
       ],
       "assertions": "Alias/canonical counters equal Native inference preparation, including linked declared-image checks.",
       "remaining": [
@@ -6531,7 +7509,7 @@
       "assertions": "Mixed prompt batches, result indices, usage and real sampling. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim."
       ]
     },
     {
@@ -6569,7 +7547,7 @@
       "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim."
       ]
     },
     {
@@ -6633,7 +7611,7 @@
       "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Broader model/device, reconnect, tool-result, speculative-block and whole-pass workflow-state/control combinations remain open.",
-        "New reasoning-default runtime tests have not been executed; source linkage is not a passing receipt or general parity claim."
+        "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim."
       ]
     },
     {

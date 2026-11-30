@@ -312,6 +312,8 @@ pub struct CandidateTreeDiagnostic {
 /// Evidence from one committed candidate-tree verification block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateTreeBlockTrace {
+    /// Actual successful target output rows, before accepted-prefix replay.
+    pub verification_rows: usize,
     pub candidates: Vec<u32>,
     pub parents: Vec<Option<usize>>,
     pub accepted_nodes: Vec<usize>,
@@ -340,6 +342,8 @@ pub struct DFlashConditioningTrace {
 /// Transport-neutral evidence from one committed DFlash block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DFlashBlockTrace {
+    /// Actual successful target output rows, including anchor/bonus width.
+    pub verification_rows: usize,
     pub conditioning: Vec<DFlashConditioningTrace>,
     pub proposer_candidates: Vec<i64>,
     pub accepted: usize,
@@ -572,6 +576,7 @@ struct CandidateTreeWorkflowHost<'a> {
     tokenizer: Option<&'a onnx_genai_ort::Tokenizer>,
     control: super::GenerationControl,
     rng: StdRng,
+    token_policy: Option<super::token_policy::PreparedTokenPolicy>,
     turn_identity: Option<(super::TurnTransactionId, super::TurnBaselineId)>,
     candidate_state: Option<PipelineTensors>,
     pending: Option<PendingCandidateTree>,
@@ -844,8 +849,24 @@ impl CandidateTreeWorkflowHost<'_> {
                 .expect("candidate-tree state was initialized"),
             values,
         )?;
+        let verification_rows = actual_verification_rows(
+            values
+                .get(&self.plan.target_logits_value)
+                .context("candidate target omitted its declared physical verification logits")?,
+        )?;
         self.observe(super::GenerationBoundary::AfterVerifier)?;
-        let outcome = if self.options.selects_greedily() {
+        let outcome = if let Some(policy) = self.token_policy.as_mut() {
+            self.runtime.verify_candidate_tree_processed(
+                &self.plan,
+                &pending.tree.tree,
+                values,
+                policy,
+                self.tokenizer
+                    .context("candidate-tree runtime processors lost their admitted tokenizer")?,
+                &mut self.rng,
+                self.options.selects_greedily(),
+            )?
+        } else if self.options.selects_greedily() {
             self.runtime
                 .verify_candidate_tree_greedy(&self.plan, &pending.tree.tree, values)?
         } else {
@@ -856,6 +877,13 @@ impl CandidateTreeWorkflowHost<'_> {
                 &mut self.rng,
             )?
         };
+        if let Some(reason) = self
+            .token_policy
+            .as_ref()
+            .and_then(|policy| policy.finish_reason())
+        {
+            self.finish_reason = reason;
+        }
         let remaining = self
             .options
             .max_new_tokens
@@ -894,6 +922,7 @@ impl CandidateTreeWorkflowHost<'_> {
         accepted_context.extend(committed.iter().copied().map(i64::from));
         self.recompute_accepted_state(&accepted_context, &committed, &pending.tree, values)?;
         self.traces.push(CandidateTreeBlockTrace {
+            verification_rows,
             candidates: pending
                 .tree
                 .tree
@@ -926,6 +955,12 @@ impl CandidateTreeWorkflowHost<'_> {
                 })?;
         }
         let loop_stop = if let Some(reason) = self
+            .token_policy
+            .as_ref()
+            .and_then(|policy| policy.stop_reason())
+        {
+            Some(reason)
+        } else if let Some(reason) = self
             .output_observer
             .as_ref()
             .and_then(|observer| observer.stop_reason())
@@ -1647,13 +1682,21 @@ impl WorkflowRuntime {
     /// recomputation and the complete state/effect/output write set commit.
     pub(crate) fn run_candidate_tree_generation(
         &self,
-        options: &GenerateOptions,
         request: super::PipelineGenerateRequest,
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
         staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
+        prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
     ) -> anyhow::Result<GenerateResult> {
+        // These graph-native speculative drivers retain real execution and
+        // token-policy semantics, but do not yet own complete llama physical-
+        // forward/rate/verification receipts. Never turn them green merely
+        // because an ordinary interpreted decoder gained instrumentation.
+        crate::execution_metrics::uncovered_operation();
+
+        let options = request.request.options.clone();
+        let options = &options;
         self.require_execution_admitted()?;
         anyhow::ensure!(
             matches!(
@@ -1681,31 +1724,34 @@ impl WorkflowRuntime {
                 "candidate-tree generation has no construction-time SSA/dataflow execution plan",
             )?
             .clone();
+        let token_policy = prepared_policy;
         let sampling = !options.selects_greedily();
         if sampling {
             contract
                 .admit_sampling()
                 .map_err(anyhow::Error::msg)
                 .context("candidate-tree sampling admission failed before component execution")?;
-            anyhow::ensure!(
-                options.temperature == 1.0
-                    && options.top_p >= 1.0
-                    && options.top_k == 0
-                    && options.min_p == 0.0
-                    && options.top_a == 0.0
-                    && options.typical_p >= 1.0
-                    && options.repetition_penalty <= 1.0
-                    && options.frequency_penalty == 0.0
-                    && options.presence_penalty == 0.0
-                    && options.dry.is_none()
-                    && options.mirostat.is_none()
-                    && options.xtc.is_none()
-                    && options.constraint.is_none()
-                    && options.reasoning_budget.is_none(),
-                "candidate-tree sampling currently preserves the exact declared target \
+            if token_policy.is_none() {
+                anyhow::ensure!(
+                    options.temperature == 1.0
+                        && options.top_p >= 1.0
+                        && options.top_k == 0
+                        && options.min_p == 0.0
+                        && options.top_a == 0.0
+                        && options.typical_p >= 1.0
+                        && options.repetition_penalty <= 1.0
+                        && options.frequency_penalty == 0.0
+                        && options.presence_penalty == 0.0
+                        && options.dry.is_none()
+                        && options.mirostat.is_none()
+                        && options.xtc.is_none()
+                        && options.constraint.is_none()
+                        && options.reasoning_budget.is_none(),
+                    "candidate-tree sampling currently preserves the exact declared target \
                  distribution only; temperature/logit processors/grammar require matching \
                  proposer-side transforms and are refused before transaction admission"
-            );
+                );
+            }
         }
         let control = request.generation_control.clone().unwrap_or_default();
         let initial_context_exhausted = plan.execution_mode
@@ -1728,13 +1774,17 @@ impl WorkflowRuntime {
                 &options.effective_preserved_tokens(),
             );
         }
-        let output_observer = super::generation::GenerationOutputObserver::new(
-            options,
-            tokenizer,
-            super::generation::OutputObservationMode::AcceptedPrefix,
-            allocation_scope.clone(),
-        )
-        .context("admit candidate-tree generation output controls")?;
+        let output_observer = if token_policy.is_some() {
+            None
+        } else {
+            super::generation::GenerationOutputObserver::new(
+                options,
+                tokenizer,
+                super::generation::OutputObservationMode::AcceptedPrefix,
+                allocation_scope.clone(),
+            )
+            .context("admit candidate-tree generation output controls")?
+        };
         let mut host = CandidateTreeWorkflowHost {
             runtime: self,
             plan,
@@ -1743,6 +1793,7 @@ impl WorkflowRuntime {
             tokenizer,
             control: control.clone(),
             rng: StdRng::seed_from_u64(options.seed.unwrap_or(0)),
+            token_policy,
             turn_identity: None,
             candidate_state: None,
             pending: None,
@@ -2148,6 +2199,179 @@ impl WorkflowRuntime {
         )
     }
 
+    /// Verify only the traversed accepted path. Proposer q remains the actual
+    /// declared distribution that sampled the path; processors transform target
+    /// logits p, and receive feedback only for accepted/correction/bonus output.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_candidate_tree_processed(
+        &self,
+        plan: &CandidateTreeExecutionPlan,
+        tree: &SpecTree,
+        values: &PipelineTensors,
+        policy: &mut super::token_policy::PreparedTokenPolicy,
+        tokenizer: &onnx_genai_ort::Tokenizer,
+        rng: &mut StdRng,
+        greedy: bool,
+    ) -> anyhow::Result<crate::speculative::AcceptOutcome> {
+        let mut rows = self.target_tree_rows(plan, tree, values)?;
+        if !greedy {
+            // The declared target probability output is authoritative for
+            // stochastic verification. It need not equal softmax of the
+            // auxiliary greedy score output (calibrated authored profiles are
+            // valid). Log weights preserve this actual distribution before
+            // the canonical requested transforms; never replace it by q or by
+            // a guessed normalization of a different tensor.
+            let value = values
+                .get(plan.target_probabilities_value.as_deref().context(
+                    "candidate sampling has no declared actual target probability binding",
+                )?)
+                .context("candidate verifier omitted its actual target probabilities")?;
+            let probabilities = probability_or_logits_rows(
+                value,
+                tree.len() + 1,
+                "actual target probabilities",
+                true,
+            )?;
+            for (position, (scores, probabilities)) in
+                rows.iter_mut().zip(probabilities).enumerate()
+            {
+                anyhow::ensure!(
+                    scores.len() == probabilities.len()
+                        && crate::speculative::argmax(scores)
+                            == crate::speculative::argmax(&probabilities),
+                    "candidate target score/probability outputs disagree at physical row {position}; bind the same actual target distribution"
+                );
+                for (score, probability) in scores.iter_mut().zip(probabilities) {
+                    *score = if probability > 0. {
+                        probability.ln()
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                }
+            }
+        }
+        let mut proposed_path = Vec::new();
+        let mut randomness = Vec::new();
+        let proposal = if greedy {
+            None
+        } else {
+            let value=values.get(plan.proposal_probabilities_value.as_deref().context("candidate-tree sampling omitted its actual proposal probability binding")?)
+                .context("candidate-tree proposer omitted actual q; cannot verify a transformed target against fabricated proposal probabilities")?;
+            let proposal = probability_or_logits_rows(
+                value,
+                tree.len() + 1,
+                "actual proposal probabilities",
+                true,
+            )?;
+            validate_candidate_probability_support(tree, &proposal)?;
+            let mut previous = None;
+            loop {
+                let frontier = previous.map_or_else(|| tree.roots(), |node| tree.children(node));
+                if frontier.is_empty() {
+                    break;
+                }
+                let row = previous.map_or(0, |node| node + 1);
+                let token = sample_declared_distribution(&proposal[row], rng.random())?;
+                let node = frontier
+                    .into_iter()
+                    .find(|node| tree.nodes()[*node].token as usize == token)
+                    .context("actual candidate proposal q sampled outside its declared frontier")?;
+                proposed_path.push(node);
+                previous = Some(node);
+            }
+            randomness = (0..=proposed_path.len())
+                .map(|_| SamplingRandomness {
+                    acceptance: rng.random(),
+                    correction: rng.random(),
+                })
+                .collect();
+            Some(proposal)
+        };
+        let mut previous = None;
+        let mut nodes = Vec::new();
+        let mut tokens = Vec::new();
+        loop {
+            if policy.finished() {
+                break;
+            }
+            let row = previous.map_or(0, |node| node + 1);
+            let target = policy.process_target(
+                rows.get(row)
+                    .context("candidate accepted path has no physical target row")?,
+            )?;
+            let (token, accepted_node) = if greedy {
+                let token = target.greedy_token();
+                let frontier = previous.map_or_else(|| tree.roots(), |node| tree.children(node));
+                (
+                    token,
+                    frontier
+                        .into_iter()
+                        .find(|node| tree.nodes()[*node].token == token),
+                )
+            } else if let Some(&node) = proposed_path.get(nodes.len()) {
+                let token = tree.nodes()[node].token;
+                let q = proposal
+                    .as_ref()
+                    .expect("sampling proposal prepared")
+                    .get(row)
+                    .context("actual candidate q has no accepted-prefix row")?;
+                let p = target.probabilities();
+                anyhow::ensure!(
+                    p.len() == q.len(),
+                    "candidate target/proposal vocabulary differs; declare one actual vocabulary mapping before rejection sampling"
+                );
+                let probability = *q
+                    .get(token as usize)
+                    .context("candidate proposal token is outside actual q")?;
+                anyhow::ensure!(
+                    probability.is_finite() && probability > 0.,
+                    "candidate proposed token {token} has zero or invalid actual q; export truthful proposal probabilities"
+                );
+                let random = randomness[nodes.len()];
+                if random.acceptance < (p[token as usize] / probability).min(1.) {
+                    (token, Some(node))
+                } else {
+                    let mut residual = policy.scratch_probabilities(p.len())?;
+                    for (r, (p, q)) in residual.as_mut_slice().iter_mut().zip(p.iter().zip(q)) {
+                        *r = (p - q).max(0.);
+                    }
+                    let total: f32 = residual.iter().sum();
+                    anyhow::ensure!(
+                        total.is_finite() && total > 0.,
+                        "candidate rejection has no positive target-minus-actual-proposal correction mass; inspect declared q"
+                    );
+                    for p in residual.as_mut_slice() {
+                        *p /= total;
+                    }
+                    (
+                        u32::try_from(sample_probability_row(&residual, random.correction)?)
+                            .context("candidate correction exceeds TokenId")?,
+                        None,
+                    )
+                }
+            } else {
+                (
+                    u32::try_from(sample_probability_row(
+                        target.probabilities(),
+                        randomness[nodes.len()].acceptance,
+                    )?)
+                    .context("candidate bonus exceeds TokenId")?,
+                    None,
+                )
+            };
+            policy.commit_accepted(target, token, tokenizer)?;
+            tokens.push(token);
+            match accepted_node {
+                Some(node) => {
+                    nodes.push(node);
+                    previous = Some(node);
+                }
+                None => break,
+            }
+        }
+        Ok(crate::speculative::AcceptOutcome { tokens, nodes })
+    }
+
     fn verify_candidate_tree_greedy(
         &self,
         plan: &CandidateTreeExecutionPlan,
@@ -2305,13 +2529,21 @@ impl WorkflowRuntime {
     /// contracts and cannot be treated as a DFlash block.
     pub(crate) fn run_dflash_generation(
         &self,
-        options: &GenerateOptions,
         request: super::PipelineGenerateRequest,
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
         mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
+        prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
     ) -> anyhow::Result<GenerateResult> {
+        // These graph-native speculative drivers retain real execution and
+        // token-policy semantics, but do not yet own complete llama physical-
+        // forward/rate/verification receipts. Never turn them green merely
+        // because an ordinary interpreted decoder gained instrumentation.
+        crate::execution_metrics::uncovered_operation();
+
+        let options = request.request.options.clone();
+        let options = &options;
         self.require_execution_admitted()?;
         anyhow::ensure!(
             options.max_new_tokens > 0,
@@ -2322,6 +2554,7 @@ impl WorkflowRuntime {
                 "DFlash generation was selected but the package declares no speculation",
             )?;
         let plan = DFlashPlan::resolve(contract, &self.plan.workflow)?;
+        let mut token_policy = prepared_policy;
         let sampling = !options.selects_greedily();
         if sampling {
             anyhow::ensure!(
@@ -2330,24 +2563,26 @@ impl WorkflowRuntime {
                  before proposer execution rather than mutating draft state with an \
                  unverifiable proposal"
             );
-            anyhow::ensure!(
-                options.top_p >= 1.0
-                    && options.top_k == 0
-                    && options.min_p == 0.0
-                    && options.top_a == 0.0
-                    && options.typical_p >= 1.0
-                    && options.repetition_penalty <= 1.0
-                    && options.frequency_penalty == 0.0
-                    && options.presence_penalty == 0.0
-                    && options.dry.is_none()
-                    && options.mirostat.is_none()
-                    && options.xtc.is_none()
-                    && options.constraint.is_none()
-                    && options.reasoning_budget.is_none(),
-                "DFlash sampling currently supports the exact unwarped target distribution \
+            if token_policy.is_none() {
+                anyhow::ensure!(
+                    options.top_p >= 1.0
+                        && options.top_k == 0
+                        && options.min_p == 0.0
+                        && options.top_a == 0.0
+                        && options.typical_p >= 1.0
+                        && options.repetition_penalty <= 1.0
+                        && options.frequency_penalty == 0.0
+                        && options.presence_penalty == 0.0
+                        && options.dry.is_none()
+                        && options.mirostat.is_none()
+                        && options.xtc.is_none()
+                        && options.constraint.is_none()
+                        && options.reasoning_budget.is_none(),
+                    "DFlash sampling currently supports the exact unwarped target distribution \
                  only; processors require matching proposal-side transforms and are refused \
                  before transaction admission"
-            );
+                );
+            }
         }
         let control = request.generation_control.clone().unwrap_or_default();
 
@@ -2423,13 +2658,17 @@ impl WorkflowRuntime {
                 budget_cap: None,
             });
         }
-        let mut output_observer = super::generation::GenerationOutputObserver::new(
-            options,
-            tokenizer,
-            super::generation::OutputObservationMode::AcceptedPrefix,
-            allocation_scope.clone(),
-        )
-        .context("admit DFlash generation output controls")?;
+        let mut output_observer = if token_policy.is_some() {
+            None
+        } else {
+            super::generation::GenerationOutputObserver::new(
+                options,
+                tokenizer,
+                super::generation::OutputObservationMode::AcceptedPrefix,
+                allocation_scope.clone(),
+            )
+            .context("admit DFlash generation output controls")?
+        };
         let mut turn = super::TurnTransaction::admit_runtime_participant(
             self.worker.next_turn_transaction_id(),
         );
@@ -2457,7 +2696,18 @@ impl WorkflowRuntime {
                 finish_reason = FinishReason::Length;
                 break;
             }
-            let anchor = self.dflash_anchor_token(&plan, &values, options, &mut random)?;
+            let anchor = self.dflash_anchor_token(
+                &plan,
+                &values,
+                options,
+                &mut random,
+                token_policy.as_mut().map(|policy| {
+                    (
+                        policy,
+                        tokenizer.expect("prepared policy retains tokenizer"),
+                    )
+                }),
+            )?;
             let remaining = options.max_new_tokens - generated.len();
             let remaining_context = options
                 .max_context
@@ -2550,7 +2800,29 @@ impl WorkflowRuntime {
             } else {
                 DFlashVerificationMode::Greedy
             };
-            let acceptance = match self.verify_dflash(&values, &proposal, verification) {
+            let (acceptance, verification_rows) = match (|| {
+                let acceptance = self.verify_dflash(
+                    &values,
+                    &proposal,
+                    verification,
+                    token_policy.as_mut().map(|policy| {
+                        (
+                            policy,
+                            tokenizer.expect("prepared policy retains tokenizer"),
+                        )
+                    }),
+                )?;
+                let rows = actual_verification_rows(
+                    values
+                        .get(
+                            plan.target_outputs
+                                .get(&plan.outputs.verifier_logits.output)
+                                .context("DFlash target has no actual verifier logits binding")?,
+                        )
+                        .context("DFlash target omitted its actual verification logits")?,
+                )?;
+                Ok::<_, anyhow::Error>((acceptance, rows))
+            })() {
                 Ok(acceptance) => acceptance,
                 Err(error) => {
                     let _ = self.abort_dflash_state_transaction(
@@ -2562,6 +2834,12 @@ impl WorkflowRuntime {
                     return Err(error.context("DFlash acceptance failed before commit"));
                 }
             };
+            if let Some(reason) = token_policy
+                .as_ref()
+                .and_then(|policy| policy.finish_reason())
+            {
+                finish_reason = reason;
+            }
             let mut committed_path = Vec::with_capacity(acceptance.committed.len() + 1);
             committed_path.push(anchor);
             committed_path.extend_from_slice(&acceptance.committed);
@@ -2656,6 +2934,7 @@ impl WorkflowRuntime {
                 return Err(error.context("DFlash accepted-prefix state commit failed"));
             }
             staged_block_traces.push(DFlashBlockTrace {
+                verification_rows,
                 conditioning: proposal.conditioning_trace.clone(),
                 proposer_candidates: proposal.tokens.clone(),
                 accepted: committed_acceptance.accepted,
@@ -3033,6 +3312,10 @@ impl WorkflowRuntime {
         values: &PipelineTensors,
         options: &GenerateOptions,
         rng: &mut StdRng,
+        policy: Option<(
+            &mut super::token_policy::PreparedTokenPolicy,
+            &onnx_genai_ort::Tokenizer,
+        )>,
     ) -> anyhow::Result<i64> {
         let value_name = plan
             .target_outputs
@@ -3058,6 +3341,20 @@ impl WorkflowRuntime {
             .len()
             .checked_sub(vocabulary)
             .context("DFlash target logits omit their final token distribution")?;
+        if let Some((policy, tokenizer)) = policy {
+            let target = policy.process_target(&data[start..])?;
+            let token = if options.selects_greedily() {
+                target.greedy_token()
+            } else {
+                u32::try_from(sample_probability_row(
+                    target.probabilities(),
+                    rng.random(),
+                )?)
+                .context("DFlash anchor exceeds TokenId")?
+            };
+            policy.commit_accepted(target, token, tokenizer)?;
+            return Ok(i64::from(token));
+        }
         if options.selects_greedily() {
             Ok(crate::sampling::sample_greedy(&data[start..]) as i64)
         } else {
@@ -3567,6 +3864,10 @@ impl WorkflowRuntime {
         verified: &PipelineTensors,
         proposal: &DFlashProposal,
         mode: DFlashVerificationMode,
+        policy: Option<(
+            &mut super::token_policy::PreparedTokenPolicy,
+            &onnx_genai_ort::Tokenizer,
+        )>,
     ) -> anyhow::Result<DFlashAcceptance> {
         self.require_execution_admitted()?;
         let contract = self
@@ -3611,6 +3912,16 @@ impl WorkflowRuntime {
             proposal.tokens.len() + 1
         );
         let target_logits = logits.to_vec_f32()?;
+        if let Some((policy, tokenizer)) = policy {
+            return verify_dflash_processed_rows(
+                &target_logits,
+                vocabulary,
+                proposal,
+                mode,
+                policy,
+                tokenizer,
+            );
+        }
 
         let (accepted, correction) = match mode {
             DFlashVerificationMode::Greedy => {
@@ -4830,6 +5141,118 @@ fn validate_probability_rows(
         );
     }
     Ok(())
+}
+
+fn actual_verification_rows(logits: &Value) -> anyhow::Result<usize> {
+    let rows = match logits.shape() {
+        [rows, vocab] if *rows > 0 && *vocab > 0 => *rows,
+        [1, rows, vocab] if *rows > 0 && *vocab > 0 => *rows,
+        shape => anyhow::bail!(
+            "physical verifier logits have shape {shape:?}; declare one nonempty request row with explicit position/vocabulary axes"
+        ),
+    };
+    usize::try_from(rows).context("physical verifier row extent exceeds addressable memory")
+}
+
+/// Flat-block rejection sampling against actual proposer q. The canonical
+/// target processor state sees only the accepted path, including the bonus or
+/// residual correction, and never the verifier's uncommitted suffix.
+fn verify_dflash_processed_rows(
+    target_logits: &[f32],
+    vocabulary: usize,
+    proposal: &DFlashProposal,
+    mode: DFlashVerificationMode,
+    policy: &mut super::token_policy::PreparedTokenPolicy,
+    tokenizer: &onnx_genai_ort::Tokenizer,
+) -> anyhow::Result<DFlashAcceptance> {
+    let sampling = matches!(mode, DFlashVerificationMode::Sampling { .. });
+    let mut rng = StdRng::seed_from_u64(proposal.verification_seed);
+    let mut accepted = 0;
+    let mut committed = Vec::new();
+    let mut rejected_at = None;
+    for position in 0..=proposal.tokens.len() {
+        if policy.finished() {
+            break;
+        }
+        let start = position
+            .checked_mul(vocabulary)
+            .context("DFlash target row offset overflow")?;
+        let end = start
+            .checked_add(vocabulary)
+            .context("DFlash target row end overflow")?;
+        let target = policy.process_target(target_logits.get(start..end).context(
+            "DFlash physical verifier omitted an accepted-prefix target distribution",
+        )?)?;
+        let (token, is_accepted) = if let Some(&draft) = proposal.tokens.get(position) {
+            let draft = u32::try_from(draft).context("DFlash proposal token is outside TokenId")?;
+            if !sampling {
+                let token = target.greedy_token();
+                (token, token == draft)
+            } else {
+                let probabilities=proposal.probabilities.as_ref().context("DFlash actual proposal omitted q; do not substitute the masked target distribution")?;
+                anyhow::ensure!(
+                    probabilities.vocabulary() == vocabulary,
+                    "DFlash actual q and target vocabulary differ; export one exact vocabulary mapping"
+                );
+                let q = probabilities.row(position)?;
+                let p = target.probabilities();
+                let q_token = *q
+                    .get(draft as usize)
+                    .context("DFlash draft is outside its actual proposal q")?;
+                anyhow::ensure!(
+                    q_token.is_finite() && q_token > 0.,
+                    "DFlash proposed token {draft} has invalid actual q={q_token}; export the distribution that really sampled it"
+                );
+                if rng.random::<f32>() * q_token < p[draft as usize] {
+                    (draft, true)
+                } else {
+                    let mut residual = policy.scratch_probabilities(vocabulary)?;
+                    for (r, (p, q)) in residual.as_mut_slice().iter_mut().zip(p.iter().zip(q)) {
+                        *r = (p - q).max(0.);
+                    }
+                    let total: f32 = residual.iter().sum();
+                    anyhow::ensure!(
+                        total.is_finite() && total > 0.,
+                        "DFlash rejection has no positive target-minus-actual-proposal correction mass; inspect the exported proposal distribution"
+                    );
+                    for r in residual.as_mut_slice().iter_mut() {
+                        *r /= total;
+                    }
+                    (
+                        u32::try_from(sample_probability_row(&residual, rng.random())?)
+                            .context("DFlash residual correction exceeds TokenId")?,
+                        false,
+                    )
+                }
+            }
+        } else {
+            let token = if sampling {
+                u32::try_from(sample_probability_row(
+                    target.probabilities(),
+                    rng.random(),
+                )?)
+                .context("DFlash bonus exceeds TokenId")?
+            } else {
+                target.greedy_token()
+            };
+            policy.commit_accepted(target, token, tokenizer)?;
+            committed.push(i64::from(token));
+            break;
+        };
+        policy.commit_accepted(target, token, tokenizer)?;
+        committed.push(i64::from(token));
+        if is_accepted {
+            accepted += 1;
+        } else {
+            rejected_at = Some(position);
+            break;
+        }
+    }
+    Ok(DFlashAcceptance {
+        accepted,
+        rejected_at,
+        committed,
+    })
 }
 
 fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {

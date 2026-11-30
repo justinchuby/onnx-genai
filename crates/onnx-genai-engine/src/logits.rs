@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::MirostatVersion;
-use onnx_genai_llguidance::api::TopLevelGrammar;
+use onnx_genai_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use onnx_genai_llguidance::toktrie::{
     ApproximateTokEnv, InferenceCapabilities, TokRxInfo, TokTrie,
 };
@@ -843,7 +843,7 @@ impl LlguidanceConstraint {
         let tok_env = byte_tokenizer.into_tok_env(Some(vocab_size))?;
         Self::from_tok_env(
             kind,
-            grammar,
+            GrammarInit::Serialized(top_level_grammar(kind, grammar)?),
             &tok_env,
             &[],
             vocab_size,
@@ -875,44 +875,6 @@ impl LlguidanceConstraint {
         )
     }
 
-    /// Consume existing text exactly, independently of first-token normalization
-    /// or vocabulary boundaries. The extra grammar-only token is never exposed
-    /// to model sampling or counted as newly generated output.
-    pub(crate) fn from_token_bytes_with_prefix(
-        kind: GrammarConstraintKind,
-        grammar: &str,
-        token_bytes: Vec<Vec<u8>>,
-        endings: &[TokenId],
-        prefix: &str,
-        scope: &ProcessorAllocationScope,
-        max_history_tokens: usize,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !prefix.is_empty(),
-            "prefilled grammar construction requires nonempty existing text"
-        );
-        // The schema compiler starts at the JSON value rather than its
-        // optional leading RFC 8259 whitespace. Preserve that whitespace in
-        // the actual prompt, but enter the value recognizer after it.
-        let value_prefix = match kind {
-            GrammarConstraintKind::JsonSchema => std::borrow::Cow::Owned(
-                crate::json_prefix::JsonPrefix::parse(prefix)
-                    .map_err(|source| ConstraintPrefixError { source })?
-                    .into_lexical(),
-            ),
-            _ => std::borrow::Cow::Borrowed(prefix),
-        };
-        Self::from_token_bytes(
-            kind,
-            grammar,
-            token_bytes,
-            endings,
-            &value_prefix,
-            scope,
-            max_history_tokens,
-        )
-    }
-
     pub(crate) fn from_token_bytes(
         kind: GrammarConstraintKind,
         grammar: &str,
@@ -922,6 +884,18 @@ impl LlguidanceConstraint {
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
+        // A single byte constructor owns exact existing-text normalization;
+        // callers do not choose a second prefix-specific compatibility API.
+        let value_prefix = if !prefix.is_empty() && kind == GrammarConstraintKind::JsonSchema {
+            std::borrow::Cow::Owned(
+                crate::json_prefix::JsonPrefix::parse(prefix)
+                    .map_err(|source| ConstraintPrefixError { source })?
+                    .into_lexical(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(prefix)
+        };
+        let prefix = value_prefix.as_ref();
         let sampled_vocab_size = token_bytes.len();
         anyhow::ensure!(
             !token_bytes.is_empty(),
@@ -933,6 +907,22 @@ impl LlguidanceConstraint {
             *bytes = vec![TokTrie::SPECIAL_TOKEN_MARKER];
             bytes.extend_from_slice(b"<eos>");
         }
+        // Model-token references and names bind to the real vocabulary. The
+        // later prefix/EOF cells are recognizer machinery, never model IDs.
+        let model_env = grammar_token_environment(
+            &token_bytes,
+            endings
+                .first()
+                .copied()
+                .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
+            endings,
+        )?;
+        let (parsed, lexemes) = onnx_genai_llguidance::panic_utils::catch_unwind(
+            std::panic::AssertUnwindSafe(|| GrammarInit::Serialized(top_level_grammar(kind, grammar)?)
+                .to_internal(Some(model_env), ParserLimits::default())),
+        ).with_context(|| format!("compile grammar against {sampled_vocab_size} actual model IDs before adding recognizer-only prefix/ending cells; use only declared model-token terminals"))?;
+        let grammar = GrammarInit::Internal(parsed, lexemes);
+
         // Bound trie depth independently of request length. Bytes can split a
         // UTF-8 scalar here, just as real byte-fallback vocabulary pieces do.
         const PREFIX_CHUNK_BYTES: usize = 256;
@@ -956,39 +946,7 @@ impl LlguidanceConstraint {
                 id
             }
         };
-        let total_bytes = token_bytes.iter().try_fold(0usize, |sum, bytes| {
-            sum.checked_add(bytes.len())
-                .context("grammar byte vocabulary size overflow")
-        })?;
-        anyhow::ensure!(
-            u32::try_from(total_bytes).is_ok(),
-            "grammar byte vocabulary exceeds u32 offsets; shorten the existing prefix or use a smaller tokenizer vocabulary"
-        );
-        // toktrie 1.7 stores ids in 24 bits and reserves the all-ones id.
-        // Check this wire-format capacity before an id can be truncated.
-        const TOKTRIE_VOCAB_CAPACITY: usize = 0x00ff_ffff;
-        anyhow::ensure!(
-            token_bytes.len() <= TOKTRIE_VOCAB_CAPACITY,
-            "grammar vocabulary including prefix cells exceeds toktrie's 24-bit token capacity; shorten the prefix or use a tokenizer within the grammar backend's supported vocabulary range"
-        );
-        let info = TokRxInfo {
-            vocab_size: u32::try_from(token_bytes.len())
-                .context("grammar vocabulary exceeds u32 token ids")?,
-            tok_eos: eos,
-            tok_bos: None,
-            tok_pad: None,
-            tok_unk: None,
-            tok_end_of_turn: None,
-        };
-        let tok_trie = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||TokTrie::from(&info, &token_bytes)))
-            .map_err(|_|anyhow::anyhow!("grammar byte vocabulary exceeds the tokenizer trie's supported limits; shorten the existing prefix or repair oversized tokenizer pieces"))?;
-        let tok_trie = if endings.len() > 1 {
-            tok_trie.with_eos_tokens(endings)
-        } else {
-            tok_trie
-        };
-        let tok_env: onnx_genai_llguidance::toktrie::TokEnv =
-            std::sync::Arc::new(ApproximateTokEnv::new(tok_trie));
+        let tok_env = grammar_token_environment(&token_bytes, eos, endings)?;
         Self::from_tok_env(
             kind,
             grammar,
@@ -1002,16 +960,15 @@ impl LlguidanceConstraint {
 
     fn from_tok_env(
         kind: GrammarConstraintKind,
-        grammar: &str,
+        grammar: GrammarInit,
         tok_env: &onnx_genai_llguidance::toktrie::TokEnv,
         prefix_ids: &[TokenId],
         sampled_vocab_size: usize,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
-        let grammar = top_level_grammar(kind, grammar)?;
         let factory = ParserFactory::new(tok_env, InferenceCapabilities::default(), &[])?;
-        let parser = factory.create_parser(grammar)?;
+        let parser = factory.create_parser_from_init_default(grammar)?;
         let mut constraint = LlgConstraint::new(parser);
         if !prefix_ids.is_empty() {
             constraint.start_without_prompt();
@@ -1033,6 +990,57 @@ impl LlguidanceConstraint {
             }),
         })
     }
+}
+
+fn grammar_token_environment(
+    token_bytes: &[Vec<u8>],
+    eos: TokenId,
+    endings: &[TokenId],
+) -> anyhow::Result<onnx_genai_llguidance::toktrie::TokEnv> {
+    anyhow::ensure!(
+        !token_bytes.is_empty(),
+        "grammar model vocabulary is empty; declare real token byte pieces"
+    );
+    anyhow::ensure!(
+        eos == onnx_genai_llguidance::toktrie::INVALID_TOKEN || (eos as usize) < token_bytes.len(),
+        "grammar EOS {eos} is outside its declared vocabulary"
+    );
+    anyhow::ensure!(
+        endings.iter().all(|id| (*id as usize) < token_bytes.len()),
+        "grammar ending set contains an ID outside its declared vocabulary"
+    );
+    let total_bytes = token_bytes.iter().try_fold(0usize, |sum, bytes| {
+        sum.checked_add(bytes.len())
+            .context("grammar byte vocabulary size overflow")
+    })?;
+    anyhow::ensure!(
+        u32::try_from(total_bytes).is_ok(),
+        "grammar byte vocabulary exceeds u32 offsets; shorten the existing prefix or use a smaller tokenizer vocabulary"
+    );
+    // toktrie 1.7 stores ids in 24 bits and reserves the all-ones id.
+    // Check this wire-format capacity before an id can be truncated.
+    const TOKTRIE_VOCAB_CAPACITY: usize = 0x00ff_ffff;
+    anyhow::ensure!(
+        token_bytes.len() <= TOKTRIE_VOCAB_CAPACITY,
+        "grammar vocabulary including prefix cells exceeds toktrie's 24-bit token capacity; shorten the prefix or use a tokenizer within the grammar backend's supported vocabulary range"
+    );
+    let info = TokRxInfo {
+        vocab_size: u32::try_from(token_bytes.len())
+            .context("grammar vocabulary exceeds u32 token ids")?,
+        tok_eos: eos,
+        tok_bos: None,
+        tok_pad: None,
+        tok_unk: None,
+        tok_end_of_turn: None,
+    };
+    let tok_trie = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||TokTrie::from(&info, token_bytes)))
+            .map_err(|_|anyhow::anyhow!("grammar byte vocabulary exceeds the tokenizer trie's supported limits; shorten the existing prefix or repair oversized tokenizer pieces"))?;
+    let tok_trie = if endings.len() > 1 {
+        tok_trie.with_eos_tokens(endings)
+    } else {
+        tok_trie
+    };
+    Ok(std::sync::Arc::new(ApproximateTokEnv::new(tok_trie)))
 }
 
 fn top_level_grammar(
@@ -6026,7 +6034,7 @@ mod tests {
         ];
         let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#;
         for prefix in ["{", " {\"a\":"] {
-            let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+            let constraint = LlguidanceConstraint::from_token_bytes(
                 GrammarConstraintKind::JsonSchema,
                 schema,
                 bytes.clone(),
@@ -6061,7 +6069,7 @@ mod tests {
                 assert!(mask[3], "{mask:?}");
             }
         }
-        let error = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let error = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             schema,
             bytes,
@@ -6082,7 +6090,7 @@ mod tests {
     #[test]
     fn prefilled_schema_chunks_long_utf8_and_does_not_reserve_ordinary_zero_without_eos() {
         let prefix = format!("\"{}", "é".repeat(1024));
-        let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let constraint = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             r#"{"type":"string"}"#,
             vec![b"\"".to_vec(), b"x".to_vec()],
@@ -6117,7 +6125,7 @@ mod tests {
 
     #[test]
     fn prefilled_schema_recognizes_every_declared_ending() {
-        let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let constraint = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             r#"{"type":"integer"}"#,
             vec![b"1".to_vec(), b"<eos>".to_vec(), b"<eot>".to_vec()],
@@ -6149,7 +6157,7 @@ mod tests {
 
     #[test]
     fn prefilled_schema_rejects_unsupported_vocabulary_without_unwinding_the_worker() {
-        let error = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let error = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             r#"{"type":"object"}"#,
             vec![vec![b'a'; 2048], b"<eos>".to_vec()],
@@ -6183,7 +6191,7 @@ mod tests {
             (r#""\u005br]\ud83d\udca1\/"#, 0),
             (r#""\u005br]\ud83d\udca1\/""#, 2),
         ] {
-            let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+            let constraint = LlguidanceConstraint::from_token_bytes(
                 GrammarConstraintKind::JsonSchema,
                 &schema,
                 pieces.clone(),
@@ -6203,7 +6211,7 @@ mod tests {
             );
             assert_eq!(mask.iter().filter(|allowed| **allowed).count(), 1);
         }
-        let literal = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let literal = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             &serde_json::json!({"const":r"\u005b"}).to_string(),
             pieces.clone(),
@@ -6219,7 +6227,7 @@ mod tests {
                 .unwrap(),
             [true, false, false]
         );
-        let error = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let error = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             &schema,
             pieces,
@@ -6236,7 +6244,7 @@ mod tests {
             "{error:#}"
         );
         assert!(error.chain().count() > 1);
-        let whitespace_error = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let whitespace_error = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::JsonSchema,
             &schema,
             vec![b"\"".to_vec(), b"<eos>".to_vec()],
@@ -6263,7 +6271,7 @@ mod tests {
         ] {
             let schema = serde_json::json!({"const":character.to_string()}).to_string();
             let prefix = format!("\"{escape}");
-            let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+            let constraint = LlguidanceConstraint::from_token_bytes(
                 GrammarConstraintKind::JsonSchema,
                 &schema,
                 vec![b"\"".to_vec(), b"<eos>".to_vec()],
@@ -6327,7 +6335,7 @@ mod tests {
             ),
             (GrammarConstraintKind::Regex, r"\\u005bx", r"\u005b", "x"),
         ] {
-            let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+            let constraint = LlguidanceConstraint::from_token_bytes(
                 kind,
                 grammar,
                 vec![suffix.as_bytes().to_vec(), b"<eos>".to_vec()],
@@ -6448,7 +6456,7 @@ mod tests {
 
     #[test]
     fn prefilled_llguidance_replay_preserves_the_original_grammar_prefix() {
-        let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let constraint = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::Regex,
             "a(b|c)",
             vec![
@@ -6586,7 +6594,7 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
 reasoning[suffix="終"]: /(?s:.*)/
 payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],"additionalProperties":false}
 "#;
-        let constraint = LlguidanceConstraint::from_token_bytes_with_prefix(
+        let constraint = LlguidanceConstraint::from_token_bytes(
             GrammarConstraintKind::Lark,
             grammar,
             vec![

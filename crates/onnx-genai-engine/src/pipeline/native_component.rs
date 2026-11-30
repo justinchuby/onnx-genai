@@ -298,6 +298,7 @@ impl NativeComponentSet {
         resolved: &[(&str, &Value)],
         _selected_outputs: &BTreeMap<String, String>,
         output_shapes: &BTreeMap<String, Vec<usize>>,
+        observation: Option<&super::execution_observation::ProviderObservation>,
     ) -> anyhow::Result<Vec<(String, Value)>> {
         let cuda_ordinal = self.cuda_ordinal;
         let (produced, device_inputs, device_outputs) = {
@@ -318,6 +319,7 @@ impl NativeComponentSet {
                         resolved,
                         output_shapes,
                         ordinal,
+                        observation,
                     )?;
                     (
                         outcome.produced,
@@ -331,7 +333,7 @@ impl NativeComponentSet {
                 None => {
                     let _ = output_shapes;
                     (
-                        run_native_component_host(component, native, resolved)?,
+                        run_native_component_host(component, native, resolved, observation)?,
                         0,
                         0,
                     )
@@ -350,6 +352,7 @@ fn run_native_component_host(
     component: &str,
     native: &mut NativeComponent,
     resolved: &[(&str, &Value)],
+    observation: Option<&super::execution_observation::ProviderObservation>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
     let inputs = resolved
         .iter()
@@ -365,10 +368,14 @@ fn run_native_component_host(
         .map(|(port, tensor)| (port.as_str(), tensor))
         .collect();
 
+    let active = observation.map(super::execution_observation::ProviderObservation::start);
     let outputs = native
         .session
         .run(&input_refs)
         .with_context(|| format!("native workflow component '{component}' failed to run"))?;
+    if let Some(active) = active {
+        active.completed();
+    }
 
     anyhow::ensure!(
         outputs.len() == native.output_names.len(),
@@ -432,6 +439,7 @@ fn run_native_component_cuda(
     resolved: &[(&str, &Value)],
     output_shapes: &BTreeMap<String, Vec<usize>>,
     ordinal: u32,
+    observation: Option<&super::execution_observation::ProviderObservation>,
 ) -> anyhow::Result<CudaRunOutcome> {
     use onnx_runtime_session::ExternalMemorySpec;
 
@@ -547,12 +555,17 @@ fn run_native_component_cuda(
         .iter()
         .map(|(port, tensor)| (port.as_str(), tensor))
         .collect();
+    let active =
+        observation.map(|_| super::execution_observation::ProviderObservation::Unknown.start());
     let outputs = native
         .session
         .run_with_device_bindings(&host_refs, &mut bindings)
         .with_context(|| {
             format!("native workflow component '{component}' failed to run on CUDA")
         })?;
+    if let Some(active) = active {
+        active.completed();
+    }
 
     anyhow::ensure!(
         outputs.len() == native.output_names.len(),
@@ -933,7 +946,7 @@ impl onnx_genai_ort::MtpHeadExecution for NativeMtpExecution {
             )
         })?;
         let produced = components
-            .run_component("mtp_head", inputs, &BTreeMap::new(), &BTreeMap::new())
+            .run_component("mtp_head", inputs, &BTreeMap::new(), &BTreeMap::new(), None)
             .map_err(|error| mtp_backend_error("MTP head execution", error))?;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
         self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("native MTP head did not produce declared output '{name}'; repair the graph output mapping")))).collect()
