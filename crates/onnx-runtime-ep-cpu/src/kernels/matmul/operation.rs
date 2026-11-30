@@ -84,7 +84,13 @@ impl OperationPlan {
         if geom.result_len == 0 || geom.k == 0 {
             return Ok(Self::EMPTY);
         }
-        let plan = dense_workspace::Plan::tiered(backend, geom.m, geom.k, geom.n)?;
+        let plan = dense_workspace::Plan::tiered(
+            backend,
+            geom.m,
+            geom.k,
+            geom.n,
+            dense_workspace::Scheduling::Parallel,
+        )?;
         let preferred = if plan.region().size() == 0 {
             WorkspaceLayout::EMPTY
         } else {

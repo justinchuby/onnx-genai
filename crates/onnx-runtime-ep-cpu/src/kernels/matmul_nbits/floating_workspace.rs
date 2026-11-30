@@ -174,6 +174,7 @@ impl<'a> FloatingWorkspace<'a> {
                     output_elements / n,
                     k,
                     n,
+                    crate::kernels::matmul::dense_workspace::Scheduling::Parallel,
                 )?
             }
         };

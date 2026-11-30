@@ -8,6 +8,8 @@ use crate::backend::CpuBackend;
 use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
 
 const OP: &str = "DeformConv";
+#[path = "deform_conv_workspace.rs"]
+mod workspace;
 
 pub struct Factory(pub u64);
 
@@ -41,8 +43,13 @@ impl KernelFactory for Factory {
     }
 }
 
-impl Kernel for DeformConv {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+impl DeformConv {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
         super::check_arity(OP, inputs, outputs, 3, 5, 1)?;
         let slots = std::array::from_fn(|i| inputs.get(i).filter(|v| !v.is_absent()));
         validate_types(
@@ -68,23 +75,76 @@ impl Kernel for DeformConv {
             unreachable!("geometry checks required inputs");
         };
         if x.dtype == DataType::Float64 {
+            let plan = workspace::Plan::<f64>::new(&g)?;
+            let mut bound = unsafe { plan.bind(workspace) }?;
             let x = to_dense::<f64>(x)?;
             let w = to_dense::<f64>(w)?;
             let offset = to_dense::<f64>(offset)?;
             let b = b.map(to_dense::<f64>).transpose()?;
             let mask = mask.map(to_dense::<f64>).transpose()?;
-            let y = run(&g, &x, &w, &offset, b.as_deref(), mask.as_deref())?;
-            write_dense(&mut outputs[0], &y)
+            run(
+                &g,
+                &x,
+                &w,
+                &offset,
+                b.as_deref(),
+                mask.as_deref(),
+                &mut bound,
+            )?;
+            write_dense(&mut outputs[0], bound.output())
         } else {
+            let plan = workspace::Plan::<f32>::new(&g)?;
+            let mut bound = unsafe { plan.bind(workspace) }?;
             let load = |v| to_dense_f32_widen(OP, v);
             let x = load(x)?;
             let w = load(w)?;
             let offset = load(offset)?;
             let b = b.map(load).transpose()?;
             let mask = mask.map(load).transpose()?;
-            let y = run(&g, &x, &w, &offset, b.as_deref(), mask.as_deref())?;
-            write_dense_f32_narrow(OP, &mut outputs[0], &y)
+            run(
+                &g,
+                &x,
+                &w,
+                &offset,
+                b.as_deref(),
+                mask.as_deref(),
+                &mut bound,
+            )?;
+            write_dense_f32_narrow(OP, &mut outputs[0], bound.output())
         }
+    }
+}
+
+impl Kernel for DeformConv {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        let slots: [Option<&onnx_runtime_ep_api::TensorMetadata<'_>>; 5] =
+            std::array::from_fn(|i| inputs.get(i).filter(|v| v.present));
+        validate_types(self.version, slots.map(|v| v.map(|v| v.dtype)), None).map_err(fail)?;
+        let g = self
+            .attrs
+            .resolve(slots.map(|v| v.map(|v| v.shape)))
+            .map_err(fail)?;
+        let req = if slots[0].is_some_and(|v| v.dtype == DataType::Float64) {
+            workspace::Plan::<f64>::new(&g)?.requirement()
+        } else {
+            workspace::Plan::<f32>::new(&g)?.requirement()
+        };
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(req))
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<()> {
+        self.execute_bound(inputs, outputs, workspace)
+    }
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.execute_bound(inputs, outputs, None)
     }
 }
 
@@ -92,13 +152,15 @@ trait Number:
     Copy + Default + Into<f64> + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self>
 {
     fn from_f64(x: f64) -> Self;
+    type Phase;
+    fn phase(m: usize, k: usize, n: usize) -> Result<Self::Phase>;
+    fn region(phase: &Self::Phase) -> std::alloc::Layout;
     fn multiply(
+        phase: &Self::Phase,
         w: &[Self],
         panel: &[Self],
         y: &mut [Self],
-        m: usize,
-        k: usize,
-        n: usize,
+        scratch: &mut crate::kernels::decoded_projection::ProjectionScratch<'_>,
     ) -> Result<()>;
 }
 
@@ -106,25 +168,38 @@ impl Number for f32 {
     fn from_f64(x: f64) -> Self {
         x as f32
     }
+    type Phase = Option<super::matmul::dense_workspace::Plan>;
+    fn phase(m: usize, k: usize, n: usize) -> Result<Self::Phase> {
+        if m <= 1 || k == 0 || n == 0 {
+            return Ok(None);
+        }
+        super::matmul::dense_workspace::Plan::tiered(
+            CpuBackend::auto_detect(),
+            m,
+            k,
+            n,
+            super::matmul::dense_workspace::Scheduling::Serial,
+        )
+        .map(Some)
+    }
+    fn region(phase: &Self::Phase) -> std::alloc::Layout {
+        phase
+            .as_ref()
+            .map_or(std::alloc::Layout::new::<()>(), |p| p.region())
+    }
     fn multiply(
+        phase: &Self::Phase,
         w: &[Self],
         panel: &[Self],
         y: &mut [Self],
-        m: usize,
-        k: usize,
-        n: usize,
+        scratch: &mut crate::kernels::decoded_projection::ProjectionScratch<'_>,
     ) -> Result<()> {
-        if m > 1 {
-            let backend = CpuBackend::auto_detect();
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if backend == CpuBackend::SimdX86 {
-                super::matmul::x86_sgemm::sgemm_simd_panel(w, panel, y, m, k, n);
-                return Ok(());
-            }
-            return super::matmul::gemm_with_backend(backend, w, panel, y, m, k, n);
+        if let Some(plan) = phase {
+            plan.run_available(w, panel, y, scratch)
+        } else {
+            direct_dot(w, panel, y, w.len(), y.len());
+            Ok(())
         }
-        direct_dot(w, panel, y, k, n);
-        Ok(())
     }
 }
 
@@ -132,16 +207,23 @@ impl Number for f64 {
     fn from_f64(x: f64) -> Self {
         x
     }
+    type Phase = [usize; 2];
+    fn phase(_: usize, k: usize, n: usize) -> Result<Self::Phase> {
+        Ok([k, n])
+    }
+    fn region(_: &Self::Phase) -> std::alloc::Layout {
+        std::alloc::Layout::new::<()>()
+    }
     fn multiply(
+        phase: &Self::Phase,
         w: &[Self],
         panel: &[Self],
         y: &mut [Self],
-        m: usize,
-        k: usize,
-        n: usize,
+        _: &mut crate::kernels::decoded_projection::ProjectionScratch<'_>,
     ) -> Result<()> {
-        for row in 0..m {
-            direct_dot(&w[row * k..][..k], panel, &mut y[row * n..][..n], k, n);
+        let [k, n] = *phase;
+        for (weights, row) in w.chunks_exact(k).zip(y.chunks_exact_mut(n)) {
+            direct_dot(weights, panel, row, k, n);
         }
         Ok(())
     }
@@ -163,45 +245,31 @@ fn run<T: Number>(
     offsets: &[T],
     bias: Option<&[T]>,
     mask: Option<&[T]>,
-) -> Result<Vec<T>> {
+    execution: &mut workspace::Bound<'_, '_, T>,
+) -> Result<()> {
     let m = g.output_per_group;
     let k = g.input_per_group * g.kernel_spatial;
     let output_channels = g.output[1];
     let spatial = g.output_spatial;
-    let mut y = vec![T::default(); g.output.iter().product()];
+    let workspace::Parts {
+        plan,
+        y,
+        panel,
+        tmp,
+        neighbors,
+        bilinear,
+        scratch,
+    } = execution.parts();
     if k == 0 {
         if let Some(bias) = bias {
             for (i, plane) in y.chunks_exact_mut(spatial).enumerate() {
                 plane.fill(bias[i % output_channels]);
             }
         }
-        return Ok(y);
+        return Ok(());
     }
-    // Keep the sampled panel and GEMM output close to L1 on typical channel counts.
-    let bytes_per_column = k.saturating_add(m).saturating_mul(std::mem::size_of::<T>());
-    let tile = (32768 / bytes_per_column).clamp(1, 128).min(spatial);
-    let mut panel = vec![T::default(); k * tile];
-    let mut tmp = vec![T::default(); m * tile];
-    let mut neighbors = vec![Neighbors::default(); g.axes.len()];
-    // At a split conv-group boundary the next group starts in the same offset
-    // group. Retain all taps for that one offset group if scratch stays bounded.
-    let reuse_stencils = g.axes.len() == 2
-        && output_channels > m
-        && !g.input_per_group.is_multiple_of(g.input_per_offset_group)
-        && g.kernel_spatial.saturating_mul(tile)
-            <= 65536 / std::mem::size_of::<Option<Bilinear<T>>>();
-    let mut bilinear = if g.axes.len() == 2 {
-        vec![
-            None;
-            if reuse_stencils {
-                g.kernel_spatial * tile
-            } else {
-                tile
-            }
-        ]
-    } else {
-        Vec::new()
-    };
+    let tile = plan.tile;
+    let reuse_stencils = plan.reuse_stencils;
     let groups = output_channels / m;
     let tiles = spatial.div_ceil(tile);
     let (outer, inner) = if reuse_stencils {
@@ -266,13 +334,13 @@ fn run<T: Number>(
                                 + (og * g.kernel_spatial + j) * g.axes.len())
                                 * spatial
                                 + point;
-                            let valid = stencil(g, offsets, offset, j, point, &mut neighbors);
+                            let valid = stencil(g, offsets, offset, j, point, neighbors);
                             let modulation =
                                 mask.map_or(T::from_f64(1.0), |v| v[mask_plane + point]);
                             for ic in c..end {
                                 let value = if valid {
                                     let plane = (batch * g.input_channels + ic) * g.input_spatial;
-                                    sample(&x[plane..][..g.input_spatial], &neighbors, 0)
+                                    sample(&x[plane..][..g.input_spatial], neighbors, 0)
                                 } else {
                                     T::default()
                                 };
@@ -285,12 +353,11 @@ fn run<T: Number>(
                     c = end;
                 }
                 T::multiply(
+                    if n == tile { &plan.full } else { &plan.tail },
                     &w[group * m * k..][..m * k],
                     &panel[..k * n],
                     &mut tmp[..m * n],
-                    m,
-                    k,
-                    n,
+                    scratch,
                 )?;
                 for oc in 0..m {
                     let channel = group * m + oc;
@@ -303,7 +370,7 @@ fn run<T: Number>(
             }
         }
     }
-    Ok(y)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -408,3 +475,7 @@ fn sample<T: Number>(x: &[T], axes: &[Neighbors], base: usize) -> T {
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "deform_conv_workspace_tests.rs"]
+mod workspace_tests;

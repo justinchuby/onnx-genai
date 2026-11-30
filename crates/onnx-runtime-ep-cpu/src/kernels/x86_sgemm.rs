@@ -191,7 +191,7 @@ fn sgemm_simd_packed(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n:
 }
 
 /// Run a caller-tiled matrix product without fanning out each small panel.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) fn sgemm_simd_panel(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     sgemm_simd_packed_impl(a, b, c, m, k, n, false);
 }

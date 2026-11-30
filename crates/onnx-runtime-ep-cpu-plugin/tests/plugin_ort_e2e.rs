@@ -12310,3 +12310,73 @@ graph {
 
 #[path = "support/ort_empty_tensors.rs"]
 mod ort_empty_tensors;
+
+#[test]
+fn conformance_deform_conv_full_and_tail_tiles_use_native_workspace() {
+    let _lock = lock_ort_ep();
+    let name = "deform_conv_full_tail_workspace";
+    let ep_path = skip_if_missing!(find_ep_cdylib(), "DeformConv workspace: plugin unavailable");
+    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen plugin");
+    let model = format!(
+        r#"ir_version:11
+opset_import:[{{version:24}}]
+graph {{name:"{name}"
+node:[{{op_type:"DeformConv" input:["X","W","offset"] output:["Y"]}}]
+initializer:[{{name:"W" data_type:1 dims:[2,1,1,1] float_data:[2,-1]}}]
+input:[{},{}]
+output:[{}]
+}}"#,
+        textproto_value_info("X", ELEM_F32, &[1, 1, 1, 131]),
+        textproto_value_info("offset", ELEM_F32, &[1, 2, 1, 131]),
+        textproto_value_info("Y", ELEM_F32, &[1, 2, 1, 131])
+    );
+    let path = write_generated_model(name, &model);
+    let Some((_lib, api, env, options, session)) =
+        (unsafe { conformance_setup(name, &path, true) })
+    else {
+        panic!("required ORT DeformConv setup unavailable")
+    };
+    let mut case = MatmulFamilyCase {
+        name,
+        op: "DeformConv",
+        model,
+        inputs: vec![],
+        output: "Y",
+        output_elem: ELEM_F32,
+        ort_can_build: true,
+        tolerance: 0.,
+        expected_ep_nodes: 1,
+    };
+    unsafe {
+        assert_ops_assigned_to_our_ep(api, session, &["DeformConv"], name);
+        for iteration in 0..4 {
+            let values: Vec<f32> = (0..131)
+                .map(|i| ((i + iteration) % 17) as f32 * 0.25)
+                .collect();
+            case.inputs = vec![
+                GeneratedInput {
+                    name: "X",
+                    elem: ELEM_F32,
+                    dims: vec![1, 1, 1, 131],
+                    data: f32_slice_to_bytes(&values),
+                },
+                GeneratedInput {
+                    name: "offset",
+                    elem: ELEM_F32,
+                    dims: vec![1, 2, 1, 131],
+                    data: f32_slice_to_bytes(&[0.; 262]),
+                },
+            ];
+            reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+            let actual = run_generated_case(api, session, &case, name);
+            let expected: Vec<_> = values
+                .iter()
+                .map(|x| x * 2.)
+                .chain(values.iter().map(|x| -x))
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"), 1);
+        }
+        conformance_teardown(api, env, options, session, name);
+    }
+}
