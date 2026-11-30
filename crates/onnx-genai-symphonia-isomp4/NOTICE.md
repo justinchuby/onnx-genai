@@ -85,3 +85,57 @@ archive, license and change notes under
 `<python-package>/_third_party/onnx-genai-symphonia-isomp4-<version>/`. Source
 distributions carry the canonical crate. Binary redistributors must retain these
 notices and make their modified covered files available under MPL-2.0.
+
+## Maintained contextual Regex execution
+
+`onnx-genai-fancy-regex` contains modified `fancy-regex` 0.17.0 source,
+Copyright 2016 The Fancy Regex Authors, under MIT. The original copyright
+and permission text is retained in `crates/onnx-genai-fancy-regex/LICENSE`.
+
+- Original archive: <https://crates.io/api/v1/crates/fancy-regex/0.17.0/download>
+- Archive SHA256: `72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8`
+- Maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-fancy-regex>
+
+The maintained matcher adds request-owned execution/allocation accounting and
+cancellation checks. Its change ledger and resource boundaries accompany the
+maintained source. Python wheels stage the build-source snapshot, license and
+original archive under `<python-package>/_third_party/onnx-genai-fancy-regex-<version>/`.
+This source staging is a project reproducibility policy; MIT does not impose
+the corresponding-source requirements of the independent MPL audio readers.
+
+
+The maintained Fancy Regex package also embeds the exact Unicode simple-fold
+table from `regex-syntax` 0.8.11 (Unicode 16.0.0). Its original registry archive
+(SHA256 `d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4`),
+both supplied MIT/Apache-2.0 license files, and original/maintained source mapping
+are included in the maintained matcher source staging. This is independent of
+the MPL audio reader notices and of any static compiler/RSS coverage claim.
+
+
+## Maintained Regex program and tokenizer representation
+
+The private `onnx-genai-regex-automata` package is maintained from
+`regex-automata` 0.4.16 under MIT/Apache-2.0. Its exact original registry
+archive SHA256 is `8fcfdb36bda0c880c5931cdc7a2bcdc8ba4556847b9d912bca70bc94708711ad`.
+The additional unchanged upstream test fixtures and Unicode data license are
+from regex commit `40e98238fff903f3e1ec95bbdb487185dd60504a`; both origins
+and their complete hashes accompany the source. The representation changes
+expose actual immutable requested layouts and explicit caller-owned caches.
+They do not establish a static compiler peak or process RSS bound.
+
+The private `onnx-genai-tokenizers` package is maintained from Hugging Face
+`tokenizers` 0.23.2 under Apache-2.0, original registry archive SHA256
+`7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc`.
+Its Replace accessor borrows the actual compiled program; fallible normalization
+preserves original typed matcher failures. `onnx-genai-toktrie-hf-tokenizers`
+is maintained from `toktrie_hf_tokenizers` 1.9.1 under MIT, original archive
+SHA256 `85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20`.
+It uses the same private tokenizer type and propagates normalization failures.
+Independent registry test oracles are not redirected to these packages.
+
+Each package retains its original archive, license files, maintained source,
+provenance ledger and change record under its own crate directory and Python
+wheel `<python-package>/_third_party/<package>-<version>/` source staging.
+This reproducibility policy does not change the independent MPL reader terms.
+The embedded regex-syntax simple-fold table additionally retains the unchanged
+Unicode data license explicitly in the maintained Fancy Regex source bundle.

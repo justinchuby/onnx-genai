@@ -1529,3 +1529,292 @@ async fn native_automatic_lora_ngram_maps_verify_conditioning_changes_on_two_own
         }
     }
 }
+
+#[cfg(feature = "metrics")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_automatic_lora_contextual_regex_json_masks_and_restores_same_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let tokens = fixture::build(root.path(), &source()).unwrap();
+    let path = root.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    let invalid = vocab["tok22"].as_u64().unwrap() as u32;
+    assert_ne!(invalid, tokens.positive);
+    assert_ne!(invalid, tokens.negative);
+    for (id, spelling) in [
+        (tokens.positive, "@positive@"),
+        (tokens.negative, "@negative@"),
+    ] {
+        let old = vocab
+            .iter()
+            .find(|(_, v)| v.as_u64() == Some(u64::from(id)))
+            .unwrap()
+            .0
+            .clone();
+        vocab.remove(&old);
+        assert!(vocab.insert(spelling.into(), json!(id)).is_none());
+    }
+    let mut bias = serde_json::Map::new();
+    for id in vocab.values() {
+        bias.insert(id.as_u64().unwrap().to_string(), json!(-100));
+    }
+    bias.insert(tokens.positive.to_string(), json!(0));
+    bias.insert(tokens.negative.to_string(), json!(10));
+    bias.insert(invalid.to_string(), json!(100));
+    tokenizer["decoder"] = json!({"type":"Sequence","decoders":[
+        {"type":"ByteFallback"},{"type":"Fuse"},
+        {"type":"Replace","pattern":{"Regex":"^@positive@$"},"content":"7"},
+        {"type":"Replace","pattern":{"Regex":"^@negative@$"},"content":"8"}
+    ]});
+    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+    let seven = oracle.decode(&[tokens.positive], true).unwrap();
+    let eight = oracle.decode(&[tokens.negative], true).unwrap();
+    let wrong = oracle.decode(&[invalid], true).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&seven).unwrap(), json!(7));
+    assert_eq!(serde_json::from_str::<Value>(&eight).unwrap(), json!(8));
+    assert_ne!(seven, eight);
+    assert!(serde_json::from_str::<Value>(&wrong).is_err());
+    let metrics =
+        std::sync::Arc::new(onnx_genai_engine::execution_metrics::ExecutionMetrics::default());
+    let state = AppState::load_with_config(
+        root.path(),
+        Some("automatic-lora".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            execution_metrics: std::sync::Arc::clone(&metrics),
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = Running::serve(state).await;
+    let mut body = request(0, Some(json!([])));
+    body["n_predict"] = json!(1);
+    body["logit_bias"] = Value::Object(bias);
+    // Prove actual model ranking with and without real low-rank factors;
+    // don't infer that a bias wins merely from its numeric value.
+    for selection in [json!([]), json!([{"id":0,"scale":1.0}])] {
+        body["lora"] = selection;
+        let (status, result) = server
+            .call(reqwest::Method::POST, "/completion", body.clone())
+            .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["tokens"], json!([invalid]), "{result}");
+        assert_eq!(result["content"], wrong, "{result}");
+    }
+    body["json_schema"] = json!({"enum":[7,8]});
+    // Both IDs are schema-valid, so the observed 8 -> 7 change still requires
+    // the actual Native low-rank factor effect; grammar alone cannot fake it.
+    for stream in [false, true, false] {
+        for (selection, id, canonical) in [
+            (json!([]), tokens.negative, eight.as_str()),
+            (
+                json!([{"id":0,"scale":1.0}]),
+                tokens.positive,
+                seven.as_str(),
+            ),
+            (json!([]), tokens.negative, eight.as_str()),
+        ] {
+            body["lora"] = selection;
+            body["stream"] = json!(stream);
+            let response = server
+                .client
+                .post(format!("http://{}/completion", server.address))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            if stream {
+                assert!(
+                    response.headers()["content-type"]
+                        .to_str()
+                        .unwrap()
+                        .contains("text/event-stream")
+                );
+                let wire = response.text().await.unwrap();
+                let values = wire
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(values.iter().all(|v| v["error"].is_null()), "{wire}");
+                assert_eq!(
+                    values.iter().filter(|v| v["stop"] == true).count(),
+                    1,
+                    "{wire}"
+                );
+                let ids = values
+                    .iter()
+                    .filter(|v| v["stop"] != true)
+                    .flat_map(|v| v["tokens"].as_array().unwrap())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, json!([id]).as_array().unwrap().clone(), "{wire}");
+                // Native EOF publication may place held canonical text in
+                // the terminal content tail; it is part of the real SSE text.
+                let text = values
+                    .iter()
+                    .map(|v| v["content"].as_str().unwrap())
+                    .collect::<String>();
+                assert_eq!(text, canonical, "{wire}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    serde_json::from_str::<Value>(canonical).unwrap()
+                );
+                assert_eq!(
+                    values.iter().find(|v| v["stop"] == true).unwrap()["tokens_predicted"],
+                    1,
+                    "{wire}"
+                );
+            } else {
+                let result: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                assert_eq!(result["tokens"], json!([id]), "{result}");
+                assert_eq!(result["content"], canonical, "{result}");
+                assert_eq!(result["tokens_predicted"], 1, "{result}");
+            }
+        }
+    }
+    // Invalid schema is still a pre-SSE refusal on this very same Native owner.
+    let mut rejected = body.clone();
+    rejected["stream"] = json!(true);
+    rejected["json_schema"] = json!({"type":"not-a-json-schema-type"});
+    let response = server
+        .client
+        .post(format!("http://{}/completion", server.address))
+        .header("content-type", "application/json")
+        .body(rejected.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(
+        !response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    let error: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert!(error["error"].is_object(), "{error}");
+    // A valid but impossible const9 must reach a real provider forward and
+    // then fail canonical masking. The actual execution counters distinguish
+    // this from a preflight refusal; no inferred forward count is accepted.
+    let mut impossible = body.clone();
+    impossible["lora"] = json!([{"id":0,"scale":1.0}]);
+    impossible["json_schema"] = json!({"const":9});
+    impossible["stream"] = json!(false);
+    impossible["cache_prompt"] = json!(false);
+    let before = metrics.snapshot();
+    let response = server
+        .client
+        .post(format!("http://{}/completion", server.address))
+        .header("content-type", "application/json")
+        .body(impossible.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 500);
+    assert!(
+        !response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    let error: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no finite selectable token"),
+        "{error}"
+    );
+    assert!(error.get("content").is_none(), "{error}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while metrics.snapshot().processing != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed turn must release the real worker observation");
+    let after = metrics.snapshot();
+    assert!(
+        after.ordinary_forwards > before.ordinary_forwards,
+        "const9 must fail after actual provider work, not preflight: {before:?} -> {after:?}"
+    );
+    assert_eq!(after.predicted_tokens, before.predicted_tokens);
+    assert_eq!(after.unclassified_forwards, before.unclassified_forwards);
+    assert_eq!(
+        after.incomplete_observations,
+        before.incomplete_observations
+    );
+    let rejected_mask_evidence = json!({
+        "error": error,
+        "ordinary_forwards_before": before.ordinary_forwards,
+        "ordinary_forwards_after": after.ordinary_forwards,
+        "predicted_before": before.predicted_tokens,
+        "predicted_after": after.predicted_tokens,
+        "unclassified_before": before.unclassified_forwards,
+        "unclassified_after": after.unclassified_forwards,
+        "incomplete_before": before.incomplete_observations,
+        "incomplete_after": after.incomplete_observations,
+        "processing_after": after.processing
+    });
+    let mut healthy_retry_evidence = Vec::new();
+    // Bad adapter admission must not leave a partially installed private frame.
+    body["stream"] = json!(false);
+    body["lora"] = json!([{"id":99,"scale":1.0}]);
+    let (status, error) = server
+        .call(reqwest::Method::POST, "/completion", body.clone())
+        .await;
+    assert_eq!(status, 400, "{error}");
+    for (selection, id, canonical) in [
+        (json!([]), tokens.negative, eight.as_str()),
+        (
+            json!([{"id":0,"scale":1.0}]),
+            tokens.positive,
+            seven.as_str(),
+        ),
+        (json!([]), tokens.negative, eight.as_str()),
+    ] {
+        body["lora"] = selection;
+        let (status, result) = server
+            .call(reqwest::Method::POST, "/completion", body.clone())
+            .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["tokens"], json!([id]), "{result}");
+        assert_eq!(result["content"], canonical, "{result}");
+        assert_eq!(result["tokens_predicted"], 1, "{result}");
+        let fresh = Running::start(root.path(), 1).await;
+        let (fresh_status, fresh_result) = fresh
+            .call(reqwest::Method::POST, "/completion", body.clone())
+            .await;
+        assert_eq!(fresh_status, 200, "{fresh_result}");
+        assert_eq!(result["tokens"], fresh_result["tokens"]);
+        assert_eq!(result["content"], fresh_result["content"]);
+        healthy_retry_evidence.push(json!({
+            "selection": body["lora"],
+            "actual_ids": result["tokens"],
+            "actual_content": result["content"],
+            "fresh_ids": fresh_result["tokens"],
+            "fresh_content": fresh_result["content"]
+        }));
+        fresh.stop().await;
+    }
+    eprintln!(
+        "lora_regex_parameter_evidence={}",
+        json!({
+            "canonical_positive": seven,
+            "canonical_negative": eight,
+            "post_forward_rejection": rejected_mask_evidence,
+            "healthy_retries": healthy_retry_evidence
+        })
+    );
+    server.stop().await;
+}
