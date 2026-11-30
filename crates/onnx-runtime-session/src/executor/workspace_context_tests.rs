@@ -14,6 +14,7 @@ struct ContextCountingKernel {
 }
 #[derive(Default)]
 struct WorkspaceCallCounts {
+    capability_queries: AtomicUsize,
     checkouts: AtomicUsize,
     returns: AtomicUsize,
     refinements: AtomicUsize,
@@ -151,6 +152,9 @@ impl ExecutionProvider for ContextCountingCpu {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
+        self.workspace_calls
+            .capability_queries
+            .fetch_add(1, Ordering::Relaxed);
         if self.host_probe.is_some() && n.op_type == "Identity" {
             return KernelMatch::Supported {
                 workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -2499,14 +2503,19 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
             .into(),
         ),
     );
-    let output = no.create_named_value("else_output", DataType::Float32, static_shape([64]));
-    no.insert_node(Node::new(
-        NodeId(0),
-        "Identity",
-        vec![Some(bank)],
-        vec![output],
-    ));
-    no.add_output(output);
+    let mut previous = bank;
+    for id in 0..128 {
+        let output =
+            no.create_named_value(format!("else_{id}"), DataType::Float32, static_shape([64]));
+        no.insert_node(Node::new(
+            NodeId(id),
+            "Identity",
+            vec![Some(previous)],
+            vec![output],
+        ));
+        previous = output;
+    }
+    no.add_output(previous);
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
     let output_size = graph.create_symbol(None);
@@ -2546,6 +2555,47 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
         executor.has_workspace_metadata,
         "the auxiliary root leaf must enable automatic collection"
     );
+    assert_eq!(executor.workspace_child_boundaries.len(), 2);
+    assert_eq!(
+        executor.workspace_node_locations.len(),
+        130,
+        "full diagnostics still enumerate all leaves"
+    );
+    let capabilities = ep
+        .workspace_calls
+        .capability_queries
+        .load(Ordering::Relaxed);
+    let collected = executor
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            ep.workspace_preparation_context().read(),
+            WorkspaceCollectionPolicy::ExecutionExact,
+        )
+        .unwrap();
+    assert_eq!(
+        ep.workspace_calls
+            .capability_queries
+            .load(Ordering::Relaxed),
+        capabilities + 1,
+        "only the newly compiled root site may query capabilities, never the 129 nested leaves"
+    );
+    assert_eq!(
+        collected.pending().count(),
+        2,
+        "one unresolved marker per child boundary"
+    );
+    assert!(
+        matches!(
+            collected
+                .current_retirement()
+                .unwrap()
+                .floor(None, WorkspaceLifetime::StepScoped),
+            onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
+        ),
+        "a child witness never certifies the parent"
+    );
+    drop(collected);
     let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     for _ in 0..4 {
@@ -2564,6 +2614,17 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
             .pending()
             .map(PendingWorkspaceSite::describe)
             .collect::<Vec<_>>();
+        assert_eq!(descriptions.len(), 2);
+        assert!(
+            matches!(
+                memo.collected
+                    .current_retirement()
+                    .unwrap()
+                    .floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped),
+                onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
+            ),
+            "executing one child cannot discharge the parent's unknown boundary"
+        );
         assert!(descriptions.iter().any(|text| text.contains("then_branch")));
         assert!(descriptions.iter().any(|text| text.contains("else_branch")));
         assert_eq!(executor.subgraph_execs.len(), 1);
@@ -2577,4 +2638,72 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
     drop(ep);
     drop(state);
     assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
+    let mut child = nested_gemm_workspace_graph();
+    child.set_inputs(vec![]); // `cond` becomes an outer capture in each If body.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(cond);
+    graph.add_output(out);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
+    for attribute in ["then_branch", "else_branch"] {
+        graph
+            .subgraphs
+            .insert((owner, attribute.into()), child.clone());
+    }
+    let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(cpu), None).unwrap();
+    assert_eq!(
+        executor.workspace_node_locations.len(),
+        4,
+        "all grandchild leaves remain diagnosable"
+    );
+    assert_eq!(executor.workspace_child_boundaries.len(), 2);
+    for (witness, outer) in executor
+        .workspace_child_boundaries
+        .iter()
+        .zip(["else_branch", "then_branch"])
+    {
+        assert_eq!(
+            witness.scope,
+            [(owner, outer.into()), (NodeId(0), "else_branch".into())]
+        );
+        assert_eq!(witness.node, NodeId(0));
+    }
+    let collected = executor
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            executor.ep.workspace_preparation_context().read(),
+            WorkspaceCollectionPolicy::ExecutionExact,
+        )
+        .unwrap();
+    assert_eq!(
+        collected.pending().count(),
+        2,
+        "one unconditional unknown per direct boundary, not per leaf"
+    );
+    for site in collected.pending() {
+        assert_eq!(site.site.scope.len(), 2);
+        assert!(
+            site.describe()
+                .contains("else_branch/node #0 witnesses an unresolved child boundary")
+        );
+    }
+    assert!(
+        matches!(
+            collected
+                .current_retirement()
+                .unwrap()
+                .floor_for_root(owner, WorkspaceLifetime::StepScoped),
+            onnx_runtime_ep_api::WorkspaceTightFloor::Retained(_)
+        ),
+        "a root HostAdmission cannot discharge a nested boundary"
+    );
 }

@@ -1463,8 +1463,8 @@ impl Executor {
             super::input_presence::SuppliedHostInputs::with_capacity(required_inputs.len());
         let overridable_inputs = graph.overridable_initializer_inputs().collect();
 
-        let workspace_node_locations =
-            super::bindings::collect_workspace_node_locations(ep.as_ref(), &graph, &plan)?;
+        let workspace_inventory =
+            super::bindings::collect_workspace_inventory(ep.as_ref(), &graph, &plan)?;
         let plan_len = plan.len();
         let capture_growing_symbols = compute_capture_disqualifying_symbols(&graph);
         let classifier = ShapeEvolutionClassifier::new(&graph, &HashSet::new());
@@ -1575,7 +1575,8 @@ impl Executor {
             parent_workspace_policy: None,
             workspace_collection_memo: None,
             workspace_refresh: WorkspaceRefreshFrontier::default(),
-            workspace_node_locations,
+            workspace_node_locations: workspace_inventory.node_locations,
+            workspace_child_boundaries: workspace_inventory.child_boundaries,
         };
 
         // Constant preparation depends only on immutable operand metadata.

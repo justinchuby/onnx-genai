@@ -876,6 +876,10 @@ fn claimed_dynamic_outputs_use_prepared_scratch_without_lending_it_to_outputs() 
         1,
         "opaque claimed program must not independently plan its internal branches"
     );
+    assert!(
+        executor.workspace_child_boundaries.is_empty(),
+        "claimed programs own their internal child metadata"
+    );
     let mut first_address = None;
     let mut retained = None;
     for (condition, values) in [
@@ -980,4 +984,37 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
     }
     drop(executor.workspaces.active_mut().step.take());
     executor.parent_workspace_policy = None;
+}
+
+#[test]
+fn exact_collection_keeps_workspace_free_children_known() {
+    let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+    let mut executor = Executor::build(
+        if_graph(),
+        Arc::new(WeightStore::new()),
+        Arc::new(cpu),
+        None,
+    )
+    .unwrap();
+    assert!(executor.workspace_child_boundaries.is_empty());
+    assert!(executor.workspace_node_locations.is_empty());
+    let collected = executor
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            executor.ep.workspace_preparation_context().read(),
+            WorkspaceCollectionPolicy::ExecutionExact,
+        )
+        .unwrap();
+    assert_eq!(collected.pending().count(), 0);
+    for lifetime in [
+        WorkspaceLifetime::StepScoped,
+        WorkspaceLifetime::SessionPersistent,
+    ] {
+        assert!(
+            matches!(collected.current_retirement().unwrap().floor(None, lifetime),
+            onnx_runtime_ep_api::WorkspaceTightFloor::Known(bound) if bound.capacity.is_empty()),
+            "workspace-free branches must not remove a valid complete-scope proof"
+        );
+    }
 }

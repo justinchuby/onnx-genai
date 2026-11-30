@@ -583,10 +583,25 @@ axes. Automatic Run stops at Deferred immediately when exact metadata cannot
 be resolved, before reading upper-bound dependencies or compiling an estimated
 specialization. It never reuses a reservation memo as an execution memo. Full
 and patch construction reject bounded Ready evidence under ExecutionExact.
-Nested execution sites keep their full scope identity but stay Deferred until
-an actual selected child executor binds its own formals/captures; automatic
-collection does not construct temporary kernels for unselected branches.
-Reservation-only nested estimates remain available to explicit prepare.
+Automatic exact execution metadata classifies child workspace boundaries at
+executor construction, alongside the complete workspace-site diagnostic list.
+Each unclaimed direct child that may use workspace retains one real Metadata
+site witness with its full nested attribute path. Cold inventory traversal is
+ordered by owner and attribute, including when the witness lives only in a
+grandchild. A proven workspace-free child contributes no unknown; an opaque
+claimed graph kernel owns its internal children and contributes no duplicate
+boundary. Unsupported partial metadata remains potentially workspace-using.
+
+Run collection uses one unconditional Deferred contribution per recorded
+boundary, without re-querying provider claims/capabilities or visiting its
+leaves. The witness supplies neither bytes nor an instance certificate. Its
+non-root scope prevents any current root admission from discharging the
+unknown, and root symbol patches retain it. Actually selected child executors
+continue collecting their own exact input/capture bindings and live instance
+memberships; their success cannot certify other parent branches/signatures.
+Explicit prepare retains the complete recursive reservation walk and per-site
+pending diagnostics. This reduces repeated metadata work and placeholder count;
+it makes no latency, RSS or device-throughput claim.
 
 A singleton-variant regression uses a real data-dependent Compress output,
 configured max 4096 and a backend that accepts actual lengths but rejects that
@@ -615,7 +630,7 @@ root patches; cold admission tests compare explicit preparation with no prepare,
 retain later-site minima, reject unknown successors and check warm quota/query
 stability. These counters do not establish inference latency or RSS gains.
 
-Nested collection currently queries temporary compiled kernels. Their estimates
+Explicit prepare recursively queries temporary child kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. The actually selected child executor now also collects metadata after binding
 formal/captured inputs, using its own retained compiled entries. Its local
