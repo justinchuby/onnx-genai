@@ -38,7 +38,7 @@ impl Plan {
         k: usize,
         n: usize,
         workers: usize,
-        fused_rows: usize,
+        fused_rows: impl FnOnce() -> usize,
     ) -> Result<Self> {
         let fail = |reason: &str| {
             EpError::KernelFailed(format!(
@@ -59,7 +59,7 @@ impl Plan {
         // For positive extents, overflow also proves work exceeds this threshold.
         let parallel =
             workers > 1 && m.saturating_mul(n).saturating_mul(k) >= super::PARALLEL_MIN_WORK;
-        let fused = m <= MR || (!parallel && m <= fused_rows);
+        let fused = m <= MR || (!parallel && m <= fused_rows());
         // Packed work keeps cache-sized NC panels. Fused work reads B once:
         // serially take the row; in parallel retain cache-line column boundaries.
         let block_width = match (fused, parallel) {
@@ -179,7 +179,7 @@ mod tests {
                 for n in [1usize, 16, 17, 63, 64, 65, 255, 256, 257, 1024] {
                     for workers in [1usize, 2, 8, 64] {
                         for fused_rows in [0usize, 4, 8, 16] {
-                            let p = Plan::new(m, k, n, workers, fused_rows).unwrap();
+                            let p = Plan::new(m, k, n, workers, || fused_rows).unwrap();
                             let parallel =
                                 workers > 1 && m * n * k >= super::super::PARALLEL_MIN_WORK;
                             let fused = m <= MR || (!parallel && m <= fused_rows);
@@ -243,8 +243,41 @@ mod tests {
     }
 
     #[test]
+    fn fused_override_is_only_queried_once_when_the_original_predicate_needs_it() {
+        for workers in [1, 8] {
+            let tiny = Plan::new(MR, 4096, 1024, workers, || {
+                panic!("tiny rows must not query the override")
+            })
+            .unwrap();
+            assert!(tiny.fused);
+        }
+        let parallel = Plan::new(12, 4096, 1024, 8, || {
+            panic!("parallel work must not query the serial override")
+        })
+        .unwrap();
+        assert!(!parallel.fused);
+        for (rows, expected) in [(8, true), (9, false)] {
+            let calls = std::cell::Cell::new(0);
+            let plan = Plan::new(rows, 4096, 1024, 1, || {
+                calls.set(calls.get() + 1);
+                8
+            })
+            .unwrap();
+            assert_eq!((plan.fused, calls.get()), (expected, 1));
+        }
+        for (m, k, n, workers) in [(0, 13, 19, 1), (3, 13, 19, 0), (usize::MAX, 1, 1, 1)] {
+            assert!(
+                Plan::new(m, k, n, workers, || panic!(
+                    "invalid geometry must refuse before querying override"
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn empty_row_callbacks_do_not_reserve_panel_slots_or_change_the_task_grid() {
-        let p = Plan::new(65, 1024, 1024, 64, 8).unwrap();
+        let p = Plan::new(65, 1024, 1024, 64, || 8).unwrap();
         assert_eq!((p.column_blocks, p.block_height, p.blocks), (4, 8, 64));
         assert_eq!((p.indexing, p.slots), (SlotIndexing::Task, 36));
         let mut nonempty = 0;
@@ -260,9 +293,9 @@ mod tests {
         }
         assert_eq!((nonempty, empty), (36, 28));
         assert_eq!(p.panel_width * p.slots * 2, 9 * 1024 * 1024);
-        let equal = Plan::new(12, 513, 257, 4, 8).unwrap();
+        let equal = Plan::new(12, 513, 257, 4, || 8).unwrap();
         assert_eq!((equal.indexing, equal.slots), (SlotIndexing::Worker, 4));
-        let serial = Plan::new(12, 513, 257, 1, 8).unwrap();
+        let serial = Plan::new(12, 513, 257, 1, || 8).unwrap();
         assert_eq!(
             (serial.blocks, serial.indexing, serial.slots),
             (2, SlotIndexing::Serial, 1)
@@ -282,7 +315,7 @@ mod tests {
                 .build()
                 .unwrap();
             pool.install(|| {
-                let p = Plan::new(m, k, n, workers, 8).unwrap();
+                let p = Plan::new(m, k, n, workers, || 8).unwrap();
                 assert_eq!(p.indexing, mode);
                 p.validate_pool().unwrap();
                 let indices: Vec<_> = if mode == SlotIndexing::Serial {
@@ -300,7 +333,7 @@ mod tests {
                 assert!(p.slots <= workers && p.slots <= p.blocks);
             });
         }
-        let p = Plan::new(12, 4096, 19, 64, 8).unwrap();
+        let p = Plan::new(12, 4096, 19, 64, || 8).unwrap();
         assert_eq!((p.indexing, p.slots), (SlotIndexing::Task, 3));
     }
 
@@ -310,7 +343,7 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let p = Plan::new(12, 513, 257, 2, 8).unwrap();
+        let p = Plan::new(12, 513, 257, 2, || 8).unwrap();
         let bytes = p.layout.bytes();
         let mut backing = vec![u128::MAX; bytes.div_ceil(16) + 1];
         let before = backing.clone();
@@ -348,7 +381,7 @@ mod tests {
             (3, 13, 19, 0),
             (0, 13, 19, 1),
         ] {
-            let error = Plan::new(m, k, n, workers, 8)
+            let error = Plan::new(m, k, n, workers, || 8)
                 .err()
                 .expect("invalid layout must refuse")
                 .to_string();

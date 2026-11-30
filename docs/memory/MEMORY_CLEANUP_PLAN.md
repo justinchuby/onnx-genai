@@ -4101,7 +4101,9 @@ callbacks while reserving 36 panel slots for the nonempty prefix, rather than
 64 slots. The original fused/packed choice, parallel threshold,
 MR/NR/NC/KC blocking and task grid are preserved; quota pressure never silently
 selects a different algorithm. As before, the experimental fused-row override
-is cached lazily; the first live planning call now needs its resolved value.
+is queried and cached lazily only when the original serial, non-tiny-row
+predicate needs it. The planner receives a statically dispatched getter; tiny
+rows, parallel work and rejected geometry do not query it.
 MLAS, NEON and portable paths reserve no AVX2 packing region.
 
 The complete outer and nested layouts are bound before source reads or writes;
@@ -4127,3 +4129,15 @@ This change does not establish zero quota overhead, model throughput or a new
 latency result. The operation owner still follows the existing admission,
 reuse, reclamation and refund protocol; no tile, panel or batch requests its own
 quota. Remaining half-GEMM panels and shape metadata are separate work.
+
+Final validation on Apple M1 Max: native QGEMM 14 passed (one ignored) in
+both feature configurations; QLinearMatMul 38 native / 62 MLAS tests passed,
+as did the allocation witnesses, 143 EP API tests, three exact Session workspace
+guards, 29 control-flow tests and four projection-rounding integration cases.
+Strict CPU all-target lint passed with and without MLAS, as did Session lint.
+Fresh native plugin artifacts passed ten actual ORT MatMul-family cases and
+three present-empty tensor cases. The accounting probe accepted and refunded
+three 92-byte loans (276 bytes total); zero budget rejected all three without
+charging. Full x86 macOS CPU all-target strict cross-check and test-binary
+code generation/linking passed; AVX2 execution remains unverified locally.
+These are correctness, allocation and accounting checks, not latency evidence.

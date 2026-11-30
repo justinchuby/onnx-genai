@@ -116,7 +116,7 @@ impl Plan {
                 k,
                 n,
                 rayon::current_num_threads(),
-                fused_max_rows(),
+                fused_max_rows,
             )?)
         } else {
             None
