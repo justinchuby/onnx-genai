@@ -782,6 +782,7 @@ pub(crate) struct Executor {
     /// workspace owners. This carries growth/capture policy, never raw addresses.
     pub(super) parent_workspace_policy: Option<WorkspaceReplacement>,
     pub(super) workspace_collection_memo: Option<WorkspaceCollectionMemo>,
+    pub(super) workspace_collection_valid_for_run: bool,
     pub(super) workspace_node_locations: Vec<String>,
 }
 
@@ -845,12 +846,86 @@ impl PendingWorkspaceSite {
     }
 }
 
+/// Exact-metadata bounds that can justify retiring a shared lane. Reservation
+/// bounds from a different (bounded) shape are deliberately not certificates.
+pub(super) struct WorkspaceRetirementPlan {
+    persistent: WorkspaceRequirement,
+    step: WorkspaceRequirement,
+    uncertainty: RetirementUncertainty,
+}
+
+#[derive(Default)]
+enum RetirementUncertainty {
+    #[default]
+    AllKnown,
+    OnlyRoot(NodeId),
+    Other,
+}
+
+impl Default for WorkspaceRetirementPlan {
+    fn default() -> Self {
+        Self {
+            persistent: WorkspaceRequirement::NONE,
+            step: WorkspaceRequirement::NONE,
+            uncertainty: RetirementUncertainty::default(),
+        }
+    }
+}
+
+impl WorkspaceRetirementPlan {
+    pub(super) fn record(
+        &mut self,
+        scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
+        node: NodeId,
+        bound: Option<WorkspaceRequirement>,
+    ) {
+        if let Some(bound) = bound {
+            let peak = match bound.lifetime {
+                WorkspaceLifetime::SessionPersistent => &mut self.persistent,
+                WorkspaceLifetime::StepScoped => &mut self.step,
+            };
+            // Only minima authorize retirement; preferred capacity is optional.
+            let mut minimum = bound;
+            minimum.capacity =
+                onnx_runtime_ep_api::CapacityRange::exact(minimum.capacity.minimum());
+            super::bindings::merge_workspace_peak(peak, minimum);
+        } else {
+            self.uncertainty = match (&self.uncertainty, scope.is_empty()) {
+                (RetirementUncertainty::AllKnown, true) => RetirementUncertainty::OnlyRoot(node),
+                (RetirementUncertainty::OnlyRoot(existing), true) if *existing == node => {
+                    RetirementUncertainty::OnlyRoot(node)
+                }
+                _ => RetirementUncertainty::Other,
+            };
+        }
+    }
+
+    pub(super) fn floor_for_root(
+        &self,
+        node: NodeId,
+        lifetime: WorkspaceLifetime,
+    ) -> onnx_runtime_ep_api::WorkspaceTightFloor {
+        match self.uncertainty {
+            RetirementUncertainty::AllKnown => {}
+            RetirementUncertainty::OnlyRoot(current) if current == node => {}
+            _ => return onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        }
+        let mut floor = match lifetime {
+            WorkspaceLifetime::SessionPersistent => self.persistent,
+            WorkspaceLifetime::StepScoped => self.step,
+        };
+        floor.lifetime = lifetime;
+        onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor)
+    }
+}
+
 /// One canonical metadata collection shared by reservation/reporting and, next,
 /// execution-scope admission. Collecting does not publish a memo or own backing.
 pub(super) struct CollectedWorkspaceRequirements {
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
     pub(super) pending: Vec<PendingWorkspaceSite>,
+    pub(super) retirement: WorkspaceRetirementPlan,
 }
 
 impl CollectedWorkspaceRequirements {

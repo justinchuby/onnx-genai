@@ -639,6 +639,11 @@ impl Executor {
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
+            retirement_floor: self
+                .workspace_collection_memo
+                .as_ref()
+                .filter(|_| self.workspace_collection_valid_for_run)
+                .map(|memo| &memo.collected.retirement),
             executor: self.instance_id,
             ep: &ep,
             graph: &self.graph,
@@ -1782,6 +1787,7 @@ fn materialize_strided_inputs(
 /// order without ever borrowing `self` whole (which would collide with the
 /// resolved kernel's borrow of `self.cache`). No field is cloned.
 struct KernelDispatchContext<'a> {
+    retirement_floor: Option<&'a WorkspaceRetirementPlan>,
     executor: ExecutorInstanceId,
     ep: &'a Arc<dyn ExecutionProvider>,
     graph: &'a Graph,
@@ -2055,15 +2061,18 @@ impl KernelDispatchContext<'_> {
         } else {
             None
         };
+        let floor = match preparation {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => self
+                .retirement_floor
+                .map(|plan| plan.floor_for_root(node.id, minimum.requirement().lifetime))
+                .unwrap_or(onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved),
+            _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        };
         // A shared graph floor must come from the complete preparation scope;
         // the current kernel minimum alone cannot authorize retirement.
-        preparation.resolve_execution(
-            kernel,
-            views,
-            host,
-            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
-            |request| self.admit_kernel_workspace(node, workspace_planning, request),
-        )
+        preparation.resolve_execution(kernel, views, host, floor, |request| {
+            self.admit_kernel_workspace(node, workspace_planning, request)
+        })
     }
 
     fn admit_kernel_workspace(

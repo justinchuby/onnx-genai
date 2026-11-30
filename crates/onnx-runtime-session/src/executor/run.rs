@@ -181,6 +181,15 @@ impl Executor {
         });
         let bindings = self.bind_symbols(inputs, external)?;
         self.validate_required_inputs(inputs, external)?;
+        // Validate once per root Run, never scan the graph on the dispatch path.
+        // Child executors share a parent lane and cannot certify its outer floor.
+        self.workspace_collection_valid_for_run = self.parent_workspace_policy.is_none()
+            && self.workspace_collection_memo.is_some()
+            && self.workspace_collection_matches(
+                &bindings,
+                external,
+                self.ep.workspace_preparation_context().read(),
+            );
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
         let decode_memo_eligible = self.decode_memo_eligible(mode, nested)
@@ -483,6 +492,7 @@ impl Executor {
     }
 
     fn reset_run_state(&mut self) -> Result<()> {
+        self.workspace_collection_valid_for_run = false;
         self.restore_completed_workspaces();
         // Restore any parked handles before reusing storage, including after
         // unwinding out of execution. Input upload failures publish no loans.

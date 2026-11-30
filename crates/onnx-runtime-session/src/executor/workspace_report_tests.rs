@@ -373,6 +373,26 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
     assert_eq!(collected.step.capacity.minimum(), 24);
     assert_eq!(collected.persistent.capacity.minimum(), 0);
     assert_eq!(collected.pending.len(), 1);
+    let onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor) = collected
+        .retirement
+        .floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped)
+    else {
+        panic!("expected root floor")
+    };
+    assert_eq!(
+        floor,
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(24),
+            alignment: collected.step.alignment,
+            lifetime: WorkspaceLifetime::StepScoped,
+        }
+    );
+    assert!(matches!(
+        collected
+            .retirement
+            .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
     let pending = collected.pending.into_iter().next().unwrap();
     assert_eq!(pending.site.node, NodeId(1));
     assert!(pending.site.scope.is_empty());
@@ -424,6 +444,12 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
         .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
         .unwrap();
     assert_eq!(collected.pending.len(), 2);
+    assert!(matches!(
+        collected
+            .retirement
+            .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
     let root = collected
         .pending
         .iter()
@@ -540,4 +566,87 @@ fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_b
     drop(executor);
     pool.trim_idle(256).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn retirement_floor_uses_minima_and_never_discharge_unknown_children() {
+    let mut plan = WorkspaceRetirementPlan::default();
+    plan.record(
+        &[],
+        NodeId(0),
+        Some(WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(64, 512).unwrap(),
+            alignment: 32,
+            lifetime: WorkspaceLifetime::StepScoped,
+        }),
+    );
+    plan.record(&[], NodeId(1), None);
+    plan.record(&[], NodeId(1), None); // Several unresolved inputs are one site.
+    let onnx_runtime_ep_api::WorkspaceTightFloor::Known(floor) =
+        plan.floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped)
+    else {
+        panic!("sole live root should discharge its own uncertainty")
+    };
+    assert_eq!(
+        floor.capacity,
+        onnx_runtime_ep_api::CapacityRange::exact(64)
+    );
+    assert_eq!(floor.alignment, 32);
+    plan.record(&[(NodeId(1), "body".into())], NodeId(1), None);
+    assert!(matches!(
+        plan.floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
+}
+
+#[test]
+fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let axis = graph.create_symbol(Some("bounded_axis".into()));
+    graph.symbol_constraints.get_mut(&axis).unwrap().max = Some(8);
+    let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(axis)]);
+    graph.add_input(input);
+    for id in 0..2 {
+        let output =
+            graph.create_named_value(format!("output_{id}"), DataType::Float32, static_shape([3]));
+        let mut node = Node::new(
+            NodeId(id),
+            "OutputWorkspaceProbe",
+            if id == 0 { vec![Some(input)] } else { vec![] },
+            vec![output],
+        );
+        node.attributes
+            .insert("workspace_known".into(), Attribute::Int(1));
+        graph.insert_node(node);
+        graph.add_output(output);
+    }
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let context = executor.ep.workspace_preparation_context().read();
+    let collected = executor
+        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .unwrap();
+    assert!(matches!(
+        collected.report(),
+        WorkspacePreparationReport::Complete(_)
+    ));
+    assert_eq!(collected.step.capacity.minimum(), 24);
+    assert!(matches!(
+        collected
+            .retirement
+            .floor_for_root(NodeId(1), WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
+    assert!(matches!(
+        collected
+            .retirement
+            .floor_for_root(NodeId(0), WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Known(_)
+    ));
+    assert_eq!(books.used(Tier::Host), 0);
+    assert!(manager.snapshot().unwrap().allocations.is_empty());
+    drop(executor);
+    drop(base);
+    pool.trim_idle(256).unwrap();
 }

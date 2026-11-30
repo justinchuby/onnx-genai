@@ -685,22 +685,31 @@ impl Executor {
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> Result<Option<CollectedWorkspaceRequirements>> {
-        let stats = self.cache.stats();
-        if self.overridable_inputs.is_empty()
-            && let Some(memo) = &self.workspace_collection_memo
-            && memo.context == workspace_context
-            && &memo.symbols == symbols
-            && memo.output_bindings.matches(external)
-            && memo.growing_symbols == self.capture_growing_symbols
-            && memo.artifacts == self.artifact_config
-            && memo.kernel_misses == stats.misses
-            && memo.kernel_evictions == stats.evictions
-            && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
-        {
+        if self.workspace_collection_matches(symbols, external, workspace_context) {
             return Ok(None);
         }
         self.collect_workspace_requirements(symbols, external, workspace_context)
             .map(Some)
+    }
+
+    pub(super) fn workspace_collection_matches(
+        &self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> bool {
+        let stats = self.cache.stats();
+        self.overridable_inputs.is_empty()
+            && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
+                memo.context == workspace_context
+                    && &memo.symbols == symbols
+                    && memo.output_bindings.matches(external)
+                    && memo.growing_symbols == self.capture_growing_symbols
+                    && memo.artifacts == self.artifact_config
+                    && memo.kernel_misses == stats.misses
+                    && memo.kernel_evictions == stats.evictions
+                    && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
+            })
     }
 
     pub(super) fn publish_workspace_collection(
@@ -735,6 +744,7 @@ impl Executor {
         let mut peak_persistent = WorkspaceRequirement::NONE;
         let mut peak_step = WorkspaceRequirement::NONE;
         let mut pending = Vec::new();
+        let mut retirement = WorkspaceRetirementPlan::default();
 
         for pi in 0..self.plan.len() {
             let node_id = self.plan[pi].node_id;
@@ -766,10 +776,13 @@ impl Executor {
             }
             let mut input_shapes = Vec::with_capacity(planned_shapes.len());
             let mut deferred_shape = false;
+            let mut bounded_shape = false;
             for shape in planned_shapes {
                 match shape {
-                    PlannedInputShape::Exact(dims) | PlannedInputShape::Bounded { dims, .. } => {
-                        input_shapes.push(dims)
+                    PlannedInputShape::Exact(dims) => input_shapes.push(dims),
+                    PlannedInputShape::Bounded { dims, .. } => {
+                        bounded_shape = true;
+                        input_shapes.push(dims);
                     }
                     PlannedInputShape::Deferred(reason) => {
                         pending.push(PendingWorkspaceSite::input_shape(&[], node_id, reason));
@@ -778,6 +791,7 @@ impl Executor {
                 }
             }
             if deferred_shape {
+                retirement.record(&[], node_id, None);
                 continue;
             }
             // Preparation uses the same specialization binding as dispatch.
@@ -876,6 +890,7 @@ impl Executor {
             )? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
+                    retirement.record(&[], node_id, None);
                     pending.push(PendingWorkspaceSite::node(
                         &[],
                         node.id,
@@ -887,6 +902,7 @@ impl Executor {
                     continue;
                 }
             };
+            retirement.record(&[], node_id, (!bounded_shape).then_some(requirement));
             if requirement.capacity.is_empty() {
                 continue;
             }
@@ -908,22 +924,17 @@ impl Executor {
             })
             .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
             .collect::<Vec<_>>();
-        for (scope, child) in child_graphs {
-            self.collect_nested_workspace_requirement(
-                child,
-                symbols,
-                &scope,
-                &mut peak_persistent,
-                &mut peak_step,
-                &mut pending,
-            )?;
-        }
-
-        Ok(CollectedWorkspaceRequirements {
+        let mut collected = CollectedWorkspaceRequirements {
             persistent: peak_persistent,
             step: peak_step,
             pending,
-        })
+            retirement,
+        };
+        for (scope, child) in child_graphs {
+            self.collect_nested_workspace_requirement(child, symbols, &scope, &mut collected)?;
+        }
+
+        Ok(collected)
     }
 
     fn reserve_prepared_workspaces(
@@ -1025,9 +1036,7 @@ impl Executor {
         graph: &Graph,
         symbols: &HashMap<SymbolId, usize>,
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
-        peak_persistent: &mut WorkspaceRequirement,
-        peak_step: &mut WorkspaceRequirement,
-        pending: &mut Vec<PendingWorkspaceSite>,
+        collected: &mut CollectedWorkspaceRequirements,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -1054,7 +1063,8 @@ impl Executor {
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
-                pending.push(PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type)));
+                collected.retirement.record(scope, node_id, None);
+                collected.pending.push(PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type)));
                 continue;
             };
             let mut kernel = if graph_kernel {
@@ -1112,7 +1122,8 @@ impl Executor {
             let requirement = match kernel.workspace_requirement(&metadata, &output_metadata)? {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(PendingWorkspaceSite::node(
+                    collected.retirement.record(scope, node_id, None);
+                    collected.pending.push(PendingWorkspaceSite::node(
                         scope,
                         node.id,
                         format!(
@@ -1123,12 +1134,15 @@ impl Executor {
                     continue;
                 }
             };
+            collected
+                .retirement
+                .record(scope, node_id, Some(requirement));
             if requirement.capacity.is_empty() {
                 continue;
             }
             let peak = match requirement.lifetime {
-                WorkspaceLifetime::SessionPersistent => &mut *peak_persistent,
-                WorkspaceLifetime::StepScoped => &mut *peak_step,
+                WorkspaceLifetime::SessionPersistent => &mut collected.persistent,
+                WorkspaceLifetime::StepScoped => &mut collected.step,
             };
             merge_workspace_peak(peak, requirement);
         }
@@ -1138,14 +1152,7 @@ impl Executor {
             }
             let mut child_scope = scope.to_vec();
             child_scope.push((*node_id, attribute.clone()));
-            self.collect_nested_workspace_requirement(
-                child,
-                symbols,
-                &child_scope,
-                peak_persistent,
-                peak_step,
-                pending,
-            )?;
+            self.collect_nested_workspace_requirement(child, symbols, &child_scope, collected)?;
         }
         Ok(())
     }
