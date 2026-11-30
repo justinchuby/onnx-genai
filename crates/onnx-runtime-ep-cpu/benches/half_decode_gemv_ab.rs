@@ -5,9 +5,9 @@
 //! prepares benchmark-owned workspace outside timing. Timed calls go through
 //! `common::PreparedKernel` live refinement + `Kernel::execute_with_workspace`,
 //! including dispatch and output narrowing. This is a kernel adapter interval,
-//! not governed admission or a complete Session run.
+//! not Session workspace admission or a complete Session run.
 //!
-//! Three arms, all reachable from one build by environment alone:
+//! Requested x86 comparison arms, subject to the dispatch gates below:
 //!
 //! | arm | how | route |
 //! |---|---|---|
@@ -15,12 +15,14 @@
 //! | fused GEBP | `ONNX_GENAI_CPU_MM_HALF_GEMV=0` | widen `B` into packed L1 panels (the prefill kernel) |
 //! | blocked | `ONNX_GENAI_CPU_MM_HALF_GEMV=0 ONNX_GENAI_CPU_MM_HALF_GEBP=0` | the row-blocked half GEMM |
 //!
-//! Note that **neither** single-knob arm is the default: with no environment
-//! set, the shipped routing picks per shape -- GEMV below
-//! `HALF_PREFILL_GEBP_MIN_WEIGHT`, fused GEBP at or above it -- so an unset run
-//! is a fourth, *shipped* arm that agrees with the GEMV column on small
-//! weights and with the GEBP column on large ones. The output digest is what
-//! says which one it took.
+//! On x86 hosts meeting the SIMD GEMV gates, the shipped unbatched M=1 route
+//! uses GEMV across weight sizes; the old weight-based divert was retired.
+//! Disabling only GEBP therefore does not create a distinct default arm.
+//! These knobs request alternatives rather than proving an executed route:
+//! native AVX-512 BF16 retains priority after GEMV declines, while GEBP still
+//! has its own size/ISA gate. Apple-specific paths are not selected by these
+//! x86 knobs. Verify actual dispatch before interpreting an A/B comparison;
+//! the output digest is numerical evidence, not route identity.
 //!
 //! Decode is bandwidth-bound, not flop-bound: at `M == 1` every weight element
 //! is touched exactly once, so the figure of merit is **GB/s of weight read**,

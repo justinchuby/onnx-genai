@@ -5,15 +5,21 @@
 //! prepares benchmark-owned workspace outside timing. Timed calls go through
 //! `common::PreparedKernel` live refinement + `Kernel::execute_with_workspace`,
 //! including dispatch and output narrowing. This is a kernel adapter interval,
-//! not governed admission or a complete Session run.
+//! not Session workspace admission or a complete Session run.
 //!
-//! Two arms, selected by environment so one build measures both (no
-//! cross-build comparison, no rebuild between arms):
+//! Requested x86 comparison configurations in one build; the actual route
+//! still depends on the precedence and capability gates below:
 //!
 //! | arm | how | route |
 //! |---|---|---|
 //! | fused GEBP | default | widen `B` straight into the packed L1 panel, one pass over the weight |
 //! | blocked | `ONNX_GENAI_CPU_MM_HALF_GEBP=0` | the previous row-blocked half GEMM |
+//!
+//! These are requested x86 comparison arms, not unconditional route labels.
+//! M=1 decode keeps its earlier GEMV path; native AVX-512 BF16 and eligible
+//! widened MLAS SGEMM retain their priority, and GEBP has a size/ISA gate.
+//! Other platforms can select their own backend paths. Establish actual
+//! dispatch before treating the flag values as GEBP-versus-blocked evidence.
 //!
 //! The blocked route splits only over rows of C and re-widens/re-packs the
 //! whole weight per row block, so its weight traffic scales with `m`; the
@@ -31,9 +37,10 @@
 //!
 //! Conformance is reported per row as `max_rel`: the largest relative
 //! deviation from the same GEMM run in `f32` on the *same* (already narrowed)
-//! operand values, through the same production kernel. The two arms sum in
-//! different orders, so their digests differ by design; what must hold is that
-//! each stays at half-precision rounding distance from the f32 result, and the
+//! operand values, through the same production kernel. Different reduction
+//! recipes can produce different digests; equality or inequality alone cannot
+//! identify the executed route. Each must stay at half-precision rounding
+//! distance from the f32 result, and the
 //! `f32` control rows must read exactly `0`.
 //!
 //! Run with:
