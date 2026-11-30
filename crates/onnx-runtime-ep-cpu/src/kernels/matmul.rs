@@ -30,10 +30,10 @@ pub(crate) mod wide;
 #[path = "matmul/dense_workspace.rs"]
 pub(super) mod dense_workspace;
 
-#[path = "matmul/half_operation.rs"]
-pub(super) mod half_operation;
 #[path = "matmul/half_workspace.rs"]
 mod half_workspace;
+#[path = "matmul/operation.rs"]
+pub(super) mod operation;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -2897,7 +2897,7 @@ pub(super) fn untransposed_f16_decode(
             b.device
         )));
     }
-    if !half_operation::apple_decode_metadata(a, b, k, n) {
+    if !operation::apple_decode_metadata(a, b, k, n) {
         return Ok(None);
     }
     let activation = prepack.dense(0, a)?;
@@ -2932,9 +2932,7 @@ impl Kernel for MatMulKernel {
             if super::matmul::wide::metadata_required(inputs, outputs) || half_metadata(inputs) {
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred
             } else {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
-                )
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(f32_metadata_requirement(inputs)?)
             },
         )
     }
@@ -2949,11 +2947,9 @@ impl Kernel for MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
-        } else if half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none() {
-            onnx_runtime_ep_api::WorkspaceRequirement::NONE
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-            self.half_plan(inputs, &geom, CpuBackend::auto_detect())?
+            self.operation_plan(inputs, &geom, CpuBackend::auto_detect())?
                 .requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
@@ -2967,7 +2963,8 @@ impl Kernel for MatMulKernel {
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<()> {
-        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, workspace)
+        self.execute_with_workspace_usage(inputs, outputs, workspace)
+            .map(|_| ())
     }
 
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
@@ -2985,7 +2982,8 @@ impl Kernel for MatMulKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, None)
+        self.execute_with_workspace_usage(inputs, outputs, None)
+            .map(|_| ())
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -3027,6 +3025,7 @@ impl MatMulKernel {
         b: &DenseOperand<'_>,
         b_shape: &[usize],
         output: &mut [f32],
+        execution: &mut operation::BoundOperation<'_, '_>,
     ) -> Result<()> {
         self.execute_prepared_operands_with_backend(
             a,
@@ -3034,6 +3033,7 @@ impl MatMulKernel {
             b,
             b_shape,
             output,
+            execution,
             CpuBackend::auto_detect(),
         )
     }
@@ -3045,6 +3045,7 @@ impl MatMulKernel {
         b: &DenseOperand<'_>,
         b_shape: &[usize],
         output: &mut [f32],
+        execution: &mut operation::BoundOperation<'_, '_>,
         backend: CpuBackend,
     ) -> Result<()> {
         for (name, values, shape) in [("A", a, a_shape), ("B", b, b_shape)] {
@@ -3070,22 +3071,60 @@ impl MatMulKernel {
             backend,
             Some(&self.prepack),
             output,
+            execution,
         )
     }
 
-    fn half_plan(
+    #[cfg(test)]
+    fn execute_prepared_fixture(
+        &self,
+        a: &DenseOperand<'_>,
+        a_shape: &[usize],
+        b: &DenseOperand<'_>,
+        b_shape: &[usize],
+        output: &mut [f32],
+    ) -> Result<()> {
+        self.execute_prepared_fixture_with_backend(
+            a,
+            a_shape,
+            b,
+            b_shape,
+            output,
+            CpuBackend::auto_detect(),
+        )
+    }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_prepared_fixture_with_backend(
+        &self,
+        a: &DenseOperand<'_>,
+        a_shape: &[usize],
+        b: &DenseOperand<'_>,
+        b_shape: &[usize],
+        output: &mut [f32],
+        backend: CpuBackend,
+    ) -> Result<()> {
+        let plan = operation::OperationPlan::f32_shapes(a_shape, b_shape, backend)?;
+        with_operation_fixture(&plan, |execution| {
+            self.execute_prepared_operands_with_backend(
+                a, a_shape, b, b_shape, output, execution, backend,
+            )
+        })
+    }
+    fn operation_plan(
         &self,
         inputs: &[TensorView],
         geom: &MatMulGeometry,
         backend: CpuBackend,
-    ) -> Result<half_operation::OperationPlan> {
-        half_operation::OperationPlan::projection(
+    ) -> Result<operation::OperationPlan> {
+        operation::OperationPlan::projection(
             &inputs[0],
             &inputs[1],
             geom,
             backend,
-            half_operation::DecodeRoutes::RowsOrVectors,
+            operation::DecodeRoutes::RowsOrVectors,
             self.prepack.constant_inputs[1],
+            false,
         )
     }
     #[cfg(test)]
@@ -3100,9 +3139,9 @@ impl MatMulKernel {
             wide::workspace(inputs, outputs, true)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-            self.half_plan(inputs, &geom, backend)?.requirement()
+            self.operation_plan(inputs, &geom, backend)?.requirement()
         };
-        let mut backing = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+        let mut backing = vec![0u128; (requirement.capacity.preferred() as usize).div_ceil(16)];
         let workspace = (!backing.is_empty()).then(|| {
             onnx_runtime_ep_api::WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
@@ -3110,28 +3149,42 @@ impl MatMulKernel {
             )
         });
         self.run_with_backend(inputs, outputs, || backend, workspace)
+            .map(|_| ())
     }
 
+    /// Capacity of the operation phase actually selected by this dispatch.
+    /// Decode/cache exits consume no phase; wide arithmetic keeps separate
+    /// attribution. Returning the existing plan avoids duplicate planning.
+    pub(super) fn execute_with_workspace_usage(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> Result<Option<usize>> {
+        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, workspace)
+    }
     fn run_with_backend(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         backend: impl FnOnce() -> CpuBackend,
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         if super::matmul::wide::required(inputs, outputs) {
-            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace);
+            return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace)
+                .map(|_| None);
         }
 
         // F64 consumes the original views and never chooses a widened/half
         // backend. Preserve that short circuit without an eager config query.
         let backend = backend();
         let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-        let half_plan = self.half_plan(inputs, &geom, backend)?;
+        let operation_plan = self.operation_plan(inputs, &geom, backend)?;
         // SAFETY: the executor lends complete exclusive Host workspace, disjoint
         // from all views, for this blocking operation and its serial batches.
-        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+        let mut execution = unsafe { operation_plan.bind(workspace) }?;
+        let phase_bytes = operation_plan.selected_bytes(workspace);
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (numel(&geom.batch_shape) as u64)
                 .saturating_mul(geom.m as u64)
@@ -3168,7 +3221,7 @@ impl MatMulKernel {
                     geom.k,
                     geom.n,
                 );
-                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
             }
             // Column-major B[K,N] with strides [1, K]: memory is already
             // B^T[N,K] row-major — exactly what the GEMV expects. Use the raw
@@ -3198,7 +3251,7 @@ impl MatMulKernel {
                     geom.k,
                     geom.n,
                 );
-                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
             }
         }
 
@@ -3210,7 +3263,7 @@ impl MatMulKernel {
             && let Some(result) =
                 untransposed_f16_decode(&self.prepack, &inputs[0], &inputs[1], geom.k, geom.n)?
         {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
         }
 
         // x86 16-bit storage GEMV: the mirror of the Accelerate path above.
@@ -3256,7 +3309,7 @@ impl MatMulKernel {
         // GEMV and its only other destination is the row-blocked GEMM.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Some(result) = try_half_decode_gemv(&self.prepack, &inputs[0], &inputs[1], &geom)? {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
         }
 
         // f16 prefill through MLAS SGEMM on a once-widened, once-packed B.
@@ -3274,17 +3327,22 @@ impl MatMulKernel {
                 geom.n,
             )?
         {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
         }
 
         // Dedicated half-precision path: contiguous f16/bf16 operands stay in
         // 16-bit storage and are packed in cache-sized panels for f32
         // accumulation. Bf16 may use the runtime-gated AVX-512 BF16 kernel;
         // every other host uses the portable blocked implementation.
-        if let Some(result) =
-            try_matmul_half(&inputs[0], &inputs[1], &geom, backend, half_tile.as_mut())?
-        {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result);
+        if let Some(result) = try_matmul_half(
+            &inputs[0],
+            &inputs[1],
+            &geom,
+            backend,
+            execution.half_tile(),
+        )? {
+            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result)
+                .map(|_| Some(phase_bytes));
         }
 
         // Non-contiguous f16 weight rescue: when B is a constant Float16 weight
@@ -3334,7 +3392,7 @@ impl MatMulKernel {
                 geom.batch_shape.is_empty() || geom.batch_shape.iter().all(|&d| d == 1);
 
             if !out.is_empty() && geom.k > 0 {
-                let tile=half_tile.as_mut().ok_or_else(|| EpError::KernelFailed("half MatMul constant-layout rescue needs its prepared fallback lane; prepare and bind operation workspace before dispatch".into()))?;
+                let tile=execution.half_tile().ok_or_else(|| EpError::KernelFailed("half MatMul constant-layout rescue needs its prepared fallback lane; prepare and bind operation workspace before dispatch".into()))?;
                 {
                     if is_column_major && trivial_batch {
                         // B is column-major [K,N]: memory is row-major B^T[N,K].
@@ -3375,7 +3433,8 @@ impl MatMulKernel {
                     }
                 }
             }
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &out);
+            return write_dense_f32_narrow("MatMul", &mut outputs[0], &out)
+                .map(|_| Some(phase_bytes));
         }
 
         // Direct f32 output fast path: when the output is a contiguous Float32
@@ -3402,7 +3461,7 @@ impl MatMulKernel {
             // A zero-sized result writes nothing; return before forming a slice
             // from a possibly-dangling zero-length output pointer.
             if numel == 0 {
-                return Ok(());
+                return Ok(Some(0));
             }
             let ptr = out.data_ptr_mut::<f32>();
             // SAFETY: the eligibility check proved `out` is a CPU, Float32,
@@ -3421,7 +3480,9 @@ impl MatMulKernel {
                 backend,
                 &self.prepack,
                 out_slice,
-            );
+                &mut execution,
+            )
+            .map(|_| Some(phase_bytes));
         }
 
         let out = matmul_dense_prepacked_with_backend(
@@ -3429,13 +3490,13 @@ impl MatMulKernel {
             &inputs[1],
             &self.prepack,
             backend,
-            half_tile.as_mut(),
+            &mut execution,
         )?;
         // If either operand was 1-D, the corresponding size-1 axis is squeezed
         // out of the result; the narrowing writer uses the output view's own
         // shape and dtype (f32/f16/bf16/f64), so the buffer matches element for
         // element and rounds to the requested precision.
-        write_dense_f32_narrow("MatMul", &mut outputs[0], &out)
+        write_dense_f32_narrow("MatMul", &mut outputs[0], &out).map(|_| Some(phase_bytes))
     }
 }
 
@@ -3754,13 +3815,13 @@ fn try_matmul_half(
     backend: CpuBackend,
     tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
 ) -> Result<Option<Vec<f32>>> {
-    let format = match half_operation::select_dense(a, b, geom, backend) {
-        half_operation::DenseSelection::NotHalf => return Ok(None),
-        half_operation::DenseSelection::Widened => {
+    let format = match operation::select_dense(a, b, geom, backend) {
+        operation::DenseSelection::NotHalf => return Ok(None),
+        operation::DenseSelection::Widened => {
             count_half_yielded_to_widened();
             return Ok(None);
         }
-        half_operation::DenseSelection::Half(format) => format,
+        operation::DenseSelection::Half(format) => format,
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = format;
@@ -4175,7 +4236,7 @@ pub(crate) fn try_half_decode_gemv(
     geom: &MatMulGeometry,
 ) -> Result<Option<Vec<f32>>> {
     let (k, n) = (geom.k, geom.n);
-    let Some(format) = half_operation::x86_decode_format(a, b, geom) else {
+    let Some(format) = operation::x86_decode_format(a, b, geom) else {
         return Ok(None);
     };
     b.validate()?;
@@ -4218,26 +4279,39 @@ pub(crate) fn try_half_decode_gemv(
 pub(crate) fn matmul_dense(
     a: &TensorView,
     b: &TensorView,
-    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(a, b, &geom, CpuBackend::auto_detect(), tile)? {
+    if let Some(result) = try_matmul_half(
+        a,
+        b,
+        &geom,
+        CpuBackend::auto_detect(),
+        execution.half_tile(),
+    )? {
         return Ok(result);
     }
     let a_dense = to_dense_f32_widen("MatMul", a)?;
     let b_dense = to_dense_f32_widen("MatMul", b)?;
     #[cfg(feature = "mlas")]
     let b_dense = b_dense.into();
-    matmul_dense_impl_with_geom(a_dense, b_dense, &geom, CpuBackend::auto_detect(), None)
+    matmul_dense_impl_with_geom(
+        a_dense,
+        b_dense,
+        &geom,
+        CpuBackend::auto_detect(),
+        None,
+        execution,
+    )
 }
 
 pub(crate) fn matmul_dense_prepacked(
     a: &TensorView,
     b: &TensorView,
     prepack: &MatMulPrepack,
-    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<Vec<f32>> {
-    matmul_dense_prepacked_with_backend(a, b, prepack, CpuBackend::auto_detect(), tile)
+    matmul_dense_prepacked_with_backend(a, b, prepack, CpuBackend::auto_detect(), execution)
 }
 
 /// Compute `MatMul(A, B)` into the complete caller-supplied output buffer,
@@ -4247,6 +4321,7 @@ pub(crate) fn matmul_dense_prepacked_into(
     b: &TensorView,
     prepack: &MatMulPrepack,
     out: &mut [f32],
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
     if out.len() != geom.result_len {
@@ -4261,7 +4336,15 @@ pub(crate) fn matmul_dense_prepacked_into(
         validate_f32_widen_input("MatMul prepared B", b)?;
         return Ok(());
     }
-    matmul_prepacked_into(a, b, &geom, CpuBackend::auto_detect(), prepack, out)
+    matmul_prepacked_into(
+        a,
+        b,
+        &geom,
+        CpuBackend::auto_detect(),
+        prepack,
+        out,
+        execution,
+    )
 }
 
 fn matmul_dense_prepacked_with_backend(
@@ -4269,16 +4352,16 @@ fn matmul_dense_prepacked_with_backend(
     b: &TensorView,
     prepack: &MatMulPrepack,
     backend: CpuBackend,
-    tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(a, b, &geom, backend, tile)? {
+    if let Some(result) = try_matmul_half(a, b, &geom, backend, execution.half_tile())? {
         return Ok(result);
     }
     validate_f32_widen_input("MatMul prepared A", a)?;
     validate_f32_widen_input("MatMul prepared B", b)?;
     let mut out = vec![0.; geom.result_len];
-    matmul_prepacked_into(a, b, &geom, backend, prepack, &mut out)?;
+    matmul_prepacked_into(a, b, &geom, backend, prepack, &mut out, execution)?;
     Ok(out)
 }
 
@@ -4289,6 +4372,7 @@ fn matmul_prepacked_into(
     backend: CpuBackend,
     prepack: &MatMulPrepack,
     out: &mut [f32],
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
     if out.len() != geom.result_len {
         return Err(EpError::KernelFailed(format!(
@@ -4341,6 +4425,7 @@ fn matmul_prepacked_into(
         backend,
         Some(prepack),
         out,
+        execution,
     )
 }
 
@@ -4353,13 +4438,22 @@ fn matmul_dense_impl_with_geom(
     geom: &MatMulGeometry,
     backend: CpuBackend,
     prepack: Option<&MatMulPrepack>,
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<Vec<f32>> {
     let mut out = vec![0.0f32; geom.result_len];
     #[cfg(feature = "mlas")]
     let b = &b_dense;
     #[cfg(not(feature = "mlas"))]
     let b = b_dense.as_ref();
-    matmul_dense_into_with_backend(a_dense.as_ref(), b, geom, backend, prepack, &mut out)?;
+    matmul_dense_into_with_backend(
+        a_dense.as_ref(),
+        b,
+        geom,
+        backend,
+        prepack,
+        &mut out,
+        execution,
+    )?;
     Ok(out)
 }
 
@@ -4491,6 +4585,7 @@ fn matmul_dense_into_with_backend(
     backend: CpuBackend,
     prepack: Option<&MatMulPrepack>,
     out: &mut [f32],
+    execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
     #[cfg(feature = "mlas")]
     let b_dense = b_operand.as_ref();
@@ -4566,10 +4661,10 @@ fn matmul_dense_into_with_backend(
         if let Some(packed_b) = &packed_b {
             gemm_packed(a_dense, packed_b.payload(), out, m, k, n)?;
         } else {
-            gemm_with_backend(backend, a_dense, b_dense, out, m, k, n)?;
+            execution.run_f32(a_dense, b_dense, out)?;
         }
         #[cfg(not(feature = "mlas"))]
-        gemm_with_backend(backend, a_dense, b_dense, out, m, k, n)?;
+        execution.run_f32(a_dense, b_dense, out)?;
     } else {
         let mut bidx = vec![0usize; geom.batch_shape.len()];
         let mut b_out = 0usize;
@@ -4582,26 +4677,10 @@ fn matmul_dense_into_with_backend(
             if let Some(packed_b) = &packed_b {
                 gemm_packed(a_tile, packed_b.payload(), c_tile, m, k, n)?;
             } else {
-                gemm_with_backend(
-                    backend,
-                    a_tile,
-                    &b_dense[b_off..b_off + b_mat],
-                    c_tile,
-                    m,
-                    k,
-                    n,
-                )?;
+                execution.run_f32(a_tile, &b_dense[b_off..b_off + b_mat], c_tile)?;
             }
             #[cfg(not(feature = "mlas"))]
-            gemm_with_backend(
-                backend,
-                a_tile,
-                &b_dense[b_off..b_off + b_mat],
-                c_tile,
-                m,
-                k,
-                n,
-            )?;
+            execution.run_f32(a_tile, &b_dense[b_off..b_off + b_mat], c_tile)?;
             b_out += 1;
             if !next_index(&geom.batch_shape, &mut bidx) {
                 break;
@@ -4626,6 +4705,25 @@ fn broadcast_offset(bidx: &[usize], batch: &[usize], batch_strides: &[i64]) -> u
     off as usize
 }
 
+pub(super) fn f32_metadata_requirement(
+    inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+) -> Result<onnx_runtime_ep_api::WorkspaceRequirement> {
+    let [a, b] = inputs else {
+        return Err(EpError::KernelFailed(
+            "MatMul workspace requires exactly A and B metadata; supply both operand shapes".into(),
+        ));
+    };
+    if !a.present || !b.present {
+        return Err(EpError::KernelFailed(
+            "MatMul workspace requires present A and B metadata; bind both operands".into(),
+        ));
+    }
+    Ok(
+        operation::OperationPlan::f32_shapes(a.shape, b.shape, CpuBackend::auto_detect())?
+            .requirement(),
+    )
+}
+
 pub(super) fn half_metadata(inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>]) -> bool {
     inputs
         .first()
@@ -4633,14 +4731,14 @@ pub(super) fn half_metadata(inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>]) 
         .is_some_and(|(a, b)| half_storage_format(a.dtype, b.dtype).is_some())
 }
 #[cfg(test)]
-fn with_half_fixture<T>(
-    plan: &half_operation::OperationPlan,
-    run: impl FnOnce(Option<&mut half_workspace::BoundTile<'_, '_>>) -> Result<T>,
+fn with_operation_fixture<T>(
+    plan: &operation::OperationPlan,
+    run: impl FnOnce(&mut operation::BoundOperation<'_, '_>) -> Result<T>,
 ) -> Result<T> {
     let requirement = plan.requirement();
     let mut backing = vec![
         std::mem::MaybeUninit::<u128>::uninit();
-        (requirement.capacity.minimum() as usize).div_ceil(16)
+        (requirement.capacity.preferred() as usize).div_ceil(16)
     ];
     let workspace = (!backing.is_empty()).then(|| {
         onnx_runtime_ep_api::WorkspaceView::new(
@@ -4651,7 +4749,7 @@ fn with_half_fixture<T>(
     // SAFETY: explicit fixture-owned aligned backing is exclusive until the
     // blocking callback returns; no borrowed tile can escape this operation.
     let mut tile = unsafe { plan.bind(workspace) }?;
-    run(tile.as_mut())
+    run(&mut tile)
 }
 #[cfg(test)]
 fn try_matmul_half_fixture(
@@ -4660,15 +4758,20 @@ fn try_matmul_half_fixture(
     geom: &MatMulGeometry,
     backend: CpuBackend,
 ) -> Result<Option<Vec<f32>>> {
-    let plan = half_operation::OperationPlan::dense(a, b, geom, backend)?;
-    with_half_fixture(&plan, |tile| try_matmul_half(a, b, geom, backend, tile))
+    let plan = operation::OperationPlan::dense(a, b, geom, backend)?;
+    with_operation_fixture(&plan, |tile| {
+        try_matmul_half(a, b, geom, backend, tile.half_tile())
+    })
 }
 #[cfg(test)]
 fn matmul_dense_fixture(a: &TensorView, b: &TensorView) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    let plan = half_operation::OperationPlan::dense(a, b, &geom, CpuBackend::auto_detect())?;
-    with_half_fixture(&plan, |tile| matmul_dense(a, b, tile))
+    let plan = operation::OperationPlan::dense(a, b, &geom, CpuBackend::auto_detect())?;
+    with_operation_fixture(&plan, |tile| matmul_dense(a, b, tile))
 }
+#[cfg(test)]
+#[path = "matmul/operation_tests.rs"]
+mod operation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5042,7 +5145,7 @@ mod tests {
         };
         let mut integrated = [73.; 4];
         kernel
-            .execute_prepared_operands_with_backend(
+            .execute_prepared_fixture_with_backend(
                 &DenseOperand::borrowed(&[0.25; 6]),
                 &[2, 3],
                 &second,
@@ -5119,14 +5222,18 @@ mod tests {
         let weight = Owned::f32(&[3, 2], &[0.5; 6]);
         let geometry = matmul_geometry(&a.view(), &weight.view()).unwrap();
         let mut output = [0.; 4];
-        matmul_dense_into_with_backend(
-            &[0.25; 6],
-            &b,
-            &geometry,
-            CpuBackend::Mlas,
-            Some(&prepack),
-            &mut output,
-        )
+        let plan = operation::OperationPlan::f32(&geometry, CpuBackend::Mlas).unwrap();
+        with_operation_fixture(&plan, |execution| {
+            matmul_dense_into_with_backend(
+                &[0.25; 6],
+                &b,
+                &geometry,
+                CpuBackend::Mlas,
+                Some(&prepack),
+                &mut output,
+                execution,
+            )
+        })
         .unwrap();
         assert_eq!(output, [0.375; 4]);
         assert_eq!(prepack.weights.packed_b.stats(), (0, 0));
@@ -6345,7 +6452,7 @@ mod tests {
             let before = (books.claims(), books.releases());
             let mut output = vec![73.; 45];
             kernel
-                .execute_prepared_operands_with_backend(
+                .execute_prepared_fixture_with_backend(
                     &a,
                     &[5, 17],
                     &scratch,
@@ -6370,7 +6477,7 @@ mod tests {
             assert_eq!(second.scratch_bytes(), Some(0));
             for (b, expected) in [(&first, 17.), (&second, 34.)] {
                 kernel
-                    .execute_prepared_operands_with_backend(
+                    .execute_prepared_fixture_with_backend(
                         &a,
                         &[5, 17],
                         b,
@@ -6400,7 +6507,7 @@ mod tests {
                         entered.wait();
                         for _ in 0..64 {
                             kernel
-                                .execute_prepared_operands_with_backend(
+                                .execute_prepared_fixture_with_backend(
                                     a,
                                     &[5, 17],
                                     b,
@@ -6429,7 +6536,7 @@ mod tests {
                 "both active converted payloads keep their grants after cache eviction"
             );
             kernel
-                .execute_prepared_operands_with_backend(
+                .execute_prepared_fixture_with_backend(
                     &a,
                     &[5, 17],
                     &first,
@@ -6448,7 +6555,7 @@ mod tests {
             assert_eq!(books.used(Tier::Host), 0);
             let rebuilt = kernel.prepare_operand(1, &view2).unwrap();
             kernel
-                .execute_prepared_operands_with_backend(
+                .execute_prepared_fixture_with_backend(
                     &a,
                     &[5, 17],
                     &rebuilt,
@@ -6478,10 +6585,10 @@ mod tests {
         let b = DenseOperand::borrowed(&[1.; 153]);
         let calls = (books.claims(), books.releases());
         kernel
-            .execute_prepared_operands(&empty, &[0, 5, 17], &b, &[1, 17, 9], &mut [])
+            .execute_prepared_fixture(&empty, &[0, 5, 17], &b, &[1, 17, 9], &mut [])
             .unwrap();
         kernel
-            .execute_prepared_operands(
+            .execute_prepared_fixture(
                 &empty,
                 &[0, usize::MAX, usize::MAX],
                 &empty,
@@ -6491,7 +6598,7 @@ mod tests {
             .unwrap();
         let mut output = [73.; 10];
         kernel
-            .execute_prepared_operands(&empty, &[5, 0], &empty, &[0, 2], &mut output)
+            .execute_prepared_fixture(&empty, &[5, 0], &empty, &[0, 2], &mut output)
             .unwrap();
         assert_eq!(output, [0.; 10]);
         assert_eq!(
@@ -6502,13 +6609,23 @@ mod tests {
         let a = DenseOperand::borrowed(&[1.; 3]);
         let right = DenseOperand::borrowed(&[1.; 6]);
         let mut output = [73.; 2];
+        let validation_plan = operation::OperationPlan::EMPTY;
+        // SAFETY: this empty validation capability has no backing or aliases.
+        let mut validation_only = unsafe { validation_plan.bind(None) }.unwrap();
         for (a_shape, b_shape) in [
             (&[2, 3][..], &[3, 2][..]),
             (&[usize::MAX, 2][..], &[2, 1][..]),
             (&[usize::MAX / 4, 1][..], &[1, 2][..]),
         ] {
             let error = kernel
-                .execute_prepared_operands(&a, a_shape, &right, b_shape, &mut output)
+                .execute_prepared_operands(
+                    &a,
+                    a_shape,
+                    &right,
+                    b_shape,
+                    &mut output,
+                    &mut validation_only,
+                )
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -6520,7 +6637,14 @@ mod tests {
             assert_eq!(output, [73.; 2]);
         }
         let error = kernel
-            .execute_prepared_operands(&a, &[1, 3], &right, &[3, 2], &mut [73.])
+            .execute_prepared_operands(
+                &a,
+                &[1, 3],
+                &right,
+                &[3, 2],
+                &mut [73.],
+                &mut validation_only,
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -8643,13 +8767,17 @@ mod tests {
                 let b_dense = to_dense_f32_widen("MatMul", &bv).unwrap();
                 #[cfg(feature = "mlas")]
                 let b_dense = b_dense.into();
-                let out = matmul_dense_impl_with_geom(
-                    a_dense,
-                    b_dense,
-                    &geom,
-                    CpuBackend::auto_detect(),
-                    None,
-                )
+                let plan = operation::OperationPlan::f32(&geom, CpuBackend::auto_detect()).unwrap();
+                let out = with_operation_fixture(&plan, |execution| {
+                    matmul_dense_impl_with_geom(
+                        a_dense,
+                        b_dense,
+                        &geom,
+                        CpuBackend::auto_detect(),
+                        None,
+                        execution,
+                    )
+                })
                 .unwrap();
                 std::hint::black_box(&out);
             });

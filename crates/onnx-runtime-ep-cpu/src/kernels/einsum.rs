@@ -24,7 +24,11 @@ use onnx_runtime_ir::{
 };
 use rayon::prelude::*;
 
-use super::{check_arity, matmul::MatMulKernel, to_dense_bytes, write_dense_bytes};
+use super::{
+    check_arity,
+    matmul::{MatMulKernel, operation::OperationPlan},
+    to_dense_bytes, write_dense_bytes,
+};
 #[cfg(test)]
 use crate::CpuCacheRetention;
 use crate::CpuMemoryResources;
@@ -142,8 +146,17 @@ mod concurrency_probe {
     static ARMED_GENERATION: AtomicU64 = AtomicU64::new(0);
     static STATE: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
 
+    /// Observe serialized callers, or force two entries to prove that the
+    /// probe can detect overlap when its caller's contract permits it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ConcurrencyProbeMode {
+        Observe,
+        Rendezvous,
+    }
+
     struct State {
         generation: u64,
+        mode: ConcurrencyProbeMode,
         route: Option<usize>,
         arrivals: usize,
         released: bool,
@@ -157,6 +170,7 @@ mod concurrency_probe {
             (
                 Mutex::new(State {
                     generation: 0,
+                    mode: ConcurrencyProbeMode::Observe,
                     route: None,
                     arrivals: 0,
                     released: true,
@@ -190,13 +204,20 @@ mod concurrency_probe {
 
             let (_, ready) = shared();
             let mut state = lock_state();
-            if state.generation != generation || state.route != Some(route) || state.released {
+            if state.generation != generation
+                || state.route != Some(route)
+                || (state.mode == ConcurrencyProbeMode::Rendezvous && state.released)
+            {
                 return None;
             }
             state.active[route] += 1;
             state.max[route] = state.max[route].max(state.active[route]);
             state.arrivals += 1;
             ready.notify_all();
+            if state.mode == ConcurrencyProbeMode::Observe {
+                state.completed = true;
+                return Some(Self { generation, route });
+            }
             if state.arrivals >= 2 {
                 state.completed = true;
                 state.released = true;
@@ -236,7 +257,7 @@ mod concurrency_probe {
     }
 
     #[doc(hidden)]
-    pub fn begin(route: usize) -> u64 {
+    pub fn begin(route: usize, mode: ConcurrencyProbeMode) -> u64 {
         ARMED_GENERATION.store(0, Ordering::Release);
         let (_, ready) = shared();
         let mut state = lock_state();
@@ -244,6 +265,7 @@ mod concurrency_probe {
         state.released = true;
         ready.notify_all();
         state.generation = state.generation.wrapping_add(1).max(1);
+        state.mode = mode;
         state.route = (route < ROUTES).then_some(route);
         state.arrivals = 0;
         state.released = route >= ROUTES;
@@ -312,7 +334,7 @@ mod concurrency_probe {
         impl ScopedProbe {
             fn new(route: usize) -> Self {
                 Self {
-                    generation: begin(route),
+                    generation: begin(route, ConcurrencyProbeMode::Rendezvous),
                 }
             }
 
@@ -327,6 +349,27 @@ mod concurrency_probe {
                 let generation = std::mem::take(&mut self.generation);
                 let _ = finish(generation);
             }
+        }
+
+        #[test]
+        fn observation_records_every_serial_entry_and_detects_real_overlap() {
+            let _serial = lock_tests();
+            let route = super::super::CONCURRENCY_REDUCTION;
+            let generation = begin(route, ConcurrencyProbeMode::Observe);
+            for _ in 0..4 {
+                drop(Entry::enter(route).expect("observation stays armed for every entry"));
+            }
+            assert_eq!(lock_state().arrivals, 4);
+            assert_eq!(finish(generation)[route], 1);
+            let generation = begin(route, ConcurrencyProbeMode::Observe);
+            let first = Entry::enter(route).unwrap();
+            let second = Entry::enter(route).unwrap();
+            drop((first, second));
+            assert_eq!(
+                finish(generation)[route],
+                2,
+                "positive control must detect genuinely overlapping guards"
+            );
         }
 
         fn wait_for_arrival(generation: u64) {
@@ -398,10 +441,20 @@ mod concurrency_probe {
         #[test]
         fn stale_finish_cannot_disarm_a_new_probe() {
             let _serial = lock_tests();
-            assert_eq!(begin(ROUTES), 0, "invalid route must remain disarmed");
+            assert_eq!(
+                begin(ROUTES, ConcurrencyProbeMode::Rendezvous),
+                0,
+                "invalid route must remain disarmed"
+            );
 
-            let stale = begin(super::super::CONCURRENCY_REDUCTION);
-            let current = begin(super::super::CONCURRENCY_MATERIALIZED_GEMM);
+            let stale = begin(
+                super::super::CONCURRENCY_REDUCTION,
+                ConcurrencyProbeMode::Rendezvous,
+            );
+            let current = begin(
+                super::super::CONCURRENCY_MATERIALIZED_GEMM,
+                ConcurrencyProbeMode::Rendezvous,
+            );
             assert_ne!(stale, current);
             assert_eq!(finish(stale), [0; ROUTES]);
             assert_eq!(ARMED_GENERATION.load(Ordering::Acquire), current);
@@ -462,7 +515,9 @@ impl ConcurrencyProbeGuard {
 
 #[cfg(any(test, feature = "einsum_concurrency_probe"))]
 #[doc(hidden)]
-pub use concurrency_probe::{begin as begin_concurrency_probe, finish as finish_concurrency_probe};
+pub use concurrency_probe::{
+    ConcurrencyProbeMode, begin as begin_concurrency_probe, finish as finish_concurrency_probe,
+};
 
 /// Shape-specialized CPU Einsum kernel.
 pub struct EinsumKernel {
@@ -710,6 +765,19 @@ impl Kernel for EinsumKernel {
         {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
+        if self.output_len != 0
+            && self.mode == EinsumExecutionMode::Optimized
+            && dtype == DataType::Float32
+            && matches!(
+                self.plan.planning_classification(),
+                EinsumPlanningClassification::Gemm(_)
+            )
+        {
+            let phase = self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?;
+            return Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+                GemmWorkspacePlan::new(self.output_len, phase)?.requirement(),
+            ));
+        }
         let bytes_per_element = match self.mode {
             EinsumExecutionMode::GenericNative => accumulator_element_size(dtype),
             EinsumExecutionMode::Oracle
@@ -820,20 +888,9 @@ impl Kernel for EinsumKernel {
         )? {
             return Ok(preparation);
         }
-        // Materialization computes into the existing f32 canonical accumulator;
-        // it does not execute the half MatMul route and needs no panel lane.
-        let layout = AllocationLayout::array::<f32>(self.output_len).map_err(|_| {
-            geometry_overflow(
-                self.plan.equation(),
-                "materialized GEMM accumulator workspace",
-            )
-        })?;
+        let phase = self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            WorkspaceRequirement {
-                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
-                alignment: layout.align(),
-                ..WorkspaceRequirement::NONE
-            },
+            GemmWorkspacePlan::new(self.output_len, phase)?.requirement(),
         ))
     }
 
@@ -1855,6 +1912,16 @@ impl EinsumKernel {
         run(&[left_view, right_view], &mut [output_view]).map(Some)
     }
 
+    fn gemm_phase(&self, shapes: &[&[usize]]) -> Result<OperationPlan> {
+        let geometry = self.plan.resolve_concrete_gemm_geometry(shapes)
+            .map_err(|error| EpError::KernelFailed(format!("Einsum `{}` GEMM workspace geometry failed: {error}; provide matching concrete input shapes", self.plan.equation())))?
+            .ok_or_else(|| EpError::KernelFailed(format!("Einsum `{}` has no GEMM workspace geometry; use the resolved GEMM classification", self.plan.equation())))?;
+        OperationPlan::f32_shapes(
+            &[geometry.m(), geometry.k()],
+            &[geometry.k(), geometry.n()],
+            crate::backend::CpuBackend::auto_detect(),
+        )
+    }
     fn execute_gemm(
         &self,
         inputs: &[TensorView],
@@ -1897,15 +1964,11 @@ impl EinsumKernel {
                 &left_ordered,
                 &right_ordered,
                 |inputs, outputs| {
-                    self.matmul
-                        .execute_with_workspace(inputs, outputs, workspace)?;
-                    if matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16) {
-                        // Nested half execution can use panel scratch. Do not
-                        // report zero or charge the overprovisioned caller offer;
-                        // exact attribution needs the nested execution's plan.
-                        self.last_workspace_bytes
-                            .store(usize::MAX, Ordering::Relaxed);
-                    }
+                    let used = self
+                        .matmul
+                        .execute_with_workspace_usage(inputs, outputs, workspace)?;
+                    self.last_workspace_bytes
+                        .store(used.unwrap_or(usize::MAX), Ordering::Relaxed);
                     Ok(())
                 },
             )?
@@ -1931,6 +1994,14 @@ impl EinsumKernel {
         )
         .with_byte_offset(inputs[1].byte_offset)
         .with_backing(inputs[1].backing);
+        let workspace_plan = GemmWorkspacePlan::new(
+            self.output_len,
+            self.gemm_phase(&inputs.iter().map(|v| v.shape).collect::<Vec<_>>())?,
+        )?;
+        let [accumulator, phase] = workspace_plan.bind(workspace)?;
+        // SAFETY: checked composite regions do not overlap; this capability
+        // cannot access the concurrently live canonical accumulator.
+        let mut execution = unsafe { workspace_plan.phase.bind(Some(phase)) }?;
         let left_dense = self.matmul.prepare_operand(0, &left_view)?;
         let right_dense = self.matmul.prepare_operand(1, &right_view)?;
         let materialized_input_bytes = [&left_dense, &right_dense]
@@ -1954,9 +2025,9 @@ impl EinsumKernel {
         let canonical_shape =
             flattened_gemm_shape(geometry.batch_shape(), geometry.m(), geometry.n());
         let canonical_len = checked_numel("GEMM output", &canonical_shape)?;
-        let workspace_bytes = canonical_len
-            .checked_mul(std::mem::size_of::<f32>())
-            .and_then(|bytes| bytes.checked_add(materialized_input_bytes))
+        let workspace_bytes = workspace_plan
+            .selected_bytes(workspace)
+            .checked_add(materialized_input_bytes)
             .ok_or_else(|| geometry_overflow(self.plan.equation(), "GEMM workspace"))?;
         self.last_workspace_bytes
             .store(workspace_bytes, Ordering::Relaxed);
@@ -1964,13 +2035,14 @@ impl EinsumKernel {
         // SAFETY: exclusive CPU workspace; MatMul currently forms initialized
         // f32 references, so its destination must be initialized before entry.
         unsafe {
-            with_zeroed_accumulator::<f32, _>(workspace, canonical_len, |f32_output| {
+            with_zeroed_accumulator::<f32, _>(Some(accumulator), canonical_len, |f32_output| {
                 self.matmul.execute_prepared_operands(
                     &left_dense,
                     &left_shape,
                     &right_dense,
                     &right_shape,
                     f32_output,
+                    &mut execution,
                 )?;
                 write_canonical_output(&self.plan, gemm, f32_output, &mut outputs[0])
             })
@@ -3072,6 +3144,63 @@ unsafe fn initialized<T>(storage: &[MaybeUninit<T>]) -> &[T] {
     unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), storage.len()) }
 }
 
+/// The canonical output remains live during packing and compute: these
+/// regions add, unlike attention's sequential maximum phase.
+struct GemmWorkspacePlan {
+    phase: OperationPlan,
+    minimum: WorkspaceLayout<2>,
+    preferred: WorkspaceLayout<2>,
+}
+impl GemmWorkspacePlan {
+    fn new(len: usize, phase: OperationPlan) -> Result<Self> {
+        let accumulator = AllocationLayout::array::<f32>(len).map_err(|_| {
+            EpError::KernelFailed(
+                "Einsum GEMM accumulator exceeds addressable storage; reduce the output dimensions"
+                    .into(),
+            )
+        })?;
+        let requirement = phase.requirement();
+        let zero = AllocationLayout::new::<()>();
+        let minimum = WorkspaceLayout::new([accumulator, zero])?;
+        let preferred = AllocationLayout::from_size_align(
+            requirement.capacity.preferred() as usize,
+            requirement.alignment,
+        )
+        .ok()
+        .and_then(|region| WorkspaceLayout::new([accumulator, region]).ok())
+        .unwrap_or(minimum);
+        Ok(Self {
+            phase,
+            minimum,
+            preferred,
+        })
+    }
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::new(
+                self.minimum.bytes() as u64,
+                self.preferred.bytes() as u64,
+            )
+            .expect("GEMM preferred includes accumulator"),
+            alignment: self.preferred.alignment().max(self.minimum.alignment()),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    fn layout(&self, workspace: Option<WorkspaceView>) -> WorkspaceLayout<2> {
+        if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
+            self.preferred
+        } else {
+            self.minimum
+        }
+    }
+    fn selected_bytes(&self, workspace: Option<WorkspaceView>) -> usize {
+        self.layout(workspace).bytes()
+    }
+    fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; 2]> {
+        self.layout(workspace).bind(workspace)
+    }
+}
+
 unsafe fn with_zeroed_accumulator<T: Default + Copy, R>(
     workspace: Option<WorkspaceView>,
     len: usize,
@@ -3155,8 +3284,9 @@ fn views_may_overlap(input: &TensorView, output: &TensorMut) -> bool {
     input_range.0 < output_range.1 && output_range.0 < input_range.1
 }
 
-/// Execution workspace attributed by the most recent successful dispatch.
-/// `None` means unavailable attribution (including nested half MatMul), not zero.
+/// Selected bound phase capacity plus materialized input scratch for the most
+/// recent successful dispatch. A bound fallback region may remain untouched;
+/// this is not allocation traffic, touched bytes or RSS. `None` means unknown.
 #[doc(hidden)]
 pub fn benchmark_last_workspace_bytes(kernel: &dyn Kernel) -> Option<usize> {
     let kernel = kernel.as_any().downcast_ref::<EinsumKernel>()?;
@@ -4045,8 +4175,8 @@ mod tests {
                     assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
                     assert_eq!(
                         benchmark_last_workspace_bytes(&*kernel),
-                        None,
-                        "nested half scratch must never be reported as known zero"
+                        Some(48),
+                        "nested half scratch reports its selected operation phase"
                     );
                     assert_eq!(
                         route(&*kernel),
@@ -4057,7 +4187,7 @@ mod tests {
     }
 
     #[test]
-    fn lowered_f32_direct_reports_known_zero_workspace() {
+    fn lowered_f32_direct_reports_the_selected_operation_phase() {
         let kernel = kernel(
             "ik,kj->ij",
             &[vec![2, 3], vec![3, 2]],
@@ -4074,7 +4204,13 @@ mod tests {
             route(&*kernel),
             (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
         );
-        assert_eq!(benchmark_last_workspace_bytes(&*kernel), Some(0));
+        let phase =
+            OperationPlan::f32_shapes(&[2, 3], &[3, 2], crate::backend::CpuBackend::auto_detect())
+                .unwrap();
+        assert_eq!(
+            benchmark_last_workspace_bytes(&*kernel),
+            Some(phase.requirement().capacity.preferred() as usize)
+        );
     }
 
     #[test]

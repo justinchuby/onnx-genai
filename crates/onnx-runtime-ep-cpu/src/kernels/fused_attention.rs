@@ -32,13 +32,14 @@
 //! serially beforehand.
 
 use onnx_runtime_ep_api::{
-    DeviceId, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
+    CapacityRange, DeviceId, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
+    WorkspaceLayout, WorkspaceRequirement, WorkspaceView,
 };
 use onnx_runtime_ir::{DataType, Node, broadcast_shapes, compute_contiguous_strides};
 
 use super::add::broadcast_effective_strides;
 use super::check_arity;
-use super::matmul::{half_operation::OperationPlan, matmul_dense};
+use super::matmul::{matmul_dense, operation::OperationPlan};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 use crate::strided::numel;
@@ -98,20 +99,96 @@ fn matmul_result_shape(a: &[usize], b: &[usize], stage: &str) -> Result<Vec<usiz
     Ok(shape)
 }
 
+/// QK and PV are sequential phases, so their complete layouts share the
+/// maximum extent rather than reserving two independently live packing loans.
+struct AttentionPlan {
+    score: OperationPlan,
+    value: OperationPlan,
+    minimum: WorkspaceLayout<1>,
+    preferred: WorkspaceLayout<1>,
+}
+impl AttentionPlan {
+    fn new(score: OperationPlan, value: OperationPlan) -> Result<Self> {
+        let a = score.requirement();
+        let b = value.requirement();
+        let alignment = a.alignment.max(b.alignment);
+        let minimum = WorkspaceLayout::new([std::alloc::Layout::from_size_align(
+            a.capacity.minimum().max(b.capacity.minimum()) as usize,
+            alignment,
+        )
+        .map_err(|_| {
+            EpError::KernelFailed(
+                "FusedAttention phase exceeds addressable workspace; reduce matrix dimensions"
+                    .into(),
+            )
+        })?])?;
+        let preferred = WorkspaceLayout::new([std::alloc::Layout::from_size_align(
+            a.capacity.preferred().max(b.capacity.preferred()) as usize,
+            alignment,
+        )
+        .map_err(|_| {
+            EpError::KernelFailed(
+                "FusedAttention phase exceeds addressable workspace; reduce matrix dimensions"
+                    .into(),
+            )
+        })?])?;
+        Ok(Self {
+            score,
+            value,
+            minimum,
+            preferred,
+        })
+    }
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: CapacityRange::new(
+                self.minimum.bytes() as u64,
+                self.preferred.bytes() as u64,
+            )
+            .expect("sequential preferred includes minimum"),
+            alignment: self.preferred.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    fn phase(&self, workspace: Option<WorkspaceView>) -> Result<Option<WorkspaceView>> {
+        let layout = if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
+            self.preferred
+        } else {
+            self.minimum
+        };
+        let [phase] = layout.bind(workspace)?;
+        Ok(Some(phase))
+    }
+}
+
 impl Kernel for FusedAttentionKernel {
     fn workspace_requirement(
         &self,
         inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
         _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(if super::matmul::half_metadata(inputs) {
-            onnx_runtime_ep_api::WorkspacePreparation::Deferred
-        } else {
-            onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                onnx_runtime_ep_api::WorkspaceRequirement::NONE,
-            )
-        })
+        if inputs.len() < 3 {
+            return Err(EpError::KernelFailed(
+                "FusedAttention workspace needs Q, K and V metadata; provide all three operands"
+                    .into(),
+            ));
+        }
+        if super::matmul::half_metadata(&inputs[..2]) {
+            return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
+        }
+        let backend = crate::backend::CpuBackend::auto_detect();
+        let mut k_shape = inputs[1].shape.to_vec();
+        self.transpose_k_shape(&mut k_shape)?;
+        let scores = matmul_result_shape(inputs[0].shape, &k_shape, "Q·K workspace")?;
+        let plan = AttentionPlan::new(
+            OperationPlan::f32_shapes(inputs[0].shape, &k_shape, backend)?,
+            OperationPlan::f32_shapes(&scores, inputs[2].shape, backend)?,
+        )?;
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+            plan.requirement(),
+        ))
     }
+
     fn workspace_requirement_for_execution(
         &self,
         inputs: &[TensorView],
@@ -122,7 +199,8 @@ impl Kernel for FusedAttentionKernel {
     ) -> Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
         check_arity("FusedAttention", inputs, outputs, 3, 4, 1)?;
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
-            self.half_plan(&inputs[0], &inputs[1])?.requirement(),
+            self.operation_plan(&inputs[0], &inputs[1], &inputs[2])?
+                .requirement(),
         ))
     }
     fn execute_with_workspace(
@@ -143,10 +221,7 @@ impl Kernel for FusedAttentionKernel {
 }
 
 impl FusedAttentionKernel {
-    fn half_plan(&self, q: &TensorView, k: &TensorView) -> Result<OperationPlan> {
-        if super::matmul::half_storage_format(q.dtype, k.dtype).is_none() {
-            return Ok(OperationPlan::EMPTY);
-        }
+    fn score_plan(&self, q: &TensorView, k: &TensorView) -> Result<OperationPlan> {
         if self.k_transposed {
             let geom = super::matmul::matmul_geometry(q, k)?;
             return OperationPlan::dense(q, k, &geom, crate::backend::CpuBackend::auto_detect());
@@ -163,6 +238,32 @@ impl FusedAttentionKernel {
             .with_byte_offset(k.byte_offset);
         let geom = super::matmul::matmul_geometry(q, &kt)?;
         OperationPlan::dense(q, &kt, &geom, crate::backend::CpuBackend::auto_detect())
+    }
+    fn transpose_k_shape(&self, shape: &mut [usize]) -> Result<()> {
+        if shape.len() < 2 {
+            return Err(EpError::KernelFailed(
+                "FusedAttention K must have rank >=2; provide matrix metadata".into(),
+            ));
+        }
+        if !self.k_transposed {
+            let r = shape.len();
+            shape.swap(r - 2, r - 1);
+        }
+        Ok(())
+    }
+    fn operation_plan(
+        &self,
+        q: &TensorView,
+        k: &TensorView,
+        v: &TensorView,
+    ) -> Result<AttentionPlan> {
+        let mut k_shape = k.shape.to_vec();
+        self.transpose_k_shape(&mut k_shape)?;
+        let scores = matmul_result_shape(q.shape, &k_shape, "Q·K workspace")?;
+        AttentionPlan::new(
+            self.score_plan(q, k)?,
+            OperationPlan::f32_shapes(&scores, v.shape, crate::backend::CpuBackend::auto_detect())?,
+        )
     }
     fn run(
         &self,
@@ -182,29 +283,32 @@ impl FusedAttentionKernel {
             ));
         }
 
-        let half_plan = self.half_plan(q, k)?;
-        // SAFETY: exclusive score-tile scratch is disjoint from all tensors;
-        // both stages and all workers finish before the operation loan retires.
-        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+        let plan = self.operation_plan(q, k, v)?;
+        let phase = plan.phase(workspace)?;
 
         // Stage 1: scores = Q · Kᵀ. When `k_transposed`, K is already Kᵀ and we
         // multiply as-is; otherwise expose Kᵀ as a strided view (swap the last
         // two axes) so the shared GEMM never copies to transpose.
-        let (scores, scores_shape) = if self.k_transposed {
-            let s = matmul_dense(q, k, half_tile.as_mut())?;
-            let shape = matmul_result_shape(q.shape, k.shape, "Q·K")?;
-            (s, shape)
-        } else {
-            let rank = k.shape.len();
-            let mut kt_shape = k.shape.to_vec();
-            kt_shape.swap(rank - 2, rank - 1);
-            let mut kt_strides = k.strides.to_vec();
-            kt_strides.swap(rank - 2, rank - 1);
-            let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
-                .with_byte_offset(k.byte_offset);
-            let s = matmul_dense(q, &kt, half_tile.as_mut())?;
-            let shape = matmul_result_shape(q.shape, &kt_shape, "Q·Kᵀ")?;
-            (s, shape)
+        let (scores, scores_shape) = {
+            // SAFETY: this exclusive phase is disjoint from tensors. The score
+            // capability retires before the value capability borrows the same lane.
+            let mut execution = unsafe { plan.score.bind(phase) }?;
+            if self.k_transposed {
+                let s = matmul_dense(q, k, &mut execution)?;
+                let shape = matmul_result_shape(q.shape, k.shape, "Q·K")?;
+                (s, shape)
+            } else {
+                let rank = k.shape.len();
+                let mut kt_shape = k.shape.to_vec();
+                kt_shape.swap(rank - 2, rank - 1);
+                let mut kt_strides = k.strides.to_vec();
+                kt_strides.swap(rank - 2, rank - 1);
+                let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
+                    .with_byte_offset(k.byte_offset);
+                let s = matmul_dense(q, &kt, &mut execution)?;
+                let shape = matmul_result_shape(q.shape, &kt_shape, "Q·Kᵀ")?;
+                (s, shape)
+            }
         };
 
         // Stages 2+3 fused: scale, optional additive mask, and the last-axis
@@ -256,7 +360,9 @@ impl FusedAttentionKernel {
             &probs_strides,
             DeviceId::cpu(),
         );
-        let out = matmul_dense(&probs_view, v, None)?;
+        // SAFETY: all score-stage workers joined and its capability was dropped.
+        let mut execution = unsafe { plan.value.bind(phase) }?;
+        let out = matmul_dense(&probs_view, v, &mut execution)?;
         write_dense_f32_narrow("FusedAttention", &mut outputs[0], &out)
     }
 }

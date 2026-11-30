@@ -381,12 +381,15 @@ pub extern "C" fn nxrt_ep_reset_executed_node_count() {
 
 /// Enable and reset route-scoped CPU Einsum concurrency observation.
 ///
-/// The first two entries into `route` rendezvous inside the compiled kernel so
-/// the test proves execution overlap rather than relying on launch timing.
+/// Compiled plugin kernels are Send, not Sync, and serialize host execution.
+/// Observe every entry without requiring a rendezvous that serialization forbids.
 #[cfg(feature = "einsum_concurrency_probe")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_begin_einsum_concurrency_probe(route: usize) -> u64 {
-    onnx_runtime_ep_cpu::kernels::einsum::begin_concurrency_probe(route)
+    onnx_runtime_ep_cpu::kernels::einsum::begin_concurrency_probe(
+        route,
+        onnx_runtime_ep_cpu::kernels::einsum::ConcurrencyProbeMode::Observe,
+    )
 }
 
 /// Disable observation and return the maximum overlap for `route`.

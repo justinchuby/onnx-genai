@@ -1341,9 +1341,10 @@ mod tests {
     fn production_dispatch_sites_record_lazily() {
         // (file, source, how many sites are expected to record)
         let sites: &[(&str, &str, usize)] = &[
-            // NN and NT dispatch each record lazily; cached NBits prefill
-            // must retain the same observation boundary as its former NN path.
-            ("kernels/matmul.rs", include_str!("kernels/matmul.rs"), 2),
+            // NN, NT and borrowed dense dispatch share record_gemm's one lazy
+            // observation constructor. Keep the canonical boundary lazy rather
+            // than expecting a duplicate constructor for each caller.
+            ("kernels/matmul.rs", include_str!("kernels/matmul.rs"), 1),
             (
                 "kernels/simd_activations.rs",
                 include_str!("kernels/simd_activations.rs"),

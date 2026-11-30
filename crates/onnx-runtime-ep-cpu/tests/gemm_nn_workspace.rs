@@ -12,7 +12,13 @@ use std::hint::black_box;
 
 #[test]
 fn gemm_nn_tiers_have_no_original_packing_owners() {
-    const NAME: &str = "gemm_nn_tiers_have_no_original_packing_owners";
+    owner_case("Gemm", "gemm_nn_tiers_have_no_original_packing_owners");
+}
+#[test]
+fn matmul_nn_tiers_have_no_original_packing_owners() {
+    owner_case("MatMul", "matmul_nn_tiers_have_no_original_packing_owners");
+}
+fn owner_case(op: &str, name: &str) {
     if std::env::var_os("NXRT_GEMM_NN_OWNER_CHILD").is_none() {
         let mut backends = vec!["generic"];
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -21,7 +27,7 @@ fn gemm_nn_tiers_have_no_original_packing_owners() {
         }
         for backend in backends.drain(..) {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
+                .args(["--exact", name, "--nocapture"])
                 .env("NXRT_GEMM_NN_OWNER_CHILD", "1")
                 .env("NXRT_CPU_GEMM_BACKEND", backend)
                 .output()
@@ -77,7 +83,7 @@ fn gemm_nn_tiers_have_no_original_packing_owners() {
             };
             let provider = CpuExecutionProvider::new();
             let kernel = provider
-                .get_kernel(&Node::new(NodeId(0), "Gemm", vec![], vec![]), &[], 13)
+                .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 13)
                 .unwrap();
             let metadata =
                 inputs.map(|v| onnx_runtime_ep_api::TensorMetadata::new(v.dtype, v.shape, true));

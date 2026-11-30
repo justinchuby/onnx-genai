@@ -17,9 +17,9 @@ use super::add::broadcast_apply;
 use super::check_arity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::half_gemm::HalfFormat;
-use super::matmul::half_operation::{DecodeRoutes, OperationPlan};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use super::matmul::neon_gemv_f16_col_parallel;
+use super::matmul::operation::{DecodeRoutes, OperationPlan};
 use super::matmul::{
     MatMulPrepack, matmul_dense_prepacked, matmul_dense_prepacked_into,
     output_is_direct_f32_eligible,
@@ -81,7 +81,7 @@ impl Kernel for FusedMatMulBiasKernel {
                 onnx_runtime_ep_api::WorkspacePreparation::Deferred
             } else {
                 onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                    onnx_runtime_ep_api::WorkspaceRequirement::NONE,
+                    super::matmul::f32_metadata_requirement(inputs.get(..2).unwrap_or(inputs))?,
                 )
             },
         )
@@ -98,7 +98,7 @@ impl Kernel for FusedMatMulBiasKernel {
         let requirement = if super::matmul::wide::required(inputs, outputs) {
             super::matmul::wide::workspace(inputs, outputs, true)?
         } else {
-            self.half_plan(inputs, outputs)?.requirement()
+            self.operation_plan(inputs, outputs)?.requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
             requirement,
@@ -146,12 +146,11 @@ impl FusedMatMulBiasKernel {
             // The bias must also stay readable until the direct epilogue ends.
             && output_is_direct_f32_eligible(&inputs[0],&inputs[2],&outputs[0])
     }
-    fn half_plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<OperationPlan> {
-        if Self::direct_output_is_eligible(inputs, outputs)
-            || super::matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype).is_none()
-        {
-            return Ok(OperationPlan::EMPTY);
-        }
+    fn operation_plan(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+    ) -> Result<OperationPlan> {
         let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
         OperationPlan::projection(
             &inputs[0],
@@ -160,6 +159,7 @@ impl FusedMatMulBiasKernel {
             crate::backend::CpuBackend::auto_detect(),
             DecodeRoutes::MatricesOnly,
             false,
+            Self::direct_output_is_eligible(inputs, outputs),
         )
     }
     fn run(
@@ -179,10 +179,10 @@ impl FusedMatMulBiasKernel {
             );
         }
 
-        let half_plan = self.half_plan(inputs, outputs)?;
+        let operation_plan = self.operation_plan(inputs, outputs)?;
         // SAFETY: exclusive complete operation workspace is lent by executor;
         // all tile runs and worker callbacks join before this borrow retires.
-        let mut half_tile = unsafe { half_plan.bind(workspace) }?;
+        let mut execution = unsafe { operation_plan.bind(workspace) }?;
 
         // FP16 storage GEMV fast path for FusedMatMulBias:
         // When B is a constant Float16 weight and M=1 (decode), GEMV directly
@@ -298,14 +298,26 @@ impl FusedMatMulBiasKernel {
             out_tensor.validate()?;
             let numel = out_tensor.numel();
             if numel == 0 {
-                return matmul_dense_prepacked_into(&inputs[0], &inputs[1], &self.prepack, &mut []);
+                return matmul_dense_prepacked_into(
+                    &inputs[0],
+                    &inputs[1],
+                    &self.prepack,
+                    &mut [],
+                    &mut execution,
+                );
             }
             let ptr = out_tensor.data_ptr_mut::<f32>();
             // SAFETY: same as MatMulKernel's direct-output path — eligibility
             // check proved contiguous f32 CPU tensor, no alias, and the executor's
             // bounds contract ensures numel slots exist.
             let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, numel) };
-            matmul_dense_prepacked_into(&inputs[0], &inputs[1], &self.prepack, out_slice)?;
+            matmul_dense_prepacked_into(
+                &inputs[0],
+                &inputs[1],
+                &self.prepack,
+                out_slice,
+                &mut execution,
+            )?;
             // Add 1-D bias in-place.
             let n = bias_shape[0];
             for chunk in out_slice.chunks_exact_mut(n) {
@@ -319,7 +331,7 @@ impl FusedMatMulBiasKernel {
         // Fallback: allocate intermediate buffer (non-f32 output, strided, or
         // broadcast bias that needs the generic broadcast_apply path).
         let mut out =
-            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, half_tile.as_mut())?;
+            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, &mut execution)?;
         round_projection_boundary(&mut out, inputs, outputs[0].dtype);
         if is_1d_bias {
             let n = bias_shape[0];
