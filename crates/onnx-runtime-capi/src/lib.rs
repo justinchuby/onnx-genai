@@ -154,6 +154,11 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::Optimize(_)
         | E::ShapeInfer(_) => OrtErrorCode::InvalidGraph,
         E::Load(load) => map_loader_error(load),
+        // Overlay errors currently carry parameter/site/reason, without a
+        // typed distinction between request refusals and lowering defects.
+        // Preserve their full message; do not blame the caller for an
+        // internal lowering failure or classify by matching reason text.
+        E::ParameterOverlay(_) => OrtErrorCode::Fail,
         E::NotInitialized
         | E::Internal(_)
         | E::HostTensorInitialization { .. }
@@ -889,6 +894,68 @@ pub unsafe extern "C" fn nxrt_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ffi_session_error(err: SessionError) -> (OrtErrorCode, String) {
+        let status = guard(|| Err(session_err(err)));
+        assert!(!status.is_null());
+        // SAFETY: guard returned this live status. Copy its borrowed message
+        // before releasing it exactly once; nothing retains the raw pointer.
+        unsafe {
+            let code = nxrt_get_error_code(status);
+            let message = CStr::from_ptr(nxrt_get_error_message(status))
+                .to_str()
+                .unwrap()
+                .to_owned();
+            nxrt_release_status(status);
+            (code, message)
+        }
+    }
+
+    #[test]
+    fn parameter_overlay_source_refusal_preserves_ffi_context() {
+        let (code, message) = ffi_session_error(SessionError::ParameterOverlay(
+            onnx_runtime_ir::parameter_overlay::ParameterOverlayError {
+                parameter: "opaque.parameter".into(),
+                site: "source identity".into(),
+                reason: "no exact initializer identity exists; provide an explicit source identity contract".into(),
+            },
+        ));
+        assert_eq!(code, OrtErrorCode::Fail);
+        assert!(message.contains("opaque.parameter"), "{message}");
+        assert!(message.contains("source identity"), "{message}");
+        assert!(
+            message.contains("provide an explicit source identity contract"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn parameter_overlay_lowering_defect_is_not_attributed_to_caller() {
+        let (code, message) = ffi_session_error(SessionError::ParameterOverlay(
+            onnx_runtime_ir::parameter_overlay::ParameterOverlayError {
+                parameter: "<lowered graph>".into(),
+                site: "SSA publication".into(),
+                reason: "parameter lowering produced invalid edges; report this lowering defect before executing the graph".into(),
+            },
+        ));
+        assert_eq!(code, OrtErrorCode::Fail);
+        assert!(message.contains("<lowered graph>"), "{message}");
+        assert!(message.contains("SSA publication"), "{message}");
+        assert!(message.contains("report this lowering defect"), "{message}");
+    }
+
+    #[test]
+    fn explicit_caller_error_retains_invalid_argument_ffi_status() {
+        let (code, message) = ffi_session_error(SessionError::InvalidOption {
+            key: "intra_op_threads".into(),
+            value: "-1".into(),
+            expected: "a positive integer".into(),
+        });
+        assert_eq!(code, OrtErrorCode::InvalidArgument);
+        assert!(message.contains("intra_op_threads"), "{message}");
+        assert!(message.contains("-1"), "{message}");
+        assert!(message.contains("a positive integer"), "{message}");
+    }
 
     #[test]
     fn version_is_nul_terminated() {
