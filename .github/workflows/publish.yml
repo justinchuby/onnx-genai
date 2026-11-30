@@ -207,10 +207,10 @@ jobs:
           publish_crate onnx-genai-kv
           publish_crate onnx-runtime-protocol-trace
           publish_crate onnx-genai-scheduler
-          publish_crate onnx-genai-ort
           publish_crate onnx-genai-regex-automata
           publish_crate onnx-genai-fancy-regex
           publish_crate onnx-genai-tokenizers
+          publish_crate onnx-genai-ort
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
           publish_crate onnx-genai-engine
