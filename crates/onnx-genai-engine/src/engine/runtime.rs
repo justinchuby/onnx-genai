@@ -1329,6 +1329,27 @@ impl Engine {
         mut request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         control: Option<&crate::pipeline::GenerationControl>,
+        admission_callback: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        let bindings = self.prepare_native_adapter_bindings(&mut request.options)?;
+        self.with_native_parameter_bindings(bindings, |engine| {
+            engine.generate_native_cold_with_callback_with_bound_adapters(
+                request,
+                tool_call_policy,
+                control,
+                admission_callback,
+                callback,
+            )
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_native_cold_with_callback_with_bound_adapters(
+        &mut self,
+        mut request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
@@ -2231,6 +2252,28 @@ impl Engine {
         chain: &crate::logits::ProcessorChain,
         tokenizer: &Tokenizer,
     ) -> anyhow::Result<GenerateResult> {
+        // The public audit API borrows its options; consume the Native
+        // selection in one local options snapshot, without copying the prefix.
+        let mut options = options.clone();
+        let bindings = self.prepare_native_adapter_bindings(&mut options)?;
+        self.with_native_parameter_bindings(bindings, |engine| {
+            engine.generate_native_from_token_ids_with_bound_adapters(
+                prompt_tokens,
+                &options,
+                chain,
+                tokenizer,
+            )
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_native_from_token_ids_with_bound_adapters(
+        &mut self,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        chain: &crate::logits::ProcessorChain,
+        tokenizer: &Tokenizer,
+    ) -> anyhow::Result<GenerateResult> {
         let runtime = &*self.workflow;
         let session = self
             .native_session
@@ -2893,7 +2936,7 @@ impl Engine {
         self.validate_adapter_request(&request.options)?;
         self.admit_ngram_map_request(&request.options)?;
         anyhow::ensure!(
-            self.adapter_service().is_none() || self.workflow.supports_adapter_sessions(),
+            self.supports_adapter_sessions(),
             "adapter requests cannot reuse session-scoped tensors beyond replayed token history; send the full conversation as a stateless request"
         );
         // A package with no decode core keeps its conversation in the
@@ -3651,6 +3694,10 @@ impl Engine {
 
     /// Adapter service actually admitted by the workflow executor.
     pub fn adapter_service(&self) -> Option<&onnx_genai_metadata::AdapterServiceContract> {
+        #[cfg(feature = "native-backend")]
+        if let Some(adapters) = &self.native_adapters {
+            return Some(adapters.service());
+        }
         if self.holds_decode_core() {
             None
         } else {
@@ -3670,6 +3717,10 @@ impl Engine {
 
     /// Whether named adapter requests can reconstruct every dependent tensor.
     pub fn supports_adapter_sessions(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        if self.native_adapters.is_some() {
+            return true;
+        }
         self.adapter_service().is_none() || self.workflow.supports_adapter_sessions()
     }
 
@@ -4991,6 +5042,28 @@ impl Engine {
     }
 
     fn generate_native_in_session_with_callbacks(
+        &mut self,
+        target: NativeSessionTarget,
+        mut request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        control: Option<&crate::pipeline::GenerationControl>,
+        admission_callback: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        let bindings = self.prepare_native_adapter_bindings(&mut request.options)?;
+        self.with_native_parameter_bindings(bindings, |engine| {
+            engine.generate_native_in_session_with_callbacks_with_bound_adapters(
+                target,
+                request,
+                tool_call_policy,
+                control,
+                admission_callback,
+                callback,
+            )
+        })
+    }
+
+    fn generate_native_in_session_with_callbacks_with_bound_adapters(
         &mut self,
         target: NativeSessionTarget,
         request: GenerateRequest,
@@ -8127,6 +8200,8 @@ mod tests {
             sessions: HashMap::new(),
             session: None,
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            native_adapters: None,
             weight_placement: None,
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
             native_sessions: HashMap::new(),
@@ -8749,6 +8824,8 @@ mod tests {
             sessions: HashMap::new(),
             session: None,
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            native_adapters: None,
             weight_placement: None,
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
             native_sessions: HashMap::new(),

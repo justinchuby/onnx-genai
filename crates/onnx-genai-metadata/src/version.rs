@@ -222,6 +222,9 @@ pub const SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION: SchemaVersion = SchemaVersion::ne
 /// Explicit semantic role for prepared visual decoder inputs.
 pub const IMAGE_FEATURE_PORT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 22);
 
+/// Runtime target discovery with explicit source identity/storage contracts.
+pub const AUTOMATIC_ADAPTER_TARGETS_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 22);
+
 /// The version introducing explicitly bound GGUF LoRA adapters.
 pub const GGUF_ADAPTER_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 19);
 
@@ -247,6 +250,7 @@ pub enum SchemaFeature {
     GgufAdapter,
     GgufFactorStorage,
     SignedAdapterAlpha,
+    AutomaticAdapterTargets,
     ImageFeaturePorts,
 }
 
@@ -269,6 +273,7 @@ impl SchemaFeature {
             Self::GgufAdapter => GGUF_ADAPTER_SCHEMA_VERSION,
             Self::GgufFactorStorage => GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
             Self::SignedAdapterAlpha => SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
+            Self::AutomaticAdapterTargets => AUTOMATIC_ADAPTER_TARGETS_SCHEMA_VERSION,
             Self::ImageFeaturePorts => IMAGE_FEATURE_PORT_SCHEMA_VERSION,
         }
     }
@@ -290,6 +295,9 @@ impl SchemaFeature {
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
             Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
             Self::SignedAdapterAlpha => "signed nonzero ordinary adapter alpha/rank scaling",
+            Self::AutomaticAdapterTargets => {
+                "runtime ordinary-linear adapter target discovery with explicit source identity and storage"
+            }
             Self::ImageFeaturePorts => "explicit image_features semantic decoder port roles",
             Self::GraphWeights => "graph-scoped GGUF and SafeTensors initializer bindings",
             Self::AudioFeatureInputs => {
@@ -305,6 +313,9 @@ impl SchemaFeature {
 
     const fn declaration(self) -> &'static str {
         match self {
+            Self::AutomaticAdapterTargets => {
+                "Declare adapters.targets.kind: discover with component, source_identity and source_storage; select an executor that resolves and applies the catalogue"
+            }
             Self::ImageFeaturePorts => {
                 "Declare image_features as an explicit component port role in schema v1.22 or newer"
             }
@@ -401,6 +412,9 @@ pub fn gate_feature_use(
              {required}. Remove `pipeline.workflow.publication_mode` to keep a pre-{required} \
              document, or upgrade `schema_version` to \"{required}\" and author a valid mode \
              (`commit_only` or `provisional_revisions`)"
+        )),
+        SchemaFeature::AutomaticAdapterTargets => Err(format!(
+            "{path} declares runtime target discovery/request selection and requires minimum schema version {required}; re-emit with schema_version '{required}' and explicit source identity/storage contracts, or retain explicit targets and workflow selection ports"
         )),
         SchemaFeature::SignedAdapterAlpha => Err(format!(
             "{path} uses negative adapter alpha and requires minimum schema version {required}; re-emit with schema_version '{required}' and retain the signed source alpha instead of rewriting saved factors"

@@ -1,13 +1,16 @@
 //! Canonical, explicitly mapped GGUF scalar/packed LoRA factors normalized to F32.
+#[cfg(feature = "native-backend")]
+pub(super) mod inventory;
+
 use super::{Holder, JsonTarget, MemoryGovernor, factor_storage::FactorStorage};
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::{
-    AdapterArtifact, AdapterFactorStorage, AdapterScaleEncoding, AdapterServiceContract,
-    AdapterWeightArtifact,
+    AdapterArtifact, AdapterFactorStorage, AdapterScaleEncoding, AdapterWeightArtifact,
 };
-use onnx_runtime_loader::{GgufMetadataValue, GgufViews};
+use onnx_runtime_loader::GgufMetadataValue;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
@@ -20,8 +23,11 @@ pub(super) struct ContainerIdentity {
     pub bytes: u64,
 }
 
-fn string_fact<'a>(views: &GgufViews<'a>, key: &str) -> anyhow::Result<&'a str> {
-    match views.adapter_metadata.get(key) {
+fn string_fact<'a>(
+    metadata: &BTreeMap<&'a str, GgufMetadataValue<'a>>,
+    key: &str,
+) -> anyhow::Result<&'a str> {
+    match metadata.get(key) {
         Some(GgufMetadataValue::String(value)) => Ok(value),
         Some(value) => anyhow::bail!(
             "GGUF LoRA metadata {key:?} must have STRING wire type, got {value:?}; repair the adapter container"
@@ -31,30 +37,24 @@ fn string_fact<'a>(views: &GgufViews<'a>, key: &str) -> anyhow::Result<&'a str> 
         ),
     }
 }
-pub(super) fn load(
+/// The same semantic gate admits full materialization and header-only source
+/// inspection; framing alone cannot reinterpret base weights as an adapter.
+pub(super) fn validate_metadata<'a>(
+    metadata: &BTreeMap<&'a str, GgufMetadataValue<'a>>,
     artifact: &AdapterArtifact,
-    service: &AdapterServiceContract,
     weight: &AdapterWeightArtifact,
-    bytes: &[u8],
-) -> anyhow::Result<HashMap<String, JsonTarget>> {
-    let storage = FactorStorage::declared(artifact)?;
-    let views = onnx_runtime_loader::gguf_views(bytes).with_context(|| {
-        format!(
-            "parse GGUF LoRA {}@{} source {:?}",
-            artifact.identity, artifact.version, weight.location
-        )
-    })?;
-    let general_type = string_fact(&views, "general.type")?;
+) -> anyhow::Result<Option<f64>> {
+    let general_type = string_fact(metadata, "general.type")?;
     ensure!(
         general_type == "adapter",
         "GGUF general.type must be 'adapter', got {general_type:?}; use a LoRA adapter rather than a model container"
     );
-    let adapter_type = string_fact(&views, "adapter.type")?;
+    let adapter_type = string_fact(metadata, "adapter.type")?;
     ensure!(
         adapter_type == "lora",
         "GGUF adapter.type must be 'lora', got {adapter_type:?}; other adapter algorithms require explicit support"
     );
-    let alpha = match views.adapter_metadata.get("adapter.lora.alpha") {
+    let alpha = match metadata.get("adapter.lora.alpha") {
         Some(GgufMetadataValue::Float32(alpha)) => Some(f64::from(*alpha)),
         Some(value) => anyhow::bail!(
             "GGUF adapter {}@{} adapter.lora.alpha must have FLOAT32 wire type, got {value:?}; re-export a typed alpha or omit it for explicit baked scaling",
@@ -80,15 +80,33 @@ pub(super) fn load(
             artifact.version
         ),
     }
-    for key in views.adapter_metadata.keys() {
+    for key in metadata.keys() {
         ensure!(
             matches!(*key, "general.type" | "adapter.type" | "adapter.lora.alpha"),
             "GGUF adapter metadata {key:?} has unsupported semantics; aLoRA/DoRA and other numeric/activation variants cannot be silently treated as ordinary LoRA"
         );
     }
+    Ok(alpha)
+}
+
+pub(super) fn load(
+    artifact: &AdapterArtifact,
+    bindings: super::binding_view::AdapterBindings<'_>,
+    geometry: &super::GeometryIndex<'_>,
+    weight: &AdapterWeightArtifact,
+    bytes: &[u8],
+) -> anyhow::Result<HashMap<String, JsonTarget>> {
+    let storage = FactorStorage::declared(artifact)?;
+    let views = onnx_runtime_loader::gguf_views(bytes).with_context(|| {
+        format!(
+            "parse GGUF LoRA {}@{} source {:?}",
+            artifact.identity, artifact.version, weight.location
+        )
+    })?;
+    let alpha = validate_metadata(&views.adapter_metadata, artifact, weight)?;
     let mut used = HashSet::new();
     let mut targets = HashMap::new();
-    for binding in &artifact.bindings {
+    for binding in bindings.iter() {
         let rank = binding.rank.unwrap_or(artifact.rank);
         ensure!(
             weight.scale_encoding == AdapterScaleEncoding::Baked
@@ -99,7 +117,7 @@ pub(super) fn load(
             binding.target,
             binding.alpha.unwrap_or(artifact.alpha)
         );
-        let target=service.target_manifest.targets.iter().find(|target|target.id==binding.target).with_context(||format!("GGUF adapter {}@{} source {:?} binding target {:?} is undeclared; add its exact component/initializer geometry to target_manifest",artifact.identity,artifact.version,weight.location,binding.target))?;
+        let target=geometry.get(binding.target).with_context(||format!("GGUF adapter {}@{} source {:?} binding target {:?} is undeclared; preserve its resolved component/initializer geometry in the model target catalogue",artifact.identity,artifact.version,weight.location,binding.target))?;
         let width = target
             .output_slice
             .as_ref()
@@ -128,7 +146,7 @@ pub(super) fn load(
         }
         let b = factors.pop().unwrap();
         let a = factors.pop().unwrap();
-        targets.insert(binding.weight_key.clone(), JsonTarget { a, b });
+        targets.insert(binding.weight_key.to_owned(), JsonTarget { a, b });
     }
     ensure!(
         views.tensors.keys().all(|name| used.contains(name)),

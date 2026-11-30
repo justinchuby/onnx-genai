@@ -28,22 +28,24 @@ fn phase1_peft_and_phase2_ort_artifacts_load_through_one_manifest() {
     let metadata = r#"
 schema_version: v1
 adapters:
-  target_manifest:
-    targets:
-      - id: projection
-        component: decoder
-        initializer: projection.weight
-        layer_index: 0
-        node_name: projection
-        output_name: projection.output
-        activation_dtype: float32
-        input_features: 2
-        output_features: 2
-        rank: 2
-        alpha: 4.0
-        graph_inputs: { a: lora.projection.a, b: lora.projection.b }
-  discovery_fallback: tooling_only
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: projection
+          component: decoder
+          initializer: projection.weight
+          layer_index: 0
+          node_name: projection
+          output_name: projection.output
+          activation_dtype: float32
+          input_features: 2
+          output_features: 2
+          rank: 2
+          alpha: 4.0
+          graph_inputs: { a: lora.projection.a, b: lora.projection.b }
   selection:
+    kind: workflow_ports
     segments: request.lora_segments
     adapter_counts: request.lora_counts
     scales: request.lora_scales
@@ -110,7 +112,15 @@ pipeline:
     let loaded = load_metadata_package(&root).expect("load migrated Phase-1/Phase-2 package");
     let service = loaded.adapters.expect("adapter service");
     assert_eq!(service.artifacts.len(), 2);
-    assert_eq!(service.target_manifest.targets[0].id, "projection");
+    assert_eq!(
+        service
+            .targets
+            .explicit_manifest()
+            .expect("explicit fixture targets")
+            .targets[0]
+            .id,
+        "projection"
+    );
 
     fs::write(root.join("adapters/ort/adapter.onnx_adapter"), b"corrupt")
         .expect("replace ORT adapter");

@@ -29,6 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 mod adapters;
+#[cfg(feature = "native-backend")]
+pub(crate) use adapters::{NativeAdapterPlan, NativeAdapterRuntime};
 mod arg_reduce;
 mod audio;
 mod batching;
@@ -876,6 +878,11 @@ impl WorkflowRuntime {
                 ..Default::default()
             },
             |metadata| {
+                if let Some(service) = &metadata.adapters {
+                    adapters::WorkflowAdapterService::check_declaration(service).map_err(
+                        |error| onnx_genai_ort::OrtError::InvalidArgument(format!("{error:#}")),
+                    )?;
+                }
                 decode_backend =
                     admit_keyed_weight_backend(decode_backend, !metadata.graph_weights.is_empty())
                         .map_err(|error| {
@@ -1270,7 +1277,10 @@ impl WorkflowRuntime {
                     audio_decode_limits: config.audio_decode_limits,
                     decode_backend,
                     execution_admission,
-                    adapter_service: directory.adapters,
+                    adapter_service: directory
+                        .adapters
+                        .map(adapters::WorkflowAdapterService::admit)
+                        .transpose()?,
                     preprocessing: directory.preprocessing,
                     speculative,
                 }),
@@ -1913,7 +1923,7 @@ impl WorkflowRuntime {
 
     /// Adapter contract admitted by this workflow's executor.
     pub fn adapter_service(&self) -> Option<&onnx_genai_metadata::AdapterServiceContract> {
-        self.plan.adapter_service.as_ref()
+        self.plan.adapter_service.as_deref()
     }
 
     pub fn run_pipeline(

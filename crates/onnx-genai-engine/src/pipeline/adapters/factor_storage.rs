@@ -1,3 +1,4 @@
+use anyhow::Context;
 use onnx_genai_metadata::AdapterArtifact;
 
 /// Admitted saved factor storage; all portable arithmetic remains F32.
@@ -9,17 +10,17 @@ pub(super) enum FactorStorage {
 }
 impl FactorStorage {
     pub(super) fn declared(artifact: &AdapterArtifact) -> anyhow::Result<Self> {
-        match artifact.dtype.as_str() {
-            "float32" | "fp32" => Ok(Self::F32),
-            "float16" | "fp16" => Ok(Self::F16),
-            "bfloat16" | "bf16" => Ok(Self::Bf16),
-            dtype => anyhow::bail!(
-                "adapter {}@{} storage dtype {dtype:?} is unsupported; declare F32, F16 or BF16 ordinary linear factors",
-                artifact.identity,
-                artifact.version
-            ),
+        Self::parse(&artifact.dtype).with_context(||format!("adapter {}@{} storage dtype {:?} is unsupported; declare F32, F16 or BF16 ordinary linear factors",artifact.identity,artifact.version,artifact.dtype))
+    }
+    pub(super) fn parse(dtype: &str) -> Option<Self> {
+        match dtype {
+            "float32" | "fp32" => Some(Self::F32),
+            "float16" | "fp16" => Some(Self::F16),
+            "bfloat16" | "bf16" => Some(Self::Bf16),
+            _ => None,
         }
     }
+
     pub(super) fn dtype(self) -> onnx_runtime_ir::DataType {
         match self {
             Self::F32 => onnx_runtime_ir::DataType::Float32,

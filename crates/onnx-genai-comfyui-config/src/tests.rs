@@ -586,7 +586,7 @@ fn lora_workflow() -> Value {
 
 fn adapter_contract() -> Value {
     json!({
-        "target_manifest": {"targets": [{
+        "targets": {"kind": "explicit", "manifest": {"targets": [{
             "id": "denoiser.block0.to_q",
             "component": "denoiser",
             "initializer": "block0.to_q.weight",
@@ -595,7 +595,7 @@ fn adapter_contract() -> Value {
             "activation_dtype": "float32",
             "input_features": 8,
             "output_features": 8
-        }]},
+        }]}},
         "application_capability": "onnx-genai.adapters@1",
         "artifacts": {"detail": {
             "index": 0,
@@ -613,7 +613,7 @@ fn adapter_contract() -> Value {
             "bindings": [{"target": "denoiser.block0.to_q", "weight_key": "block0.to_q"}]
         }},
         "selection": {
-            "segments": "request.adapter_segments",
+            "kind": "workflow_ports", "segments": "request.adapter_segments",
             "adapter_counts": "request.adapter_counts",
             "scales": "request.adapter_scales",
             "max_adapters": 2

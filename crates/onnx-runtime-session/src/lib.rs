@@ -202,6 +202,9 @@ mod error {
         #[error("no model source: set a path or bytes on the builder")]
         NoModelSource,
 
+        #[error(transparent)]
+        ParameterOverlay(#[from] onnx_runtime_ir::parameter_overlay::ParameterOverlayError),
+
         #[error("execution provider unavailable: {0}")]
         ExecutionProviderUnavailable(String),
 
@@ -785,6 +788,29 @@ impl SessionBuilder {
     /// explicitly requested in a CUDA-enabled build. "Compile" resolves a
     /// kernel per node into the shape-keyed cache.
     pub fn build(self) -> Result<InferenceSession> {
+        self.build_prepared(None).map(|(session, _)| session)
+    }
+
+    /// Lower proven ordinary matrix updates before optimization and compilation.
+    /// The returned port layout belongs to this exact loaded graph; source
+    /// WeightStore ownership and the original model I/O values are preserved.
+    pub fn build_with_parameter_overlays(
+        self,
+        sources: &[onnx_runtime_ir::parameter_overlay::ParameterSource],
+    ) -> Result<(
+        InferenceSession,
+        Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
+    )> {
+        self.build_prepared(Some(sources))
+    }
+
+    fn build_prepared(
+        self,
+        sources: Option<&[onnx_runtime_ir::parameter_overlay::ParameterSource]>,
+    ) -> Result<(
+        InferenceSession,
+        Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
+    )> {
         let (level, ep_context_config) = Self::parse_options(&self.options)?;
 
         // Memory limits and profiling remain reserved builder intents.
@@ -880,6 +906,19 @@ impl SessionBuilder {
             }
         };
         executor::prepare_execution(&mut graph)?;
+        let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
+        {
+            let names =
+                onnx_runtime_ir::parameter_overlay::resolve_parameter_sources(&graph, sources)?;
+            let lowered =
+                onnx_runtime_ir::parameter_overlay::plan_parameter_overlays(graph, &names)?
+                    .lower()?;
+            let (lowered, inputs) = lowered.into_parts();
+            graph = lowered;
+            inputs
+        } else {
+            Vec::new()
+        };
 
         // Decoder precision rewrite (opt-in). Applied here — on the freshly
         // loaded graph, before the I/O signature (`IoMeta`) is computed and
@@ -926,7 +965,7 @@ impl SessionBuilder {
                 span.set_args(Args::new().with("shape_count", self.warmup_shapes.len() as u64));
             }
         }
-        Ok(session)
+        Ok((session, parameter_inputs))
     }
 }
 
@@ -1540,6 +1579,20 @@ impl InferenceSession {
         self.exec.run_with_device_bindings(inputs, bindings)
     }
 
+    /// Synchronously loan eligible read-only Host inputs while retaining actual
+    /// caller-owned device I/O allocations (including in-place KV). Captures of
+    /// loaned inputs share their borrow; misaligned/movable-output inputs use
+    /// owned staging. Temporary addresses never enter graph capture signatures
+    /// or survive return/error/unwind. Requires one Host EP.
+    pub fn run_host_inputs_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceBindingOutputs> {
+        self.exec
+            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+    }
+
     /// Arm production BlockQuantizedMoE traffic before capture and hold
     /// exclusive session ownership through all observed phases.
     pub fn observe_block_quantized_moe_traffic(
@@ -1635,6 +1688,18 @@ impl InferenceSession {
             )
         })?;
         exec.run_with_device_bindings(inputs, bindings)
+    }
+
+    /// Scoped Host-input counterpart of the eager decode-inline entry point.
+    /// It preserves the same persistent KV/state owners and never captures a
+    /// temporary Host address. Enable the sibling before choosing this API.
+    pub fn run_decode_inline_host_inputs_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceBindingOutputs> {
+        let exec = self.decode_inline_exec.as_mut().ok_or_else(|| SessionError::Internal("decode-inline scoped Host executor is not built; call enable_decode_inline before selecting this entry point".into()))?;
+        exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)
     }
 
     /// Inc-1b PR-3: capture-record one decode step of the **decode-inline

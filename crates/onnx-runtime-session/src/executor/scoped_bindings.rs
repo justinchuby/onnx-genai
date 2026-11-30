@@ -18,6 +18,63 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
             _source: source,
         }
     }
+    fn with_external(
+        executor: &'exec mut Executor,
+        mut bindings: ExternalBindings,
+        source: Source,
+    ) -> Self {
+        bindings.lifetime = RunBindingLifetime::Scoped;
+        Self {
+            executor,
+            bindings,
+            _source: source,
+        }
+    }
+
+    fn bind_host_inputs<'input>(
+        &mut self,
+        inputs: &[(&'input str, crate::HostTensorRef<'input>)],
+        preserved: HashSet<ValueId>,
+    ) -> Result<SmallVec<[(&'input str, crate::HostTensorRef<'input>); 8]>> {
+        let mut bound = preserved;
+        let mut provided = bound.clone();
+        let mut copied = SmallVec::new();
+        for &(name, input) in inputs {
+            let id = *self
+                .executor
+                .input_index
+                .get(name)
+                .ok_or_else(|| SessionError::InputNotFound { name: name.into() })?;
+            if !provided.insert(id) {
+                return Err(SessionError::Internal(format!(
+                    "scoped graph input '{name}' is bound more than once across Host inputs/device bindings; supply exactly one input owner per graph port"
+                )));
+            }
+            let bytes = input.as_bytes();
+            let alignment = host_dtype_alignment(input.dtype());
+            // Match the ordinary run's read-only classification: an input that
+            // is also a graph output needs owned staging, because output owners
+            // can move out of the executor after this loan ends.
+            if (bytes.as_ptr() as usize).is_multiple_of(alignment)
+                && !self.executor.graph.outputs.contains(&id)
+            {
+                self.bind(
+                    name,
+                    input.dtype(),
+                    input.shape(),
+                    bytes.as_ptr() as usize,
+                    bytes.len(),
+                    alignment,
+                )?;
+                bound.insert(id);
+            } else {
+                copied.push((name, input));
+            }
+        }
+        self.bindings.inputs.retain(|id, _| bound.contains(id));
+        Ok(copied)
+    }
+
     fn bind(
         &mut self,
         name: &str,
@@ -165,31 +222,7 @@ impl Executor {
             return Err(SessionError::UnsupportedModel { reason: "scoped host graph execution requires one host-accessible provider; do not reinterpret temporary host backing as persistent device storage".into() });
         }
         let mut scope = ScopedBindings::new(self, inputs);
-        let mut bound: SmallVec<[ValueId; 16]> = SmallVec::new();
-        let mut copied: SmallVec<[(&str, crate::HostTensorRef<'_>); 8]> = SmallVec::new();
-        for &(name, input) in inputs {
-            let bytes = input.as_bytes();
-            let alignment = host_dtype_alignment(input.dtype());
-            if (bytes.as_ptr() as usize).is_multiple_of(alignment) {
-                let id = scope.bind(
-                    name,
-                    input.dtype(),
-                    input.shape(),
-                    bytes.as_ptr() as usize,
-                    bytes.len(),
-                    alignment,
-                )?;
-                if bound.contains(&id) {
-                    return Err(SessionError::Internal(format!(
-                        "scoped graph input '{name}' is bound more than once; supply one source per named input"
-                    )));
-                }
-                bound.push(id);
-            } else {
-                copied.push((name, input));
-            }
-        }
-        scope.bindings.inputs.retain(|id, _| bound.contains(id));
+        let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
         let result = scope.executor.run_scoped_mode(
             &copied,
             &HashMap::new(),
@@ -212,6 +245,41 @@ impl Executor {
         outputs.into_iter().map(|output| match output {
             Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
             _ => Err(SessionError::UnsupportedModel { reason: "scoped host graph execution requires tensor graph outputs; preserve fixed-width output metadata before claiming it".into() }),
+        }).collect()
+    }
+
+    /// One synchronous Host-input loan plus caller-owned persistent device I/O.
+    /// The latter remains a real DeviceIoBinding owner; no borrowed address is
+    /// promoted into a persistent capture signature or retained after return.
+    pub(crate) fn run_scoped_host_inputs_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<crate::DeviceBindingOutputs> {
+        if !self.ep.device_id().is_host_accessible() || self.heterogeneous.is_some() {
+            return Err(SessionError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() });
+        }
+        let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
+        let external = self.prepare_external_bindings(bindings)?;
+        let preserved = external.inputs.keys().copied().collect();
+        let mut scope = ScopedBindings::with_external(self, external, (inputs, bindings));
+        let copied = scope.bind_host_inputs(inputs, preserved)?;
+        let result = scope.executor.run_scoped_mode(
+            &copied,
+            &HashMap::new(),
+            &scope.bindings,
+            RunMode::Eager,
+            Some(submission),
+            None,
+        );
+        scope.executor.release_workspaces()?;
+        let ScopedRunResult::Executed(outputs) = result? else {
+            unreachable!("scoped Host execution is eager")
+        };
+        outputs.into_iter().map(|output| match output {
+            None => Ok(None),
+            Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
+            Some(SessionOutput::Sequence(_)) => Err(SessionError::SequenceOp { op:"<graph output>".into(),reason:"scoped Host/device binding execution requires tensor graph outputs; use the owned sequence output API".into() }),
         }).collect()
     }
 

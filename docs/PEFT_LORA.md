@@ -6,11 +6,11 @@ alpha_over_rank` in its existing adapter artifact manifest. The runtime selects
 the first declared supported JSON/HF PEFT/GGUF source; it never retries another
 format after a selected source fails validation.
 
-Each `bindings[].weight_key` is the exact full module prefix in the saved PEFT
+For `targets.kind: explicit`, each `bindings[].weight_key` is the exact full module prefix in the saved PEFT
 file. For example, `base_model.model.explicit.projection` selects
 `base_model.model.explicit.projection.lora_A.weight` and the corresponding
 `lora_B.weight`. This is an explicit source-to-target mapping: the existing
-`target_manifest` still owns the ONNX component, initializer, node/output,
+`targets.manifest` for explicit mappings owns the ONNX component, initializer, node/output,
 input/output dimensions and any output slice. No architecture, layer count,
 initializer naming convention or model family is inferred.
 
@@ -21,9 +21,11 @@ F16/BF16 values are widened to F32 using the existing IEEE half conversion
 library before entering the governed F32 cache. Mixed storage, F64, quantized
 factors and dtype guessing are rejected. Portable JSON remains F32-only.
 
-The portable overlay still requires host F32 inputs and base projection outputs;
+The explicitly mapped portable overlay still requires host F32 inputs and base projection outputs;
 its factor cache, arithmetic and output remain F32. Half storage support does
-not imply F16/BF16 base computation or device-fused LoRA. SafeTensors must have
+not itself imply half base computation or device-fused LoRA. The separate
+[automatic ordinary Native CPU contract](AUTOMATIC_LORA_TARGETS.md) proves actual
+floating base geometry and factorized execution without authored bindings. SafeTensors must have
 A shape `[r, input_features]` and B shape `[output_width, r]`, contain finite
 values, and all saved tensors must be bound. `peft_type` must be `LORA`, and
 config `r`/`lora_alpha`, after resolving the independent `rank_pattern` and
@@ -34,7 +36,7 @@ boolean/gaussian initialization descriptions and inference/training mode flags
 do not alter saved factor inference. Other initialization variants are rejected.
 
 Explicit `target_modules` name lists are checked against the saved module
-prefixes; they do not discover graph targets. Regex or `all-linear` discovery,
+prefixes; they do not discover graph targets. Regex or `all-linear` PEFT module-selection forms,
 embedding/Conv factors, named-adapter tensor spellings,
 modules-to-save, nonstandard bias, weight tying, DoRA/RSLoRA,
 quantized/activated/routed/other numeric variants and
@@ -80,8 +82,9 @@ Loading reuses the strict SafeTensors parser already used by the native ONNX
 weight loader. File/config parsing staging and normalized factor buffers use
 the model's existing host memory authority before allocating factor vectors.
 Live factor leases charge four bytes per normalized element even for two-byte
-source storage; the held parsing staging lease also covers transient converted
-factors while they are copied into the live cache.
+source storage. Binary normalizers transfer that backing into the live cache
+without a second factor-vector copy; bounded container/config parsing retains
+its separate staging grant.
 Both source paths must resolve under the package root. The configuration's
 content SHA-256 participates in plan identity and is rechecked before a cached
 PEFT activation. Changing any config bytes requires restoring the immutable

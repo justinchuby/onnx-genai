@@ -87,6 +87,28 @@ impl Engine {
     fn generate_committed_native_stream(
         &mut self,
         session_id: Option<SessionId>,
+        mut request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        authority: StreamingGenerationControl,
+        admission_callback: Option<&mut dyn FnMut()>,
+        delivery: NativeStreamDelivery<'_, '_>,
+    ) -> anyhow::Result<GenerateResult> {
+        let bindings = self.prepare_native_adapter_bindings(&mut request.options)?;
+        self.with_native_parameter_bindings(bindings, |engine| {
+            engine.generate_committed_native_stream_with_bound_adapters(
+                session_id,
+                request,
+                tool_call_policy,
+                authority,
+                admission_callback,
+                delivery,
+            )
+        })
+    }
+
+    fn generate_committed_native_stream_with_bound_adapters(
+        &mut self,
+        session_id: Option<SessionId>,
         request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         authority: StreamingGenerationControl,

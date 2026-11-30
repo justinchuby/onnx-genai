@@ -1,0 +1,42 @@
+{
+  "schema_version": "v1.22",
+  "adapters": {
+    "targets": {
+      "kind": "discover",
+      "component": "model",
+      "source_identity": {
+        "kind": "original_parameter_names",
+        "metadata_property": "pkg.torch.onnx.original_node_name"
+      },
+      "source_storage": {
+        "kind": "metadata_property",
+        "metadata_property": "producer.adapter_factor_axes"
+      }
+    },
+    "selection": {
+      "kind": "request",
+      "max_adapters": 2
+    },
+    "application_capability": "onnx-genai.adapters@1",
+    "portable_fallback": false,
+    "artifacts": {
+      "delta": {
+        "index": 0,
+        "identity": "delta",
+        "version": "1",
+        "rank": 1,
+        "alpha": 1.0,
+        "dtype": "float32",
+        "weights": [
+          {
+            "location": "adapters/delta/adapter_model.safetensors",
+            "loader_capability": "onnx-genai.adapters.hf-peft@1",
+            "config_location": "adapters/delta/adapter_config.json",
+            "scale_encoding": "alpha_over_rank",
+            "format": "hf_peft"
+          }
+        ]
+      }
+    }
+  }
+}

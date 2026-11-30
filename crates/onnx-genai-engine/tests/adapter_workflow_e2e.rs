@@ -90,20 +90,23 @@ fn heterogeneous_parameter_adapters_match_independent_rows_and_compaction() -> a
     let metadata = r#"
 schema_version: v1.1
 adapters:
-  target_manifest:
-    targets:
-      - id: projection
-        component: decoder
-        initializer: projection
-        layer_index: 0
-        node_name: projection
-        output_name: projection.output
-        activation_dtype: float32
-        input_features: 2
-        output_features: 2
-        rank: 1
-        alpha: 1.0
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: projection
+          component: decoder
+          initializer: projection
+          layer_index: 0
+          node_name: projection
+          output_name: projection.output
+          activation_dtype: float32
+          input_features: 2
+          output_features: 2
+          rank: 1
+          alpha: 1.0
   selection:
+    kind: workflow_ports
     segments: request.adapter_segments
     adapter_counts: request.adapter_counts
     scales: request.adapter_scales

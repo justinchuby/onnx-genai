@@ -75,7 +75,7 @@ fn package_with_original(
     let mut artifact = doc["adapters"]["artifacts"]["red"].clone();
     artifact["index"] = serde_yaml::to_value(0).unwrap();
     artifact["alpha"] = serde_yaml::to_value(source_alpha).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(source_alpha).unwrap();
     let prefix = if format == "gguf" {
         "exported.projection"
@@ -142,7 +142,7 @@ fn package_with_original(
             weight["scale_encoding"] = json!("baked");
             // Deliberately nonunity manifest factor proves baked bypasses alpha/r.
             artifact["alpha"] = serde_yaml::to_value(4.0).unwrap();
-            doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+            doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
                 serde_yaml::to_value(4.0).unwrap();
             if let Some(alpha) = alpha {
                 facts[2].2 = alpha.to_le_bytes().to_vec();
@@ -295,8 +295,9 @@ fn packed_http_package(
         serde_yaml::to_value("onnx-genai.adapters.gguf@1").unwrap();
     doc["adapters"]["artifacts"]["red"]["bindings"][0]["factor_storage"] =
         serde_yaml::to_value(json!({"a":"float16","b":encoding.name()})).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["rank"] = serde_yaml::to_value(rank).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["rank"] =
+        serde_yaml::to_value(rank).unwrap();
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
     std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
     let mut a = Vec::new();
@@ -576,7 +577,7 @@ async fn native_http_peft_patterns_drive_actual_rank_two_generation_and_raw_embe
         // Artifact defaults remain rank1; explicit binding/target policy is rank2.
         metadata["adapters"]["artifacts"]["red"]["bindings"][0]["rank"] =
             serde_yaml::to_value(2).unwrap();
-        metadata["adapters"]["target_manifest"]["targets"][0]["rank"] =
+        metadata["adapters"]["targets"]["manifest"]["targets"][0]["rank"] =
             serde_yaml::to_value(2).unwrap();
         std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
         let prefix = "base_model.model.explicit.projection";

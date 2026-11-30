@@ -613,8 +613,11 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         "Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid.",
     ),
     (
-        crate::version::IMAGE_FEATURE_PORT_SCHEMA_VERSION,
-        "Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features.",
+        SchemaVersion::new(1, 22),
+        concat!(
+            "Adapter targets distinguish explicit mappings from unresolved ordinary-linear discovery intent. Source identity and stored factor axes are explicit, request selections invent no workflow SSA inputs, and only a separately resolved execution catalogue may apply adapters; missing topology, ambiguity and unsupported composites fail closed. ",
+            "Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features.",
+        ),
     ),
 ];
 

@@ -67,7 +67,9 @@ pub use epcontext::{
 };
 pub use error::LoaderError;
 pub use keyed_weights::{
-    GgufMetadataValue, GgufViews, KeyedTensorView, KeyedWeightFile, gguf_views, safetensors_views,
+    GgufHeaderSource, GgufIndex, GgufMetadataValue, GgufTensorMetadata, GgufViews,
+    KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile, gguf_index, gguf_views,
+    safetensors_index, safetensors_views, scan_gguf_header,
 };
 pub use weights::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, ExpertWeightRegion,

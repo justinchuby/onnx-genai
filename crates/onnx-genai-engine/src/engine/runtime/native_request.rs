@@ -25,7 +25,50 @@ impl Drop for EngineNativeRequestScope<'_> {
         }
     }
 }
+struct EngineNativeParameterScope<'a> {
+    engine: &'a mut Engine,
+    checkpoint: Option<crate::native_decode::NativeParameterBindingCheckpoint>,
+}
+impl Drop for EngineNativeParameterScope<'_> {
+    fn drop(&mut self) {
+        if let Some(native) = self.engine.native_session.as_mut()
+            && let Some(checkpoint) = self.checkpoint.take()
+        {
+            native.pop_parameter_bindings(checkpoint);
+        }
+    }
+}
+
 impl Engine {
+    pub(super) fn prepare_native_adapter_bindings(
+        &mut self,
+        options: &mut GenerateOptions,
+    ) -> anyhow::Result<Option<crate::native_decode::NativeRequestBindings>> {
+        let Some(adapters) = self.native_adapters.as_mut() else {
+            anyhow::ensure!(
+                options
+                    .adapter_selection
+                    .as_ref()
+                    .is_none_or(|selection| selection.rows.iter().all(Vec::is_empty)),
+                "this Native decoder has no admitted adapter service; select a package with resolved Native adapter targets or omit adapter_selection"
+            );
+            return Ok(None);
+        };
+        let native = self.native_session.as_ref().context(
+            "admitted Native adapters lost their decoder participant; reload the worker",
+        )?;
+        let empty = crate::pipeline::AdapterSelection::default().with_row([]);
+        let bindings =
+            adapters.bind(options.adapter_selection.as_ref().unwrap_or(&empty), native)?;
+        // This selection has become worker-owned physical factor bindings.
+        // The canonical hosted loop still prepares ordinary workflow seeds,
+        // but must not reinterpret an already-consumed Native selection as
+        // workflow SSA adapter ports. Do this only after actual admission,
+        // including validated inactive/empty selections; errors leave it intact.
+        options.adapter_selection = None;
+        Ok(bindings)
+    }
+
     /// Bind explicit decoder inputs on this worker before preparing any prompt.
     /// The closure runs the ordinary Engine transaction/publication APIs; it
     /// does not select a fallback executor or change their atomicity contract.
@@ -41,6 +84,25 @@ impl Engine {
         native.install_request_bindings(bindings)?;
         let mut scope = EngineNativeRequestScope { engine: self };
         run(&mut scope)
+    }
+
+    /// Internal factor application composes with a public audio/media scope.
+    /// The caller supplies only owner-bound, factory-created private bindings.
+    pub(super) fn with_native_parameter_bindings<T>(
+        &mut self,
+        bindings: Option<crate::native_decode::NativeRequestBindings>,
+        run: impl FnOnce(&mut Engine) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let Some(bindings) = bindings else {
+            return run(self);
+        };
+        let native = self.native_session.as_mut().context("Native adapter application requires the admitted decoder participant; reload a supported Native package")?;
+        let checkpoint = native.push_parameter_bindings(bindings)?;
+        let scope = EngineNativeParameterScope {
+            engine: self,
+            checkpoint: Some(checkpoint),
+        };
+        run(&mut *scope.engine)
     }
 
     /// An ordinary request is explicitly unconditioned. Establish that state

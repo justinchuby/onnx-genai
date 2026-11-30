@@ -67,10 +67,11 @@ fn package() -> tempfile::TempDir {
     artifact["bindings"][0]["weight_key"] = serde_yaml::Value::String(PREFIX.into());
     doc["adapters"]["artifacts"] = serde_yaml::to_value(json!({})).unwrap();
     doc["adapters"]["artifacts"]["gguf"] = artifact;
-    doc["adapters"]["target_manifest"]["targets"][0]["input_features"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["input_features"] =
         serde_yaml::to_value(3).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["rank"] = serde_yaml::to_value(2).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] = serde_yaml::to_value(4.0).unwrap();
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["rank"] = serde_yaml::to_value(2).unwrap();
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
+        serde_yaml::to_value(4.0).unwrap();
     doc["schema_version"] = serde_yaml::Value::String("1.19".into());
     doc["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
@@ -626,7 +627,7 @@ fn q8_package(both: bool, baked: bool) -> tempfile::TempDir {
         ("rank", json!(rank)),
         ("alpha", json!(alpha)),
     ] {
-        doc["adapters"]["target_manifest"]["targets"][0][field] =
+        doc["adapters"]["targets"]["manifest"]["targets"][0][field] =
             serde_yaml::to_value(value).unwrap();
     }
     doc["pipeline"]["workflow"]["inputs"]["activations"]["contract"]["shape"][1] =
@@ -1040,7 +1041,7 @@ fn k_package(encoding: k_wire::Encoding, both: bool, baked: bool) -> tempfile::T
         ("rank", json!(rank)),
         ("alpha", json!(alpha)),
     ] {
-        doc["adapters"]["target_manifest"]["targets"][0][field] =
+        doc["adapters"]["targets"]["manifest"]["targets"][0][field] =
             serde_yaml::to_value(value).unwrap();
     }
     doc["pipeline"]["workflow"]["inputs"]["activations"]["contract"]["shape"][1] =
@@ -1234,7 +1235,7 @@ fn signed_metadata(root: &Path, name: &str, alpha: f64) {
     doc["adapters"]["artifacts"][name]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"][name]["bindings"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();
     std::fs::write(file, serde_yaml::to_string(&doc).unwrap()).unwrap();
 }

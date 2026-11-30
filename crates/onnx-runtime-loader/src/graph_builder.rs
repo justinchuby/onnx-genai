@@ -275,6 +275,11 @@ fn build_graph_proto(
         let dims_vec = checked_dims(&init.dims, &format!("initializer {:?}", init.name))?;
         let shape: Shape = dims_vec.iter().copied().map(Dim::Static).collect();
         let vid = graph.create_named_value(init.name.clone(), dtype, shape);
+        merge_value_metadata(
+            &mut graph.value_mut(vid).initializer_metadata_props,
+            &init.metadata_props,
+            &init.name,
+        )?;
         names.insert(init.name.clone(), vid);
         // Subgraph (non-top-level) initializers are not visited by the model's
         // top-level weight loader (`weights::load_weights` only walks the root
@@ -408,6 +413,16 @@ fn build_graph_proto(
             graph.value_mut(vid).declared_type = vi.r#type.clone();
             mark_unknown_type_info(graph, vid, type_known, shape_known);
             names.insert(vi.name.clone(), vid);
+        }
+    }
+
+    for vi in gp.input.iter().chain(&gp.value_info).chain(&gp.output) {
+        if let Some(&vid) = names.get(&vi.name) {
+            merge_value_metadata(
+                &mut graph.value_mut(vid).metadata_props,
+                &vi.metadata_props,
+                &vi.name,
+            )?;
         }
     }
 
@@ -948,5 +963,33 @@ fn validate_tensor_shape(
             "{context}: tensor type declares a negative dimension; use an absent dimension for unknown extent"
         )));
     }
+    Ok(())
+}
+
+fn merge_value_metadata(
+    destination: &mut Vec<onnx::StringStringEntryProto>,
+    incoming: &[onnx::StringStringEntryProto],
+    value_name: &str,
+) -> Result<(), LoaderError> {
+    let mut known: HashMap<&str, &str> = destination
+        .iter()
+        .map(|property| (property.key.as_str(), property.value.as_str()))
+        .collect();
+    let mut additions = Vec::new();
+    for property in incoming {
+        if let Some(previous) = known.get(property.key.as_str()) {
+            if *previous != property.value {
+                return Err(LoaderError::GraphBuild(format!(
+                    "ONNX value {value_name:?} has conflicting metadata property {:?}; publish one consistent value for each metadata key",
+                    property.key
+                )));
+            }
+        } else {
+            known.insert(property.key.as_str(), property.value.as_str());
+            additions.push(property);
+        }
+    }
+    drop(known);
+    destination.extend(additions.into_iter().cloned());
     Ok(())
 }

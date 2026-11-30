@@ -30,7 +30,7 @@ A reader that accepts a schema version must implement that version's typed SSA/d
 | `v1.19` | GGUF LoRA sources declare exact source/target bindings, factor storage and explicit alpha/rank composition; the loader is a semantic-required extension and unsupported adapter variants fail closed. |
 | `v1.20` | Per-binding GGUF A/B storage is explicit, including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K and scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative. |
 | `v1.21` | Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid. |
-| `v1.22` | Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features. |
+| `v1.22` | Adapter targets distinguish explicit mappings from unresolved ordinary-linear discovery intent. Source identity and stored factor axes are explicit, request selections invent no workflow SSA inputs, and only a separately resolved execution catalogue may apply adapters; missing topology, ambiguity and unsupported composites fail closed. Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features. |
 
 ## Optional semantic extensions
 
