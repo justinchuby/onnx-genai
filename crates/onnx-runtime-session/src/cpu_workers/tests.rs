@@ -165,6 +165,12 @@ fn mapped_cpu_workers_share_backing_but_not_bindings_shapes_or_outputs() {
     drop(second);
     drop(resources);
     assert!(backing.upgrade().is_none());
+    // Owned outputs legitimately retain their provider and its shared idle
+    // workspace pool after the workers are gone. Validate that lifetime before
+    // releasing the final provider keepalives and checking complete retirement.
+    assert_eq!(original.try_as_slice_f32().unwrap(), &[2.5, 5.0]);
+    assert_eq!(other.try_as_slice_f32().unwrap(), &[16.0, 32.0, 40.0, 58.0]);
+    drop((original, other));
     assert_eq!(books.used(Tier::Host), 0);
 }
 #[test]
