@@ -476,6 +476,16 @@ payload, although its own minimum is only 8 bytes. Automatic dependency-aware
 profile refresh remains unfinished; Run does not add a whole-graph prepass.
 The ORT bridge currently supplies an unresolved floor.
 
+Root collection delegates each metadata node to one `collect_workspace_site`
+implementation. Its result keeps bounded Ready metadata separate from exact
+shape evidence and preserves each Deferred reason. Scope aggregation consumes
+these same facts for reservation peaks and retirement minima. This is preparation
+for incremental refresh; the extracted function does not itself add Run-time
+collection. Dependency tracking must follow actual resolver reads, including
+missing symbol bindings, output metadata, shape-derived integer expressions and
+any growing-symbol maximum used for a bounded fallback. Watching only declared
+input dimensions would miss those dependencies.
+
 The Block execution plan owns the reader/ticket/refusal. Execution consumes it
 instead of admitting weights again, and builds payloads only after complete
 input and workspace binding checks. Dropping an abandoned guard or failing

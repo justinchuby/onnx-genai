@@ -932,6 +932,16 @@ impl WorkspaceRetirementPlan {
     }
 }
 
+/// One site's metadata facts, without ownership or scope-wide permission.
+/// A bounded Ready result can reserve backing but cannot certify retirement.
+pub(super) enum WorkspaceSitePreparation {
+    Ready {
+        requirement: WorkspaceRequirement,
+        exact_shape: bool,
+    },
+    Deferred(Vec<PendingWorkspaceSite>),
+}
+
 /// One canonical metadata collection shared by reservation/reporting and, next,
 /// execution-scope admission. Collecting does not publish a memo or own backing.
 pub(super) struct CollectedWorkspaceRequirements {

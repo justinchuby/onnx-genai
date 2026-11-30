@@ -749,170 +749,29 @@ impl Executor {
         let mut retirement = WorkspaceRetirementPlan::default();
 
         for pi in 0..self.plan.len() {
-            let node_id = self.plan[pi].node_id;
-            let node = self.graph.node(node_id);
             if self.plan[pi].workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None {
                 continue;
             }
-            let planned_shapes = self.plan[pi]
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(index, input)| match input {
-                    None => Ok(PlannedInputShape::Exact(Vec::new())),
-                    Some(value) => self.resolve_planned_workspace_input_shape(
-                        *value, symbols, node_id, node, index,
-                    ),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
-                for (index, planned) in planned_shapes.iter().enumerate() {
-                    if let PlannedInputShape::Bounded { dims, applied } = planned {
-                        eprintln!(
-                            "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
-                             over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
-                            node_id.0, node.domain, node.op_type
-                        );
+            let node_id = self.plan[pi].node_id;
+            match self.collect_workspace_site(pi, symbols, external, workspace_context)? {
+                WorkspaceSitePreparation::Ready {
+                    requirement,
+                    exact_shape,
+                } => {
+                    retirement.record(&[], node_id, exact_shape.then_some(requirement));
+                    if !requirement.capacity.is_empty() {
+                        let peak = match requirement.lifetime {
+                            WorkspaceLifetime::SessionPersistent => &mut peak_persistent,
+                            WorkspaceLifetime::StepScoped => &mut peak_step,
+                        };
+                        merge_workspace_peak(peak, requirement);
                     }
                 }
-            }
-            let mut input_shapes = Vec::with_capacity(planned_shapes.len());
-            let mut deferred_shape = false;
-            let mut bounded_shape = false;
-            for shape in planned_shapes {
-                match shape {
-                    PlannedInputShape::Exact(dims) => input_shapes.push(dims),
-                    PlannedInputShape::Bounded { dims, .. } => {
-                        bounded_shape = true;
-                        input_shapes.push(dims);
-                    }
-                    PlannedInputShape::Deferred(reason) => {
-                        pending.push(PendingWorkspaceSite::input_shape(&[], node_id, reason));
-                        deferred_shape = true;
-                    }
-                }
-            }
-            if deferred_shape {
-                retirement.record(&[], node_id, None);
-                continue;
-            }
-            // Preparation uses the same specialization binding as dispatch.
-            // Reuse it before resolving constants or constructing a cache key:
-            // both are cold-path work when concrete metadata has not changed.
-            let shape_facts = self.kernel_shape_facts[pi];
-            let prebound = self.kernel_bindings[pi].as_ref().is_some_and(|binding| {
-                self.cache.has_prebound(binding, &input_shapes, shape_facts)
-            });
-            if !prebound {
-                let constant_inputs = self.plan[pi]
-                    .inputs
-                    .iter()
-                    .map(|input| {
-                        input.is_some_and(|value| is_immutable_initializer(&self.graph, value))
-                    })
-                    .collect::<Vec<_>>();
-                let constant_values = resolve_kernel_constant_inputs(
-                    &self.graph,
-                    &self.weights,
-                    &self.plan[pi].inputs,
-                    &input_shapes,
-                )?;
-                let opset = effective_opset(&self.graph, node);
-                // Must match what dispatch computes for this node, or prepare-only
-                // planning would key a different kernel than execution uses.
-                let graph_tokens = std::array::from_fn(|index| {
-                    let capture = &self.slot_capture[index];
-                    capture
-                        .capture_schedule
-                        .as_ref()
-                        .is_some_and(|schedule| {
-                            schedule.segments.iter().any(|segment| {
-                                segment.captured && (segment.start..segment.end).contains(&pi)
-                            })
-                        })
-                        .then_some(capture.device_graph_token)
-                        .flatten()
-                });
-                let (_, key) = self.cache.get_or_create(
-                    node_id,
-                    node,
-                    &input_shapes,
-                    &self.plan[pi].input_dtypes,
-                    &constant_inputs,
-                    &constant_values,
-                    opset,
-                    shape_facts,
-                    self.artifact_config,
-                    &mut self.provider_artifact_readiness,
-                    self.ep.as_ref(),
-                    graph_tokens,
-                    self.plan[pi]
-                        .graph_kernel
-                        .then_some(onnx_runtime_ep_api::GraphKernelRequest {
-                            scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
-                                provider: self.artifact_config.provider(),
-                                executor: self.artifact_config.executor(),
-                                generation: self.artifact_config.generation(),
-                            },
-
-                            graph: &self.graph,
-                            node,
-                            inputs: &self.plan[pi].inputs,
-                        }),
-                )?;
-                self.kernel_bindings[pi] = Some(key);
-            }
-            let kernel = self
-                .cache
-                .get_prebound(
-                    self.kernel_bindings[pi]
-                        .as_ref()
-                        .expect("workspace kernel binding installed"),
-                    &input_shapes,
-                    shape_facts,
-                )
-                .expect("workspace kernel resolved immediately before lookup");
-            let compiled = kernel;
-            let kernel = compiled.kernel.as_ref();
-            let metadata = input_shapes
-                .iter()
-                .zip(&self.plan[pi].input_dtypes)
-                .zip(&self.plan[pi].inputs)
-                .map(|((shape, dtype), input)| TensorMetadata::new(*dtype, shape, input.is_some()))
-                .collect::<Vec<_>>();
-            let output_metadata = if kernel.has_kernel_sized_outputs() {
-                super::dispatch::unresolved_output_metadata(node, &self.graph)
-            } else {
-                workspace_output_metadata(&self.graph, node, symbols, Some(external))
-            };
-            let requirement = match compiled.workspace_preparation(
-                workspace_context,
-                &metadata,
-                &output_metadata,
-            )? {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
-                onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
+                WorkspaceSitePreparation::Deferred(mut reasons) => {
                     retirement.record(&[], node_id, None);
-                    pending.push(PendingWorkspaceSite::node(
-                        &[],
-                        node.id,
-                        format!(
-                            "('{}::{}') requires live tensor bindings or runtime values",
-                            node.domain, node.op_type
-                        ),
-                    ));
-                    continue;
+                    pending.append(&mut reasons);
                 }
-            };
-            retirement.record(&[], node_id, (!bounded_shape).then_some(requirement));
-            if requirement.capacity.is_empty() {
-                continue;
             }
-            let peak = match requirement.lifetime {
-                WorkspaceLifetime::SessionPersistent => &mut peak_persistent,
-                WorkspaceLifetime::StepScoped => &mut peak_step,
-            };
-            merge_workspace_peak(peak, requirement);
         }
         let child_graphs = self
             .graph
@@ -937,6 +796,169 @@ impl Executor {
         }
 
         Ok(collected)
+    }
+
+    /// Plan exactly one metadata site. Reservation and retirement consume the
+    /// same result, preserving bounded-shape provenance and unresolved reasons.
+    /// This does not reserve backing or publish a scope-wide certificate.
+    fn collect_workspace_site(
+        &mut self,
+        pi: usize,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> Result<WorkspaceSitePreparation> {
+        let node_id = self.plan[pi].node_id;
+        let node = self.graph.node(node_id);
+        let mut pending = Vec::new();
+        let planned_shapes = self.plan[pi]
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| match input {
+                None => Ok(PlannedInputShape::Exact(Vec::new())),
+                Some(value) => self
+                    .resolve_planned_workspace_input_shape(*value, symbols, node_id, node, index),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
+            for (index, planned) in planned_shapes.iter().enumerate() {
+                if let PlannedInputShape::Bounded { dims, applied } = planned {
+                    eprintln!(
+                        "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
+                         over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
+                        node_id.0, node.domain, node.op_type
+                    );
+                }
+            }
+        }
+        let mut input_shapes = Vec::with_capacity(planned_shapes.len());
+        let mut deferred_shape = false;
+        let mut bounded_shape = false;
+        for shape in planned_shapes {
+            match shape {
+                PlannedInputShape::Exact(dims) => input_shapes.push(dims),
+                PlannedInputShape::Bounded { dims, .. } => {
+                    bounded_shape = true;
+                    input_shapes.push(dims);
+                }
+                PlannedInputShape::Deferred(reason) => {
+                    pending.push(PendingWorkspaceSite::input_shape(&[], node_id, reason));
+                    deferred_shape = true;
+                }
+            }
+        }
+        if deferred_shape {
+            return Ok(WorkspaceSitePreparation::Deferred(pending));
+        }
+        // Preparation uses the same specialization binding as dispatch.
+        // Reuse it before resolving constants or constructing a cache key:
+        // both are cold-path work when concrete metadata has not changed.
+        let shape_facts = self.kernel_shape_facts[pi];
+        let prebound = self.kernel_bindings[pi]
+            .as_ref()
+            .is_some_and(|binding| self.cache.has_prebound(binding, &input_shapes, shape_facts));
+        if !prebound {
+            let constant_inputs = self.plan[pi]
+                .inputs
+                .iter()
+                .map(|input| {
+                    input.is_some_and(|value| is_immutable_initializer(&self.graph, value))
+                })
+                .collect::<Vec<_>>();
+            let constant_values = resolve_kernel_constant_inputs(
+                &self.graph,
+                &self.weights,
+                &self.plan[pi].inputs,
+                &input_shapes,
+            )?;
+            let opset = effective_opset(&self.graph, node);
+            // Must match what dispatch computes for this node, or prepare-only
+            // planning would key a different kernel than execution uses.
+            let graph_tokens = std::array::from_fn(|index| {
+                let capture = &self.slot_capture[index];
+                capture
+                    .capture_schedule
+                    .as_ref()
+                    .is_some_and(|schedule| {
+                        schedule.segments.iter().any(|segment| {
+                            segment.captured && (segment.start..segment.end).contains(&pi)
+                        })
+                    })
+                    .then_some(capture.device_graph_token)
+                    .flatten()
+            });
+            let (_, key) = self.cache.get_or_create(
+                node_id,
+                node,
+                &input_shapes,
+                &self.plan[pi].input_dtypes,
+                &constant_inputs,
+                &constant_values,
+                opset,
+                shape_facts,
+                self.artifact_config,
+                &mut self.provider_artifact_readiness,
+                self.ep.as_ref(),
+                graph_tokens,
+                self.plan[pi]
+                    .graph_kernel
+                    .then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                        scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
+                            provider: self.artifact_config.provider(),
+                            executor: self.artifact_config.executor(),
+                            generation: self.artifact_config.generation(),
+                        },
+
+                        graph: &self.graph,
+                        node,
+                        inputs: &self.plan[pi].inputs,
+                    }),
+            )?;
+            self.kernel_bindings[pi] = Some(key);
+        }
+        let kernel = self
+            .cache
+            .get_prebound(
+                self.kernel_bindings[pi]
+                    .as_ref()
+                    .expect("workspace kernel binding installed"),
+                &input_shapes,
+                shape_facts,
+            )
+            .expect("workspace kernel resolved immediately before lookup");
+        let compiled = kernel;
+        let kernel = compiled.kernel.as_ref();
+        let metadata = input_shapes
+            .iter()
+            .zip(&self.plan[pi].input_dtypes)
+            .zip(&self.plan[pi].inputs)
+            .map(|((shape, dtype), input)| TensorMetadata::new(*dtype, shape, input.is_some()))
+            .collect::<Vec<_>>();
+        let output_metadata = if kernel.has_kernel_sized_outputs() {
+            super::dispatch::unresolved_output_metadata(node, &self.graph)
+        } else {
+            workspace_output_metadata(&self.graph, node, symbols, Some(external))
+        };
+        let requirement =
+            match compiled.workspace_preparation(workspace_context, &metadata, &output_metadata)? {
+                onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
+                    pending.push(PendingWorkspaceSite::node(
+                        &[],
+                        node.id,
+                        format!(
+                            "('{}::{}') requires live tensor bindings or runtime values",
+                            node.domain, node.op_type
+                        ),
+                    ));
+                    return Ok(WorkspaceSitePreparation::Deferred(pending));
+                }
+            };
+        Ok(WorkspaceSitePreparation::Ready {
+            requirement,
+            exact_shape: !bounded_shape,
+        })
     }
 
     fn reserve_prepared_workspaces(
