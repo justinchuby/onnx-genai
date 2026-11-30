@@ -375,7 +375,12 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
     let context = executor.ep.workspace_preparation_context().read();
     let before = books.callbacks();
     let collected = executor
-        .collect_workspace_requirements(&HashMap::new(), &external, context)
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &external,
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(collected.step.capacity.minimum(), 24);
     assert_eq!(collected.persistent.capacity.minimum(), 0);
@@ -448,7 +453,12 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
-        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(collected.pending().count(), 2);
     assert!(matches!(
@@ -638,7 +648,12 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
     let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
-        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert!(matches!(
         collected.report(),
@@ -687,11 +702,17 @@ fn collection_memo_ignores_symbols_that_no_workspace_resolver_read() {
         assert!(executor.workspace_collection_matches(
             &symbols,
             &ExternalBindings::default(),
-            context
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds
         ));
         assert!(
             executor
-                .workspace_collection_candidate(&symbols, &ExternalBindings::default(), context)
+                .workspace_collection_candidate(
+                    &symbols,
+                    &ExternalBindings::default(),
+                    context,
+                    WorkspaceCollectionPolicy::ReservationBounds
+                )
                 .unwrap()
                 .is_none()
         );
@@ -741,7 +762,12 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         let external = ExternalBindings::default();
         let context = executor.ep.workspace_preparation_context().read();
         let collected = executor
-            .collect_workspace_requirements(&HashMap::new(), &external, context)
+            .collect_workspace_requirements(
+                &HashMap::new(),
+                &external,
+                context,
+                WorkspaceCollectionPolicy::ReservationBounds,
+            )
             .unwrap();
         assert_eq!(collected.dependencies.binding(rows).unwrap(), None);
         assert_eq!(collected.pending().count(), 1);
@@ -750,7 +776,12 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
             nested
         );
         executor.publish_workspace_collection(&external, context, collected);
-        assert!(executor.workspace_collection_matches(&HashMap::new(), &external, context));
+        assert!(executor.workspace_collection_matches(
+            &HashMap::new(),
+            &external,
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds
+        ));
         let symbols = HashMap::from([(rows, 3)]);
         executor.update_workspace_refresh_frontier(&symbols, &external, context);
         let dirty = executor.workspace_refresh.dirty_sites(
@@ -768,9 +799,19 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
             nested,
             "same node IDs in parent/child remain distinct index entries"
         );
-        assert!(!executor.workspace_collection_matches(&symbols, &external, context));
+        assert!(!executor.workspace_collection_matches(
+            &symbols,
+            &external,
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds
+        ));
         let candidate = executor
-            .workspace_collection_candidate(&symbols, &external, context)
+            .workspace_collection_candidate(
+                &symbols,
+                &external,
+                context,
+                WorkspaceCollectionPolicy::ReservationBounds,
+            )
             .unwrap()
             .unwrap();
         executor
@@ -818,7 +859,12 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
     let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
-        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .collect_workspace_requirements(
+            &HashMap::new(),
+            &ExternalBindings::default(),
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(collected.step.capacity.minimum(), 64);
     assert_eq!(
@@ -907,7 +953,8 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
         assert!(executor.workspace_collection_matches(
             &symbols,
             &ExternalBindings::default(),
-            context
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds
         ));
         let before = books.callbacks();
         executor
@@ -965,7 +1012,8 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
     assert!(!executor.workspace_collection_matches(
         &symbols,
         &ExternalBindings::default(),
-        context
+        context,
+        WorkspaceCollectionPolicy::ReservationBounds
     ));
     executor
         .prepare_with_device_bindings(&[("kv", &initial)], &mut [])
@@ -1033,16 +1081,31 @@ fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
     let context = executor.ep.workspace_preparation_context().read();
     let symbols = HashMap::from([(seq, 16)]);
     let collected = executor
-        .collect_workspace_requirements(&symbols, &external, context)
+        .collect_workspace_requirements(
+            &symbols,
+            &external,
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert!(collected.pending().next().is_none());
     executor.publish_workspace_collection(&external, context, collected);
-    assert!(executor.workspace_collection_matches(&symbols, &external, context));
+    assert!(executor.workspace_collection_matches(
+        &symbols,
+        &external,
+        context,
+        WorkspaceCollectionPolicy::ReservationBounds
+    ));
     let facts = executor.kernel_shape_facts.clone();
     assert!(executor.pin_fixed_capacity_kv_capture_symbols() > 0);
     assert_ne!(executor.kernel_shape_facts, facts);
     assert!(executor.workspace_collection_memo.is_none());
-    assert!(!executor.workspace_collection_matches(&symbols, &external, context));
+    assert!(!executor.workspace_collection_matches(
+        &symbols,
+        &external,
+        context,
+        WorkspaceCollectionPolicy::ReservationBounds
+    ));
     drop(executor);
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
@@ -1235,7 +1298,12 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
         .unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let Some(WorkspaceCollectionCandidate::Patch(mut patch)) = executor
-        .workspace_collection_candidate(&symbols, &external, context)
+        .workspace_collection_candidate(
+            &symbols,
+            &external,
+            context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap()
     else {
         panic!("one changed root must stage a patch");

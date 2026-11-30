@@ -1269,8 +1269,37 @@ impl WorkspaceSitePreparation {
     }
 }
 
+/// Reservation planning may use declared bounds; execution must not compile
+/// speculative specializations for unknown intermediate runtime dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceCollectionPolicy {
+    ReservationBounds,
+    ExecutionExact,
+}
+
+impl WorkspaceCollectionPolicy {
+    fn check_preparation(self, node: NodeId, preparation: &WorkspaceSitePreparation) -> Result<()> {
+        if self == Self::ExecutionExact
+            && matches!(
+                preparation,
+                WorkspaceSitePreparation::Ready {
+                    evidence: WorkspaceBoundEvidence::Bounded,
+                    ..
+                }
+            )
+        {
+            return Err(SessionError::Internal(format!(
+                "execution-exact workspace collection cannot install a bounded estimate for node #{}; defer this site until its actual metadata is available",
+                node.0
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Per-site facts plus derived summaries, without backing or admission ownership.
 pub(super) struct CollectedWorkspaceRequirements {
+    pub(super) policy: WorkspaceCollectionPolicy,
     pub(super) dependencies: WorkspaceDependencyIndex,
     pub(super) validity: WorkspaceCollectionValidity,
     pub(super) persistent: WorkspaceRequirement,
@@ -1284,6 +1313,7 @@ impl CollectedWorkspaceRequirements {
         dependencies: WorkspaceDependencyIndex,
         validity: WorkspaceCollectionValidity,
         site_results: Vec<WorkspaceSitePreparation>,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<Self> {
         if dependencies.sites.len() != site_results.len() {
             return Err(SessionError::Internal(format!(
@@ -1291,6 +1321,9 @@ impl CollectedWorkspaceRequirements {
                 dependencies.sites.len(),
                 site_results.len()
             )));
+        }
+        for (site, preparation) in dependencies.sites.iter().zip(&site_results) {
+            policy.check_preparation(site.identity.node, preparation)?;
         }
         if !validity.is_current() {
             return Err(SessionError::Internal("workspace collection was invalidated before summary construction; retry preparation with stable compiled bindings".into()));
@@ -1303,6 +1336,7 @@ impl CollectedWorkspaceRequirements {
                 .map(|(index, result)| (result, validity.covers_site(WorkspaceSiteId(index)))),
         )?;
         Ok(Self {
+            policy,
             dependencies,
             validity,
             persistent: summary.persistent,
@@ -1596,6 +1630,12 @@ impl WorkspaceCollectionPatch {
             })
         {
             return Err(SessionError::Internal("workspace patch has invalid instances or non-unique site identities; rebuild preparation before committing metadata".into()));
+        }
+        for update in &updates {
+            base.collected.policy.check_preparation(
+                dependencies.site(update.candidate).node,
+                &update.preparation,
+            )?;
         }
         base.collected.validity.validate_unchanged(&updates)?;
         let summary = if let Some(summary) =

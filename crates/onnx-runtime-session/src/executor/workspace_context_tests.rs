@@ -151,7 +151,7 @@ impl ExecutionProvider for ContextCountingCpu {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
-        if self.host_probe.is_some() {
+        if self.host_probe.is_some() && n.op_type == "Identity" {
             return KernelMatch::Supported {
                 workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
                 cost: Cost::ZERO,
@@ -168,7 +168,19 @@ impl ExecutionProvider for ContextCountingCpu {
         v: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         Ok(Box::new(ContextCountingKernel {
-            inner: if let Some(state) = &self.host_probe {
+            inner: if let Some(state) = &self.host_probe
+                && n.op_type == "Identity"
+            {
+                state.compiled_shapes.lock().unwrap().push(s[0].clone());
+                if state
+                    .max_compile_elements
+                    .is_some_and(|max| s[0].iter().product::<usize>() > max)
+                {
+                    return Err(EpError::KernelFailed(format!(
+                        "probe input shape {:?} exceeds supported compiled element limit {:?}; use actual runtime dimensions",
+                        s[0], state.max_compile_elements
+                    )));
+                }
                 Box::new(HostAdmissionProbeKernel {
                     state: state.clone(),
                     cold_site: n.id == NodeId(0),
@@ -936,6 +948,8 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
 }
 
 struct HostAdmissionProbeState {
+    max_compile_elements: Option<usize>,
+    compiled_shapes: std::sync::Mutex<Vec<Vec<usize>>>,
     unknown_later: bool,
     preference: Option<u64>,
     upgrade_calls: AtomicUsize,
@@ -1065,8 +1079,8 @@ impl Kernel for HostAdmissionProbeKernel {
             .unwrap()
             .push(workspace.bytes());
         assert!(workspace.bytes() as u64 >= self.requirement().capacity.minimum());
-        assert_eq!(inputs[0].shape, [4]);
-        assert_eq!(outputs[0].shape, [4]);
+        assert_eq!(inputs[0].shape.len(), 1);
+        assert_eq!(inputs[0].shape, outputs[0].shape);
         let increment = if self.cold_site {
             if self.state.cached.lock().unwrap().is_none() {
                 let lease = self
@@ -1100,7 +1114,7 @@ impl Kernel for HostAdmissionProbeKernel {
         } else {
             1.
         };
-        for index in 0..4 {
+        for index in 0..inputs[0].shape[0] {
             // Session validates these contiguous Float32 views against their owned backing.
             unsafe {
                 outputs[0]
@@ -1147,6 +1161,8 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         .with_workspace_pool(pool.clone())
         .unwrap();
         let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
             unknown_later,
             preference: None,
             upgrade_calls: Default::default(),
@@ -1324,6 +1340,8 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
         .with_workspace_pool(pool.clone())
         .unwrap();
         let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
             unknown_later: false,
             preference: Some(128),
             upgrade_calls: Default::default(),
@@ -1540,6 +1558,8 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
     .with_workspace_pool(pool.clone())
     .unwrap();
     let state = Arc::new(HostAdmissionProbeState {
+        max_compile_elements: None,
+        compiled_shapes: Default::default(),
         unknown_later: false,
         preference: None,
         upgrade_calls: Default::default(),
@@ -1737,6 +1757,8 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
         .with_workspace_pool(pool.clone())
         .unwrap();
         let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: None,
+            compiled_shapes: Default::default(),
             unknown_later: false,
             preference: None,
             upgrade_calls: Default::default(),
@@ -2236,4 +2258,323 @@ fn loop_and_scan_workspace_metadata_rechecks_actual_child_execution_context() {
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
+}
+
+#[test]
+fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    for reject_bound in [true, false] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                1024,
+                0,
+            )),
+            claims: Default::default(),
+            returns: Default::default(),
+        })));
+        let state = Arc::new(HostAdmissionProbeState {
+            max_compile_elements: reject_bound.then_some(32),
+            compiled_shapes: Default::default(),
+            unknown_later: false,
+            preference: None,
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books,
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let dynamic = graph.create_symbol(Some("actual_selected_count".into()));
+        graph.symbol_constraints.get_mut(&dynamic).unwrap().max = Some(4096);
+        let capacity = graph.create_symbol(Some("unrelated_capacity".into()));
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([8]));
+        let unused =
+            graph.create_named_value("capacity", DataType::Float32, vec![Dim::Symbolic(capacity)]);
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([8]));
+        graph.add_input(condition);
+        let unique =
+            graph.create_named_value("selected", DataType::Float32, vec![Dim::Symbolic(dynamic)]);
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(dynamic)]);
+        graph.add_input(input);
+        graph.add_input(unused);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Compress",
+            vec![Some(input), Some(condition)],
+            vec![unique],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(unique)],
+            vec![output],
+        ));
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        executor.capture_growing_symbols.extend([dynamic, capacity]);
+        let input = Tensor::from_f32(&[8], &[1., 2., 3., 4., 1., 2., 3., 4.]).unwrap();
+        let cap = Tensor::from_f32(&[2], &[0.; 2]).unwrap();
+        let condition =
+            Tensor::from_raw(DataType::Bool, vec![8], &[1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+        let inputs = [
+            ("input", &input),
+            ("capacity", &cap),
+            ("condition", &condition),
+        ];
+        if !reject_bound {
+            let report = executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap();
+            assert!(report.known().step().capacity.minimum() >= 64);
+            assert_eq!(*state.compiled_shapes.lock().unwrap(), [vec![4096]]);
+            assert_eq!(
+                executor
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap()
+                    .collected
+                    .policy,
+                WorkspaceCollectionPolicy::ReservationBounds
+            );
+        }
+        assert_eq!(
+            executor.run(&inputs).unwrap()[0].to_vec_f32(),
+            [2., 3., 4., 5.]
+        );
+        let memo = Arc::clone(executor.workspace_collection_memo.as_ref().unwrap());
+        assert_eq!(
+            memo.collected.policy,
+            WorkspaceCollectionPolicy::ExecutionExact
+        );
+        assert_eq!(
+            memo.collected.dependencies.binding(capacity),
+            None,
+            "execution must stop before reading unrelated capacity maxima"
+        );
+        assert_eq!(
+            *state.compiled_shapes.lock().unwrap(),
+            if reject_bound {
+                vec![vec![4]]
+            } else {
+                vec![vec![4096], vec![4]]
+            }
+        );
+        for length in [3, 2, 4, 2] {
+            let cap = Tensor::from_f32(&[length], &vec![0.; length]).unwrap();
+            assert_eq!(
+                executor
+                    .run(&[
+                        ("input", &input),
+                        ("capacity", &cap),
+                        ("condition", &condition)
+                    ])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                [2., 3., 4., 5.]
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "unrelated capacity changes must not refresh exact-only metadata"
+            );
+        }
+        for selected in [2, 3, 4] {
+            let mut mask = [0u8; 8];
+            mask[..selected].fill(1);
+            let condition = Tensor::from_raw(DataType::Bool, vec![8], &mask).unwrap();
+            assert_eq!(
+                executor
+                    .run(&[
+                        ("input", &input),
+                        ("capacity", &cap),
+                        ("condition", &condition)
+                    ])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                (1..=selected).map(|x| x as f32 + 1.).collect::<Vec<_>>()
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "actual specialization churn does not rebuild unknown-site collection metadata"
+            );
+        }
+        assert_eq!(
+            state
+                .compiled_shapes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|shape| **shape == [4096])
+                .count(),
+            usize::from(!reject_bound)
+        );
+        if reject_bound {
+            let error = executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("compiled element limit"),
+                "{error}"
+            );
+            assert!(
+                Arc::ptr_eq(&memo, executor.workspace_collection_memo.as_ref().unwrap()),
+                "failed reservation planning preserves the execution memo"
+            );
+        }
+        if std::env::var("ONNX_RUNTIME_KERNEL_CACHE_VARIANTS_PER_NODE").as_deref() == Ok("1") {
+            assert_eq!(
+                executor
+                    .cache
+                    .entries
+                    .keys()
+                    .filter(|key| key.node == 1)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )),
+        claims: Default::default(),
+        returns: Default::default(),
+    })));
+    let state = Arc::new(HostAdmissionProbeState {
+        max_compile_elements: Some(32),
+        compiled_shapes: Default::default(),
+        unknown_later: false,
+        preference: None,
+        upgrade_calls: Default::default(),
+        executed_bytes: Default::default(),
+        books: books.clone(),
+        pending: Default::default(),
+        cached: Default::default(),
+        offers: Default::default(),
+    });
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: Some(state.clone()),
+        cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        metadata_queries: Default::default(),
+        workspace_calls: Default::default(),
+    });
+    let mut yes = Graph::new();
+    let captured = yes.create_named_value("input", DataType::Float32, static_shape([4]));
+    let output = yes.create_named_value("then_output", DataType::Float32, static_shape([4]));
+    yes.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(captured)],
+        vec![output],
+    ));
+    yes.add_output(output);
+    let mut no = Graph::new();
+    let bank = no.create_named_value("bank", DataType::Float32, static_shape([64]));
+    no.set_initializer(
+        bank,
+        WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![64],
+                1f32.to_le_bytes().repeat(64),
+            )
+            .into(),
+        ),
+    );
+    let output = no.create_named_value("else_output", DataType::Float32, static_shape([64]));
+    no.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(bank)],
+        vec![output],
+    ));
+    no.add_output(output);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let output_size = graph.create_symbol(None);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let output = graph.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![Dim::Symbolic(output_size)],
+    );
+    let auxiliary = graph.create_named_value("auxiliary", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    graph.add_input(condition);
+    graph.add_output(output);
+    graph.add_output(auxiliary);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(input)],
+        vec![auxiliary],
+    ));
+    graph
+        .subgraphs
+        .insert((NodeId(0), "then_branch".into()), yes);
+    graph
+        .subgraphs
+        .insert((NodeId(0), "else_branch".into()), no);
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    assert!(
+        executor.has_workspace_metadata,
+        "the auxiliary root leaf must enable automatic collection"
+    );
+    let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    for _ in 0..4 {
+        let output = executor
+            .run(&[("input", &input), ("condition", &condition)])
+            .unwrap();
+        assert_eq!(output[0].to_vec_f32(), [2., 3., 4., 5.]);
+        assert_eq!(output[1].to_vec_f32(), [2., 3., 4., 5.]);
+        let memo = executor.workspace_collection_memo.as_ref().unwrap();
+        assert_eq!(
+            memo.collected.policy,
+            WorkspaceCollectionPolicy::ExecutionExact
+        );
+        let descriptions = memo
+            .collected
+            .pending()
+            .map(PendingWorkspaceSite::describe)
+            .collect::<Vec<_>>();
+        assert!(descriptions.iter().any(|text| text.contains("then_branch")));
+        assert!(descriptions.iter().any(|text| text.contains("else_branch")));
+        assert_eq!(executor.subgraph_execs.len(), 1);
+    }
+    assert_eq!(
+        *state.compiled_shapes.lock().unwrap(),
+        [vec![4], vec![4]],
+        "neither a temporary child nor the unselected 64-element kernel may be constructed"
+    );
+    drop(executor);
+    drop(ep);
+    drop(state);
+    assert_eq!(books.used(Tier::Host), 0);
 }

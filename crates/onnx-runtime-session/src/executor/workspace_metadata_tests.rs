@@ -668,6 +668,7 @@ fn site_summary_preserves_evidence_minima_preferences_and_borrowed_reasons() {
                 "requires a live scalar binding".into(),
             )]),
         ],
+        WorkspaceCollectionPolicy::ReservationBounds,
     )
     .unwrap();
     assert_eq!(
@@ -729,6 +730,7 @@ fn site_summary_rejects_missing_results_or_missing_instance_membership() {
             recorder.finish(),
             WorkspaceCollectionBuilder::default().finish().unwrap(),
             results,
+            WorkspaceCollectionPolicy::ReservationBounds,
         ) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("incomplete or unbound results cannot publish a summary"),
@@ -828,4 +830,54 @@ fn membership_patch_unwind_revokes_staged_subscriptions_before_publication() {
     drop(old);
     assert!(!published.is_current());
     assert_eq!(observed.drops.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn exact_execution_collection_rejects_even_a_live_bounded_instance() {
+    for policy in [
+        WorkspaceCollectionPolicy::ReservationBounds,
+        WorkspaceCollectionPolicy::ExecutionExact,
+    ] {
+        let observed = Arc::new(Observations::default());
+        let kernel = entry(WorkspacePreparation::Ready(requirement(8)), &observed);
+        let mut recorder = WorkspaceDependencyRecorder::default();
+        let site = recorder.begin_site(WorkspaceSiteRegistration::Root {
+            plan_index: 0,
+            node: NodeId(17),
+        });
+        let mut builder = WorkspaceCollectionBuilder::default();
+        kernel
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                site,
+                &mut builder,
+            )
+            .unwrap();
+        let result = CollectedWorkspaceRequirements::from_sites(
+            recorder.finish(),
+            builder.finish().unwrap(),
+            vec![WorkspaceSitePreparation::Ready {
+                requirement: requirement(8),
+                evidence: WorkspaceBoundEvidence::Bounded,
+            }],
+            policy,
+        );
+        match policy {
+            WorkspaceCollectionPolicy::ReservationBounds => {
+                assert!(result.is_ok());
+            }
+            WorkspaceCollectionPolicy::ExecutionExact => {
+                let error = match result {
+                    Ok(_) => {
+                        panic!("a live instance cannot turn a bound into exact execution evidence")
+                    }
+                    Err(error) => error,
+                };
+                assert!(error.to_string().contains("node #17"));
+                assert!(error.to_string().contains("bounded estimate"));
+            }
+        }
+    }
 }

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Cold metadata identity includes the provider context and collection policy.
+#[derive(Clone, Copy)]
+struct WorkspaceMetadataQuery {
+    context: onnx_runtime_ep_api::WorkspaceContextKey,
+    policy: WorkspaceCollectionPolicy,
+}
+
 /// Capacity describes possible logical growth, not padding on a statically
 /// declared axis. This applies only when execution exposes a logical prefix.
 fn refill_binding_capacity_shape(
@@ -621,16 +628,23 @@ impl Executor {
     /// it to a provable upper bound and reports the over-reservation. A dim
     /// unresolved for any *other* reason is a hard error — there the extent is
     /// genuinely unknown and a guess would under-reserve.
-    pub(super) fn resolve_planned_workspace_input_shape(
+    pub(super) fn resolve_workspace_input_shape(
         &self,
         value: ValueId,
         symbols: &impl WorkspaceSymbolBindings,
         node_id: NodeId,
         node: &Node,
         index: usize,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<PlannedInputShape> {
         if let Some(dims) = self.exact_runtime_value_shape(value, symbols, 0) {
             return Ok(PlannedInputShape::Exact(dims));
+        }
+        if policy == WorkspaceCollectionPolicy::ExecutionExact {
+            return Ok(PlannedInputShape::Deferred(format!(
+                "node #{} ('{}::{}') input {index} value#{} has no exact runtime shape; defer workspace planning until its live metadata is available",
+                node_id.0, node.domain, node.op_type, value.0
+            )));
         }
         let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref) else {
             return Ok(PlannedInputShape::Deferred(format!(
@@ -696,8 +710,12 @@ impl Executor {
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
         let workspace_context = self.ep.workspace_preparation_context().read();
-        let candidate =
-            self.workspace_collection_candidate(&symbols, &external, workspace_context)?;
+        let candidate = self.workspace_collection_candidate(
+            &symbols,
+            &external,
+            workspace_context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )?;
         let (persistent, step) = candidate
             .as_ref()
             .map(WorkspaceCollectionCandidate::bounds)
@@ -735,7 +753,12 @@ impl Executor {
         external: &ExternalBindings,
     ) -> Result<bool> {
         let context = self.ep.workspace_preparation_context().read();
-        if let Some(candidate) = self.workspace_collection_candidate(symbols, external, context)? {
+        if let Some(candidate) = self.workspace_collection_candidate(
+            symbols,
+            external,
+            context,
+            WorkspaceCollectionPolicy::ExecutionExact,
+        )? {
             self.publish_workspace_candidate(external, context, candidate)?;
             self.workspace_refresh.mark_current();
             return Ok(true);
@@ -751,11 +774,12 @@ impl Executor {
         symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<Option<WorkspaceCollectionCandidate>> {
-        if self.workspace_collection_matches(symbols, external, workspace_context) {
+        if self.workspace_collection_matches(symbols, external, workspace_context, policy) {
             return Ok(None);
         }
-        if self.workspace_collection_configuration_matches(external, workspace_context) {
+        if self.workspace_collection_configuration_matches(external, workspace_context, policy) {
             let base = Arc::clone(
                 self.workspace_collection_memo
                     .as_ref()
@@ -802,7 +826,10 @@ impl Executor {
                             bindings.site,
                             &bindings,
                             external,
-                            workspace_context,
+                            WorkspaceMetadataQuery {
+                                context: workspace_context,
+                                policy,
+                            },
                             &mut builder,
                         )?;
                         updates.push(WorkspaceSiteUpdate {
@@ -831,7 +858,7 @@ impl Executor {
             }
             self.workspace_refresh.restore_dirty_buffer(dirty);
         }
-        self.collect_workspace_requirements(symbols, external, workspace_context)
+        self.collect_workspace_requirements(symbols, external, workspace_context, policy)
             .map(|collected| Some(WorkspaceCollectionCandidate::Full(collected)))
     }
 
@@ -840,8 +867,9 @@ impl Executor {
         symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
     ) -> bool {
-        self.workspace_collection_configuration_matches(external, context)
+        self.workspace_collection_configuration_matches(external, context, policy)
             && self
                 .workspace_collection_memo
                 .as_ref()
@@ -852,10 +880,12 @@ impl Executor {
         &self,
         external: &ExternalBindings,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
     ) -> bool {
         self.overridable_inputs.is_empty()
             && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
                 memo.context == context
+                    && memo.collected.policy == policy
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.artifact_config
@@ -870,7 +900,13 @@ impl Executor {
         external: &ExternalBindings,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) {
-        if self.workspace_collection_configuration_matches(external, context) {
+        if self.workspace_collection_memo.as_ref().is_some_and(|memo| {
+            self.workspace_collection_configuration_matches(
+                external,
+                context,
+                memo.collected.policy,
+            )
+        }) {
             let memo = self
                 .workspace_collection_memo
                 .as_ref()
@@ -955,6 +991,7 @@ impl Executor {
         symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<CollectedWorkspaceRequirements> {
         let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
         let mut site_results = Vec::new();
@@ -978,7 +1015,10 @@ impl Executor {
                 bindings.site,
                 &bindings,
                 external,
-                workspace_context,
+                WorkspaceMetadataQuery {
+                    context: workspace_context,
+                    policy,
+                },
                 &mut validity,
             )?);
         }
@@ -1001,6 +1041,7 @@ impl Executor {
                 &scope,
                 &reads,
                 &mut site_results,
+                policy,
             )?;
         }
 
@@ -1008,6 +1049,7 @@ impl Executor {
             reads.into_inner().finish(),
             validity.finish()?,
             site_results,
+            policy,
         )
     }
 
@@ -1020,9 +1062,13 @@ impl Executor {
         site: WorkspaceSiteId,
         symbols: &impl WorkspaceSymbolBindings,
         external: &ExternalBindings,
-        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        query: WorkspaceMetadataQuery,
         validity: &mut WorkspaceCollectionBuilder,
     ) -> Result<WorkspaceSitePreparation> {
+        let WorkspaceMetadataQuery {
+            context: workspace_context,
+            policy,
+        } = query;
         let node_id = self.plan[pi].node_id;
         let node = self.graph.node(node_id);
         let mut pending = Vec::new();
@@ -1033,7 +1079,7 @@ impl Executor {
             .map(|(index, input)| match input {
                 None => Ok(PlannedInputShape::Exact(Vec::new())),
                 Some(value) => self
-                    .resolve_planned_workspace_input_shape(*value, symbols, node_id, node, index),
+                    .resolve_workspace_input_shape(*value, symbols, node_id, node, index, policy),
             })
             .collect::<Result<Vec<_>>>()?;
         if std::env::var("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_ok() {
@@ -1309,6 +1355,7 @@ impl Executor {
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
         reads: &std::cell::RefCell<WorkspaceDependencyRecorder>,
         site_results: &mut Vec<WorkspaceSitePreparation>,
+        policy: WorkspaceCollectionPolicy,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -1327,6 +1374,13 @@ impl Executor {
                     node: node_id,
                 },
             );
+            if policy == WorkspaceCollectionPolicy::ExecutionExact {
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+                    scope, node_id,
+                    format!("('{}::{}') requires metadata from the actually selected child executor after formal/capture binding", node.domain, node.op_type),
+                )]));
+                continue;
+            }
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node_id).into_iter().flatten().copied())
             } else {
@@ -1431,6 +1485,7 @@ impl Executor {
                 &child_scope,
                 reads,
                 site_results,
+                policy,
             )?;
         }
         Ok(())
@@ -2740,7 +2795,7 @@ mod workspace_symbol_dependency_tests {
                 },
             );
             assert!(
-                matches!(exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
+                matches!(exec.resolve_workspace_input_shape(input, &symbols, node.id, &node, 0, WorkspaceCollectionPolicy::ReservationBounds).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
             );
             assert_eq!(
                 reads.borrow().bindings(),
@@ -2758,8 +2813,15 @@ mod workspace_symbol_dependency_tests {
             },
         );
         assert_eq!(
-            exec.resolve_planned_workspace_input_shape(input, &symbols, node.id, &node, 0)
-                .unwrap(),
+            exec.resolve_workspace_input_shape(
+                input,
+                &symbols,
+                node.id,
+                &node,
+                0,
+                WorkspaceCollectionPolicy::ReservationBounds
+            )
+            .unwrap(),
             PlannedInputShape::Exact(vec![7])
         );
         assert_eq!(reads.borrow().bindings(), HashMap::from([(axis, Some(7))]));

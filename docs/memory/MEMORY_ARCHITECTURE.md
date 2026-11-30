@@ -577,6 +577,26 @@ do not issue quota calls. The 65-node regression also verifies zero full-summary
 visits for covered growth and a full fold for decreases; this is a traversal
 measurement, not a latency or RSS benchmark. Nested changes and context/configuration changes still use full cold
 collection; temporary nested estimates never gain retirement permission.
+Workspace collections distinguish `ReservationBounds` from `ExecutionExact` in
+the memo identity. Explicit prepare may use configured/KV ceilings for unresolved
+axes. Automatic Run stops at Deferred immediately when exact metadata cannot
+be resolved, before reading upper-bound dependencies or compiling an estimated
+specialization. It never reuses a reservation memo as an execution memo. Full
+and patch construction reject bounded Ready evidence under ExecutionExact.
+Nested execution sites keep their full scope identity but stay Deferred until
+an actual selected child executor binds its own formals/captures; automatic
+collection does not construct temporary kernels for unselected branches.
+Reservation-only nested estimates remain available to explicit prepare.
+
+A singleton-variant regression uses a real data-dependent Compress output,
+configured max 4096 and a backend that accepts actual lengths but rejects that
+estimate. Repeated Runs and actual shape changes do not construct bound variants;
+changing an unrelated capacity does not enter the dependency index or refresh
+its memo. Explicit prepare still attempts its bound, and a failed attempt leaves
+the execution memo unchanged. Another If regression adds a Metadata root leaf
+and an unselected branch whose kernel factory would fail, ensuring this root
+producer also avoids unselected-child construction.
+
 Eager Runs with synchronous Host workspace support now publish metadata
 without requiring explicit prepare. The build-time root Metadata-site gate keeps
 graphs without such sites off the additional context path. Pinned/captured

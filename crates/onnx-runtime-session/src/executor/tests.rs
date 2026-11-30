@@ -15393,7 +15393,14 @@ fn prepare_workspace_binds_unresolved_context_axis_to_kv_capacity() {
     symbols.insert(kv_seq, 2048usize);
     let node = Node::new(NodeId(40), "Attention", vec![Some(v)], vec![]);
     let resolved = exec
-        .resolve_planned_workspace_input_shape(v, &symbols, NodeId(40), &node, 3)
+        .resolve_workspace_input_shape(
+            v,
+            &symbols,
+            NodeId(40),
+            &node,
+            3,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .expect("a context/sequence axis must resolve to its bounded extent");
     match resolved {
         PlannedInputShape::Bounded { dims, applied } => {
@@ -15426,7 +15433,14 @@ fn prepare_workspace_context_axis_never_under_reserves_below_declared_max() {
     symbols.insert(kv_seq, 2048usize);
     let node = Node::new(NodeId(1), "Attention", vec![Some(v)], vec![]);
     let resolved = exec
-        .resolve_planned_workspace_input_shape(v, &symbols, NodeId(1), &node, 0)
+        .resolve_workspace_input_shape(
+            v,
+            &symbols,
+            NodeId(1),
+            &node,
+            0,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     match resolved {
         PlannedInputShape::Bounded { dims, applied } => {
@@ -15455,7 +15469,14 @@ fn prepare_workspace_binds_unresolved_axis_to_configured_max() {
     let symbols = HashMap::new();
     let node = Node::new(NodeId(9), "Attention", vec![Some(v)], vec![]);
     let resolved = exec
-        .resolve_planned_workspace_input_shape(v, &symbols, NodeId(9), &node, 1)
+        .resolve_workspace_input_shape(
+            v,
+            &symbols,
+            NodeId(9),
+            &node,
+            1,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     match resolved {
         PlannedInputShape::Bounded { dims, applied } => {
@@ -15483,7 +15504,14 @@ fn prepare_workspace_defers_unresolved_unbounded_axis() {
     let symbols = HashMap::new();
     let node = Node::new(NodeId(7), "Attention", vec![Some(v)], vec![]);
     let planned = exec
-        .resolve_planned_workspace_input_shape(v, &symbols, NodeId(7), &node, 0)
+        .resolve_workspace_input_shape(
+            v,
+            &symbols,
+            NodeId(7),
+            &node,
+            0,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     let PlannedInputShape::Deferred(msg) = planned else {
         panic!("unbounded dimensions must remain explicitly deferred");
@@ -15515,7 +15543,14 @@ fn prepare_workspace_exact_resolution_is_unchanged() {
     symbols.insert(seq, 12usize);
     let node = Node::new(NodeId(3), "Attention", vec![Some(v)], vec![]);
     let resolved = exec
-        .resolve_planned_workspace_input_shape(v, &symbols, NodeId(3), &node, 0)
+        .resolve_workspace_input_shape(
+            v,
+            &symbols,
+            NodeId(3),
+            &node,
+            0,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(resolved, PlannedInputShape::Exact(vec![1, 12, 8]));
     assert_eq!(resolved.dims(), Some(&[1, 12, 8][..]));
@@ -15600,7 +15635,14 @@ fn prepare_workspace_resolves_reshape_flatten_chain_exactly() {
     symbols.insert(seq, 5);
 
     let resolved = exec
-        .resolve_planned_workspace_input_shape(cast, &symbols, NodeId(3), &matmul, 0)
+        .resolve_workspace_input_shape(
+            cast,
+            &symbols,
+            NodeId(3),
+            &matmul,
+            0,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(resolved, PlannedInputShape::Exact(vec![5, 2048]));
 }
@@ -16066,7 +16108,14 @@ fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
     symbols.insert(total, 2048);
 
     let resolved = exec
-        .resolve_planned_workspace_input_shape(mask, &symbols, NodeId(14), &attention, 3)
+        .resolve_workspace_input_shape(
+            mask,
+            &symbols,
+            NodeId(14),
+            &attention,
+            3,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )
         .unwrap();
     assert_eq!(resolved, PlannedInputShape::Exact(vec![1, 1, 1, 2048]));
 }
