@@ -769,10 +769,18 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
             "same node IDs in parent/child remain distinct index entries"
         );
         assert!(!executor.workspace_collection_matches(&symbols, &external, context));
-        let collected = executor
+        let candidate = executor
             .workspace_collection_candidate(&symbols, &external, context)
             .unwrap()
             .unwrap();
+        executor
+            .publish_workspace_candidate(&external, context, candidate)
+            .unwrap();
+        let collected = &executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected;
         assert_eq!(collected.dependencies.binding(rows).unwrap(), Some(3));
         assert!(collected.pending().next().is_none());
         assert_eq!(collected.step.capacity.minimum(), 24);
@@ -1054,7 +1062,7 @@ fn retirement_and_child_inheritance_recheck_the_provider_context_at_use() {
         onnx_runtime_ep_api::WorkspaceContextKey::new(1)
     };
     let callbacks = books.callbacks();
-    let memo = executor.workspace_collection_memo.as_mut().unwrap();
+    let memo = Arc::get_mut(executor.workspace_collection_memo.as_mut().unwrap()).unwrap();
     assert!(memo.collected.validity.is_current());
     assert!(memo.current_retirement(context).is_some());
     assert!(
@@ -1070,7 +1078,9 @@ fn retirement_and_child_inheritance_recheck_the_provider_context_at_use() {
             .for_lifetime(WorkspaceLifetime::StepScoped),
         onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
     ));
-    executor.workspace_collection_memo.as_mut().unwrap().context = context;
+    Arc::get_mut(executor.workspace_collection_memo.as_mut().unwrap())
+        .unwrap()
+        .context = context;
     assert!(
         matches!(executor.workspace_floors_for_children().unwrap().for_lifetime(WorkspaceLifetime::StepScoped), onnx_runtime_ep_api::WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum() == 24)
     );
@@ -1168,5 +1178,187 @@ fn run_refresh_frontier_selects_only_consumers_of_changed_symbols() {
     drop(executor);
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failure_boundaries() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let rows = graph.create_symbol(None);
+    let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    graph.add_input(input);
+    for id in 0..65 {
+        let shape = if id == 0 {
+            vec![Dim::Symbolic(rows)]
+        } else {
+            static_shape([1])
+        };
+        let out = graph.create_named_value(format!("out_{id}"), DataType::Float32, shape);
+        graph.add_output(out);
+        let inputs = if id == 0 { vec![Some(input)] } else { vec![] };
+        let mut node = Node::new(NodeId(id), "OutputWorkspaceProbe", inputs, vec![out]);
+        node.attributes
+            .insert("workspace_known".into(), Attribute::Int(1));
+        graph.insert_node(node);
+    }
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let first = completed_workspace_input(1);
+    executor
+        .prepare_with_device_bindings(&[("input", &first)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let pointer = Arc::as_ptr(executor.workspace_collection_memo.as_ref().unwrap());
+    let static_keys = executor
+        .kernel_bindings
+        .iter()
+        .flatten()
+        .filter(|key| key.node != 0)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(static_keys.len(), 64);
+    for key in &static_keys {
+        assert_eq!(
+            executor.cache.entries[key].workspace_subscription_count_for_test(),
+            1
+        );
+    }
+    for count in (2..=10).chain([3, 1]) {
+        let input = completed_workspace_input(count);
+        let stats = executor.cache.stats();
+        let queries = ep.plans.lock().unwrap().len();
+        let known = executor
+            .prepare_with_device_bindings(&[("input", &input)], &mut [])
+            .unwrap()
+            .require_complete()
+            .unwrap();
+        assert_eq!(known.step().capacity.minimum(), (count * 8) as u64);
+        assert_eq!(
+            executor.cache.stats().prebind_hits - stats.prebind_hits,
+            1,
+            "unchanged nodes must not even perform metadata cache lookups"
+        );
+        assert!(ep.plans.lock().unwrap().len() <= queries + 1);
+        assert_eq!(
+            Arc::as_ptr(executor.workspace_collection_memo.as_ref().unwrap()),
+            pointer,
+            "patches update the stable collection rather than replacing its snapshot tree"
+        );
+        let memo = executor.workspace_collection_memo.as_ref().unwrap();
+        assert_eq!(memo.collected.dependencies.binding(rows), Some(Some(count)));
+        assert!(
+            memo.collected.validity.is_current(),
+            "old variant eviction must not invalidate replacement membership"
+        );
+        for key in &static_keys {
+            assert_eq!(
+                executor.cache.entries[key].workspace_subscription_count_for_test(),
+                1,
+                "unchanged memberships must not be rebound"
+            );
+        }
+    }
+    assert!(
+        executor.cache.stats().evictions > 0,
+        "exercise actual delayed variant retirement"
+    );
+    let oversized = completed_workspace_input(1000);
+    assert!(
+        executor
+            .prepare_with_device_bindings(&[("input", &oversized)], &mut [])
+            .is_err()
+    );
+    let old = executor.workspace_collection_memo.as_ref().unwrap();
+    assert_eq!(old.collected.dependencies.binding(rows), Some(Some(1)));
+    assert_eq!(
+        old.collected.step.capacity.minimum(),
+        8,
+        "failed physical admission must preserve the old summary"
+    );
+    assert_eq!(Arc::as_ptr(old), pointer);
+    for key in &static_keys {
+        assert_eq!(
+            executor.cache.entries[key].workspace_subscription_count_for_test(),
+            1
+        );
+    }
+    let snapshot = Arc::clone(executor.workspace_collection_memo.as_ref().unwrap());
+    let second = completed_workspace_input(2);
+    let error = executor
+        .prepare_with_device_bindings(&[("input", &second)], &mut [])
+        .unwrap_err();
+    assert!(error.to_string().contains("retained snapshot"));
+    assert_eq!(snapshot.collected.dependencies.binding(rows), Some(Some(1)));
+    assert_eq!(snapshot.collected.step.capacity.minimum(), 8);
+    drop(snapshot);
+    executor
+        .prepare_with_device_bindings(&[("input", &second)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(
+        executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .dependencies
+            .binding(rows),
+        Some(Some(2))
+    );
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn dirty_patch_rejects_unchanged_instance_retirement_between_stage_and_commit() {
+    let (mut executor, _ep, _books, pool, manager) = mixed_report_fixture();
+    assert!(matches!(
+        executor.prepare_with_device_bindings(&[], &mut []).unwrap(),
+        WorkspacePreparationReport::Deferred { .. }
+    ));
+    let context = executor.ep.workspace_preparation_context().read();
+    let base = Arc::clone(executor.workspace_collection_memo.as_ref().unwrap());
+    let empty = WorkspaceCollectionBuilder::default().finish().unwrap();
+    let patch =
+        WorkspaceCollectionPatch::new(base, vec![], WorkspaceDependencyIndex::default(), empty)
+            .unwrap();
+    let key = executor
+        .kernel_bindings
+        .iter()
+        .flatten()
+        .find(|key| key.node == 0)
+        .unwrap()
+        .clone();
+    drop(executor.cache.entries.remove(&key).unwrap());
+    let error = executor
+        .publish_workspace_candidate(
+            &ExternalBindings::default(),
+            context,
+            WorkspaceCollectionCandidate::Patch(patch),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lost unchanged compiled instance")
+    );
+    assert!(
+        !executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .validity
+            .is_current()
+    );
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
 }

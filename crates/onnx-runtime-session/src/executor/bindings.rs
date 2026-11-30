@@ -699,22 +699,25 @@ impl Executor {
         let workspace_context = self.ep.workspace_preparation_context().read();
         let candidate =
             self.workspace_collection_candidate(&symbols, &external, workspace_context)?;
-        let collected = candidate.as_ref().unwrap_or_else(|| {
-            &self
-                .workspace_collection_memo
-                .as_ref()
-                .expect("memo hit has a collected plan")
-                .collected
-        });
-        let (persistent, step) = (collected.persistent, collected.step);
+        let (persistent, step) = candidate
+            .as_ref()
+            .map(WorkspaceCollectionCandidate::bounds)
+            .unwrap_or_else(|| {
+                let collected = &self
+                    .workspace_collection_memo
+                    .as_ref()
+                    .expect("memo hit has a collected plan")
+                    .collected;
+                (collected.persistent, collected.step)
+            });
         // Metadata hits never prove physical ownership. Reserve on every call;
         // a failed reservation keeps the previous memo rather than publishing
         // a new candidate or manufacturing a complete preparation report.
         self.reserve_prepared_workspaces(persistent, step)?;
         self.persistent_workspace_upgrades.reset();
         self.step_workspace_upgrades.reset();
-        if let Some(collected) = candidate {
-            self.publish_workspace_collection(&external, workspace_context, collected);
+        if let Some(candidate) = candidate {
+            self.publish_workspace_candidate(&external, workspace_context, candidate)?;
         }
         Ok(self
             .workspace_collection_memo
@@ -731,12 +734,66 @@ impl Executor {
         symbols: &HashMap<SymbolId, usize>,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
-    ) -> Result<Option<CollectedWorkspaceRequirements>> {
+    ) -> Result<Option<WorkspaceCollectionCandidate>> {
         if self.workspace_collection_matches(symbols, external, workspace_context) {
             return Ok(None);
         }
+        if self.workspace_collection_configuration_matches(external, workspace_context) {
+            let base = Arc::clone(
+                self.workspace_collection_memo
+                    .as_ref()
+                    .expect("matching collection"),
+            );
+            let mut dirty = Vec::new();
+            base.collected
+                .dependencies
+                .changed_sites(symbols, &mut dirty);
+            // Temporary nested queries still require cold construction. Their
+            // estimates cannot be promoted to persistent child cache evidence.
+            if !dirty.is_empty()
+                && dirty
+                    .iter()
+                    .all(|site| base.collected.dependencies.site(*site).scope.is_empty())
+            {
+                let reads = std::cell::RefCell::new(WorkspaceDependencyRecorder::default());
+                let mut builder = WorkspaceCollectionBuilder::default();
+                let mut updates = Vec::with_capacity(dirty.len());
+                for original in dirty {
+                    let node = base.collected.dependencies.site(original).node;
+                    let pi = self.plan.iter().position(|entry| entry.node_id == node).ok_or_else(|| SessionError::Internal(format!("workspace patch cannot locate node #{} in the executor plan; rebuild the session", node.0)))?;
+                    let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node);
+                    let preparation = self.collect_workspace_site(
+                        pi,
+                        bindings.site,
+                        &bindings,
+                        external,
+                        workspace_context,
+                        &mut builder,
+                    )?;
+                    updates.push(WorkspaceSiteUpdate {
+                        original,
+                        candidate: bindings.site,
+                        preparation,
+                        key: self.kernel_bindings[pi].clone(),
+                    });
+                }
+                let validity = builder.finish()?;
+                for update in &mut updates {
+                    if !validity.covers_site(update.candidate) {
+                        update.key = None;
+                    }
+                }
+                return WorkspaceCollectionPatch::new(
+                    base,
+                    updates,
+                    reads.into_inner().finish(),
+                    validity,
+                )
+                .map(|patch| Some(WorkspaceCollectionCandidate::Patch(patch)));
+            }
+        }
         self.collect_workspace_requirements(symbols, external, workspace_context)
-            .map(Some)
+            .map(|collected| Some(WorkspaceCollectionCandidate::Full(collected)))
     }
 
     pub(super) fn workspace_collection_matches(
@@ -792,13 +849,66 @@ impl Executor {
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         collected: CollectedWorkspaceRequirements,
     ) {
-        self.workspace_collection_memo = Some(WorkspaceCollectionMemo {
+        self.workspace_collection_memo = Some(Arc::new(WorkspaceCollectionMemo {
             context,
             output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
             artifacts: self.artifact_config,
             collected,
-        });
+        }));
+    }
+
+    pub(super) fn publish_workspace_candidate(
+        &mut self,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        candidate: WorkspaceCollectionCandidate,
+    ) -> Result<()> {
+        if self.ep.workspace_preparation_context().read() != context {
+            return Err(SessionError::Internal("provider workspace context changed during preparation; retry with a stable execution context before publishing metadata".into()));
+        }
+        match candidate {
+            WorkspaceCollectionCandidate::Full(collected) => {
+                self.publish_workspace_collection(external, context, collected)
+            }
+            WorkspaceCollectionCandidate::Patch(patch) => {
+                let current = self.workspace_collection_memo.as_mut().ok_or_else(|| {
+                    SessionError::Internal(
+                        "workspace patch lost its base collection; rebuild preparation".into(),
+                    )
+                })?;
+                if !Arc::ptr_eq(current, &patch.base)
+                    || current.context != context
+                    || !current.output_bindings.matches(external)
+                    || current.artifacts != self.artifact_config
+                    || current.growing_symbols != self.capture_growing_symbols
+                    || !self.overridable_inputs.is_empty()
+                {
+                    return Err(SessionError::Internal(
+                        "workspace patch base or bindings changed before commit; retry preparation"
+                            .into(),
+                    ));
+                }
+                let WorkspaceCollectionPatch {
+                    base,
+                    updates,
+                    dependencies,
+                    validity,
+                    summary,
+                } = patch;
+                drop(base);
+                let current = Arc::get_mut(current).ok_or_else(|| SessionError::Internal("workspace metadata still has a retained snapshot; release that snapshot before committing a preparation patch".into()))?;
+                let memberships =
+                    current
+                        .collected
+                        .validity
+                        .prepare_patch(&updates, &self.cache, &validity)?;
+                current
+                    .collected
+                    .commit_patch(updates, dependencies, summary, memberships);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn collect_workspace_requirements(

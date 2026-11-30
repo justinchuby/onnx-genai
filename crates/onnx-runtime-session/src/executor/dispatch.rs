@@ -642,7 +642,7 @@ impl Executor {
         let mut ctx = KernelDispatchContext {
             retirement_scope: self
                 .workspace_collection_memo
-                .as_ref()
+                .as_deref()
                 .filter(|_| self.workspace_refresh.is_current()),
             executor: self.instance_id,
             ep: &ep,

@@ -718,3 +718,84 @@ fn site_summary_rejects_missing_results_or_missing_instance_membership() {
         }
     }
 }
+
+#[test]
+fn membership_patch_unwind_revokes_staged_subscriptions_before_publication() {
+    let observed = Arc::new(Observations::default());
+    let old = [
+        entry(WorkspacePreparation::Ready(requirement(16)), &observed),
+        entry(WorkspacePreparation::Ready(requirement(16)), &observed),
+    ];
+    let mut recorder = WorkspaceDependencyRecorder::default();
+    let sites = [
+        recorder.begin_site(&[], NodeId(0)),
+        recorder.begin_site(&[], NodeId(1)),
+    ];
+    let mut published = WorkspaceCollectionBuilder::default();
+    for (kernel, site) in old.iter().zip(sites) {
+        kernel
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                site,
+                &mut published,
+            )
+            .unwrap();
+    }
+    let published = published.finish().unwrap();
+    let mut cache = KernelCache::default();
+    let mut candidate = WorkspaceCollectionBuilder::default();
+    let mut updates = Vec::new();
+    for (index, site) in sites.into_iter().enumerate() {
+        let key = KernelKey {
+            node: index as u32,
+            shapes: vec![vec![2]],
+            shape_facts: KernelShapeFacts::default(),
+        };
+        cache.entries.insert(
+            key.clone(),
+            entry(WorkspacePreparation::Ready(requirement(32)), &observed),
+        );
+        cache.entries[&key]
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                site,
+                &mut candidate,
+            )
+            .unwrap();
+        updates.push(WorkspaceSiteUpdate {
+            original: site,
+            candidate: site,
+            preparation: WorkspaceSitePreparation::Ready {
+                requirement: requirement(32),
+                evidence: WorkspaceBoundEvidence::Exact,
+            },
+            key: Some(key),
+        });
+    }
+    let candidate = candidate.finish().unwrap();
+    let busy = cache.entries[updates[1].key.as_ref().unwrap()]
+        .workspace
+        .borrow();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        published.prepare_patch(&updates, &cache, &candidate)
+    }));
+    assert!(
+        result.is_err(),
+        "the fixture must interrupt after the first staged subscription"
+    );
+    drop(busy);
+    assert!(published.is_current());
+    drop(cache);
+    assert!(!candidate.is_current());
+    assert!(
+        published.is_current(),
+        "staged tokens must die on unwind instead of becoming published memberships"
+    );
+    drop(old);
+    assert!(!published.is_current());
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 4);
+}

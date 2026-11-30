@@ -500,17 +500,17 @@ during a Run also revokes permission. Both use sites also compare the current
 provider workspace context against the collected context.
 Cold registration prunes abandoned subscriptions and deduplicates the current
 site membership. Each compiled entry weakly observes a per-site ownership token, held by
-the cold builder and then its immutable published validity. Replacing a site's
+the cold builder and then its published validity. Replacing a site's
 token revokes its old instance's membership: delayed destruction cannot invalidate
 the replacement, while other sites still served by the old instance remain
 protected. Builder finalization rejects an instance invalidation that occurred
 during collection rather than publishing that candidate. Abandoning a candidate
 drops its own tokens and preserves the prior published collection.
 
-This currently applies to full cold construction; each candidate has its own flag
-and tokens. A token tied to one flag cannot be moved into a different scope flag.
-Incremental patches still require a stable-scope commit protocol before reusing
-unchanged memberships; this is not yet an O(dirty) refresh producer.
+Full cold construction gives each candidate its own flag and tokens. A token
+tied to one flag cannot be moved into a different scope flag. Root patches use
+a stable-scope commit protocol to preserve unchanged memberships; the remaining
+summary/index scans mean the complete producer is not yet O(dirty).
 The common single subscription stays inline. These witnesses retain
 neither kernels nor their resources and issue no quota calls. Shape-fact updates
 continue to clear the scope memo.
@@ -523,9 +523,9 @@ bindings select and deduplicate exactly their consumers. Unchanged bindings do
 not allocate a dirty list; once capacity is established, the list is reused.
 A Run without a collection keeps the prior fast path and skips the extra provider
 context query. This classification neither issues quota calls nor scans graph
-nodes. It currently gates reuse of the existing proof; dirty result patches,
-subscription membership updates and incremental peak summaries remain unfinished.
-It does not yet refresh the selected sites automatically.
+nodes. It gates reuse of the existing proof and selects root patches during
+explicit preparation. Incremental peak summaries and automatic Run refresh
+remain unfinished.
 
 Each registered site now retains one canonical preparation result. One checked
 constructor derives reservation peaks, retirement minima and a pending-site
@@ -537,8 +537,31 @@ The constructor rejects mismatched site/result counts or invalid instance proof
 instead of silently dropping entries during aggregation. Deferred reasons remain
 owned by the site result once; reports borrow them through the pending index,
 preserving traversal order and diagnostic text. The current constructor still
-performs a cold full summary; this is storage for later transactional patches,
-not an incremental summary update or an inference prepass.
+performs a cold full summary. Both cold construction and staged root patches
+use the same summary rule; it is not an incremental summary update or an
+inference prepass.
+
+Explicit prepare now stages root-only symbol changes as per-site patches. Only
+affected roots resolve metadata or obtain new instance subscriptions; unchanged
+sites retain their results and memberships. One temporary Arc to the existing
+metadata collection permits staging without copying its result tree. After
+physical reservation succeeds, commit checks the base/context/configuration,
+requires unique metadata ownership, revalidates compiled instances and prepares
+weak subscriptions before changing the authoritative data. A failed reservation,
+retained historical snapshot or interrupted subscription phase leaves the old
+metadata unchanged. Genuine kernel eviction during staging still invalidates
+its old proof; rollback must not resurrect a retired instance.
+
+Commit replaces the selected results/dependency edges and memberships together,
+then re-enables the stable validity flag. This also handles delayed destruction
+of prior variants. The 65-node regression changes one root repeatedly and checks
+one metadata-cache lookup, no re-registration of the other 64 memberships,
+actual variant eviction, peak decreases and failed physical admission rollback.
+The implementation still recomputes the summary from borrowed site results,
+scans dependency consumers when replacing edges and locates roots in the plan.
+These are cold costs that remain to be reduced before enabling automatic Run
+refresh. Nested changes and context/configuration changes still use full cold
+collection; temporary nested estimates never gain retirement permission.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. A

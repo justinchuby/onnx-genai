@@ -842,8 +842,8 @@ pub(super) struct CachedKernel {
     workspace: std::cell::RefCell<Option<Box<KernelWorkspaceMemo>>>,
 }
 
-/// Published membership is immutable. Run reads one flag; neither the scope nor
-/// a membership retains compiled kernels or their resources.
+/// Shared readers observe one validity flag. Membership changes require a
+/// uniquely owned metadata transaction; no token retains kernels or resources.
 pub(super) struct WorkspaceCollectionValidity {
     flag: Arc<AtomicBool>,
     _members: Vec<Option<Arc<WorkspaceKernelMembership>>>,
@@ -853,11 +853,93 @@ impl WorkspaceCollectionValidity {
         self.flag.load(Ordering::Relaxed)
     }
     pub(super) fn covers_site(&self, site: WorkspaceSiteId) -> bool {
-        self._members.get(site.index()).is_some_and(Option::is_some)
+        self._members
+            .get(site.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|member| member.alive.load(Ordering::Relaxed))
     }
 }
 
-/// Membership changes only while building cold metadata, before publication.
+impl WorkspaceCollectionValidity {
+    /// Prepare only weak subscriptions. Until commit, old site tokens/data stay
+    /// authoritative; dropping this patch revokes every staged subscription.
+    pub(super) fn prepare_patch(
+        &self,
+        updates: &[WorkspaceSiteUpdate],
+        cache: &KernelCache,
+        candidate: &Self,
+    ) -> Result<WorkspaceMembershipPatch> {
+        if !candidate.is_current() {
+            return Err(SessionError::Internal(
+                "workspace patch lost a candidate compiled instance; retry preparation".into(),
+            ));
+        }
+        for (index, member) in self._members.iter().enumerate() {
+            if updates
+                .binary_search_by_key(&index, |update| update.original.index())
+                .is_err()
+                && member
+                    .as_ref()
+                    .is_some_and(|member| !member.alive.load(Ordering::Relaxed))
+            {
+                return Err(SessionError::Internal(format!(
+                    "workspace patch lost unchanged compiled instance at site {index} before commit; retry full preparation"
+                )));
+            }
+        }
+        let mut members = Vec::with_capacity(updates.len());
+        for update in updates {
+            let member = if let Some(key) = &update.key {
+                let cached = cache.entries.get(key).ok_or_else(|| SessionError::Internal(format!("workspace patch site {} lost its compiled binding before commit; retry preparation", update.original.index())))?;
+                let expected = candidate._members.get(update.candidate.index()).and_then(Option::as_ref)
+                    .ok_or_else(|| SessionError::Internal("workspace patch has a binding without candidate instance evidence; rebuild preparation".into()))?;
+                let weak = Arc::downgrade(expected);
+                if !cached
+                    .workspace
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|memo| memo.subscribers.0.iter().any(|saved| saved.ptr_eq(&weak)))
+                {
+                    return Err(SessionError::Internal(format!(
+                        "workspace patch site {} changed its compiled instance before commit; retry preparation",
+                        update.original.index()
+                    )));
+                }
+                let member = Arc::new(WorkspaceKernelMembership {
+                    scope: Arc::downgrade(&self.flag),
+                    alive: AtomicBool::new(true),
+                });
+                cached
+                    .workspace
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("validated metadata memo")
+                    .subscribers
+                    .0
+                    .push(Arc::downgrade(&member));
+                Some(member)
+            } else {
+                None
+            };
+            members.push((update.original, member));
+        }
+        Ok(WorkspaceMembershipPatch { members })
+    }
+
+    /// Called only after metadata and memberships have been validated under
+    /// unique memo ownership, with no provider calls or cache mutation in between.
+    pub(super) fn commit_patch(&mut self, patch: WorkspaceMembershipPatch) {
+        for (site, member) in patch.members {
+            if self._members.len() <= site.index() {
+                self._members.resize_with(site.index() + 1, || None);
+            }
+            self._members[site.index()] = member;
+        }
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Initial cold membership construction is separate from published metadata.
 /// A superseded site's token dies, so an old instance cannot invalidate its
 /// replacement later. Candidates own separate flags/memberships for rollback.
 pub(super) struct WorkspaceCollectionBuilder {
@@ -888,6 +970,10 @@ impl WorkspaceCollectionBuilder {
 
 struct WorkspaceKernelMembership {
     scope: std::sync::Weak<AtomicBool>,
+    alive: AtomicBool,
+}
+pub(super) struct WorkspaceMembershipPatch {
+    members: Vec<(WorkspaceSiteId, Option<Arc<WorkspaceKernelMembership>>)>,
 }
 #[derive(Default)]
 struct WorkspaceKernelSubscribers(SmallVec<[std::sync::Weak<WorkspaceKernelMembership>; 1]>);
@@ -909,6 +995,7 @@ impl WorkspaceKernelSubscribers {
         }
         let member = Arc::new(WorkspaceKernelMembership {
             scope: Arc::downgrade(&scope.flag),
+            alive: AtomicBool::new(true),
         });
         self.0.push(Arc::downgrade(&member));
         *slot = Some(member);
@@ -917,10 +1004,11 @@ impl WorkspaceKernelSubscribers {
 impl Drop for WorkspaceKernelSubscribers {
     fn drop(&mut self) {
         for subscriber in &self.0 {
-            if let Some(member) = subscriber.upgrade()
-                && let Some(flag) = member.scope.upgrade()
-            {
-                flag.store(false, Ordering::Relaxed);
+            if let Some(member) = subscriber.upgrade() {
+                member.alive.store(false, Ordering::Relaxed);
+                if let Some(flag) = member.scope.upgrade() {
+                    flag.store(false, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1004,6 +1092,14 @@ impl CachedKernel {
             preparation,
         }));
         Ok(preparation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn workspace_subscription_count_for_test(&self) -> usize {
+        self.workspace
+            .borrow()
+            .as_ref()
+            .map_or(0, |memo| memo.subscribers.0.len())
     }
 
     pub(super) fn kernel(&self) -> &dyn Kernel {
