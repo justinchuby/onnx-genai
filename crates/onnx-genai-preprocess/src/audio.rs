@@ -637,6 +637,7 @@ pub fn decode_audio(
                 source,
             }
         })?;
+    let mp4_timeline = format.opus_timeline();
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| invalid("container has no decodable audio track; supply an audio recording or a container with an audio track".into()))?;
@@ -671,7 +672,12 @@ pub fn decode_audio(
     let codec = format!("{:?}", params.codec);
     let is_opus = params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
     let mut opus = if is_opus {
-        Some(opus::Presentation::new(params, track, container)?)
+        Some(opus::Presentation::new(
+            params,
+            track,
+            container,
+            mp4_timeline.as_ref().map(|t| t.media_frames()),
+        )?)
     } else {
         None
     };
@@ -907,6 +913,17 @@ pub fn decode_audio(
     }
     let spec = specification.or_else(|| if declared_frames == Some(0) {empty_spec} else {None})
         .ok_or_else(|| invalid(format!("{container} audio track {track_id} contains no decoded audio packets (declared frames {declared_frames:?}); supply a complete recording")))?;
+    // General edit rendering owns a second PCM backing. Release decoder and
+    // staging before admitting raw-media + presented-output simultaneous peak.
+    drop(decoder);
+    drop(interleaved);
+    let samples = if let Some(timeline) = mp4_timeline {
+        timeline
+            .render_interleaved(samples, 1, maximum_bytes)
+            .map_err(|e| invalid(format!("apply MP4 Opus movie timeline: {e}")))?
+    } else {
+        samples
+    };
     Ok(DecodedAudio {
         samples,
         sample_rate: spec.rate(),

@@ -761,12 +761,17 @@
         "image_batch_count_admission",
         "image_batch_metadata",
         "image_batch_metadata_reject",
-        "image_batch_adapter_scope"
+        "image_batch_adapter_scope",
+        "mp4_finite_edits_pcm",
+        "mp4_finite_edits_peak",
+        "mp4_finite_edits_channels",
+        "mp4_finite_edits_packet_retry",
+        "mp4_finite_edits_metadata"
       ],
       "remaining": [
-        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 multiple/empty/rate/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
-        "MP4 Opus source definitions cover complete nonfragmented sample-exact single-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
+        "MP4 Opus source definitions cover complete nonfragmented sample-exact finite unit-rate edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
         "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
         "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity."
       ]
@@ -7375,6 +7380,61 @@
       "test": "engine::runtime::native_stream::tests::native_conditioning_changes_precede_workspace_on_all_engine_entry_paths",
       "execution_contract": "Actual Native CPU audio-conditioned decoder; eight Engine entry paths and three alternating media frames against independent fresh physical decode_with_step_inputs oracle",
       "assertions": "Cold/cached/named buffered, cold/cached/named committed streaming, teacher-forced audit and prefill establish each scoped conditioning before workspace input validation. Real target IDs change with the media frame and return to the first result after switching back; no arbitrary device or rollback-byte claim.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_pcm": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edits_order_repeat_and_silence_have_independent_pcm",
+      "execution_contract": "Actual encoded mono/stereo/surround with independent libopus PCM and authored multi/empty edits; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Leading/middle/only silence, repeated/backward same-packet cuts and exact independent media/movie clocks preserve sample order.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_peak": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edit_output_expansion_is_admitted_and_retryable",
+      "execution_contract": "Actual full media decode then governed owned movie PCM assembly; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Repeated output expansion rejects simultaneous raw-media/output peak before allocation; valid retry and 4097-entry refusal preserve existing single-edit result.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_channels": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/src/audio/opus.rs",
+      "target": "lib",
+      "test": "audio::opus::tests::finite_mp4_edits_preserve_every_canonical_channel_against_libopus",
+      "execution_contract": "Actual complete encoded packets through libopus and canonical multichannel timeline; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Every canonical stereo/three/six channel agrees with independently decoded libopus source cuts and digital silence; no mono-only cancellation oracle.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_packet_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "finite_mp4_edits_keep_media_clock_and_budget_retry_before_eof",
+      "execution_contract": "Real MP4 reader and actual PacketBudget ownership; source definition only until fresh revision-bound execution receipt",
+      "assertions": "Movie output duration remains distinct from complete-media packet clock; same-reader pre-read quota refusal retries first packet and releases permit, EOF and sample count remain strict.",
+      "source_markers": []
+    },
+    "mp4_finite_edits_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact",
+      "execution_contract": "Real finite edit tables over original encoded MP4; source definition until fresh execution",
+      "assertions": "4096 explicit empty edits render exact silence; invalid later media/rate/implicit duration and v1 overflow refuse with indexed errors, then valid same-input retry remains exact.",
       "source_markers": []
     }
   },

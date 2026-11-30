@@ -100,15 +100,8 @@ fn actual_mp4_invalid_headers_edits_and_packet_clocks_fail_then_valid_retry_work
         ),
         (support::rewrite(&source, b"dOps", |p| p[1] = 0), "channel"),
         (support::rewrite(&source, b"dOps", |p| p[10] = 2), "header"),
-        (
-            support::rewrite(&source, b"elst", |p| {
-                p[4..8].copy_from_slice(&2_u32.to_be_bytes());
-                let row = p[8..20].to_vec();
-                p.extend(row);
-            }),
-            "exactly one edit",
-        ),
-        (support::edit(&source, -1, 240), "unsupported"),
+        (support::edit(&source, -2, 240), "unsupported"),
+        (support::edits(&source, &[]), "no explicit edit"),
         (support::edit(&source, 120, 0), "unsupported"),
         (support::edit(&source, 120, 1000000), "exceeds"),
         (
@@ -216,4 +209,102 @@ fn actual_mp4_independent_encoded_quota_rejects_before_read_and_valid_policy_rec
         "{error}"
     );
     check(&source, &expected("celt-2", 2));
+}
+
+#[test]
+fn actual_mp4_finite_edits_order_repeat_and_silence_have_independent_pcm() {
+    for (name, channels) in [("celt-2", 2), ("mapping1-6", 6), ("silk-1", 1)] {
+        let source = bytes(&format!("{name}.mp4"));
+        let reference = expected(name, channels);
+        // Both clocks are 48000 Hz in these independent authored fixtures.
+        // SILK's original media cut is 312; CELT/surround use 120.
+        let origin = if name == "silk-1" { 312 } else { 120 };
+        let changed = support::edits(
+            &source,
+            &[
+                (-1, 480),
+                (origin + 2400, 1920),
+                (origin, 960),
+                (-1, 240),
+                (origin + 2400, 1920),
+            ],
+        );
+        let mut oracle = vec![0.0; 480];
+        oracle.extend_from_slice(&reference[2400..4320]);
+        oracle.extend_from_slice(&reference[..960]);
+        oracle.resize(oracle.len() + 240, 0.0);
+        oracle.extend_from_slice(&reference[2400..4320]);
+        check(&changed, &oracle);
+        check(&support::edit_v1(&changed), &oracle);
+        check(&support::double_media_clock(&changed), &oracle);
+        check(&support::finite_movie_milliseconds(&changed), &oracle);
+        check(
+            &support::finite_movie_milliseconds(&support::double_media_clock(&changed)),
+            &oracle,
+        );
+        check(&support::edits(&source, &[(-1, 1200)]), &vec![0.0; 1200]);
+        // Adjacent source cuts within the same packet cannot be reduced to
+        // one contiguous trim, and the output order is intentionally reversed.
+        let changed = support::edits(&source, &[(origin + 480, 240), (origin, 240)]);
+        let mut oracle = reference[480..720].to_vec();
+        oracle.extend_from_slice(&reference[..240]);
+        check(&changed, &oracle);
+    }
+}
+
+#[test]
+fn actual_mp4_finite_edit_output_expansion_is_admitted_and_retryable() {
+    let source = bytes("celt-2.mp4");
+    // Raw media passes this limit, but repeated output cannot fit alongside
+    // the owned raw-media backing. Refusal must precede output allocation.
+    let rows = vec![(120, 11520); 16];
+    let changed = support::edits(&source, &rows);
+    let error = decode_audio(&changed, limit(150_000))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("timeline PCM peak"), "{error}");
+    let reference = expected("celt-2", 2).repeat(16);
+    check(&changed, &reference);
+    let over = support::edits(&source, &vec![(-1, 1); 4097]);
+    let error = decode_audio(&over, limit(1024 * 1024))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("4096-entry"), "{error}");
+    check(&source, &expected("celt-2", 2));
+}
+
+#[test]
+fn actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact() {
+    let source = bytes("celt-2.mp4");
+    let boundary = support::edits(&source, &[(-1, 1); 4096]);
+    check(&boundary, &[0.0; 4096]);
+    let valid = support::edits(&source, &[(120, 960), (-1, 480)]);
+    for (changed, why) in [
+        (support::edits(&source, &[(120, 960), (-2, 480)]), "edit 1"),
+        (
+            support::edits(&source, &[(120, 960), (20000, 480)]),
+            "edit 1 exceeds",
+        ),
+        (support::edits(&source, &[(120, 960), (-1, 0)]), "edit 1"),
+        (
+            support::rewrite(&valid, b"elst", |p| {
+                p[30..32].copy_from_slice(&1_i16.to_be_bytes())
+            }),
+            "edit 1",
+        ),
+        (
+            support::rewrite(&support::edit_v1(&valid), b"elst", |p| {
+                p[28..36].copy_from_slice(&u64::MAX.to_be_bytes())
+            }),
+            "duration overflows",
+        ),
+    ] {
+        let error = decode_audio(&changed, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(why), "expected {why}: {error}");
+        let mut oracle = expected("celt-2", 2)[..960].to_vec();
+        oracle.resize(1440, 0.0);
+        check(&valid, &oracle);
+    }
 }

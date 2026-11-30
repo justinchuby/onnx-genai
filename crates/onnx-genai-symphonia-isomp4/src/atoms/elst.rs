@@ -25,7 +25,8 @@ pub struct ElstEntry {
 #[derive(Debug)]
 pub struct ElstAtom {
     pub entry_count: u32,
-    pub first: Option<ElstEntry>,
+    pub entries: Vec<ElstEntry>,
+    pub exceeds_presentation_limit: bool,
 }
 
 impl Atom for ElstAtom {
@@ -38,9 +39,9 @@ impl Atom for ElstAtom {
 
         let entry_count = it.read_u32()?;
 
-        // Keep only the first entry. Existing codecs ignore edits, while our
-        // selected-Opus profile explicitly requires exactly one. The declared
-        // count must fit this atom before any iteration/allocation.
+        // Bound retained edit metadata independently of sample/PCM admission.
+        // Legacy codecs ignore edits; an oversized table is skipped rather than
+        // imposing the selected Opus profile on an unrelated default track.
         let row_bytes = if version == 0 { 12_u64 } else { 20 };
         let needed = 8 + u64::from(entry_count) * row_bytes;
         if header.data_size().is_none_or(|size| size < needed) {
@@ -48,7 +49,19 @@ impl Atom for ElstAtom {
                 "isomp4 (elst): entry count exceeds atom payload; repair edit-list size",
             );
         }
-        let first = if entry_count != 0 {
+        const MAX_PRESENTATION_EDITS: u32 = 4096;
+        let exceeds_presentation_limit = entry_count > MAX_PRESENTATION_EDITS;
+        let mut entries = Vec::new();
+        if !exceeds_presentation_limit {
+            entries.try_reserve_exact(entry_count as usize).map_err(|_| {
+                crate::opus::invalid("MP4 edit metadata allocation failed; reduce the edit count or free host memory")
+            })?;
+        }
+        for _ in 0..if exceeds_presentation_limit {
+            0
+        } else {
+            entry_count
+        } {
             let (segment_duration, media_time) = match version {
                 0 => (
                     u64::from(it.read_u32()?),
@@ -64,15 +77,17 @@ impl Atom for ElstAtom {
             let media_rate_int = bits::sign_extend_leq16_to_i16(it.read_u16()?, 16);
             let media_rate_frac = bits::sign_extend_leq16_to_i16(it.read_u16()?, 16);
 
-            Some(ElstEntry {
+            entries.push(ElstEntry {
                 segment_duration,
                 media_time,
                 media_rate_int,
                 media_rate_frac,
-            })
-        } else {
-            None
-        };
-        Ok(ElstAtom { entry_count, first })
+            });
+        }
+        Ok(ElstAtom {
+            entry_count,
+            entries,
+            exceeds_presentation_limit,
+        })
     }
 }

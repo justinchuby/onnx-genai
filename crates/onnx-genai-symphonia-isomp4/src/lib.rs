@@ -17,6 +17,7 @@ mod atoms;
 mod demuxer;
 mod fp;
 mod opus;
+pub use opus::OpusTimeline;
 mod packet_budget;
 pub use packet_budget::{OwnedPacket, PacketBudget, PacketStagingLimit};
 mod stream;

@@ -372,6 +372,11 @@ impl<'s> IsoMp4Reader<'s> {
         Ok(reader)
     }
 
+    /// General edit presentation for selected Opus, if packet trims alone
+    /// cannot express its movie timeline. Packets then expose complete media.
+    pub fn opus_timeline(&self) -> Option<std::sync::Arc<crate::OpusTimeline>> {
+        self.opus.as_ref().and_then(|opus| opus.timeline())
+    }
     pub fn next_owned_packet(
         &mut self,
         budget: &crate::PacketBudget,
