@@ -21,13 +21,30 @@ pub(crate) struct StreamWorkExceeded {
 pub(crate) struct StreamWork {
     remaining: usize,
     limit: usize,
+    matcher: Option<Arc<fancy_regex::budget::ExecutionBudget>>,
 }
 impl StreamWork {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             remaining: limit,
             limit,
+            matcher: None,
         }
+    }
+    pub(crate) fn with_matcher_budget(
+        limit: usize,
+        matcher: Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> Self {
+        Self {
+            remaining: limit,
+            limit,
+            matcher: Some(matcher),
+        }
+    }
+    pub(crate) fn matcher_budget(
+        &self,
+    ) -> anyhow::Result<Arc<fancy_regex::budget::ExecutionBudget>> {
+        self.matcher.clone().context("contextual Regex stream is missing its actual caller work/allocation authority; prepare an owned decoder and pass its StreamWork before matching")
     }
     pub(crate) fn charge(&mut self, bytes: usize, path: &str) -> anyhow::Result<()> {
         if bytes > self.remaining {
@@ -36,6 +53,9 @@ impl StreamWork {
                 limit: self.limit,
             }
             .into());
+        }
+        if let Some(matcher) = &self.matcher {
+            matcher.charge_work(bytes as u64)?;
         }
         self.remaining -= bytes;
         Ok(())
@@ -75,14 +95,18 @@ pub(crate) struct ByteStreamContract {
     pub(crate) pieces: Vec<Vec<u8>>,
     pub(crate) kinds: Vec<BytePieceKind>,
     transforms: Vec<StreamTransformSpec>,
+    _contextual_funding: Option<Arc<crate::ProcessorExternalAdmission>>,
+    intermediate_limit: Option<usize>,
 }
 
 #[derive(Clone)]
 enum StreamTransformSpec {
+    StripDomain(Arc<crate::strip_domain::StripDomainSpec>),
     Fallback,
     Utf8,
     Replace(Arc<LiteralReplacement>),
     EmptyInsertion(Arc<EmptyInsertion>),
+    Regex(Arc<crate::regex_replace::RegexReplacement>),
     Initial {
         character: char,
         count: NonZeroUsize,
@@ -93,22 +117,39 @@ enum StreamTransformSpec {
     },
 }
 
-#[derive(Clone)]
-enum FallbackRun {
-    Buffered { bytes: Arc<Vec<u8>>, digest: u64 },
-    Invalid { length: NonZeroUsize },
+struct FallbackBytes {
+    bytes: Vec<u8>,
+    // Shared payload backing must die before its unique original reservation.
+    _reservation: Option<fancy_regex::budget::BackingReservation>,
 }
-impl Default for FallbackRun {
-    fn default() -> Self {
-        Self::Buffered {
-            bytes: Arc::new(Vec::new()),
-            digest: 14695981039346656037,
-        }
+impl std::ops::Deref for FallbackBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
     }
+}
+impl PartialEq for FallbackBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+impl Eq for FallbackBytes {}
+#[derive(Clone, Default)]
+enum FallbackRun {
+    #[default]
+    Empty,
+    Buffered {
+        bytes: Arc<FallbackBytes>,
+        digest: u64,
+    },
+    Invalid {
+        length: NonZeroUsize,
+    },
 }
 impl FallbackRun {
     fn len(&self) -> usize {
         match self {
+            Self::Empty => 0,
             Self::Buffered { bytes, .. } => bytes.len(),
             Self::Invalid { length } => length.get(),
         }
@@ -126,7 +167,7 @@ impl FallbackRun {
             .checked_mul(3)
             .context("ByteFallback replacement byte count overflow")
     }
-    fn appended(&self, bytes: &[u8], limit: usize) -> anyhow::Result<Self> {
+    fn appended(&self, bytes: &[u8], limit: usize, work: &StreamWork) -> anyhow::Result<Self> {
         let length = self
             .len()
             .checked_add(bytes.len())
@@ -135,7 +176,8 @@ impl FallbackRun {
             length <= limit,
             "ByteFallback run exceeds its {limit}-byte retained response budget; increase buffer or end the byte run"
         );
-        let (previous, digest) = match self {
+        let (previous, digest): (&[u8], u64) = match self {
+            Self::Empty => (&[], 14695981039346656037),
             Self::Invalid { length: previous } => {
                 return Ok(Self::Invalid {
                     length: previous
@@ -145,8 +187,23 @@ impl FallbackRun {
             }
             Self::Buffered { bytes, digest } => (bytes, *digest),
         };
+        if length == 0 {
+            return Ok(Self::Empty);
+        }
+        // Keep admission inside the shared object, never in an independently
+        // cloned search node: the last Arc drops actual bytes before refund.
+        let reservation = work
+            .matcher
+            .as_ref()
+            .map(|budget| budget.reserve_backing(length))
+            .transpose()?;
         let mut next = Vec::new();
         next.try_reserve_exact(length).context("reserve bounded ByteFallback run before append; free host memory or shorten generation")?;
+        ensure!(
+            next.capacity() == length,
+            "ByteFallback allocator capacity {} exceeds pre-admitted length {length}; report allocator/source mismatch",
+            next.capacity()
+        );
         next.extend_from_slice(previous);
         next.extend_from_slice(bytes);
         if std::str::from_utf8(&next).is_err_and(|error| error.error_len().is_some()) {
@@ -159,7 +216,10 @@ impl FallbackRun {
             (hash ^ u64::from(*byte)).wrapping_mul(1099511628211)
         });
         Ok(Self::Buffered {
-            bytes: Arc::new(next),
+            bytes: Arc::new(FallbackBytes {
+                bytes: next,
+                _reservation: reservation,
+            }),
             digest,
         })
     }
@@ -167,6 +227,7 @@ impl FallbackRun {
 impl PartialEq for FallbackRun {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Empty, Self::Empty) => true,
             (Self::Invalid { length: a }, Self::Invalid { length: b }) => a == b,
             (
                 Self::Buffered {
@@ -186,6 +247,7 @@ impl Eq for FallbackRun {}
 impl std::hash::Hash for FallbackRun {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
+            Self::Empty => (2u8, 0usize).hash(state),
             Self::Buffered { bytes, digest } => (0u8, bytes.len(), digest).hash(state),
             Self::Invalid { length } => (1u8, length).hash(state),
         }
@@ -203,6 +265,7 @@ enum ProbeMode {
     Root,
     Pattern,
     Text,
+    RegexText,
     Content,
 }
 #[derive(Debug)]
@@ -274,6 +337,10 @@ impl serde::Serializer for &mut PatternProbe {
             self.content_bytes = Some(value.len());
             return Ok(());
         }
+        if matches!(self.mode, ProbeMode::RegexText) {
+            self.pattern_bytes = Some(value.len());
+            return Ok(());
+        }
         if matches!(self.mode, ProbeMode::Text) {
             self.pattern_bytes = Some(value.len());
             self.kind = Some(if value.is_empty() {
@@ -303,7 +370,8 @@ impl serde::Serializer for &mut PatternProbe {
             }
             "Regex" => {
                 self.kind = Some(ReplacePatternKind::Regex);
-                Ok(())
+                self.mode = ProbeMode::RegexText;
+                value.serialize(self)
             }
             _ => Err(ProbeError),
         }
@@ -442,6 +510,25 @@ fn replacement_info(
             .context("canonical Replace omitted replacement content length")?,
     })
 }
+/// Typed metadata from the actual loaded Replace; no serialization/recompile.
+pub(crate) fn replace_is_regex(replace: &tokenizers::normalizers::replace::Replace) -> bool {
+    matches!(
+        replace.pattern(),
+        tokenizers::normalizers::replace::ReplacePattern::Regex(_)
+    )
+}
+pub(crate) fn contextual_replace_specification_bytes(
+    replace: &tokenizers::normalizers::replace::Replace,
+) -> anyhow::Result<usize> {
+    let pattern = match replace.pattern() {
+        tokenizers::normalizers::replace::ReplacePattern::String(text)
+        | tokenizers::normalizers::replace::ReplacePattern::Regex(text) => text,
+    };
+    pattern.len().checked_add(replace.content.len()).context(
+        "contextual Replace descriptor size overflows; shorten tokenizer decoder pattern/content",
+    )
+}
+
 /// Conservative UTF-8 output length, preserving canonical regex and empty
 /// patterns for unforced decoding. Canonical Replace inserts literal content,
 /// rather than interpreting captures; at most input_bytes + token_count
@@ -711,6 +798,7 @@ impl LiteralReplacement {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ByteStreamState {
     transforms: Vec<StreamTransformState>,
+    intermediate_limit: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -725,6 +813,7 @@ enum StripState {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum StreamTransformState {
+    StripDomain(crate::strip_domain::StripDomainState),
     Fallback {
         held: FallbackRun,
     },
@@ -738,6 +827,10 @@ enum StreamTransformState {
     EmptyInsertion {
         spec: Arc<EmptyInsertion>,
         started: bool,
+    },
+    Regex {
+        spec: Arc<crate::regex_replace::RegexReplacement>,
+        state: crate::regex_replace::RegexState,
     },
     Initial(StripState),
     Trailing {
@@ -934,11 +1027,62 @@ impl ByteStreamContract {
         tokenizer: &Tokenizer,
         policy: SpecialTokenHandling,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(decoder) = tokenizer
-            .inner()
-            .get_decoder()
-            .filter(|decoder| has_byte_decoder(decoder))
+        Self::resolve_plan(tokenizer, policy, None, false, None)
+    }
+    pub(crate) fn resolve_contextual(
+        tokenizer: &Tokenizer,
+        policy: SpecialTokenHandling,
+        plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(mut contract) =
+            Self::resolve_plan(tokenizer, policy, Some(plan), false, Some(scope))?
         else {
+            return Ok(None);
+        };
+        // The shared plan carries the exact publication policy, including
+        // preserved IDs; do not expose EOS bytes to a post-fusion Regex stage.
+        if matches!(policy, SpecialTokenHandling::Preserve) {
+            let added = tokenizer.inner().get_added_vocabulary();
+            for (&id, token) in added.get_added_tokens_decoder() {
+                if added.is_special_token(&token.content) && !plan.preserved().contains(&id) {
+                    contract
+                        .pieces
+                        .get_mut(id as usize)
+                        .context("contextual special ID is absent from its actual vocabulary")?
+                        .clear();
+                    contract.kinds[id as usize] = BytePieceKind::Skipped;
+                }
+            }
+        }
+        Ok(Some(contract))
+    }
+    /// Raw grammar consumes the resolved token-local byte pieces. Publication
+    /// transforms after the byte stage are deliberately absent, and explicit
+    /// ending roles retain their actual vocabulary pieces.
+    pub(crate) fn resolve_raw_contextual(
+        tokenizer: &Tokenizer,
+        plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::resolve_plan(
+            tokenizer,
+            SpecialTokenHandling::Preserve,
+            Some(plan),
+            true,
+            Some(scope),
+        )
+    }
+    fn resolve_plan(
+        tokenizer: &Tokenizer,
+        policy: SpecialTokenHandling,
+        contextual: Option<&Arc<crate::contextual_decoder::ContextualDecoderPlan>>,
+        raw: bool,
+        scope: Option<&crate::ProcessorAllocationScope>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(decoder) = tokenizer.inner().get_decoder().filter(|decoder| {
+            has_byte_decoder(decoder) || contextual.is_some_and(|plan| plan.streaming_shape())
+        }) else {
             return Ok(None);
         };
         if Self::requests_literal_stream(tokenizer)? {
@@ -946,15 +1090,18 @@ impl ByteStreamContract {
         }
         let mut stages = Vec::new();
         flatten(decoder, "tokenizer.decoder".into(), &mut stages);
+        // Without a byte decoder, explicit Fuse joins already valid UTF-8
+        // token strings. Hex-looking text stays text, not ByteFallback bytes.
+        let plain_fused = !has_byte_decoder(decoder);
         let byte_index = stages
             .iter()
             .position(|(_, stage)| {
                 matches!(
                     stage,
                     DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)
-                )
+                ) || (plain_fused && matches!(stage, DecoderWrapper::Fuse(_)))
             })
-            .context("byte decoder contract contains no byte stage; repair tokenizer.decoder")?;
+            .context("streaming decoder contract contains neither a byte boundary nor explicit Fuse; repair tokenizer.decoder")?;
         for (path, stage) in &stages[..byte_index] {
             ensure!(
                 matches!(stage, DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)),
@@ -962,10 +1109,11 @@ impl ByteStreamContract {
             );
         }
         let byte_level = matches!(stages[byte_index].1, DecoderWrapper::ByteLevel(_));
+        let byte_fallback = matches!(stages[byte_index].1, DecoderWrapper::ByteFallback(_));
         // Reject an unsupported later stage before compiling any preceding
         // literal tables. Pure preflight validation never allocates half a plan.
-        let mut proven_fused = byte_level;
-        for (path, stage) in &stages[byte_index + 1..] {
+        let mut proven_fused = byte_level || plain_fused;
+        for (path, stage) in stages[byte_index + 1..].iter().filter(|_| !raw) {
             match stage {
                 DecoderWrapper::Fuse(_) => proven_fused = true,
                 DecoderWrapper::Strip(strip)
@@ -973,8 +1121,12 @@ impl ByteStreamContract {
                 DecoderWrapper::Replace(replace) if proven_fused => {
                     match replacement_kind(replace)? {
                         ReplacePatternKind::Literal | ReplacePatternKind::Empty => {}
+                        ReplacePatternKind::Regex
+                            if contextual
+                                .and_then(|plan| plan.regex_specification(path))
+                                .is_some() => {}
                         ReplacePatternKind::Regex => anyhow::bail!(
-                            "{path} regex Replace requires separately resolved streaming support; use a nonempty String pattern"
+                            "{path} regex Replace requires a prepared contextual matching plan for streaming support; prepare the actual request before streaming"
                         ),
                     }
                 }
@@ -983,16 +1135,34 @@ impl ByteStreamContract {
                 ),
             }
         }
-        let mut fused = byte_level;
+        let mut fused = byte_level || plain_fused;
         let mut transforms = Vec::new();
         let mut retention = 0usize;
         let mut remaining_spec =
             4 * 1024 * 1024 - size_of::<StreamTransformSpec>() - size_of::<StreamTransformState>();
-        for (path, stage) in &stages[byte_index + 1..] {
+        for (path, stage) in stages[byte_index + 1..].iter().filter(|_| !raw) {
             match stage {
                 DecoderWrapper::Fuse(_) => fused = true,
                 DecoderWrapper::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
                 DecoderWrapper::Strip(strip) if fused => {
+                    if strip.stop > 0
+                        && let Some(plan) = contextual
+                    {
+                        let bytes = size_of::<StreamTransformSpec>()
+                            .checked_add(size_of::<StreamTransformState>())
+                            .and_then(|n| n.checked_add(path.len()))
+                            .context("contextual Strip domain specification size overflows")?;
+                        remaining_spec=remaining_spec.checked_sub(bytes).with_context(||format!("{path} exceeds the composed 4 MiB decoder specification budget; reduce decoder stages"))?;
+                        transforms.push(StreamTransformSpec::StripDomain(Arc::new(
+                            crate::strip_domain::StripDomainSpec {
+                                path: Arc::from(path.as_str()),
+                                character: strip.content,
+                                start: strip.start,
+                                stop: strip.stop,
+                                _funding: plan.preparation_funding().clone(),
+                            },
+                        )));
+                    }
                     let bytes = (usize::from(strip.start > 0) + usize::from(strip.stop > 0))
                         * (size_of::<StreamTransformSpec>() + size_of::<StreamTransformState>());
                     remaining_spec=remaining_spec.checked_sub(bytes).with_context(||format!("{path} exceeds the composed 4 MiB decoder specification budget; reduce decoder stages"))?;
@@ -1024,6 +1194,15 @@ impl ByteStreamContract {
                 }
                 DecoderWrapper::Replace(replace) if fused => {
                     let info = replacement_info(replace)?;
+                    if info.kind == ReplacePatternKind::Regex {
+                        let specification = contextual
+                            .and_then(|plan| plan.regex_specification(path))
+                            .context(
+                                "contextual Regex stage lost its prepared immutable specification",
+                            )?;
+                        transforms.push(StreamTransformSpec::Regex(specification.clone()));
+                        continue;
+                    }
                     let bytes = literal_spec_bytes(&info, path.len())?;
                     if info.kind == ReplacePatternKind::Empty {
                         let spec = EmptyInsertion::resolve(replace, path, remaining_spec)?;
@@ -1050,28 +1229,40 @@ impl ByteStreamContract {
         if transforms.iter().any(|s| {
             matches!(
                 s,
-                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
+                StreamTransformSpec::Replace(_)
+                    | StreamTransformSpec::EmptyInsertion(_)
+                    | StreamTransformSpec::Regex(_)
             )
         }) {
             transforms.insert(
                 0,
-                if byte_level {
-                    StreamTransformSpec::Utf8
-                } else {
+                if byte_fallback {
                     StreamTransformSpec::Fallback
+                } else {
+                    StreamTransformSpec::Utf8
                 },
             );
         }
-        let catalog_limit = if transforms.iter().any(|s| {
-            matches!(
-                s,
-                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
-            )
-        }) {
+        let catalog_limit = if contextual.is_some()
+            || transforms.iter().any(|s| {
+                matches!(
+                    s,
+                    StreamTransformSpec::Replace(_)
+                        | StreamTransformSpec::EmptyInsertion(_)
+                        | StreamTransformSpec::Regex(_)
+                )
+            }) {
             Some(literal_catalog_limit(tokenizer)?)
         } else {
             None
         };
+        let catalogue_budget = contextual
+            .map(|plan| {
+                Ok::<_, anyhow::Error>(plan.catalogue_budget(
+                    scope.context("contextual catalogue has no actual allocation authority")?,
+                ))
+            })
+            .transpose()?;
         let mapping = byte_level.then(byte_level_alphabet).transpose()?;
         let vocab = tokenizer.inner().get_vocab(true);
         let size = vocab.len();
@@ -1098,6 +1289,21 @@ impl ByteStreamContract {
             }
             let mut token=tokenizer.inner().id_to_token(id).with_context(||format!("tokenizer.model.vocab is missing byte token ID {id}; repair the dense vocabulary"))?;
             for (path, stage) in &stages[..byte_index] {
+                if let Some(specification) =
+                    contextual.and_then(|plan| plan.regex_specification(path))
+                {
+                    token = specification.replace(
+                        &token,
+                        contextual
+                            .context("prepared catalogue lost its canonical plan")?
+                            .limits()
+                            .stage_bytes,
+                        catalogue_budget
+                            .as_ref()
+                            .context("prepared catalogue lost its matcher authority")?,
+                    )?;
+                    continue;
+                }
                 if let Some(limit) = catalog_limit {
                     let bound = match stage {
                         DecoderWrapper::Replace(replace) => token
@@ -1144,7 +1350,7 @@ impl ByteStreamContract {
                     .pop()
                     .context("validated token-local decoder lost its only piece")?;
             }
-            let fallback_byte = !byte_level
+            let fallback_byte = byte_fallback
                 && token.len() == 6
                 && token.starts_with("<0x")
                 && token.ends_with('>')
@@ -1160,7 +1366,7 @@ impl ByteStreamContract {
                     .map(|character| mapping.get(&character).copied())
                     .collect::<Option<Vec<_>>>()
                     .unwrap_or_else(|| token.as_bytes().to_vec())
-            } else if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
+            } else if fallback_byte {
                 match u8::from_str_radix(&token[3..5], 16) {
                     Ok(byte) => vec![byte],
                     Err(_) => token.into_bytes(),
@@ -1183,6 +1389,8 @@ impl ByteStreamContract {
             pieces,
             kinds,
             transforms,
+            _contextual_funding: contextual.map(|plan| plan.preparation_funding().clone()),
+            intermediate_limit: contextual.map(|plan| plan.limits().stage_bytes),
         }))
     }
 
@@ -1197,7 +1405,9 @@ impl ByteStreamContract {
         self.transforms.iter().any(|stage| {
             matches!(
                 stage,
-                StreamTransformSpec::Replace(_) | StreamTransformSpec::EmptyInsertion(_)
+                StreamTransformSpec::Replace(_)
+                    | StreamTransformSpec::EmptyInsertion(_)
+                    | StreamTransformSpec::Regex(_)
             )
         })
     }
@@ -1287,10 +1497,14 @@ impl ByteStreamContract {
 
     pub(crate) fn new_state(&self) -> ByteStreamState {
         ByteStreamState {
+            intermediate_limit: self.intermediate_limit,
             transforms: self
                 .transforms
                 .iter()
                 .map(|strip| match strip {
+                    StreamTransformSpec::StripDomain(spec) => StreamTransformState::StripDomain(
+                        crate::strip_domain::StripDomainState::new(spec.clone()),
+                    ),
                     StreamTransformSpec::Fallback => StreamTransformState::Fallback {
                         held: FallbackRun::default(),
                     },
@@ -1305,6 +1519,10 @@ impl ByteStreamContract {
                             started: false,
                         }
                     }
+                    StreamTransformSpec::Regex(spec) => StreamTransformState::Regex {
+                        spec: spec.clone(),
+                        state: spec.new_state(),
+                    },
                     StreamTransformSpec::Initial { character, count } => {
                         StreamTransformState::Initial(StripState::Matching {
                             character: *character,
@@ -1331,6 +1549,7 @@ impl ByteStreamState {
             StreamTransformState::Fallback { held } => !held.is_empty(),
             StreamTransformState::Utf8 { held } => !held.is_empty(),
             StreamTransformState::Replace { matched, .. } => *matched > 0,
+            StreamTransformState::Regex { state, .. } => state.retained_bytes() > 0,
             StreamTransformState::Initial(StripState::Matching { matched, .. }) => {
                 !matched.is_empty()
             }
@@ -1349,7 +1568,9 @@ impl ByteStreamState {
         self.transforms.iter().any(|stage| {
             matches!(
                 stage,
-                StreamTransformState::Replace { .. } | StreamTransformState::EmptyInsertion { .. }
+                StreamTransformState::Replace { .. }
+                    | StreamTransformState::EmptyInsertion { .. }
+                    | StreamTransformState::Regex { .. }
             )
         })
     }
@@ -1360,6 +1581,7 @@ impl ByteStreamState {
                 StreamTransformState::Fallback { held } => held.len(),
                 StreamTransformState::Utf8 { held } => held.len(),
                 StreamTransformState::Replace { matched, .. } => *matched,
+                StreamTransformState::Regex { state, .. } => state.retained_bytes(),
                 StreamTransformState::Initial(StripState::Matching { matched, .. }) => {
                     matched.len()
                 }
@@ -1369,7 +1591,43 @@ impl ByteStreamState {
             .sum()
     }
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.retained_bytes() + self.transforms.len() * std::mem::size_of::<StreamTransformState>()
+        self.retained_bytes()
+            + self
+                .transforms
+                .iter()
+                .map(|state| match state {
+                    StreamTransformState::Regex { state, .. } => {
+                        state.storage_bytes().saturating_sub(state.retained_bytes())
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+            + self.transforms.len() * std::mem::size_of::<StreamTransformState>()
+    }
+    /// Exact uniquely owned retained payload transferred into a search row.
+    /// Immutable programs and shared fallback bytes carry their own original
+    /// owners; the row owns its transform vector and mutable local buffers.
+    pub(crate) fn unique_storage_bytes(&self) -> anyhow::Result<usize> {
+        self.transforms.iter().try_fold(
+            self.transforms
+                .capacity()
+                .checked_mul(std::mem::size_of::<StreamTransformState>())
+                .context("decoder search transform backing overflows")?,
+            |sum, state| {
+                let bytes = match state {
+                    StreamTransformState::Fallback { .. } => 0,
+                    StreamTransformState::Utf8 { held } => held.capacity(),
+                    StreamTransformState::Regex { state, .. } => state.storage_bytes(),
+                    StreamTransformState::Initial(StripState::Matching { matched, .. }) => {
+                        matched.capacity()
+                    }
+                    StreamTransformState::Trailing { held, .. } => held.capacity(),
+                    _ => 0,
+                };
+                sum.checked_add(bytes)
+                    .context("decoder search mutable backing sum overflows")
+            },
+        )
     }
     /// Raw continuations which can release only part of a delayed suffix.
     /// Include completion of split matching scalars as well as full characters.
@@ -1419,9 +1677,64 @@ impl ByteStreamState {
         }
         pieces.into_iter().collect()
     }
+    fn contextual_limit_error(
+        error: anyhow::Error,
+        contextual: bool,
+        final_stage: bool,
+    ) -> anyhow::Error {
+        if !contextual {
+            return error;
+        }
+        let bounds = if let Some(limit) =
+            error.downcast_ref::<crate::contextual_decoder::DecoderResourceExceeded>()
+        {
+            Some((limit.requested, limit.limit))
+        } else {
+            error
+                .downcast_ref::<ByteStreamBufferExceeded>()
+                .map(|limit| (limit.retained, limit.limit))
+        };
+        let Some((requested, limit)) = bounds else {
+            return error;
+        };
+        if final_stage {
+            crate::contextual_decoder::DecoderOutputExceeded { requested, limit }.into()
+        } else {
+            crate::contextual_decoder::DecoderResourceExceeded {
+                stage: "canonical intermediate stream output",
+                requested,
+                limit,
+            }
+            .into()
+        }
+    }
+    fn contextual_output_capacity(
+        requested: usize,
+        limit: usize,
+        final_stage: bool,
+    ) -> anyhow::Result<()> {
+        if final_stage {
+            crate::contextual_decoder::check_output_capacity(requested, limit)
+        } else {
+            crate::contextual_decoder::check_working_capacity(
+                requested,
+                limit,
+                "canonical intermediate stream output",
+            )
+        }
+    }
     pub(crate) fn check_buffer(&self, limit: usize) -> anyhow::Result<()> {
+        let limit = self.intermediate_limit.unwrap_or(limit);
         let retained = self.retained_bytes();
         if retained > limit {
+            if self.intermediate_limit.is_some() {
+                return Err(crate::contextual_decoder::DecoderResourceExceeded {
+                    stage: "canonical retained stream window",
+                    requested: retained,
+                    limit,
+                }
+                .into());
+            }
             return Err(ByteStreamBufferExceeded { retained, limit }.into());
         }
         Ok(())
@@ -1463,6 +1776,13 @@ impl ByteStreamState {
         }
         if self.is_identity() {
             if bytes.len() > limit {
+                if self.intermediate_limit.is_some() {
+                    return Err(crate::contextual_decoder::DecoderOutputExceeded {
+                        requested: bytes.len(),
+                        limit,
+                    }
+                    .into());
+                }
                 return Err(ByteStreamBufferExceeded {
                     retained: bytes.len(),
                     limit,
@@ -1471,10 +1791,19 @@ impl ByteStreamState {
             }
             return Ok(Cow::Borrowed(bytes));
         }
-        if bytes.len() > limit {
+        let input_limit = self.intermediate_limit.unwrap_or(limit);
+        if bytes.len() > input_limit {
+            if self.intermediate_limit.is_some() {
+                return Err(crate::contextual_decoder::DecoderResourceExceeded {
+                    stage: "canonical input stream chunk",
+                    requested: bytes.len(),
+                    limit: input_limit,
+                }
+                .into());
+            }
             return Err(ByteStreamBufferExceeded {
                 retained: bytes.len(),
-                limit,
+                limit: input_limit,
             }
             .into());
         }
@@ -1484,8 +1813,18 @@ impl ByteStreamState {
             "allocate bounded decoder input delta; free memory or reduce response buffer",
         )?;
         output.extend_from_slice(bytes);
-        for strip in &mut self.transforms {
-            output = if let StreamTransformState::Fallback { held } = strip {
+        let stages = self.transforms.len();
+        let contextual = self.intermediate_limit.is_some();
+        for (index, strip) in self.transforms.iter_mut().enumerate() {
+            let limit = if index + 1 == stages {
+                limit
+            } else {
+                self.intermediate_limit.unwrap_or(limit)
+            };
+            output = if let StreamTransformState::StripDomain(domain) = strip {
+                domain.observe(&output, work)?;
+                output
+            } else if let StreamTransformState::Fallback { held } = strip {
                 if kind == BytePieceKind::FallbackBytes {
                     work.copies(
                         held.len()
@@ -1494,7 +1833,7 @@ impl ByteStreamState {
                         4,
                         "tokenizer.decoder ByteFallback run",
                     )?;
-                    *held = held.appended(&output, limit)?;
+                    *held = held.appended(&output, limit, work)?;
                     Vec::new()
                 } else {
                     work.copies(
@@ -1504,6 +1843,15 @@ impl ByteStreamState {
                         4,
                         "tokenizer.decoder ByteFallback boundary",
                     )?;
+                    if contextual {
+                        Self::contextual_output_capacity(
+                            held.output_length()?
+                                .checked_add(output.len())
+                                .context("canonical ByteFallback boundary length overflows")?,
+                            limit,
+                            index + 1 == stages,
+                        )?;
+                    }
                     let mut joined = fallback_output(held, limit)?;
                     ensure!(
                         joined
@@ -1518,7 +1866,9 @@ impl ByteStreamState {
                     joined
                 }
             } else {
-                strip.apply(&output, limit, work)?
+                strip.apply(&output, limit, work).map_err(|error| {
+                    Self::contextual_limit_error(error, contextual, index + 1 == stages)
+                })?
             };
         }
         Ok(Cow::Owned(output))
@@ -1534,11 +1884,23 @@ impl ByteStreamState {
             "tokenizer.decoder terminal state scan",
         )?;
         let mut output = Vec::new();
-        for strip in &mut self.transforms {
-            let mut next = if matches!(strip, StreamTransformState::Fallback { .. }) {
+        let stages = self.transforms.len();
+        let contextual = self.intermediate_limit.is_some();
+        for (index, strip) in self.transforms.iter_mut().enumerate() {
+            let limit = if index + 1 == stages {
+                limit
+            } else {
+                self.intermediate_limit.unwrap_or(limit)
+            };
+            let mut next = if let StreamTransformState::StripDomain(domain) = strip {
+                domain.observe(&output, work)?;
+                output
+            } else if matches!(strip, StreamTransformState::Fallback { .. }) {
                 output
             } else {
-                strip.apply(&output, limit, work)?
+                strip.apply(&output, limit, work).map_err(|error| {
+                    Self::contextual_limit_error(error, contextual, index + 1 == stages)
+                })?
             };
             let tail_bound = match &*strip {
                 StreamTransformState::Fallback { held } if terminal => held.output_length()?,
@@ -1552,6 +1914,15 @@ impl ByteStreamState {
                 } if !terminal || held.len() % character.len_utf8() != 0 => held.len(),
                 _ => 0,
             };
+            if contextual {
+                Self::contextual_output_capacity(
+                    next.len()
+                        .checked_add(tail_bound)
+                        .context("canonical EOF working length overflows")?,
+                    limit,
+                    index + 1 == stages,
+                )?;
+            }
             ensure!(
                 next.len()
                     .checked_add(tail_bound)
@@ -1567,9 +1938,28 @@ impl ByteStreamState {
                 } else {
                     Vec::new()
                 }
+            } else if let StreamTransformState::Regex { spec, state } = strip {
+                if terminal {
+                    let budget = work.matcher_budget()?;
+                    spec.step(state, &[], true, limit.saturating_sub(next.len()), &budget)
+                        .map_err(|error| {
+                            Self::contextual_limit_error(error, contextual, index + 1 == stages)
+                        })?
+                } else {
+                    Vec::new()
+                }
             } else {
-                strip.finish(terminal)
+                strip.finish(terminal)?
             };
+            if contextual {
+                Self::contextual_output_capacity(
+                    next.len()
+                        .checked_add(tail.len())
+                        .context("canonical EOF emitted length overflows")?,
+                    limit,
+                    index + 1 == stages,
+                )?;
+            }
             ensure!(
                 next.len()
                     .checked_add(tail.len())
@@ -1661,6 +2051,20 @@ impl StreamTransformState {
         limit: usize,
         work: &mut StreamWork,
     ) -> anyhow::Result<Vec<u8>> {
+        if let Self::StripDomain(domain) = self {
+            domain.observe(bytes, work)?;
+            work.copies(bytes.len(), 1, "tokenizer.decoder Strip domain passthrough")?;
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(bytes.len())
+                .context("allocate Strip domain passthrough inside admitted workspace")?;
+            output.extend_from_slice(bytes);
+            return Ok(output);
+        }
+        if let Self::Regex { spec, state } = self {
+            let budget = work.matcher_budget()?;
+            return spec.step(state, bytes, false, limit, &budget);
+        }
         if let Self::Utf8 { held } = self {
             let length = held
                 .len()
@@ -1698,6 +2102,13 @@ impl StreamTransformState {
                         }
                     }
                 }
+            }
+            if work.matcher.is_some() && length > limit {
+                return Err(ByteStreamBufferExceeded {
+                    retained: length,
+                    limit,
+                }
+                .into());
             }
             ensure!(
                 length <= limit,
@@ -1785,6 +2196,13 @@ impl StreamTransformState {
                     length = length
                         .checked_add(part.len())
                         .context("Replace output length overflow")?;
+                    if work.matcher.is_some() && length > limit {
+                        return Err(ByteStreamBufferExceeded {
+                            retained: length,
+                            limit,
+                        }
+                        .into());
+                    }
                     ensure!(
                         length <= limit,
                         "{} replacement expands past the {limit}-byte response budget; shorten content or increase the response buffer",
@@ -1832,10 +2250,12 @@ impl StreamTransformState {
     }
     fn apply_strip(&mut self, bytes: &[u8]) -> Vec<u8> {
         match self {
-            Self::Fallback { .. }
+            Self::StripDomain(_)
+            | Self::Fallback { .. }
             | Self::Utf8 { .. }
             | Self::Replace { .. }
-            | Self::EmptyInsertion { .. } => {
+            | Self::EmptyInsertion { .. }
+            | Self::Regex { .. } => {
                 unreachable!("Replace handled by bounded transform")
             }
             Self::Initial(strip) => strip.apply(bytes),
@@ -1870,8 +2290,14 @@ impl StreamTransformState {
             }
         }
     }
-    fn finish(&mut self, terminal: bool) -> Vec<u8> {
-        match self {
+    fn finish(&mut self, terminal: bool) -> anyhow::Result<Vec<u8>> {
+        Ok(match self {
+            Self::StripDomain(domain) => {
+                if terminal {
+                    domain.finish()?;
+                }
+                Vec::new()
+            }
             Self::Fallback { .. } => unreachable!("ByteFallback EOF uses bounded fallible flush"),
             Self::Utf8 { held } => {
                 if terminal && !held.is_empty() {
@@ -1887,6 +2313,7 @@ impl StreamTransformState {
                 tail
             }
             Self::EmptyInsertion { .. } => Vec::new(),
+            Self::Regex { .. } => unreachable!("Regex EOF uses bounded fallible matching"),
             Self::Initial(strip) => {
                 if terminal {
                     strip.finish()
@@ -1905,7 +2332,7 @@ impl StreamTransformState {
                     held.drain(..).collect()
                 }
             }
-        }
+        })
     }
 }
 
@@ -1959,6 +2386,166 @@ impl StripState {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn semantic_state_key_excludes_late_program_profile_and_real_funding_mutation()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use std::{
+            collections::HashMap,
+            hash::{DefaultHasher, Hash, Hasher},
+        };
+        fn digest(value: &ByteStreamState) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
+        let funding =
+            Arc::new(scope.reserve_external(128, crate::ProcessorAllocationRole::Scratch)?);
+        let budget = fancy_regex::budget::ExecutionBudget::owned(
+            1_000_000,
+            1_000_000,
+            4096,
+            Arc::new(|| false),
+            crate::regex_memory::authority(&scope),
+        );
+        let work = StreamWork::with_matcher_budget(1_000_000, budget.clone());
+        let held = FallbackRun::default().appended(b"a", 128, &work)?;
+        let prepared = fancy_regex::Regex::new_reusable(r"(a+)\1")?;
+        // Clone is a supported real model-program operation. It retains its
+        // compiled instruction/NFA backing and starts with an empty profile.
+        let program = Arc::new((*prepared).clone());
+        assert!(program.immutable_profile().is_err());
+        let spec = crate::regex_replace::RegexReplacement::identity_fixture(
+            program.clone(),
+            funding.clone(),
+        );
+        let different_spec = crate::regex_replace::RegexReplacement::identity_fixture(
+            program.clone(),
+            funding.clone(),
+        );
+        let different = ByteStreamState {
+            transforms: vec![
+                StreamTransformState::Fallback { held: held.clone() },
+                StreamTransformState::Regex {
+                    state: different_spec.new_state(),
+                    spec: different_spec.clone(),
+                },
+            ],
+            intermediate_limit: Some(4096),
+        };
+        let original = ByteStreamState {
+            transforms: vec![
+                StreamTransformState::Fallback { held },
+                StreamTransformState::Regex {
+                    state: spec.new_state(),
+                    spec: spec.clone(),
+                },
+            ],
+            intermediate_limit: Some(4096),
+        };
+        let cloned = original.clone();
+        assert!(original == cloned);
+        assert!(
+            original != different,
+            "separate specification identities must not coalesce"
+        );
+        let before = digest(&original);
+        // Primitive buckets explicitly retain exact state equality on collision;
+        // the test does not rely on hashes of different states being unequal.
+        let mut lookup: HashMap<u64, Vec<ByteStreamState>> = HashMap::new();
+        lookup.entry(before).or_default().push(original.clone());
+        lookup
+            .entry(digest(&different))
+            .or_default()
+            .push(different.clone());
+        let used = scope.memory_governor().used(Tier::Host);
+        program.prepare_immutable_profile()?;
+        assert!(
+            program.immutable_profile().is_ok(),
+            "exercise actual OnceLock initialization"
+        );
+        let scratch = scope.allocate::<u64>(4, crate::ProcessorAllocationRole::Scratch)?;
+        assert!(scope.memory_governor().used(Tier::Host) > used);
+        for key in [&original, &cloned, &different] {
+            let matches = lookup
+                .get(&digest(key))
+                .into_iter()
+                .flatten()
+                .filter(|stored| *stored == key)
+                .count();
+            assert_eq!(
+                matches, 1,
+                "late profile/funding state must preserve exact lookup and separate identities"
+            );
+        }
+        assert_eq!(digest(&original), before);
+        assert_eq!(digest(&cloned), before);
+        assert!(original == cloned);
+        drop(scratch);
+        assert_eq!(scope.memory_governor().used(Tier::Host), used);
+        assert_eq!(
+            lookup
+                .get(&before)
+                .unwrap()
+                .iter()
+                .filter(|stored| **stored == original)
+                .count(),
+            1
+        );
+        drop(lookup);
+        drop(original);
+        drop(cloned);
+        drop(different);
+        drop(spec);
+        drop(different_spec);
+        drop(funding);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            0,
+            "last semantic key must release its unique funded backing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_fallback_payload_keeps_original_capacity_until_last_clone_and_refusal_is_retryable() {
+        let scope = crate::ProcessorAllocationScope::standalone(96);
+        let budget = fancy_regex::budget::ExecutionBudget::owned(
+            1_000_000,
+            1_000_000,
+            1024,
+            Arc::new(|| false),
+            crate::regex_memory::authority(&scope),
+        );
+        let work = StreamWork::with_matcher_budget(1_000_000, budget.clone());
+        let source = FallbackRun::default();
+        let first = source.appended(&[b'a'; 64], 128, &work).unwrap();
+        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
+        let shared = first.clone();
+        drop(first);
+        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
+        // Growth would need 64 old + 65 new bytes simultaneously. Refusal
+        // precedes the allocation and leaves both original bytes/owner intact.
+        let refused = shared
+            .appended(b"b", 128, &work)
+            .err()
+            .expect("old+new ByteFallback payload cannot fit the actual Host quota");
+        assert!(
+            crate::decoded_text_resource_limit(&refused),
+            "Host capacity refusal must remain a typed resource error: {refused:#}"
+        );
+        assert_eq!(shared.output_length().unwrap(), 64);
+        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
+        drop(shared);
+        assert_eq!(budget.snapshot().reserved_live_bytes, 0);
+        let retry = source.appended(&[b'a'; 65], 128, &work).unwrap();
+        assert_eq!(retry.output_length().unwrap(), 65);
+        assert_eq!(budget.snapshot().reserved_live_bytes, 65);
+        drop(retry);
+        assert_eq!(budget.snapshot().live_owners, 0);
+    }
 
     fn tokenizer(decoder: Value, overrides: &[(u32, &str)]) -> Tokenizer {
         let mut config: Value = serde_json::from_str(include_str!(concat!(
@@ -2511,7 +3098,10 @@ mod tests {
                 held: VecDeque::new(),
             }],
         ] {
-            let mut state = ByteStreamState { transforms };
+            let mut state = ByteStreamState {
+                transforms,
+                intermediate_limit: None,
+            };
             let before = state.clone();
             let error = state.step(b"1234", BytePieceKind::Text, 3).unwrap_err();
             let exceeded = error.downcast_ref::<ByteStreamBufferExceeded>().expect(
@@ -2579,8 +3169,10 @@ mod tests {
             &tokenizer, &options, &scope,
         )?
         .context("literal fixture needs its admitted publication preparation")?;
-        let mut decoder =
-            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
+            &Default::default(),
+            &scope,
+        );
         decoder.bind_preparation(preparation);
         let retained = decoder.try_clone()?;
         drop(decoder);
@@ -2991,8 +3583,10 @@ mod tests {
             &tokenizer, &options, &scope,
         )?
         .context("literal fixture needs its admitted publication preparation")?;
-        let mut decoder =
-            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
+            &Default::default(),
+            &scope,
+        );
         decoder.bind_preparation(preparation);
         let retained = decoder.try_clone()?;
         drop(decoder);

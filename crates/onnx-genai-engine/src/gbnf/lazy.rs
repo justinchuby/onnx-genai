@@ -1231,6 +1231,7 @@ mod tests {
                 vec![3],
                 &Default::default(),
                 None,
+                16,
             ),
         )
         .unwrap();

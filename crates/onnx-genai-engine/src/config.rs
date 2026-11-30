@@ -1560,6 +1560,15 @@ pub struct GenerateOptions {
     pub max_new_tokens: usize,
     /// Maximum retained raw and logical content bytes during constrained decoding.
     pub max_constraint_bytes: usize,
+    /// Optional capacity for a contextual decoder's individual retained or
+    /// materialized stage, independent of the final response/constraint bound.
+    /// None uses the existing eight-times-response workspace policy. Refusal
+    /// is an unknown resource error, never a rejected grammar language branch.
+    pub max_decoder_workspace_bytes: Option<usize>,
+    /// Maximum unique requested layouts borrowed from actual model-load Regex
+    /// programs, including cached profile storage. None uses 32 MiB independently
+    /// of final output length and mutable decoder working space.
+    pub max_decoder_program_bytes: Option<usize>,
     /// Declared response framing shared by grammar constraints and tool observation.
     pub response_projection: Option<crate::response_template::ResponseProjection>,
     /// Temperature at its sampling stage. Zero creates a point mass there.
@@ -1662,6 +1671,8 @@ impl Default for GenerateOptions {
             adapter_selection: None,
             max_new_tokens: 128,
             max_constraint_bytes: 4 * 1024 * 1024,
+            max_decoder_workspace_bytes: None,
+            max_decoder_program_bytes: None,
             response_projection: None,
             temperature: 1.0,
             dynamic_temperature: None,
@@ -1744,11 +1755,18 @@ impl ProcessorConfigurationError {
     pub(crate) fn classify(source: anyhow::Error) -> anyhow::Error {
         // Preserve allocator/governor failures for serving resource policy; a
         // valid configuration does not become invalid when capacity is scarce.
-        if source.chain().any(|cause| {
-            cause.is::<std::collections::TryReserveError>()
-                || cause.is::<onnx_runtime_memory_api::MemoryError>()
-                || cause.is::<crate::byte_stream::ProbeError>()
-        }) {
+        if crate::decoded_text_resource_limit(&source)
+            || source.chain().any(|cause| {
+                cause.is::<crate::GenerationCancelled>()
+                    || cause.is::<std::collections::TryReserveError>()
+                    || cause.is::<onnx_runtime_memory_api::MemoryError>()
+                    || cause.is::<crate::byte_stream::ProbeError>()
+                    || matches!(
+                        cause.downcast_ref::<fancy_regex::Error>(),
+                        Some(fancy_regex::Error::Budget(_))
+                    )
+            })
+        {
             source
         } else {
             Self { source }.into()
@@ -1790,7 +1808,11 @@ impl GenerateOptions {
             Some(tokenizer),
             false,
             None,
-            crate::ProcessorAllocationScope::standalone(u64::try_from(bytes)?),
+            crate::ProcessorAllocationScope::standalone(
+                u64::try_from(bytes)?.checked_add(
+                    crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?
+                ).context("processor validation including contextual decoder exceeds addressable host budget")?
+            ),
         )
         .map(drop)
     }
@@ -2169,6 +2191,14 @@ impl GenerateOptions {
         anyhow::ensure!(
             self.max_constraint_bytes > 0,
             "max_constraint_bytes must be greater than zero; configure a positive constraint text byte budget"
+        );
+        anyhow::ensure!(
+            self.max_decoder_program_bytes != Some(0),
+            "max_decoder_program_bytes must be positive when supplied; provide an independent immutable-program policy or leave its 32 MiB default"
+        );
+        anyhow::ensure!(
+            self.max_decoder_workspace_bytes != Some(0),
+            "max_decoder_workspace_bytes must be positive when supplied; provide a funded decoder workspace capacity or leave the default policy"
         );
         anyhow::ensure!(
             !matches!(

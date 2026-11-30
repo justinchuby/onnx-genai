@@ -375,7 +375,7 @@ jobs:
         run: |
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args lint)"
           test -n "$packages" || { echo "::error::lane 'lint' resolved to an empty package set"; exit 1; }
-          cargo clippy --locked --all-targets $packages -- -D warnings
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets $packages -- -D warnings
 
   rust-quality:
     name: Rust quality
@@ -610,12 +610,25 @@ jobs:
       # linted by nothing, so this list cannot silently fall behind again.
       # mlas-sys is also checked by the Windows ARM64 job so MSVC/native
       # build-script regressions do not hide behind the Linux quality lane.
+      # Only the four maintained matcher/tokenizer forks may inherit an exact
+      # original-source diagnostic. The wrapper first checks the full actual
+      # graph, rejects every other warning, and retains literal -D warnings for
+      # all non-maintained primaries. No global cap/allow is introduced.
+      - name: Test maintained-source lint rejection boundaries
+        run: python -m unittest discover -s .github/scripts -p test_maintained_lint.py
+      - name: Check maintained matcher and tokenizer source provenance
+        run: >-
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1
+          --locked --all-targets
+          -p onnx-genai-regex-automata -p onnx-genai-fancy-regex
+          -p onnx-genai-tokenizers -p onnx-genai-toktrie-hf-tokenizers
+          -- -D warnings
       - name: Run clippy on all offline crates
         shell: bash
         run: |
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args lint)"
           test -n "$packages" || { echo "::error::lane 'lint' resolved to an empty package set"; exit 1; }
-          cargo clippy --locked --all-targets $packages -- -D warnings
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets $packages -- -D warnings
 
       # Wrapped in `run_test_step` because the selector is a bare test NAME,
       # which libtest does not police: an exact-name filter that matches nothing
@@ -744,7 +757,7 @@ jobs:
       # which is slow and has been red for unrelated reasons.
       - name: Check the native backend compiles
         run: >-
-          cargo clippy --locked --all-targets
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
           -p onnx-genai-engine -p onnx-genai-server
           --features onnx-genai-engine/native-backend,onnx-genai-server/native-backend
           -- -D warnings
@@ -774,7 +787,7 @@ jobs:
       # separately rather than as a union, because default is what ships.
       - name: Check the default features compile clean
         run: >-
-          cargo clippy --locked --all-targets
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
           -p onnx-genai-engine -p onnx-genai-server
           -- -D warnings
 
@@ -1051,7 +1064,7 @@ jobs:
         run: |
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args offline-linux)"
           test -n "$packages" || { echo "::error::lane 'offline-linux' resolved to an empty package set"; exit 1; }
-          cargo clippy --locked --all-targets --target aarch64-pc-windows-msvc $packages -- -D warnings
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets --target aarch64-pc-windows-msvc $packages -- -D warnings
 
   ep-conformance:
     name: EP conformance (Linux x86_64)
@@ -1302,7 +1315,7 @@ jobs:
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
       - name: Clippy onnx-genai-cli
-        run: cargo clippy --locked -p onnx-genai-cli --all-targets -- -D warnings
+        run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p onnx-genai-cli --all-targets -- -D warnings
       # The step above builds these crates with their *default* features, under
       # which every `#[cfg(feature = "native-cuda")]` block evaluates to false
       # and is therefore never parsed as code -- it cannot be type-checked or
@@ -1320,7 +1333,7 @@ jobs:
       # with `-p`, so the server is listed explicitly.
       - name: Clippy onnx-genai-cli and onnx-genai-server with native CUDA
         run: >-
-          cargo clippy --locked
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
           -p onnx-genai-cli -p onnx-genai-server
           --features onnx-genai-cli/native-cuda,onnx-genai-server/native-cuda
           --all-targets -- -D warnings
@@ -1536,7 +1549,7 @@ jobs:
       - name: Clippy engine native-CUDA integration
         if: ${{ !cancelled() }}
         run: >-
-          cargo clippy --locked
+          python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
           -p onnx-genai-engine
           --features native-cuda
           --all-targets

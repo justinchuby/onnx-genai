@@ -695,7 +695,7 @@ impl Paths {
             let obj = out_dir.join(format!("{name}_{stem}.obj"));
 
             let mut asm_cmd = Command::new(&ml64);
-            for (key, value) in compiler.env() {
+            for (key, value) in compiler.get_envs() {
                 asm_cmd.env(key, value);
             }
             asm_cmd.arg("/nologo").arg("/c");
@@ -757,7 +757,7 @@ impl Paths {
             );
 
             let mut asm_cmd = Command::new(&armasm64);
-            for (key, value) in compiler.env() {
+            for (key, value) in compiler.get_envs() {
                 asm_cmd.env(key, value);
             }
             asm_cmd.arg("-nologo").arg(&preprocessed).arg(&obj);
@@ -819,7 +819,7 @@ impl Paths {
             );
 
             let mut asm_cmd = Command::new(&armasm64);
-            for (key, value) in compiler.env() {
+            for (key, value) in compiler.get_envs() {
                 asm_cmd.env(key, value);
             }
             asm_cmd.arg("-nologo").arg(&preprocessed).arg(&obj);

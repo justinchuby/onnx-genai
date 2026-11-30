@@ -92,6 +92,63 @@ pub(crate) struct TokenPrefixBudget {
     raw_bytes: usize,
     tokens: usize,
     origin: std::sync::Arc<()>,
+    tokenizer: Option<Tokenizer>,
+    last_token: Option<TokenId>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "canonical stream bound does not prove {reason}; use the actual selected token, tokenizer and live prefix authority before decoding"
+)]
+pub(crate) struct CanonicalStreamBoundMismatch {
+    reason: &'static str,
+}
+
+/// Only the checked selected-token seam can create this immutable proof. Its
+/// full selected history conservatively covers the stream's retained suffix.
+#[derive(Clone)]
+pub(crate) struct CanonicalStreamBound(TokenPrefixBudget);
+impl CanonicalStreamBound {
+    pub(crate) fn selected(
+        previous: &TokenPrefixBudget,
+        accepted: &TokenPrefixBudget,
+        tokenizer: &Tokenizer,
+        id: TokenId,
+    ) -> anyhow::Result<Self> {
+        let valid = std::sync::Arc::ptr_eq(&previous.origin, &accepted.origin)
+            && previous.tokens.checked_add(1) == Some(accepted.tokens)
+            && accepted.last_token == Some(id)
+            && accepted
+                .tokenizer
+                .as_ref()
+                .is_some_and(|actual| std::ptr::eq(actual.inner(), tokenizer.inner()))
+            && previous
+                .tokenizer
+                .as_ref()
+                .is_none_or(|actual| std::ptr::eq(actual.inner(), tokenizer.inner()));
+        if !valid {
+            return Err(CanonicalStreamBoundMismatch {
+                reason: "the selected token extension of this live decoder",
+            }
+            .into());
+        }
+        Ok(Self(accepted.clone()))
+    }
+    fn bounds(&self, tokenizer: &Tokenizer, retained: usize) -> anyhow::Result<(usize, usize)> {
+        if retained > self.0.tokens
+            || !self
+                .0
+                .tokenizer
+                .as_ref()
+                .is_some_and(|actual| std::ptr::eq(actual.inner(), tokenizer.inner()))
+        {
+            return Err(CanonicalStreamBoundMismatch {
+                reason: "the actual tokenizer and retained history",
+            }
+            .into());
+        }
+        totals_bounds(tokenizer, self.0.raw_bytes, self.0.tokens)
+    }
 }
 impl TokenPrefixBudget {
     pub(crate) fn require_tokens(&self, tokens: usize) -> anyhow::Result<()> {
@@ -108,6 +165,12 @@ impl TokenPrefixBudget {
         id: TokenId,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.tokenizer
+                .as_ref()
+                .is_none_or(|actual| std::ptr::eq(actual.inner(), tokenizer.inner())),
+            "probability prefix belongs to another tokenizer; preserve its actual tokenizer owner with the decoder before extending it"
+        );
         let _lookup = grant(
             scope,
             tokenizer.maximum_stored_string_bytes(),
@@ -119,6 +182,8 @@ impl TokenPrefixBudget {
             raw_bytes: add(self.raw_bytes, token.len())?,
             tokens: add(self.tokens, 1)?,
             origin: self.origin.clone(),
+            tokenizer: Some(tokenizer.clone()),
+            last_token: Some(id),
         })
     }
     pub(crate) fn admit_publication(
@@ -266,7 +331,29 @@ pub(crate) fn decode(
 ) -> anyhow::Result<CanonicalDecoded> {
     let (output, live) = payload_bounds(tokenizer, ids, scope)?;
     let lease = grant(scope, live, role)?;
-    let text = crate::tokenization::decode_output(tokenizer, ids, preserved)?;
+    let text = if crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)? {
+        let options = crate::GenerateOptions {
+            max_new_tokens: ids.len().max(1),
+            max_constraint_bytes: output.max(1),
+            preserved_tokens: preserved.clone(),
+            ..Default::default()
+        };
+        let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer, &options, scope,
+        )?
+        .context("canonical Regex terminal lost its prepared catalogue")?;
+        let plan = prepared
+            .contextual()
+            .context("canonical Regex terminal lost its actual plan")?;
+        let _workspace = plan.reserve_workspace(scope)?;
+        plan.decode(
+            ids,
+            &plan.operation_budget(crate::decoded_text_control::probe(), scope),
+        )
+        .map_err(crate::decoded_text_control::classify)?
+    } else {
+        crate::tokenization::decode_output(tokenizer, ids, preserved)?
+    };
     anyhow::ensure!(
         text.len() <= output && text.capacity() <= live,
         "canonical tokenizer output exceeded its admitted UTF-8 payload bound (length {}, capacity {}, output bound {output}, grant {live}); report decoder metadata/source mismatch",
@@ -277,6 +364,82 @@ pub(crate) fn decode(
         text,
         _lease: lease,
     })
+}
+
+/// Text presented to speculative processors is an immutable decoded prefix,
+/// not a speculative end-of-input match. A terminal-only plan yields empty
+/// text while its token history still drives the exact content constraint.
+pub(crate) fn stable_decode(
+    tokenizer: &Tokenizer,
+    ids: &[TokenId],
+    options: &crate::GenerateOptions,
+    context: crate::publication_decoder::PublicationContext<'_>,
+    role: ProcessorAllocationRole,
+) -> anyhow::Result<CanonicalDecoded> {
+    if !crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)? {
+        return decode(
+            tokenizer,
+            ids,
+            &options.effective_preserved_tokens(),
+            context.scope,
+            role,
+        );
+    }
+    let (output, live) = payload_bounds(tokenizer, ids, context.scope)?;
+    let lease = grant(context.scope, live, role)?;
+    let prepared = crate::publication_decoder::PreparedPublicationDecoder::replay(
+        tokenizer,
+        &options.effective_preserved_tokens(),
+        crate::publication_decoder::ReplayTokens::selected(ids),
+        std::num::NonZeroUsize::new(options.max_constraint_bytes)
+            .context("contextual speculative prefix needs a positive response byte budget")?,
+        context.scope,
+        context.prepared,
+    )?
+    .context("contextual speculative prefix lost its owned plan")?;
+    let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
+        &options.effective_preserved_tokens(),
+        context.scope,
+    );
+    decoder.bind_preparation(prepared);
+    let mut text = String::new();
+    for &id in ids {
+        text.push_str(&decoder.step(tokenizer, id)?);
+    }
+    anyhow::ensure!(
+        text.len() <= output && text.capacity() <= live,
+        "contextual stable speculative prefix exceeded its admitted canonical payload"
+    );
+    Ok(CanonicalDecoded {
+        text,
+        _lease: lease,
+    })
+}
+
+/// Persistent ordinary canonical stream state keeps its actual String capacity
+/// funded. The opaque decoder payload is admitted before entering tokenizers;
+/// shrinking the resulting owner refunds only dead temporary workspace.
+pub(crate) fn stream_state_text(
+    tokenizer: &Tokenizer,
+    ids: &[TokenId],
+    scope: &ProcessorAllocationScope,
+    selected: Option<&CanonicalStreamBound>,
+) -> anyhow::Result<crate::Utf8Text> {
+    let (output, live) = match selected {
+        Some(selected) => selected.bounds(tokenizer, ids.len())?,
+        None => payload_bounds(tokenizer, ids, scope)?,
+    };
+    let bytes = add(live, add(mul(output, 4)?, 64)?)?;
+    crate::Utf8Text::produce(
+        scope,
+        u64::try_from(bytes)?,
+        ProcessorAllocationRole::Output,
+        || {
+            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokenizer.decode_with_special_tokens(ids).map_err(anyhow::Error::from)
+        })).context("decode funded incremental canonical state; repair tokenizer.decoder or its vocabulary if canonical decoding failed")
+        },
+    )
 }
 
 /// Admit the actual next publication String and its canonical decoder staging.
@@ -304,6 +467,7 @@ fn publication_grant(
 fn prepared_replay(
     tokenizer: &Tokenizer,
     preserved: &std::collections::BTreeSet<TokenId>,
+    selected: crate::publication_decoder::ReplayTokens<'_>,
     bound: usize,
     scope: &ProcessorAllocationScope,
     prepared: Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
@@ -313,9 +477,10 @@ fn prepared_replay(
     let limit = std::num::NonZeroUsize::new(bound.max(1))
         .context("canonical replay bound lost its positive addressability proof")?;
     let prepared = crate::publication_decoder::PreparedPublicationDecoder::replay(
-        tokenizer, preserved, limit, scope, prepared,
+        tokenizer, preserved, selected, limit, scope, prepared,
     )?;
-    let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved);
+    let mut decoder =
+        crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved, scope);
     if let Some(prepared) = prepared {
         decoder.bind_preparation(prepared);
     }
@@ -333,8 +498,17 @@ pub(crate) fn generation_text(
     context: crate::publication_decoder::PublicationContext<'_>,
 ) -> anyhow::Result<crate::Utf8Text> {
     let scope = context.scope;
-    let prepared = context.prepared;
-    if options.minimum_indent == 0 {
+    let owned = if context.prepared.is_none()
+        && crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)?
+    {
+        crate::publication_decoder::PreparedPublicationDecoder::prepare(tokenizer, options, scope)?
+    } else {
+        None
+    };
+    let prepared = context.prepared.or(owned.as_ref());
+    if options.minimum_indent == 0
+        && !prepared.is_some_and(|prepared| prepared.contextual().is_some())
+    {
         return decode(
             tokenizer,
             ids,
@@ -360,6 +534,7 @@ pub(crate) fn generation_text(
     let decoder = prepared_replay(
         tokenizer,
         &options.effective_preserved_tokens(),
+        crate::publication_decoder::ReplayTokens::selected(ids),
         live,
         scope,
         prepared,
@@ -541,8 +716,15 @@ pub(crate) fn fragments(
     let bytes = add(live, add(mul(deltas, 8)?, add(slots, 64)?)?)?;
     let admission = std::sync::Arc::new(grant(scope, bytes, ProcessorAllocationRole::Output)?);
     let decoder = match tokenizer {
-        Some(tokenizer) => prepared_replay(tokenizer, preserved, live, scope, prepared)?,
-        None => crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved),
+        Some(tokenizer) => prepared_replay(
+            tokenizer,
+            preserved,
+            crate::publication_decoder::ReplayTokens::selected(&ids),
+            live,
+            scope,
+            prepared,
+        )?,
+        None => crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved, scope),
     };
     let strings = crate::tokenization::token_texts(tokenizer, &ids, preserved, decoder)?;
     anyhow::ensure!(
@@ -708,10 +890,34 @@ mod tests {
         let config = serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":""},"content":"$1é"}]},"model":{"type":"BPE","vocab":{"a":0,"é":1},"merges":[]}});
         std::fs::write(&path, serde_json::to_vec(&config)?)?;
         let tokenizer = Tokenizer::from_file(path)?;
-        let scope = ProcessorAllocationScope::standalone(4096);
-        let pressure = scope.allocate::<u8>(4000, crate::ProcessorAllocationRole::Scratch)?;
         let ids = [0, 1];
         let preserved = std::collections::BTreeSet::new();
+        let small = ProcessorAllocationScope::standalone(4096);
+        let denied = decode(
+            &tokenizer,
+            &ids,
+            &preserved,
+            &small,
+            crate::ProcessorAllocationRole::Scratch,
+        )
+        .err()
+        .context("small owner must refuse the actual prepared canonical payload")?;
+        assert!(
+            denied
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{denied:#}"
+        );
+        assert_eq!(
+            small
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+        let budget = crate::GenerateOptions::default().max_constraint_bytes;
+        let scope = ProcessorAllocationScope::standalone(u64::try_from(budget)?);
+        let pressure =
+            scope.allocate::<u8>(budget - 96, crate::ProcessorAllocationRole::Scratch)?;
         let error = match decode(
             &tokenizer,
             &ids,
@@ -723,6 +929,18 @@ mod tests {
             Err(error) => error,
         };
         assert!(format!("{error:#}").contains("canonical speculative tokenizer"));
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{error:#}"
+        );
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            u64::try_from(budget - 96)?
+        );
         assert_eq!(ids, [0, 1]);
         drop(pressure);
         let decoded = decode(
@@ -735,10 +953,10 @@ mod tests {
         assert_eq!(decoded.as_str(), "$1éa$1éé$1é");
         assert_eq!(decoded.as_str(), tokenizer.decode(&ids)?);
         drop(decoded);
-        let all = scope.allocate::<u8>(4096, crate::ProcessorAllocationRole::Scratch)?;
+        let all = scope.allocate::<u8>(budget, crate::ProcessorAllocationRole::Scratch)?;
         assert_eq!(
             all.len(),
-            4096,
+            budget,
             "lookup, denied decode and successful decoded owner must release every grant"
         );
         Ok(())
@@ -773,8 +991,10 @@ mod tests {
             0,
         )));
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
-        let mut decoder =
-            crate::tokenization::TokenTextDecoder::with_preserved_tokens(&Default::default());
+        let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
+            &Default::default(),
+            &scope,
+        );
         let mut ids = Vec::new();
         let mut retained = Vec::new();
         let mut retained_capacity = 0;
@@ -796,8 +1016,14 @@ mod tests {
                 "settlement must not reallocate"
             );
             retained.push(published);
-            assert_eq!(books.used(Tier::Host), retained_capacity);
-            assert_eq!(manager.process_used(Tier::Host), retained_capacity);
+            assert_eq!(
+                books.used(Tier::Host),
+                retained_capacity + decoder.retained_canonical_bytes()
+            );
+            assert_eq!(
+                manager.process_used(Tier::Host),
+                retained_capacity + decoder.retained_canonical_bytes()
+            );
             let snapshot = manager.snapshot()?;
             assert_eq!(
                 snapshot
@@ -805,9 +1031,12 @@ mod tests {
                     .iter()
                     .map(|entry| entry.bytes)
                     .sum::<u64>(),
-                retained_capacity
+                retained_capacity + decoder.retained_canonical_bytes()
             );
         }
+        assert!(decoder.retained_canonical_bytes() > 0);
+        drop(decoder);
+        assert_eq!(books.used(Tier::Host), retained_capacity);
         let alias = retained[0].slice(1..2)?;
         drop(retained);
         assert_eq!(alias.as_str(), "o");
@@ -942,11 +1171,43 @@ mod tests {
             )?,
         )?;
         let tokenizer = Tokenizer::from_file(path)?;
-        let scope = ProcessorAllocationScope::standalone(8192);
-        let pressure = scope.allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?;
+        assert_eq!(tokenizer.decode(&[0])?, "X");
+        assert_eq!(tokenizer.decode(&[0, 1])?, "ab");
+        let small = ProcessorAllocationScope::standalone(8192);
+        let denied =
+            TokenTextFragments::prepare(Some(&tokenizer), &[0, 1], &Default::default(), &small)
+                .err()
+                .context("small owner must refuse the complete prepared fragment batch")?;
         assert!(
+            denied
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{denied:#}"
+        );
+        assert_eq!(
+            small
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+        let budget = crate::GenerateOptions::default().max_constraint_bytes;
+        let scope = ProcessorAllocationScope::standalone(u64::try_from(budget)?);
+        let pressure = scope.allocate::<u8>(budget, ProcessorAllocationRole::Scratch)?;
+        let denied =
             TokenTextFragments::prepare(Some(&tokenizer), &[0, 1], &Default::default(), &scope)
-                .is_err()
+                .err()
+                .context("real pressure must deny the complete fragment batch")?;
+        assert!(
+            denied
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{denied:#}"
+        );
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            u64::try_from(budget)?
         );
         drop(pressure);
         let batch =
@@ -959,16 +1220,16 @@ mod tests {
         assert_eq!(last, "ab");
         assert!(
             scope
-                .allocate::<u8>(8192, ProcessorAllocationRole::Scratch)
+                .allocate::<u8>(budget, ProcessorAllocationRole::Scratch)
                 .is_err(),
             "shared fragment must retain its actual batch admission after producer drop"
         );
         drop(last);
         assert_eq!(
             scope
-                .allocate::<u8>(8192, ProcessorAllocationRole::Scratch)?
+                .allocate::<u8>(budget, ProcessorAllocationRole::Scratch)?
                 .len(),
-            8192
+            budget
         );
         Ok(())
     }
@@ -997,6 +1258,7 @@ mod tests {
             &options,
             crate::tokenization::TokenTextDecoder::with_preserved_tokens(
                 &options.effective_preserved_tokens(),
+                &scope,
             ),
         )?;
         let text = generation_text(
@@ -1158,20 +1420,124 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn probability_prepared_regex_delays_revision_and_preserves_source_after_alternatives()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tokenizer.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version":"1.0", "added_tokens":[],
+                "decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"a$"},"content":"X"}]},
+                "model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}
+            }))?,
+        )?;
+        let oracle =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(
+            oracle
+                .decode(&[0], true)
+                .map_err(anyhow::Error::from_boxed)?,
+            "X"
+        );
+        assert_eq!(
+            oracle
+                .decode(&[0, 1], true)
+                .map_err(anyhow::Error::from_boxed)?,
+            "ab"
+        );
+        let tokenizer = Tokenizer::from_file(path)?;
+        assert_eq!(tokenizer.decode(&[0])?, "X");
+        assert_eq!(tokenizer.decode(&[0, 1])?, "ab");
+        let options = crate::GenerateOptions {
+            max_new_tokens: 3,
+            ..Default::default()
+        };
+        let scope =
+            ProcessorAllocationScope::standalone(u64::try_from(options.max_constraint_bytes)?);
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::prepared(&tokenizer, &options, &scope)?;
+        assert_eq!(
+            decoder.step(&tokenizer, 0)?,
+            "",
+            "contextual terminal match must not prematurely publish X"
+        );
+        let prefix = decoder
+            .probability_budget()
+            .extended(&tokenizer, 0, &scope)?;
+        decoder.commit_probability_budget(prefix.clone());
+        let record = crate::TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0), (1, -1.0)])?;
+        let used = scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host);
+        let alternatives = TokenTextFragments::prepare_alternatives(
+            &tokenizer, &record, &decoder, &prefix, &scope,
+        )?;
+        assert_eq!(
+            alternatives
+                .text()
+                .get(0)
+                .context("selected token fragment")?,
+            ""
+        );
+        assert_eq!(
+            alternatives
+                .text()
+                .get(1)
+                .context("counterfactual b fragment")?,
+            "ab"
+        );
+        drop(alternatives);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            used
+        );
+        assert_eq!(
+            decoder.finish(&tokenizer)?,
+            "X",
+            "counterfactual must not append b or replace the source's own terminal match"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn probability_alternative_rejects_prefix_revision_without_mutating_source_decoder()
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("tokenizer.json");
         std::fs::write(
             &path,
-            serde_json::to_vec(
-                &serde_json::json!({"version":"1.0","added_tokens":[],"decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"a$"},"content":"X"}]},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}),
-            )?,
+            serde_json::to_vec(&serde_json::json!({
+                "version":"1.0", "added_tokens":[],
+                "decoder":{"type":"BPEDecoder","suffix":"</w>"},
+                "model":{"type":"BPE","vocab":{"a</w>c":0,"b":1},"merges":[]}
+            }))?,
         )?;
+        let oracle =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let first = oracle
+            .decode(&[0], true)
+            .map_err(anyhow::Error::from_boxed)?;
+        let next = oracle
+            .decode(&[0, 1], true)
+            .map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(first, "ac");
+        assert_eq!(next, "a cb");
+        assert!(
+            !next.starts_with(&first),
+            "real canonical decoder retracts the prior token's internal suffix"
+        );
         let tokenizer = Tokenizer::from_file(path)?;
-        let scope = ProcessorAllocationScope::standalone(1024 * 1024);
-        let mut decoder = crate::tokenization::TokenTextDecoder::default();
-        assert_eq!(decoder.step(&tokenizer, 0)?, "X");
+        assert_eq!(tokenizer.decode(&[0])?, first);
+        assert_eq!(tokenizer.decode(&[0, 1])?, next);
+        let options = crate::GenerateOptions::default();
+        let scope =
+            ProcessorAllocationScope::standalone(u64::try_from(options.max_constraint_bytes)?);
+        let mut decoder =
+            crate::tokenization::TokenTextDecoder::prepared(&tokenizer, &options, &scope)?;
+        assert_eq!(decoder.step(&tokenizer, 0)?, first);
         let prefix = decoder
             .probability_budget()
             .extended(&tokenizer, 0, &scope)?;
@@ -1197,7 +1563,7 @@ mod tests {
         assert_eq!(
             decoder.finish(&tokenizer)?,
             "",
-            "failed counterfactual must not append b or revise already emitted X"
+            "failed counterfactual must not append b or revise already emitted ac"
         );
         Ok(())
     }

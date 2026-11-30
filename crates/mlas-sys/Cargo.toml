@@ -13,7 +13,7 @@ description = "FFI bindings to vendored ONNX Runtime MLAS kernels."
 workspace = true
 
 [build-dependencies]
-cc = "1"
+cc = "1.9"
 
 [dev-dependencies]
 rayon = "1"

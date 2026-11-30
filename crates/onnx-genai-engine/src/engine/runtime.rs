@@ -1269,9 +1269,7 @@ impl Engine {
             options,
             Some(tokenizer),
             custom_sampler,
-            preparation
-                .as_ref()
-                .map(|prepared| prepared.contract().clone()),
+            preparation.clone(),
             scope,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
@@ -2701,6 +2699,7 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.options)?;
         self.admit_stateful_ngram_request(&request.options)?;
@@ -2949,6 +2948,7 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.options)?;
         self.admit_stateful_ngram_request(&request.options)?;
