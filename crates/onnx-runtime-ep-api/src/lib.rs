@@ -69,14 +69,15 @@ pub use host_parallel::HostParallel;
 pub use kernel::{
     ARG_BYTES, ARG_DEVICE, ARG_FLOPS, ARG_KERNEL_VARIANT, ARG_KERNEL_VARIANT_REASON,
     BlockQuantizedMoeTraffic, CAT_KERNEL_WORKER, CaptureSupport, Cost, DeviceGraphResource,
-    HostKernelData, HostKernelInput, HostKernelOutput, HostStringInput, Kernel,
+    HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement, HostKernelData,
+    HostKernelInput, HostKernelOutput, HostStringInput, HostWorkspaceOffer, Kernel,
     KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, KernelSizedOutput,
     KernelSizedOutputMetadata, KernelSizedOutputPolicy, KernelVariantSelection, OutputMetadata,
-    ShapeEvolution, TensorMetadata, ViewOutput, WorkspaceCaptureSpan,
-    WorkspaceExecutionPreparation, WorkspaceLifetime, WorkspacePlanning, WorkspacePreparation,
-    WorkspaceRequirement, WorkspaceView, kernel_variant_tracing_enabled, kernel_worker_span,
-    record_kernel_metrics, record_kernel_variant_selection, record_kernel_variant_stage_selection,
-    structural_input_bytes,
+    ResolvedWorkspace, ShapeEvolution, TensorMetadata, ViewOutput, WorkspaceAdmissionRequest,
+    WorkspaceCaptureSpan, WorkspaceExecutionPreparation, WorkspaceLifetime, WorkspacePlanning,
+    WorkspacePreparation, WorkspaceRequirement, WorkspaceView, kernel_variant_tracing_enabled,
+    kernel_worker_span, record_kernel_metrics, record_kernel_variant_selection,
+    record_kernel_variant_stage_selection, structural_input_bytes,
 };
 pub use onnx_runtime_optimizer::OptimizationPass as OptimizerPass;
 pub use provider::{
@@ -88,8 +89,9 @@ pub use provider::{
     ExecutorArtifactRequirementState, ExecutorArtifactState, ExecutorArtifactUseGuard,
     ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig, Fence,
     GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
-    HostPayloadFunding, HostToDeviceCopier, NestedGraphPolicy, RawDeviceAllocationSiteStats,
-    SealedDeviceAllocation, StructuralCaptureDecline, WorkspaceAllocation,
+    HostPayloadFunding, HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
+    RawDeviceAllocationSiteStats, SealedDeviceAllocation, StructuralCaptureDecline,
+    SynchronousHostWorkspace, WorkspaceAllocation,
 };
 pub use registry::{EpRegistry, KernelFactory, OpKey, OpRegistry};
 pub use tensor::{

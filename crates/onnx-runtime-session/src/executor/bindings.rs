@@ -931,6 +931,34 @@ impl Executor {
                 peak.capacity.minimum()
             ))
         })?;
+        Self::replace_prepared_workspace(slot, |old| {
+            ep.replace_workspace(old, peak.capacity, peak.alignment, peak.role())
+        })
+    }
+
+    pub(super) fn reserve_tight_workspace(
+        ep: &dyn ExecutionProvider,
+        slot: &mut Option<PreparedWorkspace>,
+        minimum: onnx_runtime_ep_api::HostAdmissionRequirement,
+    ) -> Result<()> {
+        let service = ep.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("provider '{}' has no synchronous Host workspace replacement service; refuse cold resource admission on this execution domain",ep.name())))?;
+        let requirement = minimum.requirement();
+        Self::replace_prepared_workspace(slot, |old| {
+            service.replace_tight(
+                old,
+                requirement.capacity.minimum(),
+                requirement.alignment,
+                requirement.role(),
+            )
+        })
+    }
+
+    fn replace_prepared_workspace(
+        slot: &mut Option<PreparedWorkspace>,
+        replace: impl FnOnce(
+            &mut Option<WorkspaceAllocation>,
+        ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation>,
+    ) -> Result<()> {
         // Restore the owner on normal errors and unwind. Once the provider
         // takes it, the empty option prevents resurrecting a consumed release.
         struct RestoreSlot<'a> {
@@ -944,12 +972,7 @@ impl Executor {
         }
         let owner = slot.take().map(|workspace| workspace.buffer);
         let mut restore = RestoreSlot { slot, owner };
-        let fresh = ep.replace_workspace(
-            &mut restore.owner,
-            peak.capacity,
-            peak.alignment,
-            peak.role(),
-        )?;
+        let fresh = replace(&mut restore.owner)?;
         restore.owner = Some(fresh);
         Ok(())
     }

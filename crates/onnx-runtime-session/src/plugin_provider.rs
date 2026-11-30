@@ -212,6 +212,12 @@ impl ExecutionProvider for PluginExecutionProvider {
     // Host fallback and plugin Compute scratch use the same CPU resource domain.
     // Forward the complete owner lifecycle, not just the raw allocator: the
     // default workspace adapter would bypass the CPU's funded execution pool.
+    fn synchronous_host_workspace(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {
+        self.cpu.synchronous_host_workspace()
+    }
+
     fn allocate_workspace(
         &self,
         capacity: onnx_runtime_ep_api::CapacityRange,

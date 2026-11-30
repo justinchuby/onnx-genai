@@ -1280,6 +1280,32 @@ impl HostPayloadFunding {
     }
 }
 
+/// Ephemeral attestation from an explicit synchronous Host workspace service.
+/// It carries no ownership or quota and should be obtained for each dispatch.
+pub struct HostWorkspaceExecutionProof {
+    _private: (),
+}
+
+/// Explicit capability for completed synchronous Host execution. Device/ordered
+/// providers must not advertise this service merely because pointers are host
+/// accessible. Replacement is cold: it physically retires old backing rather
+/// than recycling it, then obtains exact demand. No capture synchronization or
+/// new work may occur here. Preflight failures preserve the original owner;
+/// failures after physical retirement leave None and retain funded errors.
+pub trait SynchronousHostWorkspace: Send + Sync {
+    fn execution_proof(&self) -> HostWorkspaceExecutionProof {
+        HostWorkspaceExecutionProof { _private: () }
+    }
+
+    fn replace_tight(
+        &self,
+        old: &mut Option<WorkspaceAllocation>,
+        minimum: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<WorkspaceAllocation>;
+}
+
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
     /// EP identifier (snake_case, e.g. `"cpu_ep"`, `"cuda_ep"`).
@@ -1634,6 +1660,12 @@ pub trait ExecutionProvider: Send + Sync {
     /// mapped-growth capability; it does not add an independent quota charge.
     /// This default chooses the minimum. Providers with atomic range admission
     /// may return more capacity, without making the preference mandatory.
+    /// Synchronous Host cold-admission support. Absence is an explicit refusal,
+    /// not permission to use ordinary replacement or synchronize device work.
+    fn synchronous_host_workspace(&self) -> Option<&dyn SynchronousHostWorkspace> {
+        None
+    }
+
     fn allocate_workspace(
         &self,
         capacity: crate::CapacityRange,

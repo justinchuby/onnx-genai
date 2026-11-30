@@ -807,7 +807,7 @@ impl Executor {
                 })
                 .collect::<Vec<_>>();
             let output_metadata = unresolved_output_metadata(node, ctx.graph);
-            let (_, workspace) = ctx.prepare_kernel_workspace(
+            let workspace = ctx.prepare_kernel_workspace(
                 compiled,
                 inputs,
                 &views,
@@ -815,7 +815,7 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
-            let result = kernel.execute_kernel_sized(&views, &requested, workspace)?;
+            let result = kernel.execute_kernel_sized(&views, &requested, workspace.view())?;
             validate_kernel_sized_outputs(
                 &result,
                 &requested,
@@ -847,6 +847,10 @@ impl Executor {
                     }
                 }
             }
+            // Kernel-sized payloads now own their output bytes. Finish the
+            // admission scope after all validation and before publishing them
+            // mutably through the executor/cache again.
+            drop(workspace);
             drop(views);
             self.scratch_input_infos = in_infos;
             self.scratch_materialized_inputs = materialized;
@@ -1988,15 +1992,15 @@ impl KernelDispatchContext<'_> {
     /// Resolve and bind scratch once, regardless of whether outputs are sized
     /// before execution or discovered by the kernel. Returned views borrow the
     /// existing lifetime slot; no owner is returned to a pool during the call.
-    fn prepare_kernel_workspace(
+    fn prepare_kernel_workspace<'k>(
         &mut self,
-        compiled: &CachedKernel,
+        compiled: &'k CachedKernel,
         inputs: &[Option<ValueId>],
         views: &[TensorView],
         outputs: (&[OutputMetadata<'_>], &[TensorMut]),
         node: &Node,
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
-    ) -> Result<(WorkspaceRequirement, Option<WorkspaceView>)> {
+    ) -> Result<onnx_runtime_ep_api::ResolvedWorkspace<'k>> {
         let kernel = compiled.kernel.as_ref();
         let (output_metadata, output_views) = outputs;
         let metadata: SmallVec<[TensorMetadata<'_>; 16]> = views
@@ -2040,8 +2044,19 @@ impl KernelDispatchContext<'_> {
             output_metadata,
             cached,
         )?;
-        preparation.resolve(kernel, |requirement| {
-            self.admit_kernel_workspace(node, workspace_planning, requirement)
+        let host = if !self.capturing
+            && matches!(
+                preparation,
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+            ) {
+            self.ep
+                .synchronous_host_workspace()
+                .map(|service| service.execution_proof())
+        } else {
+            None
+        };
+        preparation.resolve_execution(kernel, views, host, |request| {
+            self.admit_kernel_workspace(node, workspace_planning, request)
         })
     }
 
@@ -2049,8 +2064,23 @@ impl KernelDispatchContext<'_> {
         &mut self,
         node: &Node,
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
-        requirement: WorkspaceRequirement,
+        request: onnx_runtime_ep_api::WorkspaceAdmissionRequest,
     ) -> Result<Option<WorkspaceView>> {
+        let (requirement, tight) = match request {
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement, None),
+            onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
+                (minimum.requirement(), Some(minimum))
+            }
+        };
+        if tight.is_some()
+            && (self.capturing
+                || matches!(
+                    self.workspace_replacement,
+                    super::workspace_reuse::WorkspaceReplacement::CapturePinned
+                ))
+        {
+            return Err(EpError::KernelFailed(format!("node #{} ('{}::{}') cannot retire workspace referenced by an active or installed device graph; reset every installed graph before cold Host replacement",node.id.0,node.domain,node.op_type)).into());
+        }
         if !requirement.capacity.is_empty()
             && workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None
         {
@@ -2083,17 +2113,19 @@ impl KernelDispatchContext<'_> {
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {
                 required > workspace.bytes || requirement.alignment > workspace.alignment
             });
-            if needs_replacement {
+            if let Some(minimum) = tight {
+                Executor::reserve_tight_workspace(self.ep.as_ref(), prepared, minimum)?;
+            } else if needs_replacement {
                 self.workspace_replacement
                     .check(prepared.as_ref(), requirement)?;
             }
-            if needs_replacement && self.capturing {
+            if tight.is_none() && needs_replacement && self.capturing {
                 return Err(EpError::KernelFailed(format!(
                     "node #{} ('{}::{}') cannot grow workspace while recording a device graph; eagerly warm the exact route and its workspace before capture",
                     node.id.0, node.domain, node.op_type
                 )).into());
             }
-            if needs_replacement {
+            if tight.is_none() && needs_replacement {
                 // Provider replacement owns the cold preflight, completion
                 // boundary and release transaction. It can refuse without
                 // consuming the previous owner or synchronizing a capture.
@@ -2220,7 +2252,7 @@ impl KernelDispatchContext<'_> {
 
         let execution = {
             let _s = phase_span!("exec_kernel.compute");
-            let (_, workspace) = self.prepare_kernel_workspace(
+            let workspace = self.prepare_kernel_workspace(
                 compiled,
                 inputs,
                 views,
@@ -2229,8 +2261,8 @@ impl KernelDispatchContext<'_> {
                 workspace_planning,
             )?;
             match &kernel_inputs {
-                Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace),
-                None => kernel.execute_with_workspace(views, outs, workspace),
+                Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace.view()),
+                None => kernel.execute_with_workspace(views, outs, workspace.view()),
             }
         };
         execution.map_err(|error| {

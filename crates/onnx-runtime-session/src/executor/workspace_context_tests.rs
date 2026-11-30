@@ -59,6 +59,18 @@ impl Kernel for ContextCountingKernel {
         self.inner
             .workspace_requirement_for_execution(i, o, m, om, cached)
     }
+    fn prepare_host_workspace_admission(
+        &self,
+        inputs: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        self.inner
+            .prepare_host_workspace_admission(inputs, offer, attempt)
+    }
+    fn discard_host_workspace_admission(&self) {
+        self.inner.discard_host_workspace_admission();
+    }
     fn execute_with_workspace(
         &self,
         i: &[TensorView],
@@ -66,6 +78,31 @@ impl Kernel for ContextCountingKernel {
         w: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> onnx_runtime_ep_api::Result<()> {
         self.inner.execute_with_workspace(i, o, w)
+    }
+}
+impl onnx_runtime_ep_api::SynchronousHostWorkspace for ContextCountingCpu {
+    fn replace_tight(
+        &self,
+        old: &mut Option<WorkspaceAllocation>,
+        minimum: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> onnx_runtime_ep_api::Result<WorkspaceAllocation> {
+        let bytes = usize::try_from(minimum).map_err(|_| {
+            EpError::KernelFailed(
+                "test workspace minimum exceeds usize; reduce its fixture dimensions".into(),
+            )
+        })?;
+        self.workspace_calls
+            .checkouts
+            .fetch_add(1, Ordering::Relaxed);
+        self.workspace_calls
+            .last_request_bytes
+            .store(bytes, Ordering::Relaxed);
+        self.cpu
+            .synchronous_host_workspace()
+            .expect("CPU has explicit Host workspace support")
+            .replace_tight(old, minimum, alignment, role)
     }
 }
 impl ExecutionProvider for ContextCountingCpu {
@@ -114,6 +151,11 @@ impl ExecutionProvider for ContextCountingCpu {
     }
     fn deallocate(&self, b: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
         self.cpu.deallocate(b)
+    }
+    fn synchronous_host_workspace(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {
+        Some(self)
     }
     fn allocate_workspace(
         &self,

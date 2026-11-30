@@ -542,3 +542,58 @@ fn workspace_replacement_consuming_failure_never_restores_or_retries_the_old_own
         .unwrap();
     assert_eq!(books.used(Tier::Host), 64);
 }
+
+#[test]
+fn tight_workspace_slot_preserves_refused_owner_and_installs_exact_completed_backing() {
+    let ep = CpuExecutionProvider::new();
+    let mut slot = None;
+    let peak = WorkspaceRequirement {
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
+        alignment: 64,
+        lifetime: WorkspaceLifetime::StepScoped,
+    };
+    Executor::reserve_prepared_workspace(&ep, &mut slot, peak).unwrap();
+    let identity = slot
+        .as_ref()
+        .unwrap()
+        .buffer
+        .managed_owner()
+        .unwrap()
+        .identity();
+    let view = slot
+        .as_ref()
+        .unwrap()
+        .buffer
+        .managed_owner()
+        .unwrap()
+        .view(0, 8)
+        .unwrap();
+    let minimum = onnx_runtime_ep_api::HostAdmissionRequirement::new(WorkspaceRequirement {
+        capacity: onnx_runtime_ep_api::CapacityRange::exact(8),
+        alignment: 16,
+        ..peak
+    })
+    .unwrap();
+    let error = Executor::reserve_tight_workspace(&ep, &mut slot, minimum).unwrap_err();
+    assert!(
+        error.to_string().contains("outstanding owned views"),
+        "{error}"
+    );
+    assert_eq!(
+        slot.as_ref()
+            .unwrap()
+            .buffer
+            .managed_owner()
+            .unwrap()
+            .identity(),
+        identity
+    );
+    drop(view);
+    Executor::reserve_tight_workspace(&ep, &mut slot, minimum).unwrap();
+    let exact = slot.as_ref().unwrap();
+    assert_eq!(exact.bytes, 8);
+    assert_eq!(exact.alignment, 16);
+    assert_ne!(exact.buffer.managed_owner().unwrap().identity(), identity);
+    ep.deallocate_workspace(slot.take().unwrap().buffer)
+        .unwrap();
+}

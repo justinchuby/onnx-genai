@@ -99,7 +99,7 @@ pub mod manager;
 pub mod shareability;
 pub mod shared_prefix;
 pub mod workspace;
-pub use workspace::{HostWorkspacePool, WorkspacePoolError};
+pub use workspace::{HostWorkspacePool, TightWorkspaceRequest, WorkspacePoolError};
 
 mod pressure;
 pub use pressure::{PressureRegistration, PressureRegistry};
