@@ -21,11 +21,16 @@ struct Header {
 // Keep the zero-retained and exact payload bounds unchanged; traces explain a
 // failure rather than priming caches or exempting unexamined live objects.
 const RECORDS: usize = 256;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 const FRAMES: usize = 24;
 struct LiveRecord {
     pointer: AtomicUsize,
     bytes: AtomicUsize,
     count: AtomicUsize,
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
     frames: [AtomicUsize; FRAMES],
 }
 impl LiveRecord {
@@ -34,6 +39,10 @@ impl LiveRecord {
             pointer: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ))]
             frames: [const { AtomicUsize::new(0) }; FRAMES],
         }
     }
