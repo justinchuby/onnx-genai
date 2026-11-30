@@ -874,21 +874,12 @@ impl WorkspaceCollectionValidity {
                 "workspace patch lost a candidate compiled instance; retry preparation".into(),
             ));
         }
-        for (index, member) in self._members.iter().enumerate() {
-            if updates
-                .binary_search_by_key(&index, |update| update.original.index())
-                .is_err()
-                && member
-                    .as_ref()
-                    .is_some_and(|member| !member.alive.load(Ordering::Relaxed))
-            {
-                return Err(SessionError::Internal(format!(
-                    "workspace patch lost unchanged compiled instance at site {index} before commit; retry full preparation"
-                )));
-            }
-        }
+        self.validate_unchanged(updates)?;
         let mut members = Vec::with_capacity(updates.len());
         for update in updates {
+            if update.key.is_some() != candidate.covers_site(update.candidate) {
+                return Err(SessionError::Internal("workspace patch binding and instance evidence disagree; rebuild preparation before committing membership".into()));
+            }
             let member = if let Some(key) = &update.key {
                 let cached = cache.entries.get(key).ok_or_else(|| SessionError::Internal(format!("workspace patch site {} lost its compiled binding before commit; retry preparation", update.original.index())))?;
                 let expected = candidate._members.get(update.candidate.index()).and_then(Option::as_ref)
@@ -924,6 +915,28 @@ impl WorkspaceCollectionValidity {
             members.push((update.original, member));
         }
         Ok(WorkspaceMembershipPatch { members })
+    }
+
+    pub(super) fn validate_unchanged(&self, updates: &[WorkspaceSiteUpdate]) -> Result<()> {
+        // Re-read on every validation boundary. A failed flag may only reflect
+        // changed old instances; then verify all surviving members explicitly.
+        if self.is_current() {
+            return Ok(());
+        }
+        for (index, member) in self._members.iter().enumerate() {
+            if updates
+                .binary_search_by_key(&index, |update| update.original.index())
+                .is_err()
+                && member
+                    .as_ref()
+                    .is_some_and(|member| !member.alive.load(Ordering::Relaxed))
+            {
+                return Err(SessionError::Internal(format!(
+                    "workspace patch lost unchanged compiled instance at site {index} before commit; retry full preparation"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Called only after metadata and memberships have been validated under

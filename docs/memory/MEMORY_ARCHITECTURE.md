@@ -509,8 +509,9 @@ drops its own tokens and preserves the prior published collection.
 
 Full cold construction gives each candidate its own flag and tokens. A token
 tied to one flag cannot be moved into a different scope flag. Root patches use
-a stable-scope commit protocol to preserve unchanged memberships; the remaining
-summary/index scans mean the complete producer is not yet O(dirty).
+a stable-scope commit protocol to preserve unchanged memberships. Peak decreases
+and invalidated instance scopes can still require full scans; the complete
+producer is not unconditionally O(dirty).
 The common single subscription stays inline. These witnesses retain
 neither kernels nor their resources and issue no quota calls. Shape-fact updates
 continue to clear the scope memo.
@@ -524,8 +525,7 @@ not allocate a dirty list; once capacity is established, the list is reused.
 A Run without a collection keeps the prior fast path and skips the extra provider
 context query. This classification neither issues quota calls nor scans graph
 nodes. It gates reuse of the existing proof and selects root patches during
-explicit preparation. Incremental peak summaries and automatic Run refresh
-remain unfinished.
+explicit preparation. Automatic Run refresh remains unfinished.
 
 Each registered site now retains one canonical preparation result. One checked
 constructor derives reservation peaks, retirement minima and a pending-site
@@ -538,8 +538,7 @@ instead of silently dropping entries during aggregation. Deferred reasons remain
 owned by the site result once; reports borrow them through the pending index,
 preserving traversal order and diagnostic text. The current constructor still
 performs a cold full summary. Both cold construction and staged root patches
-use the same summary rule; it is not an incremental summary update or an
-inference prepass.
+use the same contribution classification; collection is not an inference prepass.
 
 Explicit prepare now stages root-only symbol changes as per-site patches. Only
 affected roots resolve metadata or obtain new instance subscriptions; unchanged
@@ -565,8 +564,17 @@ old symbols of affected sites. Shared symbols are filtered once per batch, and
 new consumer lists merge as a batch rather than repeatedly shifting arrays.
 Unrelated symbol entries are not scanned during edge replacement. Root/nested
 identity and origin must match before a patch can commit. The implementation
-still recomputes summaries from borrowed site results; that cold cost remains to
-be reduced before enabling automatic Run refresh. Nested changes and context/configuration changes still use full cold
+updates summaries from changed contributions when each replaced maximum is
+covered by new contributions. Minimum, preferred capacity and alignment are
+checked independently for reservation and retirement, in both lifetimes. A
+possible peak decrease or a per-site uncertainty/Deferred change falls back to
+a full fold over borrowed results. The fast path reuses the pending-site index
+without cloning it; replaced canonical results supply current diagnostic text.
+Unchanged membership validation skips scanning while the scope flag is current;
+an invalid flag requires validation at both staging and commit. These checks
+do not issue quota calls. The 65-node regression also verifies zero full-summary
+visits for covered growth and a full fold for decreases; this is a traversal
+measurement, not a latency or RSS benchmark. Nested changes and context/configuration changes still use full cold
 collection; temporary nested estimates never gain retirement permission.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared

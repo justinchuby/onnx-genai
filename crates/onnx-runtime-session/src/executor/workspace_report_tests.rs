@@ -1227,16 +1227,64 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
             1
         );
     }
+    // A staged Ready result cannot discard the instance witness at commit.
+    let second = completed_workspace_input(2);
+    let external = ExternalBindings::default();
+    let symbols = executor
+        .bind_symbols(&[("input", &second)], &external)
+        .unwrap();
+    let context = executor.ep.workspace_preparation_context().read();
+    let Some(WorkspaceCollectionCandidate::Patch(mut patch)) = executor
+        .workspace_collection_candidate(&symbols, &external, context)
+        .unwrap()
+    else {
+        panic!("one changed root must stage a patch");
+    };
+    assert!(patch.updates[0].key.take().is_some());
+    let error = executor
+        .publish_workspace_candidate(
+            &external,
+            context,
+            WorkspaceCollectionCandidate::Patch(patch),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("membership"));
+    let old = executor.workspace_collection_memo.as_ref().unwrap();
+    assert_eq!(Arc::as_ptr(old), pointer);
+    assert_eq!(old.collected.step.capacity.minimum(), 8);
+    assert!(old.collected.validity.is_current());
     for count in (2..=10).chain([3, 1]) {
         let input = completed_workspace_input(count);
         let stats = executor.cache.stats();
         let queries = ep.plans.lock().unwrap().len();
+        let visits = workspace_summary_visits_for_test();
+        let previous_peak = executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .step
+            .capacity
+            .minimum();
         let known = executor
             .prepare_with_device_bindings(&[("input", &input)], &mut [])
             .unwrap()
             .require_complete()
             .unwrap();
         assert_eq!(known.step().capacity.minimum(), (count * 8) as u64);
+        if (count * 8) as u64 >= previous_peak {
+            assert_eq!(
+                workspace_summary_visits_for_test(),
+                visits,
+                "growing or equivalent contributions must not fold the whole collection"
+            );
+        } else {
+            assert_eq!(
+                workspace_summary_visits_for_test() - visits,
+                65,
+                "a potentially removed maximum recomputes the exact summary"
+            );
+        }
         assert_eq!(
             executor.cache.stats().prebind_hits - stats.prebind_hits,
             1,

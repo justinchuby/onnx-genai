@@ -1101,13 +1101,14 @@ impl PendingWorkspaceSite {
 
 /// Exact-metadata bounds that can justify retiring a shared lane. Reservation
 /// bounds from a different (bounded) shape are deliberately not certificates.
+#[derive(Clone, Copy)]
 pub(super) struct WorkspaceRetirementPlan {
     persistent: WorkspaceRequirement,
     step: WorkspaceRequirement,
     uncertainty: RetirementUncertainty,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum RetirementUncertainty {
     #[default]
     AllKnown,
@@ -1138,10 +1139,7 @@ impl WorkspaceRetirementPlan {
                 WorkspaceLifetime::StepScoped => &mut self.step,
             };
             // Only minima authorize retirement; preferred capacity is optional.
-            let mut minimum = bound;
-            minimum.capacity =
-                onnx_runtime_ep_api::CapacityRange::exact(minimum.capacity.minimum());
-            super::bindings::merge_workspace_peak(peak, minimum);
+            super::bindings::merge_workspace_peak(peak, workspace_minimum(bound));
         } else {
             self.uncertainty = match (&self.uncertainty, scope.is_empty()) {
                 (RetirementUncertainty::AllKnown, true) => RetirementUncertainty::OnlyRoot(node),
@@ -1183,6 +1181,12 @@ impl WorkspaceRetirementPlan {
     }
 }
 
+fn workspace_minimum(mut requirement: WorkspaceRequirement) -> WorkspaceRequirement {
+    requirement.capacity =
+        onnx_runtime_ep_api::CapacityRange::exact(requirement.capacity.minimum());
+    requirement
+}
+
 /// Provenance determines whether a reservation estimate is also an exact
 /// shared-lane retirement certificate. A temporary instance never supplies one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1200,6 +1204,55 @@ pub(super) enum WorkspaceSitePreparation {
         evidence: WorkspaceBoundEvidence,
     },
     Deferred(Vec<PendingWorkspaceSite>),
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceSiteContribution {
+    reservation: Option<WorkspaceRequirement>,
+    retirement: Option<WorkspaceRequirement>,
+    uncertain: bool,
+    deferred: bool,
+}
+impl WorkspaceSitePreparation {
+    fn contribution(
+        &self,
+        site: &WorkspaceSite,
+        has_membership: bool,
+    ) -> Result<WorkspaceSiteContribution> {
+        match self {
+            Self::Deferred(_) => Ok(WorkspaceSiteContribution {
+                reservation: None,
+                retirement: None,
+                uncertain: true,
+                deferred: true,
+            }),
+            Self::Ready {
+                requirement,
+                evidence,
+            } => {
+                if *evidence == WorkspaceBoundEvidence::Temporary {
+                    if site.scope.is_empty() {
+                        return Err(SessionError::Internal(format!(
+                            "workspace site #{} uses a temporary-instance estimate outside a nested scope; collect root metadata through its retained compiled entry",
+                            site.node.0
+                        )));
+                    }
+                } else if !has_membership {
+                    return Err(SessionError::Internal(format!(
+                        "workspace site #{} in scope {:?} has no compiled-instance membership for its metadata result; collect through its retained compiled entry before publishing the summary",
+                        site.node.0, site.scope
+                    )));
+                }
+                Ok(WorkspaceSiteContribution {
+                    reservation: (!requirement.capacity.is_empty()).then_some(*requirement),
+                    retirement: (*evidence != WorkspaceBoundEvidence::Bounded)
+                        .then(|| workspace_minimum(*requirement)),
+                    uncertain: *evidence != WorkspaceBoundEvidence::Exact,
+                    deferred: false,
+                })
+            }
+        }
+    }
 }
 
 /// Per-site facts plus derived summaries, without backing or admission ownership.
@@ -1242,7 +1295,9 @@ impl CollectedWorkspaceRequirements {
             step: summary.step,
             retirement: summary.retirement,
             site_results,
-            pending_sites: summary.pending_sites,
+            pending_sites: summary
+                .pending_sites
+                .expect("cold summary owns its pending index"),
         })
     }
 
@@ -1260,7 +1315,9 @@ impl CollectedWorkspaceRequirements {
         self.persistent = summary.persistent;
         self.step = summary.step;
         self.retirement = summary.retirement;
-        self.pending_sites = summary.pending_sites;
+        if let Some(pending) = summary.pending_sites {
+            self.pending_sites = pending;
+        }
         self.validity.commit_patch(memberships);
     }
 
@@ -1307,7 +1364,7 @@ pub(super) struct WorkspaceCollectionSummary {
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
     retirement: WorkspaceRetirementPlan,
-    pending_sites: Vec<WorkspaceSiteId>,
+    pending_sites: Option<Vec<WorkspaceSiteId>>,
 }
 impl WorkspaceCollectionSummary {
     fn from_views<'a>(
@@ -1326,48 +1383,24 @@ impl WorkspaceCollectionSummary {
                     "workspace summary is missing a registered site result".into(),
                 )
             })?;
-            match result {
-                WorkspaceSitePreparation::Ready {
-                    requirement,
-                    evidence,
-                } => {
-                    if *evidence == WorkspaceBoundEvidence::Temporary {
-                        if site.scope.is_empty() {
-                            return Err(SessionError::Internal(format!(
-                                "workspace site #{} uses a temporary-instance estimate outside a nested scope; collect root metadata through its retained compiled entry",
-                                site.node.0
-                            )));
-                        }
-                    } else if !has_membership {
-                        return Err(SessionError::Internal(format!(
-                            "workspace site #{} in scope {:?} has no compiled-instance membership for its metadata result; collect through its retained compiled entry before publishing the summary",
-                            site.node.0, site.scope
-                        )));
-                    }
-                    match evidence {
-                        WorkspaceBoundEvidence::Exact => {
-                            retirement.record(&site.scope, site.node, Some(*requirement))
-                        }
-                        WorkspaceBoundEvidence::Bounded => {
-                            retirement.record(&site.scope, site.node, None)
-                        }
-                        WorkspaceBoundEvidence::Temporary => {
-                            retirement.record(&site.scope, site.node, None);
-                            retirement.record(&site.scope, site.node, Some(*requirement));
-                        }
-                    }
-                    if !requirement.capacity.is_empty() {
-                        let peak = match requirement.lifetime {
-                            WorkspaceLifetime::SessionPersistent => &mut persistent,
-                            WorkspaceLifetime::StepScoped => &mut step,
-                        };
-                        super::bindings::merge_workspace_peak(peak, *requirement);
-                    }
-                }
-                WorkspaceSitePreparation::Deferred(_) => {
-                    retirement.record(&site.scope, site.node, None);
-                    pending_sites.push(WorkspaceSiteId(index));
-                }
+            #[cfg(test)]
+            WORKSPACE_SUMMARY_VISITS.with(|count| count.set(count.get() + 1));
+            let contribution = result.contribution(site, has_membership)?;
+            if contribution.uncertain {
+                retirement.record(&site.scope, site.node, None);
+            }
+            if let Some(requirement) = contribution.retirement {
+                retirement.record(&site.scope, site.node, Some(requirement));
+            }
+            if let Some(requirement) = contribution.reservation {
+                let peak = match requirement.lifetime {
+                    WorkspaceLifetime::SessionPersistent => &mut persistent,
+                    WorkspaceLifetime::StepScoped => &mut step,
+                };
+                super::bindings::merge_workspace_peak(peak, requirement);
+            }
+            if contribution.deferred {
+                pending_sites.push(WorkspaceSiteId(index));
             }
         }
         if results.next().is_some() {
@@ -1379,9 +1412,138 @@ impl WorkspaceCollectionSummary {
             persistent,
             step,
             retirement,
-            pending_sites,
+            pending_sites: Some(pending_sites),
         })
     }
+    fn try_patch(
+        base: &CollectedWorkspaceRequirements,
+        updates: &[WorkspaceSiteUpdate],
+        validity: &WorkspaceCollectionValidity,
+    ) -> Result<Option<Self>> {
+        let head = Self {
+            persistent: base.persistent,
+            step: base.step,
+            retirement: base.retirement,
+            pending_sites: None,
+        };
+        head.try_changes(updates.iter().map(|update| {
+            let site = base.dependencies.site(update.original);
+            let old = base.site_results[update.original.index()].contribution(site, true)?;
+            let new = update
+                .preparation
+                .contribution(site, validity.covers_site(update.candidate))?;
+            Ok((old, new))
+        }))
+    }
+
+    fn try_changes(
+        &self,
+        changes: impl IntoIterator<
+            Item = Result<(WorkspaceSiteContribution, WorkspaceSiteContribution)>,
+        >,
+    ) -> Result<Option<Self>> {
+        let mut reservation = [
+            WorkspacePeakChange::new(WorkspaceLifetime::SessionPersistent, self.persistent),
+            WorkspacePeakChange::new(WorkspaceLifetime::StepScoped, self.step),
+        ];
+        let mut retirement = [
+            WorkspacePeakChange::new(
+                WorkspaceLifetime::SessionPersistent,
+                self.retirement.persistent,
+            ),
+            WorkspacePeakChange::new(WorkspaceLifetime::StepScoped, self.retirement.step),
+        ];
+        for change in changes {
+            let (old, new) = change?;
+            if old.uncertain != new.uncertain || old.deferred != new.deferred {
+                return Ok(None);
+            }
+            for change in &mut reservation {
+                change.record(old.reservation, new.reservation);
+            }
+            for change in &mut retirement {
+                change.record(old.retirement, new.retirement);
+            }
+        }
+        if reservation
+            .iter()
+            .chain(&retirement)
+            .any(WorkspacePeakChange::may_fall)
+        {
+            return Ok(None);
+        }
+        let [persistent, step] = reservation.map(WorkspacePeakChange::finish);
+        let [retained_persistent, retained_step] = retirement.map(WorkspacePeakChange::finish);
+        Ok(Some(Self {
+            persistent,
+            step,
+            retirement: WorkspaceRetirementPlan {
+                persistent: retained_persistent,
+                step: retained_step,
+                uncertainty: self.retirement.uncertainty,
+            },
+            pending_sites: None,
+        }))
+    }
+}
+
+/// Removal is safe without a full fold only when every touched old maximum
+/// is covered by a new contribution in the same lifetime and peak category.
+struct WorkspacePeakChange {
+    lifetime: WorkspaceLifetime,
+    base: WorkspaceRequirement,
+    additions: Option<WorkspaceRequirement>,
+    minimum_removed: bool,
+    preferred_removed: bool,
+    alignment_removed: bool,
+}
+impl WorkspacePeakChange {
+    fn new(lifetime: WorkspaceLifetime, base: WorkspaceRequirement) -> Self {
+        Self {
+            lifetime,
+            base,
+            additions: None,
+            minimum_removed: false,
+            preferred_removed: false,
+            alignment_removed: false,
+        }
+    }
+    fn record(&mut self, old: Option<WorkspaceRequirement>, new: Option<WorkspaceRequirement>) {
+        if let Some(old) = old.filter(|requirement| requirement.lifetime == self.lifetime) {
+            self.minimum_removed |= old.capacity.minimum() > 0
+                && old.capacity.minimum() == self.base.capacity.minimum();
+            self.preferred_removed |= old.capacity.preferred() > 0
+                && old.capacity.preferred() == self.base.capacity.preferred();
+            self.alignment_removed |= old.alignment > 1 && old.alignment == self.base.alignment;
+        }
+        if let Some(new) = new.filter(|requirement| requirement.lifetime == self.lifetime) {
+            if let Some(peak) = &mut self.additions {
+                super::bindings::merge_workspace_peak(peak, new);
+            } else {
+                self.additions = Some(new);
+            }
+        }
+    }
+    fn may_fall(&self) -> bool {
+        let coverage = self.additions.unwrap_or(WorkspaceRequirement::NONE);
+        (self.minimum_removed && coverage.capacity.minimum() < self.base.capacity.minimum())
+            || (self.preferred_removed
+                && coverage.capacity.preferred() < self.base.capacity.preferred())
+            || (self.alignment_removed && coverage.alignment < self.base.alignment)
+    }
+    fn finish(mut self) -> WorkspaceRequirement {
+        if let Some(additions) = self.additions {
+            super::bindings::merge_workspace_peak(&mut self.base, additions);
+        }
+        self.base
+    }
+}
+
+#[cfg(test)]
+std::thread_local! { static WORKSPACE_SUMMARY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn workspace_summary_visits_for_test() -> usize {
+    WORKSPACE_SUMMARY_VISITS.with(std::cell::Cell::get)
 }
 
 pub(super) struct WorkspaceSiteUpdate {
@@ -1411,6 +1573,7 @@ impl WorkspaceCollectionPatch {
                 .any(|pair| pair[0].original >= pair[1].original)
             || updates.iter().enumerate().any(|(index, update)| {
                 update.candidate.index() != index
+                    || update.key.is_some() != validity.covers_site(update.candidate)
                     || update.original.index() >= base.collected.site_results.len()
                     || base.collected.dependencies.site(update.original)
                         != dependencies.site(update.candidate)
@@ -1420,28 +1583,34 @@ impl WorkspaceCollectionPatch {
         {
             return Err(SessionError::Internal("workspace patch has invalid instances or non-unique site identities; rebuild preparation before committing metadata".into()));
         }
-        let mut pending = updates.iter().peekable();
-        let views = base
-            .collected
-            .site_results
-            .iter()
-            .enumerate()
-            .map(|(index, old)| {
-                if pending
-                    .peek()
-                    .is_some_and(|update| update.original.index() == index)
-                {
-                    let update = pending.next().unwrap();
-                    (&update.preparation, validity.covers_site(update.candidate))
-                } else {
-                    (
-                        old,
-                        base.collected.validity.covers_site(WorkspaceSiteId(index)),
-                    )
-                }
-            });
-        let summary =
-            WorkspaceCollectionSummary::from_views(&base.collected.dependencies.sites, views)?;
+        base.collected.validity.validate_unchanged(&updates)?;
+        let summary = if let Some(summary) =
+            WorkspaceCollectionSummary::try_patch(&base.collected, &updates, &validity)?
+        {
+            summary
+        } else {
+            let mut pending = updates.iter().peekable();
+            let views = base
+                .collected
+                .site_results
+                .iter()
+                .enumerate()
+                .map(|(index, old)| {
+                    if pending
+                        .peek()
+                        .is_some_and(|update| update.original.index() == index)
+                    {
+                        let update = pending.next().unwrap();
+                        (&update.preparation, validity.covers_site(update.candidate))
+                    } else {
+                        (
+                            old,
+                            base.collected.validity.covers_site(WorkspaceSiteId(index)),
+                        )
+                    }
+                });
+            WorkspaceCollectionSummary::from_views(&base.collected.dependencies.sites, views)?
+        };
         Ok(Self {
             base,
             updates,
@@ -2342,6 +2511,197 @@ mod workspace_dependency_patch_tests {
         assert_eq!(
             dirty,
             sites.iter().copied().skip(1).step_by(2).collect::<Vec<_>>()
+        );
+    }
+    fn ready(
+        minimum: u64,
+        preferred: u64,
+        alignment: usize,
+        lifetime: WorkspaceLifetime,
+        evidence: WorkspaceBoundEvidence,
+    ) -> WorkspaceSitePreparation {
+        WorkspaceSitePreparation::Ready {
+            requirement: WorkspaceRequirement {
+                capacity: onnx_runtime_ep_api::CapacityRange::new(minimum, preferred).unwrap(),
+                alignment,
+                lifetime,
+            },
+            evidence,
+        }
+    }
+    fn deferred(reason: &str) -> WorkspaceSitePreparation {
+        WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+            &[],
+            NodeId(0),
+            reason.into(),
+        )])
+    }
+    fn check_summary_case(
+        old: Vec<WorkspaceSitePreparation>,
+        new: Vec<WorkspaceSitePreparation>,
+        changed: &[usize],
+        expected_fast: bool,
+    ) {
+        assert_eq!(old.len(), new.len());
+        let mut recorder = WorkspaceDependencyRecorder::default();
+        for (index, (old, new)) in old.iter().zip(&new).enumerate() {
+            let temporary = |result: &WorkspaceSitePreparation| {
+                matches!(
+                    result,
+                    WorkspaceSitePreparation::Ready {
+                        evidence: WorkspaceBoundEvidence::Temporary,
+                        ..
+                    }
+                )
+            };
+            let node = NodeId(index as u32);
+            if temporary(old) || temporary(new) {
+                recorder.begin_site(WorkspaceSiteRegistration::Nested {
+                    scope: &[(NodeId(0), onnx_runtime_ir::GraphAttribute::from("nested"))],
+                    node,
+                });
+            } else {
+                recorder.begin_site(WorkspaceSiteRegistration::Root {
+                    plan_index: index,
+                    node,
+                });
+            }
+        }
+        let dependencies = recorder.finish();
+        // This is an algebra oracle, not a published certificate or admission.
+        let base = WorkspaceCollectionSummary::from_views(
+            &dependencies.sites,
+            old.iter().map(|result| (result, true)),
+        )
+        .unwrap();
+        let oracle = WorkspaceCollectionSummary::from_views(
+            &dependencies.sites,
+            new.iter().map(|result| (result, true)),
+        )
+        .unwrap();
+        let fast = base
+            .try_changes(changed.iter().map(|index| {
+                let site = dependencies.site(WorkspaceSiteId(*index));
+                Ok((
+                    old[*index].contribution(site, true)?,
+                    new[*index].contribution(site, true)?,
+                ))
+            }))
+            .unwrap();
+        assert_eq!(fast.is_some(), expected_fast);
+        if let Some(fast) = fast {
+            assert_eq!(fast.persistent, oracle.persistent);
+            assert_eq!(fast.step, oracle.step);
+            for lifetime in [
+                WorkspaceLifetime::SessionPersistent,
+                WorkspaceLifetime::StepScoped,
+            ] {
+                for node in (0..old.len())
+                    .map(|index| Some(NodeId(index as u32)))
+                    .chain([None])
+                {
+                    let normalize = |floor| match floor {
+                        onnx_runtime_ep_api::WorkspaceTightFloor::Known(bound) => (true, bound),
+                        onnx_runtime_ep_api::WorkspaceTightFloor::Retained(bound) => (false, bound),
+                        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved => {
+                            panic!("summary floors retain their known lower bound")
+                        }
+                    };
+                    assert_eq!(
+                        normalize(fast.retirement.floor(node, lifetime)),
+                        normalize(oracle.retirement.floor(node, lifetime))
+                    );
+                }
+            }
+            assert_eq!(
+                fast.pending_sites.as_ref().or(base.pending_sites.as_ref()),
+                oracle.pending_sites.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_summary_matches_full_fold_across_independent_peak_facets() {
+        use WorkspaceBoundEvidence::{Bounded, Exact, Temporary};
+        use WorkspaceLifetime::{SessionPersistent as P, StepScoped as S};
+        check_summary_case(vec![], vec![], &[], true);
+        check_summary_case(
+            vec![ready(16, 32, 8, S, Exact)],
+            vec![ready(24, 64, 16, S, Exact)],
+            &[0],
+            true,
+        );
+        check_summary_case(
+            vec![ready(64, 128, 64, S, Exact), ready(16, 32, 8, S, Exact)],
+            vec![ready(64, 128, 64, S, Exact), ready(8, 16, 4, S, Exact)],
+            &[1],
+            true,
+        );
+        check_summary_case(
+            vec![ready(64, 128, 64, S, Exact), ready(16, 32, 8, S, Exact)],
+            vec![ready(32, 64, 32, S, Exact), ready(16, 32, 8, S, Exact)],
+            &[0],
+            false,
+        );
+        check_summary_case(
+            vec![ready(64, 128, 64, S, Exact), ready(64, 128, 64, S, Exact)],
+            vec![ready(32, 64, 32, S, Exact), ready(64, 128, 64, S, Exact)],
+            &[0],
+            false,
+        );
+        check_summary_case(
+            vec![ready(64, 128, 16, S, Exact), ready(32, 256, 64, S, Exact)],
+            vec![ready(64, 256, 16, S, Exact), ready(16, 32, 64, S, Exact)],
+            &[0, 1],
+            true,
+        );
+        check_summary_case(
+            vec![ready(64, 128, 8, S, Exact), ready(16, 32, 8, P, Exact)],
+            vec![ready(128, 256, 8, P, Exact), ready(16, 32, 8, P, Exact)],
+            &[0],
+            false,
+        );
+        check_summary_case(
+            vec![
+                ready(64, 64, 8, S, Temporary),
+                ready(128, 128, 8, S, Bounded),
+            ],
+            vec![
+                ready(256, 256, 8, S, Bounded),
+                ready(128, 128, 8, S, Bounded),
+            ],
+            &[0],
+            false,
+        );
+        check_summary_case(
+            vec![ready(64, 64, 8, S, Bounded), ready(32, 32, 8, S, Exact)],
+            vec![ready(64, 64, 8, S, Exact), ready(128, 128, 8, S, Bounded)],
+            &[0, 1],
+            false,
+        );
+        check_summary_case(
+            vec![deferred("old reason"), ready(16, 32, 8, S, Exact)],
+            vec![deferred("new reason"), ready(16, 32, 8, S, Exact)],
+            &[0],
+            true,
+        );
+        check_summary_case(
+            vec![ready(0, 0, 64, S, Exact), ready(8, 8, 8, S, Exact)],
+            vec![ready(0, 0, 32, S, Exact), ready(8, 8, 8, S, Exact)],
+            &[0],
+            false,
+        );
+        check_summary_case(
+            vec![ready(0, 0, 1, P, Exact)],
+            vec![ready(0, 0, 1, S, Exact)],
+            &[0],
+            true,
+        );
+        check_summary_case(
+            vec![ready(8, 128, 8, S, Exact), ready(16, 32, 8, S, Exact)],
+            vec![ready(8, 64, 8, S, Exact), ready(16, 32, 8, S, Exact)],
+            &[0],
+            false,
         );
     }
 }
