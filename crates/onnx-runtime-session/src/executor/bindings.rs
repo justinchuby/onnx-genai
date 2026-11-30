@@ -101,43 +101,60 @@ pub(super) fn workspace_planning_for_node(
     }
 }
 
-pub(super) fn collect_workspace_node_locations(
+/// Build-time capability inventory. A boundary keeps one real Metadata-site
+/// witness, not a certificate for that site or its enclosing child program.
+pub(super) struct WorkspaceInventory {
+    pub(super) node_locations: Vec<String>,
+    pub(super) child_boundaries: Vec<WorkspaceSite>,
+}
+
+pub(super) fn collect_workspace_inventory(
     ep: &dyn ExecutionProvider,
     graph: &Graph,
     plan: &[NodePlan],
-) -> Result<Vec<String>> {
+) -> Result<WorkspaceInventory> {
     fn collect(
         ep: &dyn ExecutionProvider,
         root: &Graph,
         graph: &Graph,
-        scope: &str,
+        scope: &mut Vec<(NodeId, onnx_runtime_ir::GraphAttribute)>,
         out: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<WorkspaceSite>> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
+        let mut witness = None;
+        let prefix = scope
+            .iter()
+            .map(|(id, attribute)| format!("node#{}/{attribute}/", id.0))
+            .collect::<String>();
         for (id, node) in graph.nodes.iter() {
             if workspace_planning_for_node(ep, graph, node, claims.contains(id), root)
                 == onnx_runtime_ep_api::WorkspacePlanning::Metadata
             {
                 out.push(format!(
-                    "{scope}node#{} '{}::{}'",
+                    "{prefix}node#{} '{}::{}'",
                     id.0, node.domain, node.op_type
                 ));
+                witness.get_or_insert_with(|| WorkspaceSite {
+                    scope: scope.clone(),
+                    node: id,
+                });
             }
         }
-        for ((id, attribute), child) in &graph.subgraphs {
+        let mut children = graph.subgraphs.iter().collect::<Vec<_>>();
+        children.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for ((id, attribute), child) in children {
             if !claims.contains(*id) {
-                collect(
-                    ep,
-                    root,
-                    child,
-                    &format!("{scope}node#{}/{attribute}/", id.0),
-                    out,
-                )?;
+                scope.push((*id, attribute.clone()));
+                let child_witness = collect(ep, root, child, scope, out)?;
+                scope.pop();
+                if witness.is_none() {
+                    witness = child_witness;
+                }
             }
         }
-        Ok(())
+        Ok(witness)
     }
-    let mut locations = plan
+    let mut node_locations = plan
         .iter()
         .filter(|node| node.workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::Metadata)
         .map(|node| {
@@ -145,21 +162,28 @@ pub(super) fn collect_workspace_node_locations(
             format!("node#{} '{}::{}'", node.node_id.0, op.domain, op.op_type)
         })
         .collect::<Vec<_>>();
-    for ((owner, attribute), child) in &graph.subgraphs {
+    let mut child_boundaries = Vec::new();
+    let mut children = graph.subgraphs.iter().collect::<Vec<_>>();
+    children.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for ((owner, attribute), child) in children {
         if !plan
             .iter()
             .any(|node| node.node_id == *owner && node.graph_kernel)
-        {
-            collect(
+            && let Some(witness) = collect(
                 ep,
                 graph,
                 child,
-                &format!("node#{}/{attribute}/", owner.0),
-                &mut locations,
-            )?;
+                &mut vec![(*owner, attribute.clone())],
+                &mut node_locations,
+            )?
+        {
+            child_boundaries.push(witness);
         }
     }
-    Ok(locations)
+    Ok(WorkspaceInventory {
+        node_locations,
+        child_boundaries,
+    })
 }
 
 /// The justification for an upper bound applied to an otherwise-unresolved
@@ -1022,27 +1046,45 @@ impl Executor {
                 &mut validity,
             )?);
         }
-        let child_graphs = self
-            .graph
-            .subgraphs
-            .iter()
-            .filter(|((owner, _), _)| {
-                !self
-                    .plan
-                    .iter()
-                    .any(|node| node.node_id == *owner && node.graph_kernel)
-            })
-            .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
-            .collect::<Vec<_>>();
-        for (scope, child) in child_graphs {
-            self.collect_nested_workspace_requirement(
-                child,
-                symbols,
-                &scope,
-                &reads,
-                &mut site_results,
-                policy,
-            )?;
+        if policy == WorkspaceCollectionPolicy::ExecutionExact {
+            // The build inventory already classified every reachable child.
+            // A single unconditional unknown per relevant boundary prevents
+            // parent retirement; actual child executors collect their own
+            // bindings and instances. No provider queries or leaf scans here.
+            for witness in &self.workspace_child_boundaries {
+                reads
+                    .borrow_mut()
+                    .begin_site(WorkspaceSiteRegistration::Nested {
+                        scope: &witness.scope,
+                        node: witness.node,
+                    });
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
+                    &witness.scope, witness.node,
+                    "witnesses an unresolved child boundary; collect metadata in the actually selected child executor after formal/capture binding".into(),
+                )]));
+            }
+        } else {
+            let child_graphs = self
+                .graph
+                .subgraphs
+                .iter()
+                .filter(|((owner, _), _)| {
+                    !self
+                        .plan
+                        .iter()
+                        .any(|node| node.node_id == *owner && node.graph_kernel)
+                })
+                .map(|((owner, attribute), child)| (vec![(*owner, attribute.clone())], child))
+                .collect::<Vec<_>>();
+            for (scope, child) in child_graphs {
+                self.collect_nested_workspace_requirement(
+                    child,
+                    symbols,
+                    &scope,
+                    &reads,
+                    &mut site_results,
+                )?;
+            }
         }
 
         CollectedWorkspaceRequirements::from_sites(
@@ -1355,7 +1397,6 @@ impl Executor {
         scope: &[(NodeId, onnx_runtime_ir::GraphAttribute)],
         reads: &std::cell::RefCell<WorkspaceDependencyRecorder>,
         site_results: &mut Vec<WorkspaceSitePreparation>,
-        policy: WorkspaceCollectionPolicy,
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
@@ -1374,13 +1415,6 @@ impl Executor {
                     node: node_id,
                 },
             );
-            if policy == WorkspaceCollectionPolicy::ExecutionExact {
-                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(
-                    scope, node_id,
-                    format!("('{}::{}') requires metadata from the actually selected child executor after formal/capture binding", node.domain, node.op_type),
-                )]));
-                continue;
-            }
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node_id).into_iter().flatten().copied())
             } else {
@@ -1485,7 +1519,6 @@ impl Executor {
                 &child_scope,
                 reads,
                 site_results,
-                policy,
             )?;
         }
         Ok(())

@@ -788,6 +788,9 @@ pub(crate) struct Executor {
     pub(super) workspace_collection_memo: Option<Arc<WorkspaceCollectionMemo>>,
     pub(super) workspace_refresh: WorkspaceRefreshFrontier,
     pub(super) workspace_node_locations: Vec<String>,
+    /// One real Metadata-site witness per unclaimed direct child boundary.
+    /// Used only as an unresolved marker, never a shape or retirement proof.
+    pub(super) workspace_child_boundaries: Vec<WorkspaceSite>,
 }
 
 /// Structural identity is independent of diagnostic wording and distinguishes
