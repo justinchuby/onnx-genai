@@ -37,7 +37,24 @@
         "reasoning_defaults_cli",
         "native_parallel_cli",
         "native_parallel_auto",
-        "browser_official_audio_upload"
+        "browser_official_audio_upload",
+        "startup_constraint_cli",
+        "startup_constraint_files",
+        "startup_constraint_short_file",
+        "startup_constraint_invalid",
+        "startup_constraint_schema_precedence",
+        "startup_constraint_user_grammar",
+        "startup_constraint_native_empty",
+        "startup_constraint_native_null",
+        "startup_constraint_transports",
+        "startup_constraint_captured_files",
+        "startup_constraint_non_utf8_paths",
+        "startup_constraint_eager_occurrences",
+        "startup_constraint_grammar_callback",
+        "startup_constraint_native_format",
+        "startup_constraint_trusted_owner",
+        "startup_constraint_error_context",
+        "startup_constraint_deferred_origin"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
@@ -5330,6 +5347,253 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "startup_constraint_cli": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_output_constraint_last_option_wins_and_validates",
+      "execution_contract": "CLI parser/configuration only",
+      "assertions": "All sixteen ordered pairs of the four options, including repeats of the same flag, select the last value through the real server configuration builder; malformed schema rejects before bind.",
+      "source_markers": [
+        "startup_output_constraint_last_option_wins_and_validates"
+      ]
+    },
+    "startup_constraint_files": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_files_are_bounded_utf8_and_report_paths",
+      "execution_contract": "Bounded local file loading; no model execution",
+      "assertions": "Readable schema file succeeds; malformed grammar/schema, missing/non-UTF8/oversized files report the flag and source path.",
+      "source_markers": [
+        "startup_constraint_files_are_bounded_utf8_and_report_paths"
+      ]
+    },
+    "startup_constraint_short_file": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_schema_file_short_option_is_normalized_before_clap",
+      "execution_contract": "CLI argument normalization only",
+      "assertions": "Upstream -jf spelling resolves to --json-schema-file before clap parsing.",
+      "source_markers": [
+        "startup_schema_file_short_option_is_normalized_before_clap"
+      ]
+    },
+    "startup_constraint_invalid": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_constraints_reject_impossible_or_malformed_documents",
+      "execution_contract": "Startup constraint compiler validation; no model execution",
+      "assertions": "Impossible/malformed schema and malformed GBNF reject actionably.",
+      "source_markers": [
+        "startup_constraints_reject_impossible_or_malformed_documents"
+      ]
+    },
+    "startup_constraint_schema_precedence": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_schema_obeys_explicit_request_and_tool_precedence",
+      "execution_contract": "Raw request lowering; no model execution",
+      "assertions": "Schema fallback preserves explicit response_format presence, nonempty grammar/schema and active tools; tool_choice:none permits fallback.",
+      "source_markers": [
+        "startup_schema_obeys_explicit_request_and_tool_precedence"
+      ]
+    },
+    "startup_constraint_user_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_user_grammar_survives_empty_grammar_and_plain_text_requests",
+      "execution_contract": "Raw request lowering; no model execution",
+      "assertions": "User grammar survives empty grammar and text/null response formats; malformed request values remain visible to validation.",
+      "source_markers": [
+        "startup_user_grammar_survives_empty_grammar_and_plain_text_requests"
+      ]
+    },
+    "startup_constraint_native_empty": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::native_empty_grammar_retains_startup_constraint_and_ignores_request_schema",
+      "execution_contract": "Native parameter selection only; no model execution",
+      "assertions": "Empty native grammar preserves startup grammar/schema and takes precedence over a request schema.",
+      "source_markers": [
+        "native_empty_grammar_retains_startup_constraint_and_ignores_request_schema"
+      ]
+    },
+    "startup_constraint_native_null": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_null_schema_selects_any_object_even_without_a_default",
+      "execution_contract": "Native parameter selection only; no model execution",
+      "assertions": "Explicit native null schema selects any JSON object, with and without an operator default.",
+      "source_markers": [
+        "startup_native_null_schema_selects_any_object_even_without_a_default"
+      ]
+    },
+    "startup_constraint_transports": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::startup_schema_flows_through_protocol_translation_and_text_overrides_it",
+      "execution_contract": "Responses/Anthropic request translation; no model execution",
+      "assertions": "Translated requests inherit schema while Responses text.format:text opts out.",
+      "source_markers": [
+        "startup_schema_flows_through_protocol_translation_and_text_overrides_it"
+      ]
+    },
+    "startup_constraint_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::llama_compat::startup_schema_constrains_real_generation_and_explicit_requests_override_it",
+      "execution_contract": "Real tiny ONNX fixture through the default Native backend and in-process HTTP; a matching fresh revision-bound execution receipt is required",
+      "assertions": "Five protocols exercise startup schema, explicit schema override, native-versus-chat null semantics and byte-exact SSE under opposing logits; raw grammar presence wins over even an impossible schema with and without operator defaults; props reports the resolved schema.",
+      "source_markers": [
+        "startup_schema_constrains_real_generation_and_explicit_requests_override_it"
+      ]
+    },
+    "startup_constraint_native_presence": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_grammar_presence_ignores_schema_with_and_without_defaults",
+      "execution_contract": "Native request lowering only; no model execution",
+      "assertions": "Grammar field presence ignores the competing schema for empty/null/nonempty grammar, with and without an operator default; empty grammar inherits the operator constraint.",
+      "source_markers": [
+        "startup_native_grammar_presence_ignores_schema_with_and_without_defaults"
+      ]
+    },
+    "startup_constraint_captured_files": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_file_payload_is_captured_at_parse_without_reopening",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Parsed file content is immutable after modification/deletion; server configuration never reopens a captured file.",
+      "source_markers": [
+        "startup_constraint_file_payload_is_captured_at_parse_without_reopening"
+      ]
+    },
+    "startup_constraint_non_utf8_paths": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_file_parser_preserves_non_utf8_paths",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Unix non-UTF8 argument bytes reach the contextual file reader rather than being rejected as UTF-8 CLI arguments. Linux additionally loads a real non-UTF8-named file; that successful-file branch requires Linux execution and is not established by macOS results.",
+      "source_markers": [
+        "startup_constraint_file_parser_preserves_non_utf8_paths"
+      ]
+    },
+    "startup_constraint_eager_occurrences": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_invalid_occurrences_fail_before_later_overrides_in_every_position",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Each JSON Schema occurrence is compiled and each file is read before later overrides, including early, middle and final invalid values.",
+      "source_markers": [
+        "startup_invalid_occurrences_fail_before_later_overrides_in_every_position"
+      ]
+    },
+    "startup_constraint_grammar_callback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Malformed captured GBNF may be replaced by a later valid option; only the final selected grammar compiles, with retained source path.",
+      "source_markers": [
+        "startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is"
+      ]
+    },
+    "startup_constraint_native_format": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_response_format_does_not_override_selected_operator_constraint",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Raw response_format cannot replace a selected native startup constraint; without an operator default the existing extension remains available.",
+      "source_markers": [
+        "startup_native_response_format_does_not_override_selected_operator_constraint"
+      ]
+    },
+    "startup_constraint_trusted_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_default_owner_cannot_be_supplied_by_request_json",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Client JSON cannot forge internal selected-constraint ownership or its source origin.",
+      "source_markers": [
+        "startup_default_owner_cannot_be_supplied_by_request_json"
+      ]
+    },
+    "startup_constraint_error_context": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/mod.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::overload_tests::startup_constraint_context_preserves_error_class_and_retry_once",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Selected startup context is appended once while status, error class and retry information remain unchanged.",
+      "source_markers": [
+        "startup_constraint_context_preserves_error_class_and_retry_once"
+      ]
+    },
+    "startup_constraint_deferred_origin": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::llama_compat::startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Actual Native CPU requests on five protocols retain deleted-file origin for deferred grammar failure before SSE; explicit valid overrides retry successfully.",
+      "source_markers": [
+        "startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry"
+      ]
     }
   },
   "routes": [
@@ -5506,7 +5770,8 @@
         "reasoning_defaults_ort_http",
         "reasoning_defaults_native_http",
         "native_parallel_props_total_slots",
-        "model_props_source_path"
+        "model_props_source_path",
+        "startup_constraint_native_http"
       ],
       "assertions": "Admitted metadata, no-load polling and health aliases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -5673,7 +5938,9 @@
         "progress",
         "sampling",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "startup_constraint_native_http",
+        "startup_constraint_native_presence"
       ],
       "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -6050,7 +6317,8 @@
         "audio_codec_native_http",
         "audio_opus_mp3_native_http",
         "audio_invalid_native_http",
-        "browser_official_audio_upload"
+        "browser_official_audio_upload",
+        "startup_constraint_native_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -6091,7 +6359,9 @@
         "legacy_completion",
         "sampling",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "startup_constraint_native_http",
+        "startup_constraint_native_presence"
       ],
       "assertions": "Mixed prompt batches, result indices, usage and real sampling. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -6128,7 +6398,8 @@
         "native_stream_named_callback_error",
         "native_stream_cold_reset",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "startup_constraint_native_http"
       ],
       "assertions": "Actual buffered/streamed generation, usage and Anthropic error envelopes. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
@@ -6191,7 +6462,8 @@
         "native_stream_named_callback_error",
         "native_stream_cold_reset",
         "reasoning_defaults_ort_http",
-        "reasoning_defaults_native_http"
+        "reasoning_defaults_native_http",
+        "startup_constraint_native_http"
       ],
       "assertions": "Buffered/typed streamed Native text, usage and malformed-input aliases; shared tool transaction. Canonical route has dedicated Native tool/reasoning lifecycle, live-cancel and execution-error recovery cases. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
