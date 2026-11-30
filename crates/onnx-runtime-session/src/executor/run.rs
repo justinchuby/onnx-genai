@@ -214,11 +214,9 @@ impl Executor {
         self.ensure_provider_artifacts_ready(&resolved)?;
         // Compilation/finalization can retire a previously witnessed instance.
         // Refresh only after those mutations, before dispatch can consume a floor.
-        if !nested
-            && mode == RunMode::Eager
+        if mode == RunMode::Eager
             && self.has_workspace_metadata
             && self.overridable_inputs.is_empty()
-            && self.parent_workspace_policy.is_none()
             && !self.pin_workspace_lane
             && matches!(self.workspace_replacement(), WorkspaceReplacement::Allowed)
             && self.ep.synchronous_host_workspace().is_some()
@@ -235,7 +233,7 @@ impl Executor {
                 )?;
             }
         } else if self.workspace_collection_memo.is_some() {
-            // Preserve existing proof classification for capture and borrowed lanes.
+            // Preserve existing proof classification for captured/pinned lanes.
             self.update_workspace_refresh_frontier(
                 &bindings,
                 external,

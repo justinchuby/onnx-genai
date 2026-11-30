@@ -1709,3 +1709,159 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
         }
     }
 }
+
+#[test]
+fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_parent() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for initial_bytes in [8, 128] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                256,
+                0,
+            )),
+            claims: Default::default(),
+            returns: Default::default(),
+        })));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            unknown_later: false,
+            preference: None,
+            upgrade_calls: Default::default(),
+            executed_bytes: Default::default(),
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let queries = Arc::new(AtomicUsize::new(0));
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: queries.clone(),
+            workspace_calls: Default::default(),
+        });
+        let mut body = Graph::new();
+        let captured = body.create_named_value("input", DataType::Float32, static_shape([4]));
+        let middle = body.create_named_value("middle", DataType::Float32, static_shape([4]));
+        let result = body.create_named_value("result", DataType::Float32, static_shape([4]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(captured)],
+            vec![middle],
+        ));
+        body.insert_node(Node::new(
+            NodeId(1),
+            "Identity",
+            vec![Some(middle)],
+            vec![result],
+        ));
+        body.add_output(result);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        graph.add_input(condition);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![output],
+        ));
+        graph
+            .subgraphs
+            .insert((NodeId(0), "then_branch".into()), body.clone());
+        graph
+            .subgraphs
+            .insert((NodeId(0), "else_branch".into()), body);
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        assert!(
+            !executor.has_workspace_metadata,
+            "the enclosing If has no leaf metadata site"
+        );
+        let allocation = ep
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(initial_bytes),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        executor.workspaces.active_mut().step = Some(PreparedWorkspace::from_buffer(allocation));
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+        let inputs = [("input", &input), ("condition", &condition)];
+        let result = executor.run(&inputs);
+        assert!(
+            executor.workspace_collection_memo.is_none(),
+            "child facts do not certify the enclosing graph"
+        );
+        assert_eq!(
+            executor.subgraph_execs.len(),
+            1,
+            "the unselected branch is never built or queried"
+        );
+        let child = &executor.subgraph_execs[&(NodeId(0), "then_branch".into())].compiled[0].exec;
+        assert!(
+            child.workspace_collection_memo.is_some(),
+            "proof belongs to the actually selected child executor cache"
+        );
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "only the selected child's two compiled kernels are queried"
+        );
+        if initial_bytes == 128 {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("160"), "{error}");
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(128, None)],
+                "an unknown parent cannot grant Tight even when the child resolves its own scope"
+            );
+            assert!(state.cached.lock().unwrap().is_none());
+        } else {
+            assert_eq!(result.unwrap()[0].to_vec_f32(), [3., 4., 5., 6.]);
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(64, None)],
+                "later-child minimum is restored before the first cold weight request"
+            );
+            let callbacks = books.callbacks();
+            for _ in 0..8 {
+                assert_eq!(
+                    executor.run(&inputs).unwrap()[0].to_vec_f32(),
+                    [3., 4., 5., 6.]
+                );
+            }
+            assert_eq!(queries.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                books.callbacks(),
+                callbacks,
+                "warm child metadata and loans do not negotiate quota"
+            );
+        }
+        drop(executor);
+        drop(ep);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}

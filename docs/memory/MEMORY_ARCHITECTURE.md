@@ -577,10 +577,10 @@ do not issue quota calls. The 65-node regression also verifies zero full-summary
 visits for covered growth and a full fold for decreases; this is a traversal
 measurement, not a latency or RSS benchmark. Nested changes and context/configuration changes still use full cold
 collection; temporary nested estimates never gain retirement permission.
-Root Eager Runs with synchronous Host workspace support now publish metadata
+Eager Runs with synchronous Host workspace support now publish metadata
 without requiring explicit prepare. The build-time root Metadata-site gate keeps
-graphs without such sites off the additional context path. Borrowed lanes,
-pinned/captured execution and overridable initializer inputs do not automatically
+graphs without such sites off the additional context path. Pinned/captured
+execution and overridable initializer inputs do not automatically
 collect; the latter still lacks a reusable override-fact certificate. After
 initial compilation, collection runs before artifact-use acquisition. A new
 candidate can register producers, so finalization is checked again before use.
@@ -597,8 +597,17 @@ stability. These counters do not establish inference latency or RSS gains.
 
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
-lane retirement permission even when their metadata query returned Ready. A
-future certificate must be tied to the actual child execution cache instance;
+lane retirement permission even when their metadata query returned Ready. The actually selected child executor now also collects metadata after binding
+formal/captured inputs, using its own retained compiled entries. Its local
+summary protects later child minima before cold weight admission. Borrowed-scope
+combination still downgrades to Retained, so a resolved child cannot authorize
+retiring an unknown parent lane. These local certificates do not certify the
+parent graph or an unselected branch. An actual If regression checks that an
+8-byte parent lane grows to the later child minimum of 64 before the first
+160-byte weight request, while a 128-byte parent lane under a 256-byte budget
+refuses those weights without Tight. Warm child Runs query no additional
+metadata or quota. Loop/Scan signature changes and cache eviction require
+further coverage before promoting child results into parent certificates;
 matching a shape/key across recompilation is insufficient under the fixed-kernel
 workspace contract.
 
