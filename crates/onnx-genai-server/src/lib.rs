@@ -62,6 +62,7 @@ pub mod runtime_args;
 mod session;
 mod slot_storage;
 mod slots;
+mod speculation;
 mod speech;
 mod sse;
 mod state;

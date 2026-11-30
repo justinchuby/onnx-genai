@@ -114,6 +114,7 @@ impl Engine {
                 id,
                 NativeSessionState {
                     tokens: history.clone(),
+                    ngram_map: None,
                     last_access: stamp,
                     generation: 1,
                     poison: None,
@@ -161,6 +162,7 @@ impl Engine {
             && let Some(state) = self.native_sessions.get_mut(&id)
         {
             state.tokens.clear();
+            state.ngram_map = None;
             state.generation = generation.expect("existing default generation was preflighted");
             state.poison = None;
         }

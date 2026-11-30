@@ -3404,7 +3404,7 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
             engine_config: EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
             ..ServerConfig::default()

@@ -4,6 +4,8 @@
 //! model-free prompt lookup. All sources feed the same target verification,
 //! longest-prefix acceptance, correction-token, and KV rewind path.
 
+pub(crate) mod ngram_map;
+
 use crate::logits_batch::{LogitsBatch, LogitsRow};
 
 use crate::TokenId;
@@ -1818,6 +1820,7 @@ impl Engine {
             SpeculativeMode::DraftModel => self.draft.is_some(),
             SpeculativeMode::PromptLookup { ngram, max_tokens } => ngram > 0 && max_tokens > 0,
             SpeculativeMode::NgramSimple(_) => true,
+            SpeculativeMode::NgramMap(_) => true,
             SpeculativeMode::Mtp(config) => {
                 self.mtp.as_ref().is_some_and(|mtp| mtp.config == config)
             }
@@ -2199,6 +2202,9 @@ impl Engine {
         let draft_width = match speculative_mode {
             SpeculativeMode::PromptLookup { max_tokens, .. } => *max_tokens,
             SpeculativeMode::NgramSimple(config) => config.size_m() + 1,
+            SpeculativeMode::NgramMap(config) => anyhow::bail!(
+                "{} requires the Native committed proposer; select --backend native or disable map speculation for the ORT reference path", config.kind().as_str()
+            ),
             SpeculativeMode::Mtp(_) => {
                 self.mtp
                     .as_ref()
@@ -2380,6 +2386,10 @@ impl Engine {
             SpeculativeMode::PromptLookup { ngram, max_tokens } => {
                 NgramProposer::new(*ngram, *max_tokens)?.propose(&proposer_context)?
             }
+            SpeculativeMode::NgramMap(config) => anyhow::bail!(
+                "{} cannot use the ORT proposer transaction; select --backend native or disable map speculation",
+                config.kind().as_str()
+            ),
             SpeculativeMode::NgramSimple(config) => {
                 let guaranteed = TokenId::try_from(argmax(&inputs.prediction.base_logits).context("ngram-simple target returned empty logits; export a nonempty target vocabulary")?).context("ngram-simple target ID exceeds u32")?;
                 let mut seeded = state.tokens.clone();
@@ -4278,6 +4288,7 @@ mod tests {
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
             SpeculativeMode::NgramSimple(_) => "ngram-simple",
+            SpeculativeMode::NgramMap(_) => "ngram-map",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "mtp");
@@ -4301,6 +4312,7 @@ mod tests {
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
             SpeculativeMode::NgramSimple(_) => "ngram-simple",
+            SpeculativeMode::NgramMap(_) => "ngram-map",
             SpeculativeMode::None => "none",
         };
         assert_eq!(selected, "eagle3");

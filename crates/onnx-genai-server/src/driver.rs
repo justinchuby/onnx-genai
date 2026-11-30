@@ -159,6 +159,8 @@ pub(crate) struct EngineDriver {
     /// startup. Facts about the document, not about which executor runs it.
     pub(crate) workflow_facts: WorkflowFacts,
     pub(crate) runtime_sampling: bool,
+    /// Exact mode resolved by the loaded owner, not inferred from CLI defaults.
+    pub(crate) speculation: crate::speculation::ResolvedSpeculation,
     pub(crate) reranking: Option<Arc<onnx_genai_metadata::task_profiles::RerankingContract>>,
     pub(crate) decision: Option<Arc<onnx_genai_metadata::decision::DecisionContract>>,
     pub(crate) transcription:
@@ -763,6 +765,7 @@ struct EngineWorkerReady {
     memory_accounting: Option<EngineMemoryAccounting>,
     workflow_facts: WorkflowFacts,
     runtime_sampling: bool,
+    speculation: crate::speculation::ResolvedSpeculation,
     reranking: Option<Arc<onnx_genai_metadata::task_profiles::RerankingContract>>,
     decision: Option<Arc<onnx_genai_metadata::decision::DecisionContract>>,
     transcription: Option<Arc<onnx_genai_metadata::transcription::TranscriptionContract>>,
@@ -904,6 +907,8 @@ fn prepare_engine_worker<DropProbe>(
     };
     let resource_snapshot = Arc::new(Mutex::new(Some(engine.resource_snapshot())));
     let runtime_sampling = engine.supports_runtime_sampling();
+    let speculation =
+        crate::speculation::ResolvedSpeculation::from_mode(engine.resolved_speculative_mode());
     #[cfg(feature = "native-backend")]
     let native_slot = crate::slots::NativeSlot::from_engine(&engine);
     #[cfg(not(feature = "native-backend"))]
@@ -918,6 +923,7 @@ fn prepare_engine_worker<DropProbe>(
         memory_accounting,
         workflow_facts,
         runtime_sampling,
+        speculation,
         reranking,
         decision,
         transcription,
@@ -978,6 +984,7 @@ impl EngineDriver {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
                 graph_components: 0,
@@ -1212,6 +1219,7 @@ impl EngineDriver {
                 || ready.batching.effective_max_batch != first_ready.batching.effective_max_batch
                 || ready.decision != first_ready.decision
                 || ready.reranking != first_ready.reranking
+                || ready.speculation != first_ready.speculation
                 || ready.workflow_facts.components != first_ready.workflow_facts.components
                 || ready.workflow_facts.graph_components
                     != first_ready.workflow_facts.graph_components
@@ -1258,6 +1266,7 @@ impl EngineDriver {
                 batching: first_ready.batching,
                 workflow_facts: first_ready.workflow_facts,
                 runtime_sampling: first_ready.runtime_sampling,
+                speculation: first_ready.speculation,
                 reranking: first_ready.reranking,
                 decision: first_ready.decision,
                 transcription: first_ready.transcription,
@@ -4456,6 +4465,7 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
                 graph_components: 0,
@@ -4957,6 +4967,7 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,
                 graph_components: 0,
@@ -5021,6 +5032,7 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
+            speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,
                 graph_components: 0,

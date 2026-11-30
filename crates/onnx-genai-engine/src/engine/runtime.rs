@@ -321,6 +321,7 @@ enum NativeOutputPhase {
 pub(crate) struct NativeTurnOutputAuthority {
     turn: std::rc::Rc<std::cell::Cell<NativeOutputPhase>>,
     physical_origin: std::sync::Arc<()>,
+    logical_identity: crate::native_decode::NativeLogicalStateIdentity,
 }
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeCommittedTurn {
@@ -329,6 +330,12 @@ pub(crate) struct NativeCommittedTurn {
 }
 #[cfg(feature = "native-backend")]
 impl NativeTurnOutputAuthority {
+    pub(crate) fn logical_identity(&self) -> crate::native_decode::NativeLogicalStateIdentity {
+        self.logical_identity
+    }
+    pub(crate) fn physical_origin(&self) -> &std::sync::Arc<()> {
+        &self.physical_origin
+    }
     pub(crate) fn ensure_native(
         &self,
         native: &crate::native_decode::NativeDecodeSession,
@@ -371,7 +378,7 @@ impl NativeTurnOutputAuthority {
 #[cfg(feature = "native-backend")]
 enum NativeBufferedExecution {
     Direct(Box<GenerateResult>),
-    Prepared(Box<crate::native_speculative::PreparedNativeBufferedGeneration>),
+    Speculative(Box<crate::native_speculative::PendingNativeBufferedGeneration>),
 }
 #[cfg(feature = "native-backend")]
 impl std::ops::Deref for NativeBufferedExecution {
@@ -379,7 +386,7 @@ impl std::ops::Deref for NativeBufferedExecution {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Direct(result) => result,
-            Self::Prepared(prepared) => prepared.result(),
+            Self::Speculative(prepared) => prepared.result(),
         }
     }
 }
@@ -388,17 +395,52 @@ impl std::ops::DerefMut for NativeBufferedExecution {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Direct(result) => result,
-            Self::Prepared(prepared) => prepared.result_mut(),
+            Self::Speculative(prepared) => prepared.result_mut(),
         }
     }
 }
 #[cfg(feature = "native-backend")]
 impl NativeBufferedExecution {
-    fn complete(self, committed: NativeCommittedTurn) -> anyhow::Result<GenerateResult> {
-        match self {
-            Self::Direct(result) => Ok(*result),
-            Self::Prepared(prepared) => (*prepared).complete(committed),
-        }
+    fn prepare_history(
+        self,
+        history: crate::TokenIds,
+    ) -> anyhow::Result<PreparedNativeBufferedExecution> {
+        let output = match self {
+            Self::Direct(result) => PreparedNativeBufferedOutput::Direct(result),
+            Self::Speculative(pending) => PreparedNativeBufferedOutput::Speculative(Box::new(
+                (*pending).prepare_history(&history)?,
+            )),
+        };
+        Ok(PreparedNativeBufferedExecution { output, history })
+    }
+}
+#[cfg(feature = "native-backend")]
+enum PreparedNativeBufferedOutput {
+    Direct(Box<GenerateResult>),
+    Speculative(Box<crate::native_speculative::PreparedNativeBufferedGeneration>),
+}
+#[cfg(feature = "native-backend")]
+struct PreparedNativeBufferedExecution {
+    output: PreparedNativeBufferedOutput,
+    history: crate::TokenIds,
+}
+#[cfg(feature = "native-backend")]
+impl PreparedNativeBufferedExecution {
+    fn complete(
+        self,
+        committed: NativeCommittedTurn,
+    ) -> anyhow::Result<(
+        GenerateResult,
+        crate::TokenIds,
+        Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+    )> {
+        let (result, map) = match self.output {
+            PreparedNativeBufferedOutput::Direct(result) => (*result, None),
+            PreparedNativeBufferedOutput::Speculative(prepared) => {
+                (*prepared).complete(committed)?
+            }
+        };
+        Ok((result, self.history, map))
     }
 }
 #[cfg(feature = "native-backend")]
@@ -565,6 +607,7 @@ impl NativeDecoderTurnParticipant {
             output_authority: NativeTurnOutputAuthority {
                 turn: std::rc::Rc::new(std::cell::Cell::new(NativeOutputPhase::Open)),
                 physical_origin: native.physical_output_origin().clone(),
+                logical_identity: identity,
             },
             session_id,
             identity,
@@ -971,6 +1014,7 @@ impl SessionStore for NativeSessions<'_> {
             .get_mut(&id)
             .expect("native session was preflighted before physical reset");
         state.tokens.clear();
+        state.ngram_map = None;
         state.last_access = last_access;
         state.generation = next_generation;
         state.poison = None;
@@ -1235,6 +1279,46 @@ impl Engine {
         Ok(chain)
     }
 
+    pub(crate) fn admit_ngram_map_request(&self, options: &GenerateOptions) -> anyhow::Result<()> {
+        admit_ngram_map_backend(
+            options
+                .speculative_mode
+                .as_ref()
+                .unwrap_or(&self.speculative_mode),
+            self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
+        )
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn prepare_native_map_execution(
+        &self,
+        config: crate::NgramMapConfig,
+        width: usize,
+        identity: crate::native_decode::NativeLogicalStateIdentity,
+        prompt: &[TokenId],
+        scope: crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::native_speculative::NativeSpeculativeExecution> {
+        let native = self.native_session.as_ref().context(
+            "n-gram map setup lost its admitted Native decoder; retain the physical participant until response completion")?;
+        let state = self.native_sessions.get(&identity.session_id).context(
+            "n-gram map setup lost its admitted logical session; retain its history owner until response completion")?;
+        let prior = state
+            .ngram_map
+            .as_ref()
+            .and_then(|map| map.matching_checkpoint(identity, native));
+        let history = self.admit_native_token_history(prompt, &[])?;
+        // A declared model/runtime capacity is stable across response budgets.
+        // With dynamic context, growth remains fallible and memory-governed;
+        // usize::MAX is an index bound, never an up-front allocation request.
+        let max_keys = self
+            .max_context_for_request(&GenerateOptions::default())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        crate::native_speculative::NativeSpeculativeExecution::ngram_map(
+            config, width, scope, max_keys, history, prior,
+        )
+    }
+
     pub fn effective_max_context(&self, options: &GenerateOptions) -> Option<usize> {
         self.max_context_for_request(options)
     }
@@ -1360,6 +1444,24 @@ impl Engine {
             // Speculation ON (implemented greedy prompt-lookup) → the native
             // speculative driver. Every other request stays on the untouched plain
             // M=1 fast path below, preserving the 762 tok/s non-regression guarantee.
+            // Resolve the map while no tokenizer/workflow/physical decoder
+            // field borrow is held. Retain its fallible result inside the
+            // existing turn-abort boundary rather than returning early.
+            let map_execution = match speculation_plan
+                .as_ref()
+                .map(|plan| (plan.kind, plan.width))
+            {
+                Some((NativeSpeculationKind::NgramMap(config), width)) => self
+                    .prepare_native_map_execution(
+                        config,
+                        width,
+                        turn.identity,
+                        &prompt_tokens,
+                        chain.allocation_scope().clone(),
+                    )
+                    .map(Some),
+                _ => Ok(None),
+            };
             // Borrowed before the mutable native-session borrows below.
             let tokenizer = self
                 .tokenizer
@@ -1380,11 +1482,12 @@ impl Engine {
                     block_runtime.expect("a speculation plan resolves a block body");
                 let mut stats = SpeculativeStats::default();
                 let result = (|| {
+                    let map_execution = map_execution?;
                     let native_session = self
                         .native_session
                         .as_mut()
                         .context("native decoder session is unavailable")?;
-                    let mut driver = match plan.kind {
+                    let driver = match plan.kind {
                         NativeSpeculationKind::PromptLookup { ngram, max_tokens } => {
                             crate::native_speculative::NativeSpeculativeDriver::new_prompt_lookup(
                                 native_session,
@@ -1398,6 +1501,13 @@ impl Engine {
                                 native_session,
                                 config,
                                 plan.width,
+                            )
+                        }
+                        NativeSpeculationKind::NgramMap(_) => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native_session,
+                                map_execution
+                                    .context("Native map plan lost its prepared proposer")?,
                             )
                         }
                         NativeSpeculationKind::Mtp => {
@@ -1433,7 +1543,7 @@ impl Engine {
                     )
                 })();
                 self.last_speculative_stats = stats;
-                result.map(|prepared| NativeBufferedExecution::Prepared(Box::new(prepared)))
+                result.map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))
             } else {
                 let native_session = self
                     .native_session
@@ -1461,21 +1571,24 @@ impl Engine {
                     control.require_commit()?;
                 }
                 let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
-                Ok((result, history))
+                result.prepare_history(history)
             }),
             EngineDecodeBackend::Native,
         );
         let result = match result {
-            Ok((result, history)) => {
+            Ok(prepared) => {
+                let committed = turn.commit()?;
+                let (mut result, history, map) = prepared.complete(committed)?;
                 let stamp = self.touch_native_session();
                 let state = self
                     .native_sessions
                     .get_mut(&retained)
                     .expect("admitted default cache remains until commit");
                 state.tokens = history;
+                if let Some(map) = map {
+                    state.ngram_map = Some(map);
+                }
                 state.last_access = stamp;
-                let committed = turn.commit()?;
-                let mut result = result.complete(committed)?;
                 self.native_active_session = Some(retained);
                 self.evict_native_sessions(retained);
                 result.retained_cache_tokens = self
@@ -1582,6 +1695,7 @@ impl Engine {
             id,
             NativeSessionState {
                 tokens: TokenIds::default(),
+                ngram_map: None,
                 last_access,
                 generation: 1,
                 poison: None,
@@ -2525,6 +2639,7 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.options)?;
+        self.admit_ngram_map_request(&request.options)?;
         // Resolve the exact protocol and request policy before a cold path can
         // allocate its short-lived session or admit scheduler state.
         let _ = self.tool_call_observer(&tool_call_policy, &request.options)?;
@@ -2776,6 +2891,7 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.options)?;
+        self.admit_ngram_map_request(&request.options)?;
         anyhow::ensure!(
             self.adapter_service().is_none() || self.workflow.supports_adapter_sessions(),
             "adapter requests cannot reuse session-scoped tensors beyond replayed token history; send the full conversation as a stateless request"
@@ -3986,6 +4102,7 @@ impl Engine {
         request: PrioritizedGenerateRequest,
     ) -> anyhow::Result<ActiveGenerate> {
         request.request.options.validate()?;
+        self.admit_ngram_map_request(&request.request.options)?;
         let mut options = request.request.options.clone();
         self.apply_eos_defaults(&mut options)?;
         let prompt_tokens = self.tokenize_prompt(&request.request.prompt)?;
@@ -4889,7 +5006,9 @@ impl Engine {
         if options.speculative_mode.is_none()
             && matches!(
                 self.speculative_mode,
-                SpeculativeMode::NgramSimple(_) | SpeculativeMode::PromptLookup { .. }
+                SpeculativeMode::NgramSimple(_)
+                    | SpeculativeMode::NgramMap(_)
+                    | SpeculativeMode::PromptLookup { .. }
             )
         {
             options.speculative_mode = Some(self.speculative_mode.clone());
@@ -4967,6 +5086,18 @@ impl Engine {
                 control,
             )?;
             pending_semantic_snapshot = prepared.semantic_snapshot;
+            let map_execution = match speculation.as_ref().map(|plan| (plan.kind, plan.width)) {
+                Some((NativeSpeculationKind::NgramMap(config), width)) => {
+                    Some(self.prepare_native_map_execution(
+                        config,
+                        width,
+                        identity,
+                        &prompt_tokens,
+                        chain.allocation_scope().clone(),
+                    )?)
+                }
+                _ => None,
+            };
 
             let mut result = {
                 let mut stage_token = |token| {
@@ -4987,7 +5118,7 @@ impl Engine {
                     .context("native decoder session is unavailable")?;
 
                 if let Some(plan) = speculation {
-                    let mut driver = match plan.kind {
+                    let driver = match plan.kind {
                         NativeSpeculationKind::NgramSimple(config) => {
                             crate::native_speculative::NativeSpeculativeDriver::new_ngram_simple(
                                 native, config, plan.width,
@@ -4997,6 +5128,13 @@ impl Engine {
                             crate::native_speculative::NativeSpeculativeDriver::new_prompt_lookup(
                                 native, ngram, max_tokens, plan.width,
                             )?
+                        }
+                        NativeSpeculationKind::NgramMap(_) => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native,
+                                map_execution
+                                    .context("Native map plan lost its prepared proposer")?,
+                            )
                         }
                         NativeSpeculationKind::Mtp => anyhow::bail!(
                             "named Native MTP generation lacks an admitted persistent proposer participant; select ngram-simple or ordinary decoding"
@@ -5021,7 +5159,7 @@ impl Engine {
                             control,
                             Some(&mut stage_token),
                         )
-                        .map(|prepared| NativeBufferedExecution::Prepared(Box::new(prepared)))?
+                        .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?
                 } else {
                     native
                         .generate_incremental_with_callback_and_staged_observer(
@@ -5047,10 +5185,12 @@ impl Engine {
                 control.require_commit()?;
             }
             let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
-            Ok((result, history))
+            result.prepare_history(history)
         });
         let result = match result {
-            Ok((result, history)) => {
+            Ok(prepared) => {
+                let committed = turn.commit()?;
+                let (mut result, history, map) = prepared.complete(committed)?;
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive
                 // engine borrow keeps this admitted session present until here.
@@ -5060,9 +5200,10 @@ impl Engine {
                     .get_mut(&session_id)
                     .expect("admitted native session remains until turn resolution");
                 state.tokens = history;
+                if let Some(map) = map {
+                    state.ngram_map = Some(map);
+                }
                 state.last_access = last_access;
-                let committed = turn.commit()?;
-                let mut result = result.complete(committed)?;
                 if let Some((boundary, snapshot)) = pending_semantic_snapshot.take() {
                     self.prefix_cache
                         .insert_snapshot(&prompt_tokens[..boundary], snapshot);

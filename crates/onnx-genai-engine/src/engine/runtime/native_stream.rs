@@ -105,7 +105,9 @@ impl Engine {
         if options.speculative_mode.is_none()
             && matches!(
                 self.speculative_mode,
-                SpeculativeMode::NgramSimple(_) | SpeculativeMode::PromptLookup { .. }
+                SpeculativeMode::NgramSimple(_)
+                    | SpeculativeMode::NgramMap(_)
+                    | SpeculativeMode::PromptLookup { .. }
             )
         {
             options.speculative_mode = Some(self.speculative_mode.clone());
@@ -127,21 +129,7 @@ impl Engine {
         } else {
             None
         };
-        let speculation = match plan.as_ref().map(|plan| (plan.kind, plan.width)) {
-            Some((NativeSpeculationKind::NgramSimple(config), width)) => Some(
-                crate::native_speculative::NativeSpeculativeExecution::ngram_simple(config, width),
-            ),
-            Some((NativeSpeculationKind::PromptLookup { ngram, max_tokens }, width)) => Some(
-                crate::native_speculative::NativeSpeculativeExecution::prompt_lookup(
-                    ngram, max_tokens, width,
-                )?,
-            ),
-            Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
-                "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
-            ),
-            None => None,
-        };
-        let runtime = if speculation.is_some() {
+        let runtime = if plan.is_some() {
             Some(self.workflow.iteration_runtime(
                 onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
             )?)
@@ -218,6 +206,31 @@ impl Engine {
                     native.rewind(resume)?;
                 }
             }
+            let speculation = match plan.as_ref().map(|plan| (plan.kind, plan.width)) {
+                Some((NativeSpeculationKind::NgramSimple(config), width)) => Some(
+                    crate::native_speculative::NativeSpeculativeExecution::ngram_simple(
+                        config, width,
+                    ),
+                ),
+                Some((NativeSpeculationKind::PromptLookup { ngram, max_tokens }, width)) => Some(
+                    crate::native_speculative::NativeSpeculativeExecution::prompt_lookup(
+                        ngram, max_tokens, width,
+                    )?,
+                ),
+                Some((NativeSpeculationKind::NgramMap(config), width)) => {
+                    Some(self.prepare_native_map_execution(
+                        config,
+                        width,
+                        identity,
+                        &prompt,
+                        chain.allocation_scope().clone(),
+                    )?)
+                }
+                Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
+                    "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
+                ),
+                None => None,
+            };
             if let Some(admitted) = admission_callback.as_mut() {
                 admitted();
             }
@@ -272,23 +285,27 @@ impl Engine {
                     pending.generated_tokens(),
                 )?;
                 let speculative_stats = pending.speculative_stats();
+                let prepared_quantum = pending.prepare_history(history)?;
                 let commit = quantum.begin_commit()?;
                 let physical = turn
                     .take()
                     .context("Native streaming lost its admitted physical quantum")?
                     .commit()
                     .context("commit Native streaming physical state")?;
+                let committed = prepared_quantum.commit(commit.finish(), physical)?;
+                let (history, map, events, continuation) = committed.into_parts();
                 let stamp = self.touch_native_session();
                 let state = self
                     .native_sessions
                     .get_mut(&id)
                     .expect("the exclusive streaming response retains its admitted session");
                 state.tokens = history;
+                if let Some(map) = map {
+                    state.ngram_map = Some(map);
+                }
                 state.last_access = stamp;
                 self.native_active_session = Some(id);
-                let committed = pending.commit(commit.finish(), physical)?;
                 self.last_speculative_stats = speculative_stats;
-                let (events, continuation) = committed.into_parts();
                 // The whole queue-admitted batch is durable. Per-frame/network
                 // cancellation cannot retroactively split its physical commit.
                 match prepared_delivery {
@@ -860,6 +877,206 @@ mod tests {
             },
         )
     }
+    fn ngram_map_config(kind: crate::NgramMapKind) -> anyhow::Result<crate::NgramMapConfig> {
+        Ok(crate::NgramMapConfig::new(
+            kind,
+            crate::NgramKeyWidth::new(1)?,
+            crate::NgramDraftWidth::new(2)?,
+            crate::NgramMapMinHits::new(1)?,
+        ))
+    }
+    fn ngram_map_engine(root: &Path, mode: SpeculativeMode) -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            root,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                speculative_mode: mode,
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    }
+    #[test]
+    fn native_ngram_map_public_engine_routes_publish_matching_persistent_history()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            let config = ngram_map_config(kind)?;
+            for inherited in [false, true] {
+                for named in [false, true] {
+                    for cold in [false, true] {
+                        for stream in [false, true] {
+                            let mode = if inherited {
+                                SpeculativeMode::NgramMap(config)
+                            } else {
+                                SpeculativeMode::None
+                            };
+                            let mut engine = ngram_map_engine(root.path(), mode.clone())?;
+                            assert_eq!(engine.resolved_speculative_mode(), &mode);
+                            let session = named.then(|| engine.create_session()).transpose()?;
+                            let mut prompt =
+                                cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+                            for response in 0..2 {
+                                let mut generation = request(prompt.clone(), 4, cold);
+                                if !inherited {
+                                    generation.options.speculative_mode =
+                                        Some(SpeculativeMode::NgramMap(config));
+                                }
+                                let mut plain = generation.clone();
+                                plain.options.speculative_mode = Some(SpeculativeMode::None);
+                                let expected = ngram_engine(root.path(), false)?.generate(plain)?;
+                                let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+                                let mut sink = RecordedBatchSink {
+                                    batches: batches.clone(),
+                                    cancel: None,
+                                    reserve_count: 0,
+                                    fail_at: None,
+                                };
+                                let result = if stream {
+                                    engine.generate_committed_batches_with_tool_policy_sink(
+                                        session,
+                                        generation,
+                                        ToolCallPolicy::Disabled,
+                                        StreamingGenerationControl::new(),
+                                        None,
+                                        &mut sink,
+                                    )?
+                                } else if let Some(id) = session {
+                                    engine.generate_in_session(id, generation)?
+                                } else {
+                                    engine.generate(generation)?
+                                };
+                                assert_eq!(
+                                    result.token_ids, expected.token_ids,
+                                    "{kind:?} inherited={inherited} named={named} cold={cold} stream={stream} response={response}"
+                                );
+                                assert_eq!(result.text, expected.text);
+                                let stats = engine.last_speculative_stats();
+                                assert!(
+                                    stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
+                                    "public {kind:?} must execute actual verified drafts: {stats:?}"
+                                );
+                                if stream {
+                                    let batches = batches.lock().unwrap();
+                                    assert!(batches.iter().any(|batch| batch.len() > 1));
+                                    let emitted = batches
+                                        .iter()
+                                        .flat_map(|batch| {
+                                            batch.events().iter().map(|event| event.token_id)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    assert_eq!(emitted, result.token_ids.as_ref());
+                                }
+                                let id = session
+                                    .unwrap_or_else(|| engine.native_default_session.unwrap());
+                                let identity = engine.ensure_native_session_dispatchable(id)?;
+                                let state = &engine.native_sessions[&id];
+                                let map = state.ngram_map.as_ref().expect(
+                                    "the public map path must install a committed checkpoint",
+                                );
+                                assert!(
+                                    map.matching_checkpoint(
+                                        identity,
+                                        engine.native_session.as_ref().unwrap()
+                                    )
+                                    .is_some()
+                                );
+                                let mut full = prompt.clone();
+                                full.extend_from_slice(&result.token_ids);
+                                assert_eq!(state.tokens.as_ref(), full);
+                                prompt = full;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_ngram_map_explicit_none_and_reset_preserve_ordinary_execution() -> anyhow::Result<()>
+    {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            let mut engine = ngram_map_engine(
+                root.path(),
+                SpeculativeMode::NgramMap(ngram_map_config(kind)?),
+            )?;
+            let id = engine.create_session()?;
+            let generation = request(cycle.iter().copied().cycle().take(6).collect(), 4, false);
+            engine.generate_in_session(id, generation.clone())?;
+            assert!(engine.native_sessions[&id].ngram_map.is_some());
+            engine.reset_session(id)?;
+            assert!(engine.native_sessions[&id].ngram_map.is_none());
+            let mut ordinary = generation;
+            ordinary.options.speculative_mode = Some(SpeculativeMode::None);
+            let expected = ngram_engine(root.path(), false)?.generate(ordinary.clone())?;
+            let actual = engine.generate_in_session(id, ordinary)?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
+            assert!(engine.native_sessions[&id].ngram_map.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ngram_map_ort_configuration_and_request_refusal_leave_healthy_ordinary_retry()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            let config = ngram_map_config(kind)?;
+            let error = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Ort,
+                    speculative_mode: SpeculativeMode::NgramMap(config),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("ORT must not silently ignore a configured Native map");
+            assert!(
+                format!("{error:#}").contains("requires an ordinary Native decoder"),
+                "{error:#}"
+            );
+            let mut engine = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Ort,
+                    ..Default::default()
+                },
+            )?;
+            let mut generation = request(cycle.iter().copied().cycle().take(6).collect(), 4, false);
+            generation.options.speculative_mode = Some(SpeculativeMode::NgramMap(config));
+            let mut admitted = 0;
+            let error = engine
+                .generate_with_callbacks(generation.clone(), Some(&mut || admitted += 1), None)
+                .expect_err("unsupported map must fail before admitting ORT work");
+            assert!(
+                format!("{error:#}").contains("requires an ordinary Native decoder"),
+                "{error:#}"
+            );
+            assert_eq!(admitted, 0);
+            generation.options.speculative_mode = Some(SpeculativeMode::None);
+            let actual = engine.generate(generation.clone())?;
+            let expected = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Ort,
+                    ..Default::default()
+                },
+            )?
+            .generate(generation)?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+        }
+        Ok(())
+    }
+
     struct RecordedBatchSink {
         batches: Arc<std::sync::Mutex<Vec<crate::CommittedTokenBatch>>>,
         cancel: Option<StreamingGenerationControl>,
@@ -1034,6 +1251,21 @@ mod tests {
     #[test]
     fn native_ngram_intermediate_budget_refusal_after_forward_has_no_batch_and_recovers_state()
     -> anyhow::Result<()> {
+        assert_native_ngram_publication_pressure(SpeculativeMode::NgramSimple(
+            crate::NgramSimpleConfig::new(1, 2, 7)?,
+        ))
+    }
+    #[test]
+    fn native_ngram_map_intermediate_budget_refusal_restores_state_and_verifies_healthy_retry()
+    -> anyhow::Result<()> {
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            assert_native_ngram_publication_pressure(SpeculativeMode::NgramMap(ngram_map_config(
+                kind,
+            )?))?;
+        }
+        Ok(())
+    }
+    fn assert_native_ngram_publication_pressure(mode: SpeculativeMode) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let token = ngram_fixture::build(
             root.path(),
@@ -1058,8 +1290,10 @@ mod tests {
         vocab.insert("q".repeat(piece_bytes), serde_json::Value::from(token));
         std::fs::write(tokenizer_path, serde_json::to_vec(&tokenizer)?)?;
         for named in [false, true] {
-            let mut engine = ngram_engine(root.path(), true)?;
-            let mut reference = ngram_engine(root.path(), true)?;
+            let mut engine = ngram_map_engine(root.path(), mode.clone())?;
+            // Byte-exact physical comparison requires the same verification
+            // partition. Ordinary M=1 is a separate logical/text oracle.
+            let mut reference = ngram_map_engine(root.path(), mode.clone())?;
             let session = named.then(|| engine.create_session()).transpose()?;
             let reference_session = named.then(|| reference.create_session()).transpose()?;
             if let (Some(id), Some(reference_id)) = (session, reference_session) {
@@ -1146,12 +1380,13 @@ mod tests {
             if let Some(id) = session {
                 assert_eq!(engine.native_sessions[&id].tokens, baseline.unwrap());
                 assert!(engine.native_sessions[&id].poison.is_none());
+                assert!(engine.native_sessions[&id].ngram_map.is_none());
             } else {
                 assert!(
                     engine
                         .native_sessions
                         .values()
-                        .all(|state| state.tokens.is_empty())
+                        .all(|state| state.tokens.is_empty() && state.ngram_map.is_none())
                 );
             }
             drop(pressure.lock().unwrap().take());
@@ -1163,12 +1398,32 @@ mod tests {
                 Some(id) => engine.generate_in_session(id, generation.clone())?,
                 None => engine.generate(generation.clone())?,
             };
+            let ordinary = ngram_engine(root.path(), false)?.generate(generation.clone())?;
+            assert_eq!(actual.token_ids, ordinary.token_ids);
+            assert_eq!(actual.text, ordinary.text);
             let expected = match reference_session {
                 Some(id) => reference.generate_in_session(id, generation)?,
                 None => reference.generate(generation)?,
             };
             assert_eq!(actual.token_ids, expected.token_ids);
             assert_eq!(actual.text, expected.text);
+            let stats = engine.last_speculative_stats();
+            assert!(
+                stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
+                "healthy retry must execute the configured strategy {mode:?}: {stats:?}"
+            );
+            if matches!(mode, SpeculativeMode::NgramMap(_)) {
+                let id = session.unwrap_or_else(|| engine.native_default_session.unwrap());
+                let identity = engine.ensure_native_session_dispatchable(id)?;
+                let map = engine.native_sessions[&id]
+                    .ngram_map
+                    .as_ref()
+                    .expect("healthy map retry must install its real committed checkpoint");
+                assert!(
+                    map.matching_checkpoint(identity, engine.native_session.as_ref().unwrap())
+                        .is_some()
+                );
+            }
             same_physical_state(&mut engine, &mut reference)?;
         }
         Ok(())
@@ -1395,10 +1650,13 @@ mod tests {
             engine.take_committed_workflow_publications().is_empty(),
             "physical commit has not yet authorized final output"
         );
+        let history = engine.admit_native_token_history(&prompt, &staged.result().token_ids)?;
+        let staged = staged.prepare_history(&history)?;
         let unrelated = other.commit()?;
-        let error = staged.complete(unrelated).expect_err(
-            "a successful foreign physical turn cannot authorize these workflow outputs",
-        );
+        let error = staged
+            .complete(unrelated)
+            .err()
+            .expect("a successful foreign physical turn cannot authorize these workflow outputs");
         assert!(
             format!("{error:#}").contains("another physical turn"),
             "{error:#}"
@@ -1414,6 +1672,192 @@ mod tests {
         assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
         Ok(())
     }
+    #[test]
+    fn native_ngram_map_buffered_seals_history_before_matching_physical_commit()
+    -> anyhow::Result<()> {
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            let (root, cycle) = ngram_cycle_fixture()?;
+            let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+            let generation = request(prompt.clone(), 4, false);
+            let expected = ngram_engine(root.path(), false)?.generate(generation.clone())?;
+            let mut engine = ngram_engine(root.path(), false)?;
+            let id = engine.default_native_session()?;
+            let turn = NativeDecoderTurnParticipant::admit_reset(
+                &mut engine,
+                NativeSessionTarget::CachedRequest(id),
+                &prompt,
+            )?;
+            let identity = turn.output_authority.logical_identity();
+            let chain = engine.build_governed_processor_chain(&generation.options, false)?;
+            let initial = engine.admit_native_token_history(&prompt, &[])?;
+            let execution = crate::native_speculative::NativeSpeculativeExecution::ngram_map(
+                crate::NgramMapConfig::new(
+                    kind,
+                    crate::NgramKeyWidth::new(1)?,
+                    crate::NgramDraftWidth::new(2)?,
+                    crate::NgramMapMinHits::new(1)?,
+                ),
+                3,
+                chain.allocation_scope().clone(),
+                128,
+                initial,
+                None,
+            )?;
+            let runtime = engine.workflow.iteration_runtime(
+                onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+            )?;
+            let mut stats = SpeculativeStats::default();
+            let pending = crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                engine.native_session.as_mut().unwrap(),
+                execution,
+            )
+            .generate(
+                &prompt,
+                &generation.options,
+                &chain,
+                engine.tokenizer.as_ref().unwrap(),
+                runtime,
+                &engine.workflow,
+                &turn.output_authority,
+                &mut stats,
+                None,
+                None,
+            )?;
+            assert!(
+                stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
+                "{kind:?}: {stats:?}"
+            );
+            assert!(engine.take_committed_workflow_publications().is_empty());
+            let history =
+                engine.admit_native_token_history(&prompt, &pending.result().token_ids)?;
+            let pointer = history.as_ptr();
+            let prepared =
+                NativeBufferedExecution::Speculative(Box::new(pending)).prepare_history(history)?;
+            assert!(engine.native_sessions[&id].ngram_map.is_none());
+            let (result, history, map) = prepared.complete(turn.commit()?)?;
+            assert_eq!(
+                history.as_ptr(),
+                pointer,
+                "reuse the exact admitted history owner"
+            );
+            let map =
+                map.expect("actual buffered map must return a physically committed checkpoint");
+            assert!(
+                map.matching_checkpoint(identity, engine.native_session.as_ref().unwrap())
+                    .is_some()
+            );
+            assert_eq!(result.token_ids, expected.token_ids);
+            assert_eq!(result.text, expected.text);
+            assert_eq!(&history[prompt.len()..], result.token_ids.as_ref());
+            let state = engine.native_sessions.get_mut(&id).unwrap();
+            state.tokens = history;
+            state.ngram_map = Some(map);
+            assert_eq!(state.tokens.len(), prompt.len() + 4);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_ngram_map_buffered_history_refusal_aborts_without_publishing_and_allows_retry()
+    -> anyhow::Result<()> {
+        for (kind, bad) in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues]
+            .into_iter()
+            .flat_map(|kind| (0..3).map(move |bad| (kind, bad)))
+        {
+            let (root, cycle) = ngram_cycle_fixture()?;
+            let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+            let generation = request(prompt.clone(), 4, true);
+            let mut engine = ngram_engine(root.path(), true)?;
+            let id = engine.default_native_session()?;
+            let turn = NativeDecoderTurnParticipant::admit_reset(
+                &mut engine,
+                NativeSessionTarget::CachedRequest(id),
+                &prompt,
+            )?;
+            let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let chain = engine.build_governed_processor_chain(&generation.options, false)?;
+            let runtime = engine.workflow.iteration_runtime(
+                onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+            )?;
+            let mut stats = SpeculativeStats::default();
+            let initial = engine.admit_native_token_history(&prompt, &[])?;
+            let execution = crate::native_speculative::NativeSpeculativeExecution::ngram_map(
+                crate::NgramMapConfig::new(
+                    kind,
+                    crate::NgramKeyWidth::new(1)?,
+                    crate::NgramDraftWidth::new(2)?,
+                    crate::NgramMapMinHits::new(1)?,
+                ),
+                3,
+                chain.allocation_scope().clone(),
+                128,
+                initial,
+                None,
+            )?;
+            let pending = crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                engine.native_session.as_mut().unwrap(),
+                execution,
+            )
+            .generate(
+                &prompt,
+                &generation.options,
+                &chain,
+                engine.tokenizer.as_ref().unwrap(),
+                runtime,
+                &engine.workflow,
+                &turn.output_authority,
+                &mut stats,
+                None,
+                None,
+            )?;
+            let mut wrong = pending.result().token_ids.to_vec();
+            let mut history_prompt = prompt.clone();
+            match bad {
+                0 => {
+                    wrong.pop();
+                }
+                1 => {
+                    let index = cycle.iter().position(|id| *id == wrong[0]).unwrap();
+                    wrong[0] = cycle[(index + 1) % cycle.len()];
+                }
+                2 => {
+                    let index = cycle
+                        .iter()
+                        .position(|id| *id == history_prompt[0])
+                        .unwrap();
+                    history_prompt[0] = cycle[(index + 1) % cycle.len()];
+                }
+                _ => unreachable!(),
+            }
+            let history = engine.admit_native_token_history(&history_prompt, &wrong)?;
+            let error = pending
+                .prepare_history(&history)
+                .err()
+                .expect("wrong length/suffix must fail before physical commit");
+            assert!(
+                format!("{error:#}").contains(if bad == 2 {
+                    "candidate history changed its retained prefix"
+                } else {
+                    "replacement history does not match"
+                }),
+                "{error:#}"
+            );
+            assert!(engine.take_committed_workflow_publications().is_empty());
+            turn.abort(
+                &mut engine,
+                crate::pipeline::TurnAbortReason::ExecutionFailure,
+            )?;
+            let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.host_contents(), after.host_contents());
+            assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+            let result = engine.generate(generation.clone())?;
+            let expected = ngram_engine(root.path(), true)?.generate(generation)?;
+            assert_eq!(result.token_ids, expected.token_ids);
+        }
+        Ok(())
+    }
+
     fn ngram_cycle_fixture() -> anyhow::Result<(tempfile::TempDir, [TokenId; 3])> {
         let root = tempfile::tempdir()?;
         let ids = ngram_fixture::build_cycle(
