@@ -2872,3 +2872,24 @@ Constrained native cancellation is a terminal control: it executes with a full
 all-false vocabulary mask rather than requiring another grammar continuation.
 This preserves cancellation and rearming of incomplete envelopes without allowing
 text/EOS to escape the existing Native output checks.
+
+### Replay reader ownership under retention pressure
+
+Replay retains the existing eight-reader limit per conversation and admits at
+most `8 * max_replay_streams` reader owners across the server, including readers
+of completed conversations already evicted from the replay catalogue. Both
+limits remain charged until the HTTP body, its copying task, and its last
+zero-copy frame clone are released. Finishing the copying task alone does not
+refund an unread response. Reader reservations precede registry mutation, so admission failure preserves
+existing producers and completed history. A rejected reconnect or lost offset refunds both
+reservations; opted-in generation reserves its reader before starting the route
+so global reader pressure returns actionable HTTP 429 without starting work.
+
+These limits bound replay reader ownership and its retained conversation data;
+they are not a whole-process RSS or transport allocator budget. Source-linked
+regressions cover completed unread bodies, retained frame clones, evicted slow
+readers, pre-route refusal, disconnect/retry, and offset-error refunds. Default Native macOS arm64 validation completed the full Server unit suite:
+771 passed and two existing external-model cases were ignored. This includes
+all 11 replay cases and the separate configuration guard. Server all-target Clippy with `-D warnings` also passed.
+Broader browser, device-state rollback and retention-pressure combinations
+remain tracked in the behavioral acceptance matrix.

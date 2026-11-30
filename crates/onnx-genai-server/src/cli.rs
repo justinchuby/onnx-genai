@@ -274,7 +274,8 @@ pub struct ServeArgs {
     #[arg(long, default_value = "128")]
     pub max_decision_options: std::num::NonZeroUsize,
 
-    /// Maximum active/retained resumable generations (X-Conversation-Id).
+    /// Maximum catalogued active/retained resumable generations (X-Conversation-Id).
+    /// Total replay response bodies are limited to eight times this value.
     #[arg(long, default_value_t = 16)]
     pub max_replay_streams: usize,
 

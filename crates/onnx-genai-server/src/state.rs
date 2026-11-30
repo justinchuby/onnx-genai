@@ -499,7 +499,9 @@ pub struct ServerConfig {
     pub max_decision_questions: std::num::NonZeroUsize,
     /// Maximum options per question, independent of the model's own bound.
     pub max_decision_options: std::num::NonZeroUsize,
-    /// Maximum retained/live resumable generations; payload storage is allocated lazily.
+    /// Maximum catalogued retained/live resumable generations; payload storage is allocated lazily.
+    /// Also admits at most eight times this many response bodies across all
+    /// conversations, including readers of entries already evicted or replaced.
     pub max_replay_streams: usize,
     /// Maximum retained SSE bytes per conversation (older prefixes are evicted).
     pub replay_buffer_bytes: usize,
@@ -656,6 +658,10 @@ impl ServerConfig {
             "max_replay_streams must be greater than zero"
         );
         anyhow::ensure!(
+            crate::replay::reader_capacity(self.max_replay_streams).is_some(),
+            "max_replay_streams exceeds replay reader semaphore capacity; reduce max_replay_streams"
+        );
+        anyhow::ensure!(
             self.replay_buffer_bytes > 0,
             "replay_buffer_bytes must be greater than zero"
         );
@@ -788,7 +794,7 @@ impl AppState {
             replays: crate::replay::ReplayRegistry::new(
                 config.max_replay_streams,
                 config.replay_buffer_bytes,
-            ),
+            )?,
             sessions: SessionRegistry::new(config.max_sessions),
             completion_controls: crate::completion_control::CompletionControls::new(
                 config.max_queue_depth,
@@ -1568,5 +1574,21 @@ mod prompt_contract_tests {
         std::fs::write(&path, r#"{"response_template":{"fields":{}}}"#).unwrap();
         let error = load_prompt_contracts(&[dir.path()]).err().unwrap();
         assert!(format!("{error:#}").contains("response_template"));
+    }
+}
+
+#[cfg(test)]
+mod replay_configuration_tests {
+    use super::ServerConfig;
+
+    #[test]
+    fn replay_reader_limit_is_validated_with_server_configuration() {
+        let configuration = ServerConfig {
+            max_replay_streams: usize::MAX,
+            replay_buffer_bytes: 1,
+            ..Default::default()
+        };
+        let error = configuration.validate().err().unwrap().to_string();
+        assert!(error.contains("max_replay_streams") && error.contains("reduce"));
     }
 }
