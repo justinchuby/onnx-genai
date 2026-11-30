@@ -155,22 +155,21 @@ fn candidate(
     let k = literal(g, ctx, k_value)
         .and_then(|v| usize::try_from(*v.first()?).ok())
         .ok_or("expected static top-k")?;
-    // Equality of the row dimension is the proof needed by the fused kernel.
-    // Rank-three flattening still requires a concrete product; no symbolic
-    // multiplication or inferred equality is guessed here.
-    let matching_tokens = match xd.as_slice() {
-        [tokens, Dim::Static(width)] => tokens == router_tokens && *width == hidden,
-        [
-            Dim::Static(batch),
-            Dim::Static(sequence),
-            Dim::Static(width),
-        ] => {
-            *width == hidden
-                && batch.checked_mul(*sequence).map(Dim::Static).as_ref() == Some(router_tokens)
+    // Flatten leading axes only when their product is provable: concrete
+    // multiplication or elimination of static unit axes around one symbol.
+    let token_dimension = xd.split_last().and_then(|(width, leading)| {
+        if !(1..=2).contains(&leading.len()) || *width != Dim::Static(hidden) {
+            return None;
         }
-        _ => false,
-    };
-    if !matching_tokens
+        leading
+            .iter()
+            .try_fold(Dim::Static(1), |product, &dim| match (product, dim) {
+                (Dim::Static(a), Dim::Static(b)) => a.checked_mul(b).map(Dim::Static),
+                (Dim::Static(1), dim) | (dim, Dim::Static(1)) => Some(dim),
+                _ => None,
+            })
+    });
+    if token_dimension.as_ref() != Some(router_tokens)
         || !(1..=experts).contains(&k)
         || g.value(*out).tensor_shape() != Some(xd)
         || [x, router, *out]
@@ -189,14 +188,14 @@ fn candidate(
     let h = i64::try_from(hidden).map_err(|_| "hidden width exceeds INT64")?;
     let i = i64::try_from(intermediate).map_err(|_| "intermediate width exceeds INT64")?;
     let i2 = i64::try_from(inter2).map_err(|_| "interleaved width exceeds INT64")?;
-    let expected_shape = as_static_shape(xd)
-        .map(|dims| {
-            dims.into_iter()
-                .map(i64::try_from)
-                .collect::<std::result::Result<Vec<_>, _>>()
-        })
-        .transpose()
-        .map_err(|_| "input dimension exceeds INT64")?;
+    // A symbolic axis does not exempt concrete axes from ONNX INT64 bounds.
+    let expected_shape = xd
+        .iter()
+        .map(|dim| dim.as_static().map(i64::try_from).transpose())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "input dimension exceeds INT64")?
+        .into_iter()
+        .collect::<Option<Vec<_>>>();
     if *vals != logits
         || *indices != top_indices
         || mask_routing != routing
