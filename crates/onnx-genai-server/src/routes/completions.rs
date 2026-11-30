@@ -7,6 +7,12 @@ pub(crate) async fn completions(
     headers: HeaderMap,
     ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
+    let selected_default = crate::output_defaults::apply_completion_defaults(
+        &mut body,
+        state.config.output_constraint.as_ref(),
+    );
+    let request_default = selected_default.clone();
+    let result = async move {
     let prompt = body
         .remove("prompt")
         .ok_or_else(|| ApiError::invalid_request("prompt is required for completions"))?;
@@ -19,10 +25,11 @@ pub(crate) async fn completions(
         ));
     }
     body.insert("prompt".into(), first);
-    let first: CompletionRequest =
+    let mut first: CompletionRequest =
         serde_path_to_error::deserialize(serde_json::Value::Object(body)).map_err(|error| {
             ApiError::invalid_request(format!("invalid completion request: {error}"))
         })?;
+    Arc::get_mut(&mut first.sampling).ok_or_else(|| ApiError::internal("fresh completion controls unexpectedly have another owner; retain unique deserialization ownership"))?.startup_constraint = request_default;
     validate_completion_request(&first, &state.config)?;
     let mut requests = Vec::with_capacity(rest.len());
     for (index, prompt) in rest.into_iter().enumerate() {
@@ -121,6 +128,8 @@ pub(crate) async fn completions(
             ));
     }
     Ok(Json(response).into_response())
+    }.await;
+    result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
 }
 
 pub(crate) async fn embeddings(
@@ -568,6 +577,7 @@ async fn stream_completions(
     let created = now_unix();
     let model = handle.id.clone();
     let (tx, rx) = mpsc::channel(16);
+    let selected_default = request.sampling.startup_constraint.clone();
     tokio::spawn(async move {
         let mut current = started;
         let mut rest = rest.into_iter();
@@ -591,14 +601,25 @@ async fn stream_completions(
             {
                 Ok(CompletionDelivery::Finished(usage)) => {
                     if let Err(error) = add_completion_usage(&mut total, &usage) {
-                        send_completion_error(&tx, error, index).await?;
+                        send_completion_error(
+                            &tx,
+                            error.with_startup_constraint(selected_default.as_ref()),
+                            index,
+                        )
+                        .await?;
                         failed = true;
                         break;
                     }
                 }
                 Ok(CompletionDelivery::Disconnected) => return Ok(()),
                 Ok(CompletionDelivery::Failed(error)) => {
-                    send_completion_error(&tx, generation_failure(error), index).await?;
+                    send_completion_error(
+                        &tx,
+                        generation_failure(error)
+                            .with_startup_constraint(selected_default.as_ref()),
+                        index,
+                    )
+                    .await?;
                     failed = true;
                     break;
                 }
@@ -621,7 +642,12 @@ async fn stream_completions(
             match started {
                 Ok(started) => current = started,
                 Err(error) => {
-                    send_completion_error(&tx, error, index).await?;
+                    send_completion_error(
+                        &tx,
+                        error.with_startup_constraint(selected_default.as_ref()),
+                        index,
+                    )
+                    .await?;
                     failed = true;
                     break;
                 }
@@ -653,26 +679,47 @@ async fn stream_completions(
 pub(crate) async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    ApiJson(mut request): ApiJson<ChatCompletionRequest>,
+    ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
-    validate_request(&request, &state.config)?;
-    super::llama::validate_extensions(&request)?;
-    let handle = resolve_model(&state.registry, &request.model).await?;
-    super::llama::validate_slot_selection(&request, &handle)?;
-    request.model = handle.id.clone();
-    let requested_session_id = session_id_from_headers(&headers)?;
-    // The session header names a conversation. Which runtime state continues it
-    // — a decode core's paged KV sequence, or the interpreter's session-scoped
-    // cells — is the engine's business, and it resolves that itself.
-    let session_id = requested_session_id;
-    if request.stream {
-        Ok(stream_chat_completion(state, handle, request, session_id)
-            .await?
-            .into_response())
-    } else {
-        let response = run_chat_completion(state, handle, request, session_id).await?;
-        Ok(Json(response).into_response())
+    let selected_default = state
+        .config
+        .output_constraint
+        .as_ref()
+        .and_then(|default| default.apply_chat(&mut body));
+    let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(serde_json::Value::Object(body))
+        .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?;
+    request.startup_constraint = selected_default;
+    chat_completions_prepared(state, headers, request).await
+}
+
+pub(super) async fn chat_completions_prepared(
+    state: AppState,
+    headers: HeaderMap,
+    mut request: ChatCompletionRequest,
+) -> Result<Response, ApiError> {
+    let selected_default = request.startup_constraint.clone();
+    let result = async move {
+        validate_request(&request, &state.config)?;
+        super::llama::validate_extensions(&request)?;
+        let handle = resolve_model(&state.registry, &request.model).await?;
+        super::llama::validate_slot_selection(&request, &handle)?;
+        request.model = handle.id.clone();
+        let requested_session_id = session_id_from_headers(&headers)?;
+        // The session header names a conversation. Which runtime state continues it
+        // — a decode core's paged KV sequence, or the interpreter's session-scoped
+        // cells — is the engine's business, and it resolves that itself.
+        let session_id = requested_session_id;
+        if request.stream {
+            Ok(stream_chat_completion(state, handle, request, session_id)
+                .await?
+                .into_response())
+        } else {
+            let response = run_chat_completion(state, handle, request, session_id).await?;
+            Ok(Json(response).into_response())
+        }
     }
+    .await;
+    result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
 }
 
 struct PreparedChatInput {
@@ -1047,6 +1094,7 @@ async fn stream_chat_completion(
                     .get("return_progress")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true),
+                request.startup_constraint.as_ref(),
             )
             .await;
         }
@@ -1190,7 +1238,8 @@ async fn stream_chat_completion(
                 }
             }
             Err(StreamOutputFailure::Driver(err)) => {
-                let error = generation_failure(err);
+                let error = generation_failure(err)
+                    .with_startup_constraint(request.startup_constraint.as_ref());
                 tx.send(Ok(Event::default().event("error").data(
                     serde_json::to_string(&ErrorResponse {
                         error: ErrorBody {
@@ -1231,6 +1280,7 @@ async fn stream_declared_tool_chat_completion(
     include_usage: bool,
     timings_per_token: bool,
     return_progress: bool,
+    selected_default: Option<&crate::OutputConstraintDefault>,
 ) -> anyhow::Result<()> {
     let (id, created, model) = response;
     let mut buffered_text = String::new();
@@ -1347,7 +1397,7 @@ async fn stream_declared_tool_chat_completion(
             }
         }
         Err(StreamOutputFailure::Driver(err)) => {
-            let error = generation_failure(err);
+            let error = generation_failure(err).with_startup_constraint(selected_default);
             tx.send(Ok(Event::default().event("error").data(
                 serde_json::to_string(&ErrorResponse {
                     error: ErrorBody {

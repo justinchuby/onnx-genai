@@ -145,13 +145,13 @@ pub(crate) async fn audio_transcriptions(
         .as_ref()
         .and_then(|multimodal| multimodal.audio.as_ref())
         .ok_or_else(|| {
-            ApiError {status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",retry_after_secs:None,message:format!(
+            ApiError {status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",retry_after_secs: None, startup_context: false,message:format!(
                 "What: audio transcription was rejected for model '{}'. Why: its package declares neither a frame-transcription profile nor a generative audio input. How: serve a speech package with an explicit audio input contract.",handle.id)}
         })?;
     let input = MultimodalInput::from_audio_bytes(spec, &bytes, decode_limits)
         .map_err(|err| ApiError::invalid_request(format!("invalid audio input: {err:#}")))?;
     let max_tokens = output_limit.get();
-    let contract = spec.transcription().ok_or_else(||ApiError {status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",retry_after_secs:None,message:format!("model '{}' has no generative transcription contract; author transcription_config.json with its exact decoder prompt and response boundaries",handle.id)})?;
+    let contract = spec.transcription().ok_or_else(||ApiError {status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",retry_after_secs: None, startup_context: false,message:format!("model '{}' has no generative transcription contract; author transcription_config.json with its exact decoder prompt and response boundaries",handle.id)})?;
     let input_limit = handle
         .model_max_context
         .map(|context| context.saturating_sub(max_tokens))

@@ -17,33 +17,30 @@ pub(crate) async fn responses(
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    serve(state, headers, response_request(body)?, Protocol::Responses).await
+    let request = response_request(body, state.config.output_constraint.as_ref())?;
+    serve(state, headers, request, Protocol::Responses).await
 }
 pub(crate) async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    serve(
-        state,
-        headers,
-        anthropic_request(body)?,
-        Protocol::Anthropic,
-    )
-    .await
+    let request = anthropic_request(body, state.config.output_constraint.as_ref())?;
+    serve(state, headers, request, Protocol::Anthropic).await
 }
 pub(crate) async fn responses_tokens(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
-    super::llama::input_tokens(State(state), ApiJson(response_request(body)?)).await
+    let request = response_request(body, state.config.output_constraint.as_ref())?;
+    super::llama::input_tokens(State(state), ApiJson(request)).await
 }
 pub(crate) async fn messages_tokens(
     State(state): State<AppState>,
     ApiJson(mut body): ApiJson<Map<String, Value>>,
 ) -> Result<Json<Value>, ApiError> {
     body.entry("max_tokens").or_insert(json!(1));
-    let request = anthropic_request(body)?;
+    let request = anthropic_request(body, state.config.output_constraint.as_ref())?;
     Ok(Json(
         json!({"input_tokens": super::llama::count_input_tokens(&state, &request).await?}),
     ))
@@ -99,13 +96,22 @@ fn array(value: Value, field: &str) -> Result<Vec<Value>, ApiError> {
         .cloned()
         .ok_or_else(|| ApiError::invalid_request(format!("{field} must be an array")))
 }
-fn chat(body: Map<String, Value>) -> Result<ChatCompletionRequest, ApiError> {
-    serde_path_to_error::deserialize(Value::Object(body)).map_err(|err| {
-        ApiError::invalid_request(format!(
-            "invalid generation request: {err}; check messages, tools and sampling fields"
-        ))
-    })
+fn chat(
+    mut body: Map<String, Value>,
+    default: Option<&crate::OutputConstraintDefault>,
+) -> Result<ChatCompletionRequest, ApiError> {
+    let selected_default = default.and_then(|default| default.apply_chat(&mut body));
+    let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(body))
+        .map_err(|err| {
+            ApiError::invalid_request(format!(
+                "invalid generation request: {err}; check messages, tools and sampling fields"
+            ))
+            .with_startup_constraint(selected_default.as_ref())
+        })?;
+    request.startup_constraint = selected_default;
+    Ok(request)
 }
+
 fn neutral(body: &mut Map<String, Value>, key: &str, accepted: &Value) -> Result<(), ApiError> {
     if let Some(value) = body.remove(key)
         && !value.is_null()
@@ -118,7 +124,10 @@ fn neutral(body: &mut Map<String, Value>, key: &str, accepted: &Value) -> Result
     Ok(())
 }
 
-fn response_request(mut body: Map<String, Value>) -> Result<ChatCompletionRequest, ApiError> {
+fn response_request(
+    mut body: Map<String, Value>,
+    default: Option<&crate::OutputConstraintDefault>,
+) -> Result<ChatCompletionRequest, ApiError> {
     let input = required(&mut body, "input")?;
     let mut messages = Vec::new();
     if let Some(instructions) = body.remove("instructions")
@@ -212,7 +221,7 @@ fn response_request(mut body: Map<String, Value>) -> Result<ChatCompletionReques
     neutral(&mut body, "truncation", &json!("disabled"))?;
     neutral(&mut body, "include", &json!([]))?;
     neutral(&mut body, "previous_response_id", &Value::Null)?;
-    chat(body)
+    chat(body, default)
 }
 // Responses splits one assistant turn into reasoning/message/call items. Rejoin
 // adjacent items before validating the shared chat tool transaction.
@@ -338,7 +347,10 @@ fn anthropic_tool_content(content: Option<&Value>) -> Result<Value, ApiError> {
         json!(text)
     })
 }
-fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionRequest, ApiError> {
+fn anthropic_request(
+    mut body: Map<String, Value>,
+    default: Option<&crate::OutputConstraintDefault>,
+) -> Result<ChatCompletionRequest, ApiError> {
     let input = array(required(&mut body, "messages")?, "messages")?;
     let mut messages = Vec::new();
     if let Some(system) = body.remove("system") {
@@ -471,7 +483,7 @@ fn anthropic_request(mut body: Map<String, Value>) -> Result<ChatCompletionReque
             ));
         }
     }
-    chat(body)
+    chat(body, default)
 }
 fn text_blocks(value: &Value, field: &str) -> Result<String, ApiError> {
     if let Some(text) = value.as_str() {
@@ -498,8 +510,7 @@ async fn serve(
     let streaming = request.stream;
     let ping = crate::SsePingInterval::resolve(&request, state.config.sse_ping_interval)?;
     request.stream_options.include_usage = true;
-    let response =
-        super::completions::chat_completions(State(state), headers, ApiJson(request)).await?;
+    let response = super::completions::chat_completions_prepared(state, headers, request).await?;
     if !streaming {
         let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
             .await
@@ -953,8 +964,43 @@ mod transport_tests {
     use super::*;
 
     #[test]
+    fn startup_schema_flows_through_protocol_translation_and_text_overrides_it() {
+        let default = crate::OutputConstraintDefault::json_schema(r#"{"const":"world"}"#).unwrap();
+        let response = response_request(
+            json!({"input":"hello"}).as_object().unwrap().clone(),
+            Some(&default),
+        )
+        .unwrap();
+        assert_eq!(
+            response.response_schema().unwrap().resolved_value(),
+            json!({"const":"world"})
+        );
+        let response = response_request(
+            json!({"input":"hello","text":{"format":{"type":"text"}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            Some(&default),
+        )
+        .unwrap();
+        assert!(response.response_schema().is_none());
+        let request = anthropic_request(
+            json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":8})
+                .as_object()
+                .unwrap()
+                .clone(),
+            Some(&default),
+        )
+        .unwrap();
+        assert_eq!(
+            request.response_schema().unwrap().resolved_value(),
+            json!({"const":"world"})
+        );
+    }
+
+    #[test]
     fn protocols_lower_history_and_reject_unsupported_state() {
-        let request = response_request(json!({"input":[{"type":"function_call","call_id":"call1","name":"weather","arguments":"{}"},{"type":"function_call_output","call_id":"call1","output":"sunny"}],"instructions":"help","max_output_tokens":12}).as_object().unwrap().clone()).unwrap();
+        let request = response_request(json!({"input":[{"type":"function_call","call_id":"call1","name":"weather","arguments":"{}"},{"type":"function_call_output","call_id":"call1","output":"sunny"}],"instructions":"help","max_output_tokens":12}).as_object().unwrap().clone(), None).unwrap();
         assert_eq!(request.messages.len(), 3);
         assert_eq!(request.messages[2].tool_call_id.as_deref(), Some("call1"));
         assert!(
@@ -962,18 +1008,19 @@ mod transport_tests {
                 json!({"input":"hi","previous_response_id":"old"})
                     .as_object()
                     .unwrap()
-                    .clone()
+                    .clone(),
+                None
             )
             .is_err()
         );
-        let request = anthropic_request(json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"system":[{"type":"text","text":"help"}]}).as_object().unwrap().clone()).unwrap();
+        let request = anthropic_request(json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":12,"system":[{"type":"text","text":"help"}]}).as_object().unwrap().clone(), None).unwrap();
         assert_eq!(request.messages.len(), 2);
-        assert!(anthropic_request(json!({"messages":[],"max_tokens":12,"thinking":{"type":"enabled","budget_tokens":-2}}).as_object().unwrap().clone()).is_err());
+        assert!(anthropic_request(json!({"messages":[],"max_tokens":12,"thinking":{"type":"enabled","budget_tokens":-2}}).as_object().unwrap().clone(), None).is_err());
     }
 
     #[test]
     fn anthropic_tool_references_keep_typed_order_and_original_result_id() {
-        let request = anthropic_request(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"model_call","content":[{"type":"text","text":"before"},{"type":"tool_reference","tool_name":"lookup"},{"type":"image","source":{"type":"url","url":"data:image/png;base64,YQ=="}},{"type":"text","text":"after"}]}]}],"max_tokens":8}).as_object().unwrap().clone()).unwrap();
+        let request = anthropic_request(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"model_call","content":[{"type":"text","text":"before"},{"type":"tool_reference","tool_name":"lookup"},{"type":"image","source":{"type":"url","url":"data:image/png;base64,YQ=="}},{"type":"text","text":"after"}]}]}],"max_tokens":8}).as_object().unwrap().clone(), None).unwrap();
         assert_eq!(
             request.messages[0].tool_call_id.as_deref(),
             Some("model_call")
@@ -1020,8 +1067,8 @@ mod transport_tests {
     #[test]
     fn deferred_tool_flags_survive_responses_and_anthropic_normalization() {
         for deferred in [false, true] {
-            let responses = response_request(json!({"input":"hello","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone()).unwrap();
-            let messages = anthropic_request(json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":8,"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone()).unwrap();
+            let responses = response_request(json!({"input":"hello","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone(), None).unwrap();
+            let messages = anthropic_request(json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":8,"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":deferred}]}).as_object().unwrap().clone(), None).unwrap();
             for request in [responses, messages] {
                 let tools = request.tools.unwrap();
                 assert_eq!(tools.len(), 1);
@@ -1031,14 +1078,14 @@ mod transport_tests {
         }
         let bad = json!({"messages":[],"max_tokens":8,"tools":[{"name":"lookup","input_schema":{},"defer_loading":"true"}]});
         assert!(
-            anthropic_request(bad.as_object().unwrap().clone())
+            anthropic_request(bad.as_object().unwrap().clone(), None)
                 .unwrap_err()
                 .message
                 .contains("defer_loading")
         );
         let bad = json!({"input":"hello","tools":[{"type":"function","name":"lookup","defer_loading":null}]});
         assert!(
-            response_request(bad.as_object().unwrap().clone())
+            response_request(bad.as_object().unwrap().clone(), None)
                 .unwrap_err()
                 .message
                 .contains("defer_loading")
@@ -1052,7 +1099,7 @@ mod transport_tests {
             {"type":"input_image","image_url":"data:image/png;base64,YQ=="},
             {"type":"input_text","text":"last"}
         ]);
-        let request = response_request(json!({"input":[{"type":"function_call_output","call_id":"model_call","output":output}]}).as_object().unwrap().clone()).unwrap();
+        let request = response_request(json!({"input":[{"type":"function_call_output","call_id":"model_call","output":output}]}).as_object().unwrap().clone(), None).unwrap();
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.messages[0].role, "tool");
         assert_eq!(
@@ -1098,7 +1145,7 @@ mod transport_tests {
             {"type":"text","text":"context before results"},
             {"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"file"},{"type":"image","source":{"type":"base64","data":"YQ=="}},{"type":"image","source":{"type":"url","url":"https://example.invalid/image.png"}}]},
             {"type":"tool_result","tool_use_id":"c","content":null}
-        ]}]}).as_object().unwrap().clone()).unwrap();
+        ]}]}).as_object().unwrap().clone(), None).unwrap();
         assert_eq!(request.messages.len(), 4);
         assert_eq!(
             request
@@ -1201,7 +1248,7 @@ mod transport_tests {
             {"type":"function_call_output","call_id":"b","output":"noon"},
             {"type":"function_call_output","call_id":"a","output":"sunny"}
         ]});
-        let request = response_request(body.as_object().unwrap().clone()).unwrap();
+        let request = response_request(body.as_object().unwrap().clone(), None).unwrap();
         assert_eq!(request.messages.len(), 3);
         assert_eq!(
             request.messages[0].reasoning_content.as_deref(),
@@ -1287,11 +1334,11 @@ mod reasoning_budget_tests {
             (json!({"type":"enabled","budget_tokens":null}), 10000),
         ] {
             let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":12000,"thinking":thinking});
-            let request = anthropic_request(body.as_object().unwrap().clone()).unwrap();
+            let request = anthropic_request(body.as_object().unwrap().clone(), None).unwrap();
             assert_eq!(request.extensions["thinking_budget_tokens"], expected);
         }
         let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":12,"thinking":{"type":"enabled","budget_tokens":-2}});
-        let error = anthropic_request(body.as_object().unwrap().clone()).unwrap_err();
+        let error = anthropic_request(body.as_object().unwrap().clone(), None).unwrap_err();
         assert!(error.message.contains("thinking.budget_tokens"));
     }
 }

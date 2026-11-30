@@ -45,6 +45,7 @@ pub fn normalize_server_args(
                 Some("-hf" | "-hfr") => "--hf-repo".into(),
                 Some("-hff") => "--hf-file".into(),
                 Some("-np") => "--parallel".into(),
+                Some("-jf") => "--json-schema-file".into(),
                 Some(value)
                     if ["-hf=", "-hfr=", "-hff="]
                         .iter()

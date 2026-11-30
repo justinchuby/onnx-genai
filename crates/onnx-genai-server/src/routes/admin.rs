@@ -526,6 +526,7 @@ pub(crate) async fn prometheus_metrics(
             message: "metrics endpoint is disabled; start nxrt serve with --metrics to enable it"
                 .into(),
             retry_after_secs: None,
+            startup_context: false,
         });
     }
     let mut output = crate::metrics::encode_prometheus();
@@ -664,5 +665,5 @@ fn format_resource_limit(limit: ResourceLimit) -> String {
 pub(crate) async fn prometheus_metrics(
     State(_state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    Err(ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:"this build does not contain metrics; rebuild nxrt with the metrics feature and enable --metrics".into(),retry_after_secs:None})
+    Err(ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:"this build does not contain metrics; rebuild nxrt with the metrics feature and enable --metrics".into(),retry_after_secs: None, startup_context: false})
 }

@@ -447,6 +447,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Default output constraint, resolved before request validation.
+    pub output_constraint: Option<crate::OutputConstraintDefault>,
     /// Runtime Prometheus endpoint switch, independent of the build feature.
     pub endpoint_metrics: bool,
     /// Server-owned measurement authority retained across model unload/reload.
@@ -556,6 +558,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         let decision = onnx_genai_engine::decision::DecisionLimits::default();
         Self {
+            output_constraint: None,
             endpoint_metrics: true,
             execution_metrics: Arc::new(Default::default()),
             sse_ping_interval: crate::SsePingInterval::default(),

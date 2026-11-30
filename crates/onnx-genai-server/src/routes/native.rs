@@ -118,11 +118,16 @@ fn parse(
     infill: bool,
     config: &crate::ServerConfig,
 ) -> Result<NativeRequest, ApiError> {
-    let response_fields=Arc::new(ResponseFields(match body.remove("response_fields") {
+    let selected_default = crate::output_defaults::apply_completion_defaults(
+        &mut body,
+        config.output_constraint.as_ref(),
+    );
+    let result = (|| {
+        let response_fields=Arc::new(ResponseFields(match body.remove("response_fields") {
         None=>Vec::new(),
         Some(value)=>serde_json::from_value::<Vec<String>>(value).map_err(|error| ApiError::invalid_request(format!("response_fields must be an array of string paths; use [] to return every field: {error}")))?,
     }));
-    let top = match body.remove("n_probs") {
+        let top = match body.remove("n_probs") {
         None => 0,
         Some(value) => value
             .as_u64()
@@ -133,130 +138,130 @@ fn parse(
                 )
             })?,
     };
-    let post = match body.remove("post_sampling_probs") {
-        None => false,
-        Some(Value::Bool(value)) => value,
-        Some(_) => {
-            return Err(ApiError::invalid_request(
-                "post_sampling_probs must be a boolean; use false for model probabilities or true for processed probabilities",
-            ));
-        }
-    };
-    let prompt = match body.remove("prompt") {
-        Some(prompt) => prompt,
-        None if infill => json!(""),
-        None => {
-            return Err(ApiError::invalid_request(
-                "prompt is required for native completions; send text or token ids",
-            ));
-        }
-    };
-    let prompt = MixedPrompt::parse_completion(prompt)
-        .map_err(|error| ApiError::invalid_request(format!("invalid prompt: {error}")))?;
-    let input_extra = if infill {
-        let value = body.remove("input_extra").unwrap_or_else(|| json!([]));
-        let array = value.as_array().ok_or_else(|| {
-            ApiError::invalid_request(
-                "input_extra must be an array of filename/text string objects",
-            )
-        })?;
-        if array.len() > config.max_infill_files.get() {
-            return Err(ApiError::invalid_request(
-                "input_extra exceeds max_infill_files; send fewer file contexts",
-            ));
-        }
-        let files =
-            serde_path_to_error::deserialize::<_, Vec<InfillFile>>(value).map_err(|error| {
-                ApiError::invalid_request(format!(
-                    "input_extra{error}: provide text and optional filename strings"
-                ))
-            })?;
-        validate_infill_files(&files, config)?;
-        files
-    } else {
-        Vec::new()
-    };
-    let suffix = if infill {
-        let prefix = body
-            .remove("input_prefix")
-            .ok_or_else(|| ApiError::invalid_request("input_prefix is required for /infill"))?;
-        let suffix = body
-            .remove("input_suffix")
-            .ok_or_else(|| ApiError::invalid_request("input_suffix is required for /infill"))?;
-        let prefix = prefix
-            .as_str()
-            .ok_or_else(|| ApiError::invalid_request("input_prefix must be a string"))?
-            .to_string();
-        let suffix = suffix
-            .as_str()
-            .ok_or_else(|| ApiError::invalid_request("input_suffix must be a string"))?
-            .to_string();
-        match &prompt {
-            MixedPrompt::Text(text) if text.is_empty() => {}
-            _ => {
+        let post = match body.remove("post_sampling_probs") {
+            None => false,
+            Some(Value::Bool(value)) => value,
+            Some(_) => {
                 return Err(ApiError::invalid_request(
-                    "additional infill prompt text is not declared by this model's FIM contract; omit prompt",
+                    "post_sampling_probs must be a boolean; use false for model probabilities or true for processed probabilities",
+                ));
+            }
+        };
+        let prompt = match body.remove("prompt") {
+            Some(prompt) => prompt,
+            None if infill => json!(""),
+            None => {
+                return Err(ApiError::invalid_request(
+                    "prompt is required for native completions; send text or token ids",
+                ));
+            }
+        };
+        let prompt = MixedPrompt::parse_completion(prompt)
+            .map_err(|error| ApiError::invalid_request(format!("invalid prompt: {error}")))?;
+        let input_extra = if infill {
+            let value = body.remove("input_extra").unwrap_or_else(|| json!([]));
+            let array = value.as_array().ok_or_else(|| {
+                ApiError::invalid_request(
+                    "input_extra must be an array of filename/text string objects",
+                )
+            })?;
+            if array.len() > config.max_infill_files.get() {
+                return Err(ApiError::invalid_request(
+                    "input_extra exceeds max_infill_files; send fewer file contexts",
+                ));
+            }
+            let files =
+                serde_path_to_error::deserialize::<_, Vec<InfillFile>>(value).map_err(|error| {
+                    ApiError::invalid_request(format!(
+                        "input_extra{error}: provide text and optional filename strings"
+                    ))
+                })?;
+            validate_infill_files(&files, config)?;
+            files
+        } else {
+            Vec::new()
+        };
+        let suffix = if infill {
+            let prefix = body
+                .remove("input_prefix")
+                .ok_or_else(|| ApiError::invalid_request("input_prefix is required for /infill"))?;
+            let suffix = body
+                .remove("input_suffix")
+                .ok_or_else(|| ApiError::invalid_request("input_suffix is required for /infill"))?;
+            let prefix = prefix
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_request("input_prefix must be a string"))?
+                .to_string();
+            let suffix = suffix
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_request("input_suffix must be a string"))?
+                .to_string();
+            match &prompt {
+                MixedPrompt::Text(text) if text.is_empty() => {}
+                _ => {
+                    return Err(ApiError::invalid_request(
+                        "additional infill prompt text is not declared by this model's FIM contract; omit prompt",
+                    ));
+                }
+            }
+            Some((prefix, suffix))
+        } else {
+            None
+        };
+        if let Some(budget) = body.remove("n_predict")
+            && body.insert("max_tokens".into(), budget).is_some()
+        {
+            return Err(ApiError::invalid_request(
+                "send n_predict or max_tokens, not both",
+            ));
+        }
+        let prefill_only = body.get("max_tokens").and_then(Value::as_u64) == Some(0);
+        if prefill_only {
+            // Sampling validation still runs through the shared positive-output
+            // schema; the operation below never submits that placeholder budget.
+            body.insert("max_tokens".into(), json!(1));
+            if body.contains_key("max_completion_tokens") {
+                return Err(ApiError::invalid_request(
+                    "send n_predict=0 or max_tokens=0 without max_completion_tokens",
                 ));
             }
         }
-        Some((prefix, suffix))
-    } else {
-        None
-    };
-    if let Some(budget) = body.remove("n_predict")
-        && body.insert("max_tokens".into(), budget).is_some()
-    {
-        return Err(ApiError::invalid_request(
-            "send n_predict or max_tokens, not both",
-        ));
-    }
-    let prefill_only = body.get("max_tokens").and_then(Value::as_u64) == Some(0);
-    if prefill_only {
-        // Sampling validation still runs through the shared positive-output
-        // schema; the operation below never submits that placeholder budget.
-        body.insert("max_tokens".into(), json!(1));
-        if body.contains_key("max_completion_tokens") {
-            return Err(ApiError::invalid_request(
-                "send n_predict=0 or max_tokens=0 without max_completion_tokens",
-            ));
-        }
-    }
-    let return_tokens = match body.remove("return_tokens") {
-        None => false,
-        Some(Value::Bool(value)) => value,
-        Some(_) => return Err(ApiError::invalid_request("return_tokens must be a boolean")),
-    };
-    // The pinned native sampler chooses the grammar field when it is present,
-    // including an empty grammar; chat instead rejects conflicting constraints.
-    if body.contains_key("grammar") {
-        body.remove("json_schema");
-    }
-    body.insert("messages".into(), json!([{"role":"user","content":""}]));
-    let sampling: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(body))
+        let return_tokens = match body.remove("return_tokens") {
+            None => false,
+            Some(Value::Bool(value)) => value,
+            Some(_) => return Err(ApiError::invalid_request("return_tokens must be a boolean")),
+        };
+        body.insert("messages".into(), json!([{"role":"user","content":""}]));
+        let mut sampling: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(
+            body,
+        ))
         .map_err(|err| {
             ApiError::invalid_request(format!(
                 "invalid native generation parameters: {err}; use the fields advertised by /props"
             ))
         })?;
-    if sampling.has_tool_context() {
-        return Err(ApiError::invalid_request(
-            "native completions do not render tools; use /v1/chat/completions for tool calling",
-        ));
-    }
-    let (prompt, suffix) = match suffix {
-        Some((prefix, suffix)) => (MixedPrompt::Text(prefix), Some(suffix)),
-        None => (prompt, None),
-    };
-    Ok(NativeRequest {
-        sampling: Arc::new(sampling),
-        prompt,
-        suffix,
-        input_extra,
-        return_tokens,
-        prefill_only,
-        probabilities: NativeProbabilities { top, post },
-        response_fields,
-    })
+        sampling.startup_constraint = selected_default.clone();
+        if sampling.has_tool_context() {
+            return Err(ApiError::invalid_request(
+                "native completions do not render tools; use /v1/chat/completions for tool calling",
+            ));
+        }
+        let (prompt, suffix) = match suffix {
+            Some((prefix, suffix)) => (MixedPrompt::Text(prefix), Some(suffix)),
+            None => (prompt, None),
+        };
+        Ok(NativeRequest {
+            sampling: Arc::new(sampling),
+            prompt,
+            suffix,
+            input_extra,
+            return_tokens,
+            prefill_only,
+            probabilities: NativeProbabilities { top, post },
+            response_fields,
+        })
+    })();
+    result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
 }
 
 enum NativeOutput {
@@ -548,155 +553,164 @@ fn prepare(
     request: NativeRequest,
     handle: Arc<ModelHandle>,
 ) -> Result<PreparedNative, ApiError> {
-    super::llama::validate_slot_selection(&request.sampling, &handle)?;
-    let tokens = match &request.prompt {
-        MixedPrompt::Text(text) if request.suffix.is_some() => {
-            let fim = handle.fim_config.as_ref().ok_or_else(|| {
-                ApiError::invalid_request(format!(
-                    "model '{}' declares no FIM tokens; select an infill-capable model",
-                    handle.id
-                ))
-            })?;
-            let mut prompt = infill_context(&request, fim, &state.config)?;
-            let framed = fim.format_prompt(text, request.suffix.as_deref().unwrap_or_default());
-            prompt.try_reserve_exact(framed.len()).map_err(|error| {
-                ApiError::invalid_request(format!(
-                    "allocate bounded FIM prompt: {error}; reduce input_extra/prefix/suffix"
-                ))
-            })?;
-            prompt.push_str(&framed);
-            handle.tokenizer.encode(&prompt).map_err(|err| {
-                ApiError::invalid_request(format!("infill tokenization failed: {err}"))
-            })?
+    let selected_default = request.sampling.startup_constraint.clone();
+    let result = (|| {
+        super::llama::validate_slot_selection(&request.sampling, &handle)?;
+        let tokens = match &request.prompt {
+            MixedPrompt::Text(text) if request.suffix.is_some() => {
+                let fim = handle.fim_config.as_ref().ok_or_else(|| {
+                    ApiError::invalid_request(format!(
+                        "model '{}' declares no FIM tokens; select an infill-capable model",
+                        handle.id
+                    ))
+                })?;
+                let mut prompt = infill_context(&request, fim, &state.config)?;
+                let framed = fim.format_prompt(text, request.suffix.as_deref().unwrap_or_default());
+                prompt.try_reserve_exact(framed.len()).map_err(|error| {
+                    ApiError::invalid_request(format!(
+                        "allocate bounded FIM prompt: {error}; reduce input_extra/prefix/suffix"
+                    ))
+                })?;
+                prompt.push_str(&framed);
+                handle.tokenizer.encode(&prompt).map_err(|err| {
+                    ApiError::invalid_request(format!("infill tokenization failed: {err}"))
+                })?
+            }
+            prompt => prompt.encode(
+                &handle.tokenizer,
+                onnx_genai_ort::TokenizationOptions {
+                    add_special: true,
+                    parse_special: true,
+                },
+            )?,
+        };
+        let prompt_tokens = tokens.len();
+        if tokens.is_empty() {
+            return Err(ApiError::invalid_request(
+                "prompt must encode to at least one token; send nonempty text or token ids",
+            ));
         }
-        prompt => prompt.encode(
-            &handle.tokenizer,
-            onnx_genai_ort::TokenizationOptions {
-                add_special: true,
-                parse_special: true,
-            },
-        )?,
-    };
-    let prompt_tokens = tokens.len();
-    if tokens.is_empty() {
-        return Err(ApiError::invalid_request(
-            "prompt must encode to at least one token; send nonempty text or token ids",
-        ));
-    }
-    if request.prefill_only {
-        let mut prefill_options = super::completions::build_generate_options_with_tokenizer(
+        if request.prefill_only {
+            let mut prefill_options = super::completions::build_generate_options_with_tokenizer(
+                &request.sampling,
+                &handle.tokenizer,
+                1,
+            )
+            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+            crate::lora::apply_request(&request.sampling, &handle, &mut prefill_options, false)?;
+            if handle
+                .model_max_context
+                .is_some_and(|limit| prompt_tokens > limit)
+            {
+                return Err(ApiError::invalid_request(format!(
+                    "prefill prompt contains {prompt_tokens} tokens, exceeding model context {:?}; shorten the prompt",
+                    handle.model_max_context
+                )));
+            }
+            let cold_start = request
+                .sampling
+                .extensions
+                .get("cache_prompt")
+                .and_then(Value::as_bool)
+                == Some(false);
+            prefill_options.resolve_sampling_defaults(
+                handle.generation_defaults.as_ref(),
+                &super::completions::chat_sampling_overrides(&request.sampling),
+            );
+            prefill_options.cold_start = cold_start;
+            let metadata =
+                NativeFinalMetadata::new(&handle, &tokens, &prefill_options, &request, 0)?;
+            return Ok(PreparedNative {
+                metadata,
+                request,
+                operation: NativeOperation::Prefill(onnx_genai_engine::PrefillRequest {
+                    prompt: GeneratePrompt::TokenIds(tokens),
+                    max_context: handle.model_max_context,
+                    cold_start,
+                }),
+                handle,
+            });
+        }
+        let output_budget = super::completions::admit_output_budget(
+            &request.sampling,
+            prompt_tokens,
+            request
+                .sampling
+                .output_budget(state.config.max_output_tokens),
+            handle.model_max_context,
+        )?;
+        let mut options = super::completions::build_generate_options_with_tokenizer(
             &request.sampling,
             &handle.tokenizer,
-            1,
+            output_budget,
         )
-        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-        crate::lora::apply_request(&request.sampling, &handle, &mut prefill_options, false)?;
-        if handle
-            .model_max_context
-            .is_some_and(|limit| prompt_tokens > limit)
-        {
-            return Err(ApiError::invalid_request(format!(
-                "prefill prompt contains {prompt_tokens} tokens, exceeding model context {:?}; shorten the prompt",
-                handle.model_max_context
-            )));
+        .map_err(|err| ApiError::invalid_request(format!("{err:#}")))?;
+        crate::lora::apply_request(&request.sampling, &handle, &mut options, false)?;
+        if request.probabilities.top > 0 {
+            options.top_logprobs = Some(
+                request
+                    .probabilities
+                    .top
+                    .min(handle.tokenizer.inner().get_vocab_size(true)),
+            );
+            options.logprob_source = if request.probabilities.post {
+                onnx_genai_engine::LogprobSource::Sampling
+            } else {
+                onnx_genai_engine::LogprobSource::Model
+            };
         }
-        let cold_start = request
-            .sampling
-            .extensions
-            .get("cache_prompt")
-            .and_then(Value::as_bool)
-            == Some(false);
-        prefill_options.resolve_sampling_defaults(
+        options.max_constraint_bytes = state.config.replay_buffer_bytes;
+        options.resolve_sampling_defaults(
             handle.generation_defaults.as_ref(),
             &super::completions::chat_sampling_overrides(&request.sampling),
         );
-        prefill_options.cold_start = cold_start;
-        let metadata = NativeFinalMetadata::new(&handle, &tokens, &prefill_options, &request, 0)?;
-        return Ok(PreparedNative {
+        options.max_context = handle.model_max_context;
+        crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
+            .map(|controls| {
+                controls.with_defaults(
+                    &state.config.reasoning_defaults,
+                    crate::reasoning_request::DefaultsContext::Raw,
+                )
+            })
+            .and_then(|controls| {
+                controls.apply(
+                    &mut options,
+                    &handle.tokenizer,
+                    crate::reasoning_request::BudgetContext::Raw,
+                )
+            })
+            .map_err(|error| {
+                ApiError::invalid_request(format!("invalid native reasoning controls: {error:#}"))
+            })?;
+        if options.constraint.is_some() || options.reasoning_budget.is_some() {
+            super::completions::validate_request_processors(
+                &options,
+                &handle.tokenizer,
+                super::completions::ProcessorValidation::DriverOwnedBeforeSse,
+            )
+            .map_err(|error| {
+                ApiError::invalid_request(format!(
+                    "invalid native completion constraint: {error:#}"
+                ))
+            })?;
+        }
+        let metadata =
+            NativeFinalMetadata::new(&handle, &tokens, &options, &request, output_budget)?;
+        let fim_config = request.suffix.as_ref().and(handle.fim_config.clone());
+        Ok(PreparedNative {
             metadata,
             request,
-            operation: NativeOperation::Prefill(onnx_genai_engine::PrefillRequest {
-                prompt: GeneratePrompt::TokenIds(tokens),
-                max_context: handle.model_max_context,
-                cold_start,
-            }),
             handle,
-        });
-    }
-    let output_budget = super::completions::admit_output_budget(
-        &request.sampling,
-        prompt_tokens,
-        request
-            .sampling
-            .output_budget(state.config.max_output_tokens),
-        handle.model_max_context,
-    )?;
-    let mut options = super::completions::build_generate_options_with_tokenizer(
-        &request.sampling,
-        &handle.tokenizer,
-        output_budget,
-    )
-    .map_err(|err| ApiError::invalid_request(format!("{err:#}")))?;
-    crate::lora::apply_request(&request.sampling, &handle, &mut options, false)?;
-    if request.probabilities.top > 0 {
-        options.top_logprobs = Some(
-            request
-                .probabilities
-                .top
-                .min(handle.tokenizer.inner().get_vocab_size(true)),
-        );
-        options.logprob_source = if request.probabilities.post {
-            onnx_genai_engine::LogprobSource::Sampling
-        } else {
-            onnx_genai_engine::LogprobSource::Model
-        };
-    }
-    options.max_constraint_bytes = state.config.replay_buffer_bytes;
-    options.resolve_sampling_defaults(
-        handle.generation_defaults.as_ref(),
-        &super::completions::chat_sampling_overrides(&request.sampling),
-    );
-    options.max_context = handle.model_max_context;
-    crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
-        .map(|controls| {
-            controls.with_defaults(
-                &state.config.reasoning_defaults,
-                crate::reasoning_request::DefaultsContext::Raw,
-            )
+            operation: NativeOperation::Generate {
+                tokens,
+                options: Box::new(options),
+                fim_config,
+            },
         })
-        .and_then(|controls| {
-            controls.apply(
-                &mut options,
-                &handle.tokenizer,
-                crate::reasoning_request::BudgetContext::Raw,
-            )
-        })
-        .map_err(|error| {
-            ApiError::invalid_request(format!("invalid native reasoning controls: {error:#}"))
-        })?;
-    if options.constraint.is_some() || options.reasoning_budget.is_some() {
-        super::completions::validate_request_processors(
-            &options,
-            &handle.tokenizer,
-            super::completions::ProcessorValidation::DriverOwnedBeforeSse,
-        )
-        .map_err(|error| {
-            ApiError::invalid_request(format!("invalid native completion constraint: {error:#}"))
-        })?;
-    }
-    let metadata = NativeFinalMetadata::new(&handle, &tokens, &options, &request, output_budget)?;
-    let fim_config = request.suffix.as_ref().and(handle.fim_config.clone());
-    Ok(PreparedNative {
-        metadata,
-        request,
-        handle,
-        operation: NativeOperation::Generate {
-            tokens,
-            options: Box::new(options),
-            fim_config,
-        },
-    })
+    })();
+    result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
 }
+
 fn prefill_value(
     metadata: &NativeFinalMetadata,
     index: usize,
@@ -711,6 +725,9 @@ fn prefill_value(
 }
 
 async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, ApiError> {
+    let selected_default = prepared.request.sampling.startup_constraint.clone();
+    let stream_default = selected_default.clone();
+    let result = async move {
     let PreparedNative {
         request,
         handle,
@@ -957,7 +974,7 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
                     break;
                 }
                 Some(DriverEvent::Error(error)) => {
-                    let error = generation_failure(error);
+                    let error = generation_failure(error).with_startup_constraint(stream_default.as_ref());
                     let _ = tx
                         .send(Ok(Event::default().event("error").data(
                             json!({"error":{"message":error.message,"type":error.kind,"code":error.status.as_u16()},"index":index})
@@ -987,7 +1004,10 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
         receiver: rx,
         completed: outcome,
     })
+    }.await;
+    result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
 }
+
 fn final_value(
     metadata: &NativeFinalMetadata,
     prompt_tokens: usize,
