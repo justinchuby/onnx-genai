@@ -799,6 +799,11 @@ pub(super) struct WorkspaceSite {
 /// Dense identity within one cold collection, including nested scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct WorkspaceSiteId(usize);
+impl WorkspaceSiteId {
+    pub(super) fn index(self) -> usize {
+        self.0
+    }
+}
 
 struct WorkspaceSymbolDependency {
     binding: Option<usize>,

@@ -815,7 +815,7 @@ impl Executor {
         let mut peak_step = WorkspaceRequirement::NONE;
         let mut pending = Vec::new();
         let mut retirement = WorkspaceRetirementPlan::default();
-        let validity = WorkspaceCollectionValidity::default();
+        let mut validity = WorkspaceCollectionBuilder::default();
 
         for pi in 0..self.plan.len() {
             if self.plan[pi].workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None {
@@ -825,10 +825,11 @@ impl Executor {
             let bindings = RecordedWorkspaceSymbols::new(symbols, &reads, &[], node_id);
             match self.collect_workspace_site(
                 pi,
+                bindings.site,
                 &bindings,
                 external,
                 workspace_context,
-                &validity,
+                &mut validity,
             )? {
                 WorkspaceSitePreparation::Ready {
                     requirement,
@@ -863,7 +864,7 @@ impl Executor {
             .collect::<Vec<_>>();
         let mut collected = CollectedWorkspaceRequirements {
             dependencies: WorkspaceDependencyIndex::default(),
-            validity,
+            validity: validity.finish()?,
             persistent: peak_persistent,
             step: peak_step,
             pending,
@@ -889,10 +890,11 @@ impl Executor {
     fn collect_workspace_site(
         &mut self,
         pi: usize,
+        site: WorkspaceSiteId,
         symbols: &impl WorkspaceSymbolBindings,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
-        validity: &WorkspaceCollectionValidity,
+        validity: &mut WorkspaceCollectionBuilder,
     ) -> Result<WorkspaceSitePreparation> {
         let node_id = self.plan[pi].node_id;
         let node = self.graph.node(node_id);
@@ -1030,6 +1032,7 @@ impl Executor {
             workspace_context,
             &metadata,
             &output_metadata,
+            site,
             validity,
         )?;
         let requirement = match preparation {

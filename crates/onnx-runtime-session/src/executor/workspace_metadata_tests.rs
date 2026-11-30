@@ -321,17 +321,21 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
     assert_eq!(observed.live_calls.load(Ordering::Relaxed), 5);
 }
 
+fn site() -> WorkspaceSiteId {
+    WorkspaceDependencyRecorder::default().begin_site(&[], NodeId(0))
+}
 fn collection_evidence(cached: &CachedKernel) -> WorkspaceCollectionValidity {
-    let validity = WorkspaceCollectionValidity::default();
+    let mut validity = WorkspaceCollectionBuilder::default();
     cached
         .workspace_preparation_for_collection(
             WorkspaceContextKey::STABLE,
             &inputs(),
             &outputs(),
-            &validity,
+            site(),
+            &mut validity,
         )
         .unwrap();
-    validity
+    validity.finish().unwrap()
 }
 
 #[test]
@@ -432,14 +436,15 @@ fn scope_subscriptions_prune_abandoned_candidates_and_deduplicate_registration()
         );
     }
     drop(current);
-    let current = collection_evidence(&cached);
+    let mut builder = WorkspaceCollectionBuilder::default();
     for _ in 0..32 {
         cached
             .workspace_preparation_for_collection(
                 WorkspaceContextKey::STABLE,
                 &inputs(),
                 &outputs(),
-                &current,
+                site(),
+                &mut builder,
             )
             .unwrap();
         assert_eq!(
@@ -454,7 +459,137 @@ fn scope_subscriptions_prune_abandoned_candidates_and_deduplicate_registration()
             1
         );
     }
+    let current = builder.finish().unwrap();
     drop(cached);
     assert!(!current.is_current());
     assert_eq!(observed.drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn replaced_site_membership_ignores_delayed_same_key_instance_drop() {
+    let observed = Arc::new(Observations::default());
+    let mut cache = KernelCache::default();
+    let key = KernelKey {
+        node: 7,
+        shapes: vec![vec![2]],
+        shape_facts: KernelShapeFacts::default(),
+    };
+    cache.entries.insert(
+        key.clone(),
+        entry(WorkspacePreparation::Ready(requirement(64)), &observed),
+    );
+    let mut builder = WorkspaceCollectionBuilder::default();
+    cache.entries[&key]
+        .workspace_preparation_for_collection(
+            WorkspaceContextKey::STABLE,
+            &inputs(),
+            &outputs(),
+            site(),
+            &mut builder,
+        )
+        .unwrap();
+    let retired = cache.entries.remove(&key).unwrap();
+    cache.entries.insert(
+        key.clone(),
+        entry(WorkspacePreparation::Ready(requirement(128)), &observed),
+    );
+    assert_eq!(
+        cache.entries[&key]
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                site(),
+                &mut builder,
+            )
+            .unwrap(),
+        WorkspacePreparation::Ready(requirement(128))
+    );
+    let current = builder.finish().unwrap();
+    drop(retired);
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 1);
+    assert!(
+        current.is_current(),
+        "the superseded site's old instance no longer owns this scope's invalidation membership"
+    );
+    drop(cache);
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 2);
+    assert!(
+        !current.is_current(),
+        "the current instance still invalidates its membership"
+    );
+}
+
+#[test]
+fn abandoned_membership_candidate_never_revokes_the_published_scope() {
+    let observed = Arc::new(Observations::default());
+    let published_kernel = entry(WorkspacePreparation::Ready(requirement(64)), &observed);
+    let published = collection_evidence(&published_kernel);
+    let candidate_kernel = entry(WorkspacePreparation::Ready(requirement(128)), &observed);
+    let mut candidate = WorkspaceCollectionBuilder::default();
+    candidate_kernel
+        .workspace_preparation_for_collection(
+            WorkspaceContextKey::STABLE,
+            &inputs(),
+            &outputs(),
+            site(),
+            &mut candidate,
+        )
+        .unwrap();
+    drop(candidate);
+    drop(candidate_kernel);
+    assert!(published.is_current());
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 1);
+    drop(published_kernel);
+    assert!(!published.is_current());
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn replacing_one_membership_preserves_other_sites_and_never_revives_invalid_scope() {
+    let observed = Arc::new(Observations::default());
+    let old = entry(WorkspacePreparation::Ready(requirement(64)), &observed);
+    let new = entry(WorkspacePreparation::Ready(requirement(128)), &observed);
+    let mut recorder = WorkspaceDependencyRecorder::default();
+    let first = recorder.begin_site(&[], NodeId(0));
+    let second = recorder.begin_site(&[], NodeId(1));
+    let mut builder = WorkspaceCollectionBuilder::default();
+    for site in [first, second] {
+        old.workspace_preparation_for_collection(
+            WorkspaceContextKey::STABLE,
+            &inputs(),
+            &outputs(),
+            site,
+            &mut builder,
+        )
+        .unwrap();
+    }
+    new.workspace_preparation_for_collection(
+        WorkspaceContextKey::STABLE,
+        &inputs(),
+        &outputs(),
+        first,
+        &mut builder,
+    )
+    .unwrap();
+    drop(old);
+    assert!(
+        !builder.flag.load(Ordering::Relaxed),
+        "the old instance still owns the unchanged second site"
+    );
+    new.workspace_preparation_for_collection(
+        WorkspaceContextKey::STABLE,
+        &inputs(),
+        &outputs(),
+        second,
+        &mut builder,
+    )
+    .unwrap();
+    match builder.finish() {
+        Err(EpError::KernelFailed(message)) => {
+            assert!(message.contains("lost a compiled kernel instance"));
+            assert!(message.contains("retry preparation"));
+        }
+        _ => panic!("replacement alone cannot publish a scope that lost an active proof"),
+    }
 }

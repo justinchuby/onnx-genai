@@ -499,7 +499,19 @@ counts. Retirement and child-scope inheritance recheck it at use, so invalidatio
 during a Run also revokes permission. Both use sites also compare the current
 provider workspace context against the collected context.
 Cold registration prunes abandoned subscriptions and deduplicates the current
-scope. The common one-scope subscription stays inline. These witnesses retain
+site membership. Each compiled entry weakly observes a per-site ownership token, held by
+the cold builder and then its immutable published validity. Replacing a site's
+token revokes its old instance's membership: delayed destruction cannot invalidate
+the replacement, while other sites still served by the old instance remain
+protected. Builder finalization rejects an instance invalidation that occurred
+during collection rather than publishing that candidate. Abandoning a candidate
+drops its own tokens and preserves the prior published collection.
+
+This currently applies to full cold construction; each candidate has its own flag
+and tokens. A token tied to one flag cannot be moved into a different scope flag.
+Incremental patches still require a stable-scope commit protocol before reusing
+unchanged memberships; this is not yet an O(dirty) refresh producer.
+The common single subscription stays inline. These witnesses retain
 neither kernels nor their resources and issue no quota calls. Shape-fact updates
 continue to clear the scope memo.
 
