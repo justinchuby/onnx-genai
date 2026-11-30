@@ -132,7 +132,9 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     } else if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && matches!(
             op,
-            onnx_runtime_ir::affine_gather::OP
+            "BlockQuantizedMatMul"
+                | "BlockQuantizedMoE"
+                | onnx_runtime_ir::affine_gather::OP
                 | onnx_runtime_ir::quantized_grouped::OP
                 | onnx_runtime_ir::dequantize_packed_gather::OP
                 | onnx_runtime_ir::quantized_grouped::PACKED_OP
@@ -338,6 +340,40 @@ mod tests {
         device: DeviceId,
     ) -> TensorView<'a> {
         TensorView::new(DevicePtr(data.cast()), dtype, shape, strides, device)
+    }
+
+    #[test]
+    fn private_block_shapes_use_metadata_and_reject_invalid_arithmetic() {
+        use onnx_runtime_ir::Attribute;
+        for (op, inputs, expected) in [
+            ("BlockQuantizedMatMul", 3, vec![2, 7]),
+            ("BlockQuantizedMoE", 5, vec![2, 32]),
+        ] {
+            let mut node = node_at(op, inputs, Some(1));
+            node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+            node.attributes.insert("N".into(), Attribute::Int(7));
+            assert_eq!(native_shape_operands(&node), Some(&[][..]));
+            // A device pointer is deliberately unreadable: these shape rules
+            // depend only on metadata, never activation or bank payloads.
+            let activation = view(
+                std::ptr::dangling::<u8>(),
+                DataType::Float32,
+                &[2, 32],
+                &[32, 1],
+                DeviceId::cpu(),
+            );
+            assert_eq!(
+                infer_shared_node(&node, &[activation]),
+                SharedShapeResult::Resolved(vec![expected])
+            );
+            node.attributes.insert(
+                "activation_arithmetic".into(),
+                Attribute::String("unsupported".as_bytes().to_vec()),
+            );
+            assert!(
+                matches!(infer_shared_node(&node, &[activation]), SharedShapeResult::Rejected(message) if message.contains("activation_arithmetic"))
+            );
+        }
     }
 
     #[test]

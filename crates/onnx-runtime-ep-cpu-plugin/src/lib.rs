@@ -123,6 +123,40 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
     assert!(entry.input_dtype_constraints.is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
+    use onnx_runtime_ir::DataType;
+    let entries = build_kernel_registry_entries();
+    for (op, slots) in [
+        ("BlockQuantizedMatMul", &[1usize][..]),
+        ("BlockQuantizedMoE", &[2usize, 4, 6][..]),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.domain == onnx_runtime_ir::RUNTIME_DOMAIN && entry.op_type == op)
+            .unwrap();
+        assert_eq!(entry.supported_dtypes, &[DataType::Float32]);
+        for slot in 0..if op == "BlockQuantizedMatMul" { 3 } else { 9 } {
+            let allowed = entry
+                .input_dtype_constraints
+                .iter()
+                .find(|(index, _)| *index == slot)
+                .map_or(entry.supported_dtypes, |(_, types)| *types);
+            assert_eq!(
+                allowed.contains(&DataType::Uint8),
+                slots.contains(&slot),
+                "{op} input {slot}"
+            );
+            assert_eq!(
+                allowed.contains(&DataType::Float32),
+                !slots.contains(&slot),
+                "{op} input {slot}"
+            );
+        }
+    }
+}
+
 /// Opt this process out of the persistent SPMD decode pool.
 ///
 /// That pool exists for `onnx-genai-engine`'s native decode loop, which runs a

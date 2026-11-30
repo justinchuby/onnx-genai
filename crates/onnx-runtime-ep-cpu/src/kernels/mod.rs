@@ -233,6 +233,9 @@ pub fn input_dtype_constraints_for_op(
         (4, I32_ONLY),
         (5, FLOAT_COMPUTE_DTYPES),
     ];
+    // Native packed projections use byte storage independently of activation arithmetic.
+    static BLOCK_MATMUL_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY)];
+    static BLOCK_MOE_SLOTS: &[(usize, &[DataType])] = &[(2, U8_ONLY), (4, U8_ONLY), (6, U8_ONLY)];
     // a, a_scale, a_zero_point, b, b_scale, b_zero_point, y_scale, y_zp.
     static QLINEAR_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
         (0, QUANTIZED_STORAGE_DTYPES),
@@ -308,6 +311,8 @@ pub fn input_dtype_constraints_for_op(
         ("ReverseSequence", "") => onnx_runtime_ep_api::reverse_sequence::INPUT_DTYPES,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::INPUT_DTYPES,
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
+        ("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
+        ("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,

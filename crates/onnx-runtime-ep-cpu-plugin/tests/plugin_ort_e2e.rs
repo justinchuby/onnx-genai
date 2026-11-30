@@ -965,6 +965,9 @@ unsafe extern "C" fn fixture_schema_optional(
 ) -> ort::OrtCustomOpInputOutputCharacteristic {
     ort::INPUT_OUTPUT_OPTIONAL
 }
+unsafe extern "C" fn private_projection_schema_version(_: *const ort::OrtCustomOp) -> i32 {
+    1
+}
 unsafe extern "C" fn routed_schema_version(_: *const ort::OrtCustomOp) -> i32 {
     29
 }
@@ -975,7 +978,11 @@ unsafe extern "C" fn routed_schema_compute(
     ROUTED_SCHEMA_COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let api = unsafe { *kernel.cast::<*const ort::OrtApi>() };
     unsafe {
-        ((*api).CreateStatus.expect("CreateStatus"))(ort::ORT_FAIL, c"opset-29 routed schema descriptor cannot execute; cpu_ep must claim and run this node".as_ptr())
+        ((*api).CreateStatus.expect("CreateStatus"))(
+            ort::ORT_FAIL,
+            c"fixture schema descriptor cannot execute; cpu_ep must claim and run this node"
+                .as_ptr(),
+        )
     }
 }
 fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
@@ -1052,6 +1059,7 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
         .into_boxed_slice()
 }
 enum ConformanceSchema {
+    PrivateBlockQuantizedMatMul,
     DsaIndexSelect(ort::ONNXTensorElementDataType),
     MeanVarianceNormalization29,
     RoutedMoe(Box<onnx_runtime_ir::Graph>),
@@ -1059,6 +1067,32 @@ enum ConformanceSchema {
 impl ConformanceSchema {
     fn descriptors(self) -> (&'static std::ffi::CStr, Box<[ConformanceOp]>) {
         match self {
+            Self::PrivateBlockQuantizedMatMul => {
+                let mut descriptor = *mvn_schema_op();
+                descriptor.GetName = Some(fixture_schema_name);
+                descriptor.GetInputTypeCount = Some(fixture_schema_input_count);
+                descriptor.GetOutputTypeCount = Some(fixture_schema_output_count);
+                descriptor.GetInputType = Some(fixture_schema_input_type);
+                descriptor.GetInputCharacteristic = Some(fixture_schema_optional);
+                descriptor.GetOutputType = Some(fixture_schema_output_type);
+                descriptor.GetStartVersion = Some(private_projection_schema_version);
+                descriptor.GetEndVersion = Some(private_projection_schema_version);
+                descriptor.KernelComputeV2 = Some(routed_schema_compute);
+                (
+                    c"pkg.nxrt._private",
+                    vec![ConformanceOp {
+                        descriptor,
+                        name: Some(CString::new("BlockQuantizedMatMul").unwrap()),
+                        inputs: vec![
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                            ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        ],
+                        outputs: vec![ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT],
+                    }]
+                    .into_boxed_slice(),
+                )
+            }
             Self::DsaIndexSelect(dtype) => (
                 c"pkg.nxrt._private",
                 vec![ConformanceOp::fixed(*dsa_schema_op(dtype))].into_boxed_slice(),
@@ -12331,11 +12365,10 @@ output:[{}]
         textproto_value_info("Y", ELEM_F32, &[1, 2, 1, 131])
     );
     let path = write_generated_model(name, &model);
-    let Some((_lib, api, env, options, session)) =
-        (unsafe { conformance_setup(name, &path, true) })
-    else {
-        panic!("required ORT DeformConv setup unavailable")
-    };
+    let (_lib, api, env, options, session) = skip_if_missing!(
+        unsafe { conformance_setup(name, &path, true) },
+        "DeformConv workspace: ORT unavailable"
+    );
     let mut case = MatmulFamilyCase {
         name,
         op: "DeformConv",
@@ -12378,5 +12411,92 @@ output:[{}]
             assert_eq!(read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"), 1);
         }
         conformance_teardown(api, env, options, session, name);
+    }
+}
+
+#[test]
+fn private_block_projection_runs_through_real_ort_without_cpu_fallback() {
+    let _lock = lock_ort_ep();
+    let name = "private_block_projection_workspace";
+    let ep_path = skip_if_missing!(
+        find_ep_cdylib(),
+        "private block projection: plugin unavailable"
+    );
+    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen plugin");
+    let model = format!(
+        r#"ir_version:11
+opset_import:[{{version:24}},{{domain:"pkg.nxrt._private" version:1}}]
+graph {{name:"{name}"
+node:[{{domain:"pkg.nxrt._private" op_type:"BlockQuantizedMatMul" input:["X","W","bias"] output:["Y"] attribute:[{{name:"K" type:INT i:32}},{{name:"N" type:INT i:2}},{{name:"format" type:STRING s:"q8_0"}},{{name:"block_layout_version" type:INT i:1}}]}}]
+initializer:[{{name:"W" data_type:2 dims:[2,1,34] int32_data:[{}]}},{{name:"bias" data_type:1 dims:[2] float_data:[0.5,-0.25]}}]
+input:[{}]
+output:[{}]
+}}"#,
+        (0..2)
+            .flat_map(|_| [0u8, 60].into_iter().chain([1u8; 32]))
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        textproto_value_info("X", ELEM_F32, &[2, 32]),
+        textproto_value_info("Y", ELEM_F32, &[2, 2])
+    );
+    let path = write_generated_model(name, &model);
+    ROUTED_SCHEMA_COMPUTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let (_lib, api, env, options, session, domain, schemas, status) = skip_if_missing!(
+        unsafe {
+            conformance_setup_with_session_status(
+                name,
+                &path,
+                true,
+                Some(ConformanceSchema::PrivateBlockQuantizedMatMul),
+                &[],
+                Some(ort::ORT_DISABLE_ALL),
+            )
+        },
+        "private block projection: ORT unavailable"
+    );
+    let mut case = MatmulFamilyCase {
+        name,
+        op: "BlockQuantizedMatMul",
+        model,
+        inputs: vec![],
+        output: "Y",
+        output_elem: ELEM_F32,
+        ort_can_build: false,
+        tolerance: 0.,
+        expected_ep_nodes: 1,
+    };
+    unsafe {
+        check_status(api, status, "CreateSession(private block projection)");
+        assert_ops_assigned_to_our_ep(api, session, &["BlockQuantizedMatMul"], name);
+        for iteration in 0..4 {
+            let values: Vec<_> = (0..64)
+                .map(|i| ((i + iteration) % 13) as f32 * 0.25)
+                .collect();
+            case.inputs = vec![GeneratedInput {
+                name: "X",
+                elem: ELEM_F32,
+                dims: vec![2, 32],
+                data: f32_slice_to_bytes(&values),
+            }];
+            reset_ep_counter(&ep_lib, b"nxrt_ep_reset_executed_node_count");
+            let actual = run_generated_case(api, session, &case, name);
+            let expected: Vec<_> = values
+                .chunks_exact(32)
+                .flat_map(|r| {
+                    let sum: f32 = r.iter().sum();
+                    [sum + 0.5, sum - 0.25]
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(read_ep_counter(&ep_lib, b"nxrt_ep_executed_node_count"), 1);
+        }
+        assert_eq!(
+            ROUTED_SCHEMA_COMPUTES.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the schema stub must never compute"
+        );
+        conformance_teardown_with_custom_domain(api, env, options, session, name, domain);
+        drop(schemas);
     }
 }
