@@ -53,6 +53,7 @@ enum Execution {
     Complete,
     Continue,
     FailAfterFirstToken,
+    CombinedChannels,
 }
 
 fn textproto_blocks(kind: &str) -> regex::Regex {
@@ -124,6 +125,11 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
                 .0
                 .clone();
             vocab.remove(&old);
+            let text = if execution == Execution::CombinedChannels && id == 5 {
+                "consider[/reason]answer"
+            } else {
+                text
+            };
             assert!(vocab.insert(text.into(), json!(id)).is_none());
         }
     }
@@ -148,6 +154,8 @@ fn fixture_execution(reasoning: bool, execution: Execution) -> (tempfile::TempDi
     for row in 0..32 {
         let target = if execution == Execution::Continue {
             5
+        } else if execution == Execution::CombinedChannels {
+            if row == 28 { 5 } else { 26 }
         } else if reasoning {
             match row {
                 28 => 5,
@@ -434,6 +442,17 @@ fn check_stream_identity(protocol: Protocol, events: &[Value]) {
         }
     }
 }
+fn assert_actual_transport_timings(timings: &Value, usage: &Value) {
+    assert!(timings.is_object(), "{timings}");
+    assert_eq!(timings["predicted_n"], usage["output_tokens"]);
+    assert_eq!(
+        timings["prompt_n"].as_u64().unwrap() + timings["cache_n"].as_u64().unwrap(),
+        usage["input_tokens"].as_u64().unwrap()
+    );
+    assert!(timings["prompt_ms"].as_f64().unwrap() >= 0.0);
+    assert!(timings["predicted_ms"].as_f64().unwrap() > 0.0);
+}
+
 async fn tool_lifecycle(protocol: Protocol) {
     let (_root, router) = fixture(false);
     for required in [false, true] {
@@ -451,13 +470,54 @@ async fn tool_lifecycle(protocol: Protocol) {
         // The transition head selects each complete call once, then EOS.
         // Required masks the second call; auto selects both before EOS.
         assert_eq!(buffered["usage"]["output_tokens"], call_count + 1);
+        if matches!(protocol, Protocol::Anthropic) {
+            assert_actual_transport_timings(&buffered["timings"], &buffered["usage"]);
+        } else {
+            assert!(buffered.get("timings").is_none());
+        }
         let mut body = body;
         body["stream"] = json!(true);
+        body["timings_per_token"] = json!(true);
         let (status, content_type, wire) = request(router.clone(), protocol, body).await;
         assert_eq!(status, StatusCode::OK, "{wire}");
         assert!(content_type.starts_with("text/event-stream"));
         let events = events(&wire);
         check_stream_identity(protocol, &events);
+        let terminal = events
+            .iter()
+            .find(|event| match protocol {
+                Protocol::Responses => event["type"] == "response.completed",
+                Protocol::Anthropic => event["type"] == "message_delta",
+            })
+            .unwrap();
+        let usage = match protocol {
+            Protocol::Responses => &terminal["response"]["usage"],
+            Protocol::Anthropic => &terminal["usage"],
+        };
+        assert_actual_transport_timings(&terminal["timings"], usage);
+        if matches!(protocol, Protocol::Responses) {
+            assert!(terminal["response"].get("timings").is_none());
+            let partial = events
+                .iter()
+                .filter(|event| {
+                    event.get("timings").is_some() && event["type"] != "response.completed"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                partial.len(),
+                1,
+                "one actual committed tool publication batch: {wire}"
+            );
+            assert_eq!(partial[0]["type"], "response.function_call_arguments.delta");
+        } else {
+            assert!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] != "message_delta")
+                    .all(|event| event.get("timings").is_none())
+            );
+        }
+
         match protocol {
             Protocol::Responses => {
                 assert_eq!(
@@ -811,6 +871,7 @@ async fn cancellation_lifecycle(protocol: Protocol) {
     let (_root, router) = fixture_execution(true, Execution::Continue);
     let mut body = protocol.body(false, false);
     body["stream"] = json!(true);
+    body["timings_per_token"] = json!(true);
     body[match protocol {
         Protocol::Responses => "max_output_tokens",
         Protocol::Anthropic => "max_tokens",
@@ -887,6 +948,18 @@ async fn cancellation_lifecycle(protocol: Protocol) {
     let observed = events(&wire);
     check_stream_identity(protocol, &observed);
     assert!(generation_delta(protocol, &observed), "{wire}");
+    if matches!(protocol, Protocol::Responses) {
+        assert!(
+            observed.iter().any(
+                |event| event["type"] == "response.reasoning_summary_text.delta"
+                    && event["timings"]["predicted_n"]
+                        .as_u64()
+                        .is_some_and(|tokens| tokens > 0)
+            ),
+            "first live delta must carry its actual sample without waiting for another token: {wire}"
+        );
+    }
+
     assert_no_success_terminal(&observed);
     wait_for_idle(&router).await;
     let response = router
@@ -1016,4 +1089,60 @@ async fn native_responses_runtime_failure_publishes_one_error_without_success_te
 #[tokio::test]
 async fn native_anthropic_runtime_failure_publishes_one_error_without_success_terminal() {
     runtime_failure_lifecycle(Protocol::Anthropic).await;
+}
+
+#[tokio::test]
+async fn native_responses_one_selected_token_measures_only_the_last_reasoning_and_text_delta() {
+    let (_root, router) = fixture_execution(true, Execution::CombinedChannels);
+    let protocol = Protocol::Responses;
+    let body = protocol.body(false, false);
+    let (status, _, wire) = request(router.clone(), protocol, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let buffered: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        buffered["usage"]["output_tokens"], 2,
+        "one combined token then the authored EOS"
+    );
+    assert_eq!(buffered["output"][0]["summary"][0]["text"], "consider");
+    assert_eq!(buffered["output"][1]["content"][0]["text"], "answer");
+    assert!(buffered.get("timings").is_none());
+    let mut body = body;
+    body["stream"] = json!(true);
+    body["timings_per_token"] = json!(true);
+    let (status, _, wire) = request(router, protocol, body).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let events = events(&wire);
+    let reasoning = events
+        .iter()
+        .position(|event| event["type"] == "response.reasoning_summary_text.delta")
+        .unwrap();
+    let content = events
+        .iter()
+        .position(|event| event["type"] == "response.output_text.delta")
+        .unwrap();
+    let completed = events
+        .iter()
+        .position(|event| event["type"] == "response.completed")
+        .unwrap();
+    assert!(reasoning < content && content < completed);
+    assert_eq!(events[reasoning]["delta"], "consider");
+    assert!(
+        events[reasoning].get("timings").is_none(),
+        "the same token's earlier channel must not duplicate its measurement: {wire}"
+    );
+    assert_eq!(events[content]["delta"], "answer");
+    assert_eq!(events[content]["timings"]["predicted_n"], 1);
+    assert!(events[completed]["response"].get("timings").is_none());
+    assert_actual_transport_timings(
+        &events[completed]["timings"],
+        &events[completed]["response"]["usage"],
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.get("timings").is_some())
+            .count(),
+        2,
+        "one actual token publication and one terminal, no timing-only or EOS-only event: {wire}"
+    );
 }

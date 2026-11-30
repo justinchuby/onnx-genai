@@ -575,11 +575,28 @@ fn buffered(chat: &Value, protocol: Protocol) -> Result<Value, ApiError> {
             } else {
                 "end_turn"
             };
-            Ok(
-                json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","role":"assistant","model":chat["model"],"content":output,
-                "stop_reason":reason,"stop_sequence":chat["choices"][0]["stop_sequence"],"usage":{"input_tokens":usage["prompt_tokens"],"output_tokens":usage["completion_tokens"]}}),
-            )
+            let mut response = json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","role":"assistant","model":chat["model"],"content":output,
+                "stop_reason":reason,"stop_sequence":chat["choices"][0]["stop_sequence"],"usage":{"input_tokens":usage["prompt_tokens"],"output_tokens":usage["completion_tokens"]}});
+            if let Some(timings) = chat.get("timings").filter(|value| !value.is_null()) {
+                response["timings"] = timings.clone();
+            }
+            Ok(response)
         }
+    }
+}
+
+/// Structured until a complete source chunk has identified its final event.
+/// Rendering never buffers across source chunks or delays a committed delta.
+#[derive(Debug)]
+struct AdaptedEvent {
+    kind: &'static str,
+    data: Value,
+}
+impl AdaptedEvent {
+    fn into_event(self) -> Event {
+        Event::default()
+            .event(self.kind)
+            .data(self.data.to_string())
     }
 }
 
@@ -592,6 +609,7 @@ struct StreamEncoder {
     reasoning: String,
     calls: BTreeMap<usize, Value>,
     usage: Value,
+    final_timings: Option<Value>,
     finish: String,
     stop_sequence: Value,
     started: bool,
@@ -614,6 +632,7 @@ impl StreamEncoder {
             reasoning: String::new(),
             calls: BTreeMap::new(),
             usage: Value::Null,
+            final_timings: None,
             finish: String::new(),
             stop_sequence: Value::Null,
             started: false,
@@ -634,7 +653,7 @@ impl StreamEncoder {
         self.positions.push(key);
         index
     }
-    fn start_block(&mut self, position: usize, events: &mut Vec<Event>) {
+    fn start_block(&mut self, position: usize, events: &mut Vec<AdaptedEvent>) {
         if matches!(self.protocol, Protocol::Anthropic)
             && let Some(previous) = self.open_block.replace(position)
         {
@@ -651,15 +670,15 @@ impl StreamEncoder {
         }
         Ok(())
     }
-    fn event(&mut self, kind: &str, mut value: Value) -> Event {
+    fn event(&mut self, kind: &'static str, mut value: Value) -> AdaptedEvent {
         value["type"] = json!(kind);
         if matches!(self.protocol, Protocol::Responses) {
             value["sequence_number"] = json!(self.sequence);
             self.sequence += 1;
         }
-        Event::default().event(kind).data(value.to_string())
+        AdaptedEvent { kind, data: value }
     }
-    fn chunk(&mut self, chunk: Value) -> Result<Vec<Event>, String> {
+    fn chunk(&mut self, chunk: Value) -> Result<Vec<AdaptedEvent>, String> {
         let mut events = Vec::new();
         if !self.started {
             if matches!(self.protocol, Protocol::Anthropic) {
@@ -687,6 +706,12 @@ impl StreamEncoder {
                 Protocol::Anthropic=>events.push(self.event("message_start",json!({"message":{"id":format!("msg_{}",self.id),"type":"message","role":"assistant","model":self.model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":self.input_tokens,"output_tokens":0}}}))),
             }
         }
+        let initial_events = events.len();
+        let terminal = chunk["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|choice| choice["finish_reason"].is_string());
         if !chunk["usage"].is_null() {
             self.usage = chunk["usage"].clone();
         }
@@ -694,6 +719,12 @@ impl StreamEncoder {
             if let Some(reason) = choice["finish_reason"].as_str() {
                 self.finish = reason.to_string();
                 self.stop_sequence = choice["stop_sequence"].clone();
+                // A per-token sample is not a committed terminal measurement.
+                // Preserve only the canonical finish chunk's actual statistics.
+                self.final_timings = chunk
+                    .get("timings")
+                    .filter(|value| !value.is_null())
+                    .cloned();
             }
             let delta = &choice["delta"];
             if let Some(text) = delta["content"].as_str()
@@ -789,13 +820,24 @@ impl StreamEncoder {
                 }
             }
         }
+        if matches!(self.protocol, Protocol::Responses)
+            && !terminal
+            && events.len() > initial_events
+            && let Some(timings) = chunk.get("timings").filter(|value| !value.is_null())
+            && let Some(last) = events.last_mut()
+        {
+            last.data["timings"] = timings.clone();
+        }
         Ok(events)
     }
-    fn done(&mut self) -> Result<Vec<Event>, String> {
+    fn done(&mut self) -> Result<Vec<AdaptedEvent>, String> {
         if self.finish.is_empty() || self.usage.is_null() {
             return Err("chat stream ended without a committed finish reason and usage".into());
         }
-        let chat = json!({"id":self.id,"created":self.created,"model":self.model,"usage":self.usage,"choices":[{"finish_reason":self.finish,"stop_sequence":self.stop_sequence,"message":{"content":self.text,"reasoning_content":if self.reasoning.is_empty(){Value::Null}else{json!(self.reasoning)},"tool_calls":self.calls.values().collect::<Vec<_>>()}}]});
+        let mut chat = json!({"id":self.id,"created":self.created,"model":self.model,"usage":self.usage,"choices":[{"finish_reason":self.finish,"stop_sequence":self.stop_sequence,"message":{"content":self.text,"reasoning_content":if self.reasoning.is_empty(){Value::Null}else{json!(self.reasoning)},"tool_calls":self.calls.values().collect::<Vec<_>>()}}]});
+        if let Some(timings) = &self.final_timings {
+            chat["timings"] = timings.clone();
+        }
         let mut final_value = buffered(&chat, self.protocol).map_err(|err| err.message)?;
         let field = match self.protocol {
             Protocol::Responses => "output",
@@ -853,13 +895,21 @@ impl StreamEncoder {
                 } else {
                     "response.completed"
                 };
-                events.push(self.event(kind, json!({"response":final_value})));
+                let mut completed = json!({"response":final_value});
+                if let Some(timings) = &self.final_timings {
+                    completed["timings"] = timings.clone();
+                }
+                events.push(self.event(kind, completed));
             }
             Protocol::Anthropic => {
                 if let Some(position) = self.open_block.take() {
                     events.push(self.event("content_block_stop", json!({"index":position})));
                 }
-                events.push(self.event("message_delta",json!({"delta":{"stop_reason":final_value["stop_reason"],"stop_sequence":final_value["stop_sequence"]},"usage":final_value["usage"]})));
+                let mut delta = json!({"delta":{"stop_reason":final_value["stop_reason"],"stop_sequence":final_value["stop_sequence"]},"usage":final_value["usage"]});
+                if let Some(timings) = final_value.get("timings") {
+                    delta["timings"] = timings.clone();
+                }
+                events.push(self.event("message_delta", delta));
                 events.push(self.event("message_stop", json!({})));
             }
         }
@@ -931,7 +981,7 @@ fn stream_response(
                         encoder.chunk(value)?
                     };
                     for event in events {
-                        if tx.send(Ok(event)).await.is_err() {
+                        if tx.send(Ok(event.into_event())).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -953,7 +1003,7 @@ fn stream_response(
                 error["code"] = json!(failure.status.as_u16());
             }
             let event = encoder.event("error", json!({"error":error}));
-            let _ = tx.send(Ok(event)).await;
+            let _ = tx.send(Ok(event.into_event())).await;
         }
     });
     ping.response(ReceiverStream::new(rx))
@@ -1192,9 +1242,11 @@ mod transport_tests {
         );
     }
 
-    async fn wire(events: Vec<Event>) -> String {
+    async fn wire(events: Vec<AdaptedEvent>) -> String {
         let response = Sse::new(tokio_stream::iter(
-            events.into_iter().map(Ok::<_, Infallible>),
+            events
+                .into_iter()
+                .map(|event| Ok::<_, Infallible>(event.into_event())),
         ))
         .into_response();
         String::from_utf8(
@@ -1204,6 +1256,125 @@ mod transport_tests {
                 .to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn anthropic_buffered_timings_preserve_real_source_fields_and_unset_absence() {
+        let actual = json!({"prompt_n":7,"predicted_n":4,"prompt_ms":12.25,"draft_n":9,"draft_n_accepted":8,"source_extension":17});
+        for timings in [None, Some(Value::Null), Some(actual.clone())] {
+            let mut chat = json!({"id":"x","model":"fixture","choices":[{"message":{"content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}});
+            if let Some(value) = &timings {
+                chat["timings"] = value.clone();
+            }
+            let response = buffered(&chat, Protocol::Anthropic).unwrap();
+            assert_eq!(
+                response.get("timings"),
+                timings.as_ref().filter(|value| !value.is_null())
+            );
+            assert_eq!(response["content"][0]["text"], "hello");
+            assert_eq!(response["usage"]["output_tokens"], 4);
+            assert!(
+                buffered(&chat, Protocol::Responses)
+                    .unwrap()
+                    .get("timings")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_timings_use_only_committed_final_sample_and_never_message_stop() {
+        let actual = json!({"prompt_n":7,"predicted_n":4,"prompt_ms":12.25,"draft_n":9,"draft_n_accepted":8});
+        for timings in [None, Some(Value::Null), Some(actual.clone())] {
+            let mut encoder = StreamEncoder::new(Protocol::Anthropic, Some(7));
+            let mut events = encoder.chunk(json!({"id":"x","model":"fixture","created":1,"choices":[{"delta":{"content":"hello"}}],"timings":{"predicted_n":1,"prompt_ms":999}})).unwrap();
+            let mut terminal = json!({"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}});
+            if let Some(value) = &timings {
+                terminal["timings"] = value.clone();
+            }
+            events.extend(encoder.chunk(terminal).unwrap());
+            events.extend(encoder.done().unwrap());
+            let text = wire(events).await;
+            let values = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let deltas = values
+                .iter()
+                .filter(|value| value["type"] == "message_delta")
+                .collect::<Vec<_>>();
+            assert_eq!(deltas.len(), 1);
+            assert_eq!(
+                deltas[0].get("timings"),
+                timings.as_ref().filter(|value| !value.is_null())
+            );
+            assert_eq!(deltas[0]["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(deltas[0]["usage"]["output_tokens"], 4);
+            assert_eq!(values.last(), Some(&json!({"type":"message_stop"})));
+            assert!(
+                values
+                    .iter()
+                    .filter(|value| value["type"] != "message_delta")
+                    .all(|value| value.get("timings").is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn responses_sse_timings_belong_to_last_actual_partial_and_completed_event_data() {
+        let partial = json!({"predicted_n":2,"source":"actual-partial"});
+        let committed = json!({"predicted_n":3,"source":"actual-final"});
+        for partial in [None, Some(Value::Null), Some(partial)] {
+            for committed in [None, Some(Value::Null), Some(committed.clone())] {
+                let mut encoder = StreamEncoder::new(Protocol::Responses, None);
+                encoder
+                    .chunk(json!({"id":"x","model":"m","choices":[{"delta":{"role":"assistant"}}]}))
+                    .unwrap();
+                assert!(
+                    encoder
+                        .chunk(json!({"choices":[],"timings":{"predicted_n":99}}))
+                        .unwrap()
+                        .is_empty()
+                );
+                let mut chunk = json!({"choices":[{"delta":{"reasoning_content":"think","content":"hello","tool_calls":[{"index":0,"id":"c","function":{"name":"lookup","arguments":"{}"}}]}}]});
+                if let Some(value) = &partial {
+                    chunk["timings"] = value.clone();
+                }
+                let events = encoder.chunk(chunk).unwrap();
+                assert_eq!(
+                    events.last().unwrap().kind,
+                    "response.function_call_arguments.delta"
+                );
+                assert!(
+                    events[..events.len() - 1]
+                        .iter()
+                        .all(|event| event.data.get("timings").is_none())
+                );
+                assert_eq!(
+                    events.last().unwrap().data.get("timings"),
+                    partial.as_ref().filter(|value| !value.is_null())
+                );
+                let mut final_chunk = json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}});
+                if let Some(value) = &committed {
+                    final_chunk["timings"] = value.clone();
+                }
+                assert!(encoder.chunk(final_chunk).unwrap().is_empty());
+                let finished = encoder.done().unwrap();
+                let final_event = finished.last().unwrap();
+                assert_eq!(final_event.kind, "response.completed");
+                assert_eq!(
+                    final_event.data.get("timings"),
+                    committed.as_ref().filter(|value| !value.is_null())
+                );
+                assert!(final_event.data["response"].get("timings").is_none());
+                assert!(
+                    finished[..finished.len() - 1]
+                        .iter()
+                        .all(|event| event.data.get("timings").is_none())
+                );
+            }
+        }
     }
 
     #[tokio::test]

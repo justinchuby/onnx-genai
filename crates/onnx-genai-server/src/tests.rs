@@ -8257,6 +8257,12 @@ mod llama_compat {
                 Some(&json!("\"world\"")),
                 "{endpoint}: {result}"
             );
+            if endpoint == "/v1/messages" {
+                assert_eq!(result["timings"]["predicted_n"], 1, "{result}");
+                assert!(result["timings"]["predicted_ms"].as_f64().unwrap() > 0.0);
+            } else if endpoint == "/v1/responses" {
+                assert!(result.get("timings").is_none(), "{result}");
+            }
             body["json_schema"] = json!({"const":"hello"});
             let (status, result) = call(router.clone(), "POST", endpoint, body.clone()).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}: {result}");
@@ -8321,6 +8327,7 @@ mod llama_compat {
             }
             body.as_object_mut().unwrap().remove("json_schema");
             body["stream"] = json!(true);
+            body["timings_per_token"] = json!(true);
             let response = router
                 .clone()
                 .oneshot(
@@ -8354,6 +8361,33 @@ mod llama_compat {
                 })
                 .collect::<String>();
             assert_eq!(content, "\"world\"", "{endpoint}: {events:?}");
+            if matches!(endpoint, "/v1/messages" | "/v1/responses") {
+                let terminal_type = if endpoint == "/v1/messages" {
+                    "message_delta"
+                } else {
+                    "response.incomplete"
+                };
+                let terminal = events
+                    .iter()
+                    .find(|event| event["type"] == terminal_type)
+                    .unwrap_or_else(|| panic!("{endpoint}: {events:?}"));
+                assert_eq!(terminal["timings"]["predicted_n"], 1, "{terminal}");
+                assert!(terminal["timings"]["predicted_ms"].as_f64().unwrap() > 0.0);
+                if endpoint == "/v1/messages" {
+                    let stop = events
+                        .iter()
+                        .find(|event| event["type"] == "message_stop")
+                        .unwrap();
+                    assert_eq!(stop, &json!({"type":"message_stop"}));
+                } else {
+                    assert!(terminal["response"].get("timings").is_none());
+                    let partial = events
+                        .iter()
+                        .find(|event| event["type"] == "response.output_text.delta")
+                        .unwrap();
+                    assert_eq!(partial["timings"]["predicted_n"], 1, "{partial}");
+                }
+            }
         }
         let router = app(AppState::load_with_config(
             scratch.path(),
@@ -11319,11 +11353,40 @@ mod native_compat {
                         .iter()
                         .filter_map(|value| value.get("timings"))
                         .collect::<Vec<_>>();
-                    assert_eq!(
-                        measured.len(),
-                        if streaming && per_token { 3 } else { 1 },
-                        "{path}: {values:?}"
-                    );
+                    let expected = if streaming && per_token {
+                        if path == "/v1/chat/completions" {
+                            // This plain-text fixture has no private channel. A
+                            // real visible delta receives its sample; invisible
+                            // selected tokens do not manufacture empty events.
+                            assert!(values.iter().all(|value| {
+                                value["choices"][0]["delta"]["reasoning_content"].is_null()
+                            }));
+                            let visible = values
+                                .iter()
+                                .filter(|value| {
+                                    value["choices"][0]["delta"]["content"]
+                                        .as_str()
+                                        .is_some_and(|text| !text.is_empty())
+                                })
+                                .count();
+                            assert!(
+                                values
+                                    .iter()
+                                    .filter(|value| value.get("timings").is_some()
+                                        && value["choices"][0]["finish_reason"].is_null())
+                                    .all(|value| value["choices"][0]["delta"]["content"]
+                                        .as_str()
+                                        .is_some_and(|text| !text.is_empty())),
+                                "no timing-only chat frame: {values:?}"
+                            );
+                            visible + 1
+                        } else {
+                            3
+                        }
+                    } else {
+                        1
+                    };
+                    assert_eq!(measured.len(), expected, "{path}: {values:?}");
                     let final_sample = *measured.last().unwrap();
                     assert_eq!(final_sample["predicted_n"], 2);
                     assert!(final_sample["prompt_ms"].as_f64().unwrap() > 0.0);
