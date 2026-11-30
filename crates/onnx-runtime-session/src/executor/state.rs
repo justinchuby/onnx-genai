@@ -781,7 +781,7 @@ pub(crate) struct Executor {
     /// Present only during a scoped loan of the enclosing executor's actual
     /// workspace owners. This carries growth/capture policy, never raw addresses.
     pub(super) parent_workspace_policy: Option<WorkspaceReplacement>,
-    pub(super) workspace_preparation_memo: Option<WorkspacePreparationMemo>,
+    pub(super) workspace_collection_memo: Option<WorkspaceCollectionMemo>,
     pub(super) workspace_node_locations: Vec<String>,
 }
 
@@ -828,15 +828,15 @@ impl PendingWorkspaceSite {
             reason: WorkspacePendingReason::Node(reason),
         }
     }
-    pub(super) fn into_reason(self) -> String {
+    pub(super) fn describe(&self) -> String {
         let scope = self
             .site
             .scope
             .iter()
             .map(|(owner, attribute)| format!("node#{}/{attribute}/", owner.0))
             .collect::<String>();
-        match self.reason {
-            WorkspacePendingReason::InputShape(reason) if scope.is_empty() => reason,
+        match &self.reason {
+            WorkspacePendingReason::InputShape(reason) if scope.is_empty() => reason.clone(),
             WorkspacePendingReason::InputShape(reason) => format!("{scope}{reason}"),
             WorkspacePendingReason::Node(reason) => {
                 format!("{scope}node #{} {reason}", self.site.node.0)
@@ -853,12 +853,31 @@ pub(super) struct CollectedWorkspaceRequirements {
     pub(super) pending: Vec<PendingWorkspaceSite>,
 }
 
-/// One successful metadata-only plan, scoped to this immutable executor graph.
+impl CollectedWorkspaceRequirements {
+    pub(super) fn report(&self) -> WorkspacePreparationReport {
+        let known = WorkspaceBounds::from_requirements([self.persistent, self.step]);
+        if self.pending.is_empty() {
+            WorkspacePreparationReport::Complete(known)
+        } else {
+            WorkspacePreparationReport::Deferred {
+                known,
+                pending: self
+                    .pending
+                    .iter()
+                    .map(PendingWorkspaceSite::describe)
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// Successful metadata collection, including unresolved sites. This is not
+/// ownership, funding, or a claim that preparation is complete.
 /// Bounds also depend on the provider execution context. Shapes are derived
 /// from graph/weight metadata and these symbols;
 /// growing-symbol classification supplies the remaining capacity-bound input.
 /// Store peaks, never borrowed addresses or admission/ownership proofs.
-pub(super) struct WorkspacePreparationMemo {
+pub(super) struct WorkspaceCollectionMemo {
     pub(super) context: onnx_runtime_ep_api::WorkspaceContextKey,
     pub(super) output_bindings: WorkspaceOutputBindings,
     pub(super) symbols: HashMap<SymbolId, usize>,
@@ -866,8 +885,7 @@ pub(super) struct WorkspacePreparationMemo {
     pub(super) artifacts: ExecutorArtifactConfig,
     pub(super) kernel_misses: u64,
     pub(super) kernel_evictions: u64,
-    pub(super) persistent: WorkspaceRequirement,
-    pub(super) step: WorkspaceRequirement,
+    pub(super) collected: CollectedWorkspaceRequirements,
 }
 
 #[derive(Default)]

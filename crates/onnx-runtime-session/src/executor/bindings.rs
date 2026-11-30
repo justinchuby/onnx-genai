@@ -651,62 +651,76 @@ impl Executor {
         self.resolve_awaiting_validation()?;
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
-        let stats = self.cache.stats();
         let workspace_context = self.ep.workspace_preparation_context().read();
-        // Input/external-binding validation above always runs. The immutable
-        // graph and weights plus this exact symbol map determine every planned
-        // shape (including nested shapes and capacity bounds). New/evicted
-        // specializations conservatively invalidate the metadata-only plan.
+        let candidate =
+            self.workspace_collection_candidate(&symbols, &external, workspace_context)?;
+        let collected = candidate.as_ref().unwrap_or_else(|| {
+            &self
+                .workspace_collection_memo
+                .as_ref()
+                .expect("memo hit has a collected plan")
+                .collected
+        });
+        let (persistent, step) = (collected.persistent, collected.step);
+        // Metadata hits never prove physical ownership. Reserve on every call;
+        // a failed reservation keeps the previous memo rather than publishing
+        // a new candidate or manufacturing a complete preparation report.
+        self.reserve_prepared_workspaces(persistent, step)?;
+        if let Some(collected) = candidate {
+            self.publish_workspace_collection(&symbols, &external, workspace_context, collected);
+        }
+        Ok(self
+            .workspace_collection_memo
+            .as_ref()
+            .expect("successful collection was published")
+            .collected
+            .report())
+    }
+
+    /// None is a matching metadata collection, including a Partial plan. No
+    /// owner/admission promise is made; callers choose their reservation phase.
+    pub(super) fn workspace_collection_candidate(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> Result<Option<CollectedWorkspaceRequirements>> {
+        let stats = self.cache.stats();
         if self.overridable_inputs.is_empty()
-            && let Some(memo) = &self.workspace_preparation_memo
+            && let Some(memo) = &self.workspace_collection_memo
             && memo.context == workspace_context
-            && memo.symbols == symbols
-            && memo.output_bindings.matches(&external)
+            && &memo.symbols == symbols
+            && memo.output_bindings.matches(external)
             && memo.growing_symbols == self.capture_growing_symbols
             && memo.artifacts == self.artifact_config
             && memo.kernel_misses == stats.misses
             && memo.kernel_evictions == stats.evictions
             && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
         {
-            let (persistent, step) = (memo.persistent, memo.step);
-            self.reserve_prepared_workspaces(persistent, step)?;
-            return Ok(WorkspacePreparationReport::Complete(
-                WorkspaceBounds::from_requirements([persistent, step]),
-            ));
+            return Ok(None);
         }
-        let CollectedWorkspaceRequirements {
-            persistent: peak_persistent,
-            step: peak_step,
-            pending,
-        } = self.collect_workspace_requirements(&symbols, &external, workspace_context)?;
+        self.collect_workspace_requirements(symbols, external, workspace_context)
+            .map(Some)
+    }
 
-        // Publish only a fully successful plan and reservation. A failed
-        // attempt leaves the previous signature intact and cannot become a hit.
-        self.reserve_prepared_workspaces(peak_persistent, peak_step)?;
-        let known = WorkspaceBounds::from_requirements([peak_persistent, peak_step]);
-        if !pending.is_empty() {
-            self.workspace_preparation_memo = None;
-            return Ok(WorkspacePreparationReport::Deferred {
-                known,
-                pending: pending
-                    .into_iter()
-                    .map(PendingWorkspaceSite::into_reason)
-                    .collect(),
-            });
-        }
+    pub(super) fn publish_workspace_collection(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        collected: CollectedWorkspaceRequirements,
+    ) {
         let stats = self.cache.stats();
-        self.workspace_preparation_memo = Some(WorkspacePreparationMemo {
-            context: workspace_context,
-            output_bindings: WorkspaceOutputBindings::from_external(&external),
-            symbols,
+        self.workspace_collection_memo = Some(WorkspaceCollectionMemo {
+            context,
+            symbols: symbols.clone(),
+            output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
             artifacts: self.artifact_config,
             kernel_misses: stats.misses,
             kernel_evictions: stats.evictions,
-            persistent: peak_persistent,
-            step: peak_step,
+            collected,
         });
-        Ok(WorkspacePreparationReport::Complete(known))
     }
 
     pub(super) fn collect_workspace_requirements(

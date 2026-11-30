@@ -518,7 +518,7 @@ impl Executor {
                 )
             })
             .collect();
-        self.workspace_preparation_memo = None;
+        self.workspace_collection_memo = None;
         self.capacity_pinned_kv_symbols = pinned;
         if std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_ok() {
             eprintln!(

@@ -1568,7 +1568,7 @@ impl Executor {
             workspace_completion: WorkspaceCompletion::Pending,
             pin_workspace_lane: false,
             parent_workspace_policy: None,
-            workspace_preparation_memo: None,
+            workspace_collection_memo: None,
             workspace_node_locations,
         };
 

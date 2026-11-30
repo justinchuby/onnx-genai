@@ -68,7 +68,7 @@ fn deferred_report_reserves_known_peak_without_publishing_complete_memo() {
             .to_string()
             .contains("live tensor bindings")
     );
-    assert!(executor.workspace_preparation_memo.is_none());
+    assert_deferred_collection(&executor);
     assert_eq!(books.used(Tier::Host), 24);
     assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
     let callbacks = books.callbacks();
@@ -95,10 +95,7 @@ fn deferred_report_reserves_known_peak_without_publishing_complete_memo() {
     let outputs = executor.run(&[]).unwrap();
     assert_eq!(outputs[0].as_bytes(), &[0x5a; 12]);
     assert_eq!(outputs[1].as_bytes(), &[0x5a; 32]);
-    assert!(
-        executor.workspace_preparation_memo.is_none(),
-        "one eager pass does not prove every deferred specialization complete"
-    );
+    assert_deferred_collection(&executor);
     drop(outputs);
     drop(executor);
     pool.trim_idle(256).unwrap();
@@ -220,14 +217,14 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
             );
             assert!(report.require_complete().is_err());
             assert!(ep.plans.lock().unwrap().is_empty());
-            assert!(executor.workspace_preparation_memo.is_none());
+            assert_deferred_collection(&executor);
         } else {
             assert_eq!(
                 report.require_complete().unwrap().step().capacity.minimum(),
                 24
             );
             assert!(!ep.plans.lock().unwrap().is_empty());
-            assert!(executor.workspace_preparation_memo.is_some());
+            assert!(executor.workspace_collection_memo.is_some());
         }
     }
 }
@@ -341,11 +338,7 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
             .is_err()
     );
     assert_eq!(
-        executor
-            .workspace_preparation_memo
-            .as_ref()
-            .unwrap()
-            .symbols[&rows],
+        executor.workspace_collection_memo.as_ref().unwrap().symbols[&rows],
         1,
         "failed reservation must not publish the oversized signature"
     );
@@ -385,7 +378,7 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
     assert!(pending.site.scope.is_empty());
     assert!(
         pending
-            .into_reason()
+            .describe()
             .contains("node #1 ('::OutputWorkspaceProbe') requires live tensor bindings")
     );
     assert_eq!(
@@ -395,7 +388,10 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
     );
     assert_eq!(books.used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
-    assert!(executor.workspace_preparation_memo.is_none());
+    assert!(
+        executor.workspace_collection_memo.is_none(),
+        "collector-only must not publish"
+    );
     let report = executor.prepare_with_device_bindings(&[], &mut []).unwrap();
     assert_eq!(report.known().step().capacity.minimum(), 24);
     assert_eq!(books.used(Tier::Host), 24);
@@ -446,8 +442,8 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     );
     let reasons = collected
         .pending
-        .into_iter()
-        .map(PendingWorkspaceSite::into_reason)
+        .iter()
+        .map(PendingWorkspaceSite::describe)
         .collect::<Vec<_>>();
     assert!(
         reasons
@@ -459,4 +455,89 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     drop(executor);
     drop(_base);
     pool.trim_idle(256).unwrap();
+}
+
+#[test]
+fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_backing() {
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 256, 0)),
+        claims: AtomicUsize::new(0),
+        returns: AtomicUsize::new(0),
+    })));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+            .unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let ep = Arc::new(OutputWorkspaceProbeEp {
+        deferred: true,
+        failure: Default::default(),
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        plans: Default::default(),
+    });
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let cache = graph.create_named_value("cache", DataType::Float32, static_shape([1, 1, 2, 4]));
+    let deferred = graph.create_named_value("deferred", DataType::Float32, static_shape([3]));
+    graph.add_input(input);
+    for value in [y, cache, deferred] {
+        graph.add_output(value);
+    }
+    let mut known = Node::new(NodeId(0), "Attention", vec![Some(input)], vec![y, cache]);
+    known
+        .attributes
+        .insert("workspace_known".into(), Attribute::Int(1));
+    graph.insert_node(known);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "OutputWorkspaceProbe",
+        vec![],
+        vec![deferred],
+    ));
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let input = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+    let first = executor
+        .prepare_with_device_bindings(&[("input", &input)], &mut [])
+        .unwrap();
+    assert_eq!(first.known().step().capacity.minimum(), 72);
+    assert!(first.require_complete().is_err());
+    assert_deferred_collection(&executor);
+    assert_eq!(books.used(Tier::Host), 72);
+    let mut oversized = [executor
+        .allocate_device_output_binding(
+            "cache".into(),
+            DataType::Float32,
+            vec![1, 1, 16, 4],
+            vec![1, 1, 2, 4],
+        )
+        .unwrap()];
+    let error = executor
+        .prepare_with_device_bindings(&[("input", &input)], &mut oversized)
+        .unwrap_err();
+    assert!(!error.to_string().is_empty());
+    let previous = executor.workspace_collection_memo.as_ref().unwrap();
+    assert_eq!(previous.collected.step.capacity.minimum(), 72);
+    assert_eq!(previous.collected.pending[0].site.node, NodeId(1));
+    assert_deferred_collection(&executor);
+    let retry = executor
+        .prepare_with_device_bindings(&[("input", &input)], &mut [])
+        .unwrap();
+    assert_eq!(retry.known().step().capacity.minimum(), 72);
+    assert!(retry.require_complete().is_err());
+    assert_eq!(
+        books.used(Tier::Host),
+        72,
+        "a metadata memo hit must still restore its actual owner after the failed replacement"
+    );
+    drop(oversized);
+    drop(executor);
+    pool.trim_idle(256).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
 }

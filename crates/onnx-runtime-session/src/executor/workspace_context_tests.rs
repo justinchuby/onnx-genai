@@ -419,10 +419,7 @@ fn check_live_context(
                 report,
                 crate::WorkspacePreparationReport::Deferred { .. }
             ));
-            assert!(
-                executor.workspace_preparation_memo.is_none(),
-                "unknown layout demand must not become a complete metadata bound"
-            );
+            assert_deferred_collection(executor);
             let before = calls.snapshot();
             let mut requirement = None;
             for iteration in 1..=2 {
@@ -831,4 +828,69 @@ fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() 
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
+}
+
+#[test]
+fn partial_collection_memo_skips_deferred_queries_until_execution_context_changes() {
+    let queries = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(WorkspaceCallCounts::default());
+    let provider = Arc::new(ContextCountingCpu {
+        cpu: CpuExecutionProvider::new(),
+        metadata_queries: queries.clone(),
+        workspace_calls: calls.clone(),
+    });
+    let mut executor = Executor::build(
+        block_context_graph(false),
+        Arc::new(WeightStore::new()),
+        provider,
+        None,
+    )
+    .unwrap();
+    let x = Tensor::from_f32(&[3, 32], &[1.; 96]).unwrap();
+    let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
+    let inputs = [("x", &x), ("router", &router)];
+    assert!(
+        executor
+            .prepare_with_device_bindings(&inputs, &mut [])
+            .unwrap()
+            .require_complete()
+            .is_err()
+    );
+    assert_deferred_collection(&executor);
+    let cold = queries.load(Ordering::Relaxed);
+    assert!(cold > 0);
+    for _ in 0..32 {
+        assert!(
+            executor
+                .prepare_with_device_bindings(&inputs, &mut [])
+                .unwrap()
+                .require_complete()
+                .is_err()
+        );
+        assert_deferred_collection(&executor);
+    }
+    assert_eq!(
+        queries.load(Ordering::Relaxed),
+        cold,
+        "a Partial collection is reusable metadata, not a request to repeat every Deferred query"
+    );
+    assert_eq!(calls.checkouts.load(Ordering::Relaxed), 0);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            assert!(
+                executor
+                    .prepare_with_device_bindings(&inputs, &mut [])
+                    .unwrap()
+                    .require_complete()
+                    .is_err()
+            );
+        });
+    assert!(
+        queries.load(Ordering::Relaxed) > cold,
+        "changed execution context must invalidate Partial just as it invalidates Complete metadata"
+    );
+    assert_deferred_collection(&executor);
 }

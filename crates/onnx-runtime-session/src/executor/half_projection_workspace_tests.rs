@@ -185,7 +185,7 @@ fn half_projection_nodes_share_one_peak_without_warm_issuer_calls() {
         let oversized=input(3);
         assert!(executor.run(&[("a",&oversized)]).is_err(),"60-byte live lane must refuse a 48-byte authority");
         assert!(books.used(Tier::Host)<=48);
-        assert!(executor.workspace_preparation_memo.is_none());
+        assert_deferred_collection(&executor);
         assert_eq!(executor.run(&[("a",&a)]).unwrap()[0].as_bytes(),half_bytes(4,0x4b00));
         drop(executor);pool.trim_idle(u64::MAX).unwrap();
         assert_eq!(books.used(Tier::Host),0);assert!(manager.snapshot().unwrap().allocations.is_empty());

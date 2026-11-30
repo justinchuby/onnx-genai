@@ -12,6 +12,20 @@ use onnx_runtime_memory_governor::MemoryGovernor;
 
 use super::*;
 
+#[track_caller]
+fn assert_deferred_collection(executor: &Executor) {
+    let report = executor
+        .workspace_collection_memo
+        .as_ref()
+        .expect("successful Deferred metadata collection is cached without claiming backing")
+        .collected
+        .report();
+    assert!(
+        matches!(report, WorkspacePreparationReport::Deferred { .. }),
+        "live execution or an admission failure must not turn Deferred metadata into a complete report: {report:?}"
+    );
+}
+
 struct CountingAllocator;
 
 thread_local! {
@@ -6370,7 +6384,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     assert_eq!(reserved.bytes, 2048);
     assert_eq!(reserved.alignment, 256);
     assert!(
-        session.exec.workspace_preparation_memo.is_some(),
+        session.exec.workspace_collection_memo.is_some(),
         "complete preparation publishes a reusable metadata memo"
     );
 
@@ -6399,7 +6413,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     assert_eq!(grown.bytes, 4096);
     assert_eq!(grown.alignment, 512);
     assert!(
-        session.exec.workspace_preparation_memo.is_some(),
+        session.exec.workspace_collection_memo.is_some(),
         "eager growth must preserve the original metadata memo for its matching bindings"
     );
 
@@ -14780,7 +14794,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         assert!(
             matches!(report, WorkspacePreparationReport::Deferred { ref pending, .. } if pending.len() == 2 && pending.iter().all(|node| node.contains("QLinearMatMul") && node.contains("live tensor bindings")))
         );
-        assert!(executor.workspace_preparation_memo.is_none());
+        assert_deferred_collection(&executor);
         let outputs = executor.run(&[("a", &input)]).unwrap();
         assert_eq!(outputs[0].as_bytes(), &[6; 6]);
         let allocations = manager.snapshot().unwrap().allocations;
@@ -14793,7 +14807,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         assert!(matches!(peak, 72 | 75 | 80), "unexpected live peak: {peak}");
         assert_eq!(*admitted_peak.get_or_insert(peak), peak);
         assert_eq!(manager.process_used(Tier::Host), peak);
-        assert!(executor.workspace_preparation_memo.is_none());
+        assert_deferred_collection(&executor);
     }
     pool.trim_idle(80).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
@@ -14815,10 +14829,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let oversized = Tensor::from_raw(DataType::Uint8, vec![3, 3], &[1; 9]).unwrap();
     let error = executor.run(&[("a", &oversized)]).unwrap_err().to_string();
     assert!(!error.is_empty(), "capacity failure must carry a reason");
-    assert!(
-        executor.workspace_preparation_memo.is_none(),
-        "failed live admission must not manufacture a complete metadata signature"
-    );
+    assert_deferred_collection(&executor);
     assert_eq!(
         executor.run(&[("a", &input)]).unwrap()[0].as_bytes(),
         &[6; 6]
@@ -18536,7 +18547,7 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
 }
 
 #[test]
-fn deferred_workspace_strict_prepare_does_not_publish_memo_or_poison_eager_execution() {
+fn deferred_workspace_strict_prepare_keeps_partial_collection_without_poisoning_eager_execution() {
     let ep = Arc::new(OutputWorkspaceProbeEp {
         failure: Default::default(),
         deferred: true,
@@ -18565,17 +18576,14 @@ fn deferred_workspace_strict_prepare_does_not_publish_memo_or_poison_eager_execu
         error.contains("node #0") && error.contains("live tensor bindings"),
         "{error}"
     );
-    assert!(executor.workspace_preparation_memo.is_none());
+    assert_deferred_collection(&executor);
     assert!(executor.workspaces.active_mut().step.is_none());
     assert!(executor.workspaces.active_mut().persistent.is_none());
     for _ in 0..3 {
         assert_eq!(executor.run(&[]).unwrap()[0].as_bytes(), &[0x5A; 12]);
     }
     assert_eq!(ep.plans.lock().unwrap().len(), 3);
-    assert!(
-        executor.workspace_preparation_memo.is_none(),
-        "a successful runtime call must not manufacture a complete metadata-only memo"
-    );
+    assert_deferred_collection(&executor);
 }
 
 #[test]
