@@ -770,7 +770,13 @@
         "mp4_finite_edits_peak",
         "mp4_finite_edits_channels",
         "mp4_finite_edits_packet_retry",
-        "mp4_finite_edits_metadata"
+        "mp4_finite_edits_metadata",
+        "asr_role_serialization",
+        "asr_role_native_oracle",
+        "asr_role_limits",
+        "asr_role_http",
+        "asr_role_http_negative",
+        "asr_role_http_retry"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -7483,6 +7489,72 @@
       "test": "jinja_replace_filter_count_preserves_defaults_conversions_and_unicode",
       "execution_contract": "Actual production Jinja render; source definition until revision-bound execution receipt. No ONNX inference, browser or arbitrary-template parity claim.",
       "assertions": "Actual production filter renders positional/keyword zero, positive/negative, None, bool and empty-old Unicode outputs; preserves omitted-count numeric stringify and safe-input behavior; rejects integral/fractional floats.",
+      "source_markers": []
+    },
+    "asr_role_serialization": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/asr_prompt_layout.rs",
+      "target": "test:asr_prompt_layout",
+      "test": "authored_asr_serialization_keeps_context_in_system_and_user_audio_only",
+      "execution_contract": "Existing model-authored v1 transcription contract plus real tokenizer; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Exact IDs/text distinguish no/empty/multi-token context; arbitrary accepted language never creates hidden prompt text, BOS or EOS.",
+      "source_markers": []
+    },
+    "asr_role_native_oracle": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/asr_prompt_layout.rs",
+      "target": "test:asr_prompt_layout",
+      "test": "native_asr_system_layout_changes_real_inference_when_same_tokens_move_into_user",
+      "execution_contract": "Actual Native CPU audio adapter and position-sensitive ONNX head; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Hand-derived waveform/context31-versus30 truth table changes actual transcript IDs; losing a system prefix or moving identical token multisets into user changes the actual head output; valid same-engine retry recovers.",
+      "source_markers": []
+    },
+    "asr_role_limits": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/asr_prompt_layout.rs",
+      "target": "test:asr_prompt_layout",
+      "test": "authored_asr_role_layout_keeps_conditioning_and_prompt_limits_explicit",
+      "execution_contract": "Real contract/tokenizer admission; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Role-layout context respects token bounds, and unsupported language/prompt conditioning remains an actionable refusal.",
+      "source_markers": []
+    },
+    "asr_role_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/asr_prompt_layout_http.rs",
+      "target": "test:asr_prompt_layout_http",
+      "test": "native_asr_multipart_optional_system_context_is_audio_only_and_language_is_not_appended",
+      "execution_contract": "Real multipart in-process HTTP router and explicit Native CPU workflow; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Buffered/SSE waveform-and-context-causal results, exact input/output usage and one terminal preserve no/empty/system context while accepted languages add nothing.",
+      "source_markers": []
+    },
+    "asr_role_http_negative": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/asr_prompt_layout_http.rs",
+      "target": "test:asr_prompt_layout_http",
+      "test": "native_asr_authored_same_token_context_in_user_changes_inference_not_just_rendered_text",
+      "execution_contract": "Real Native multipart generation with explicit authored layout variants; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Identical token counts/multisets in a deliberately wrong user layout change buffered/SSE inference, defeating a commutative prompt-mean oracle.",
+      "source_markers": []
+    },
+    "asr_role_http_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/asr_prompt_layout_http.rs",
+      "target": "test:asr_prompt_layout_http",
+      "test": "native_asr_role_layout_prompt_limits_and_declared_conditioning_fail_before_sse_and_retry",
+      "execution_contract": "Real Native multipart prepare/refusal/retry lifecycle; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
+      "assertions": "Token/byte and undeclared conditioning failures return JSON before SSE; corrected requests on the same router execute successfully.",
       "source_markers": []
     }
   },
