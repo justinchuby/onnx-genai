@@ -4416,3 +4416,18 @@ Benchmark fixtures explicitly fund preferred capacity, including zero-minimum
 requests, and offer their actual fixed backing. Minimum-tier measurements must
 provide separate explicit offers. Their scratch remains fixture-owned and is
 not evidence of Session admission, quota overhead or whole-operation allocation.
+
+An optional-only `0..preferred` range is not an empty request. API resolution,
+Session metadata/dispatch, synchronous ORT provider lanes, and the governed Host
+pool negotiate it once. Zero and partial grants retain their ordinary aligned
+owner identity; warm minimum-fit use never retries merely to chase preferred.
+True `0..0` requests still skip admission. Metadata peaks preserve the declared
+lifetime even when every minimum is zero, and bound-plan hooks still see only
+the guaranteed minimum prefix. Zero-capacity owners retain the same DeviceBuffer
+non-null/alignment, ordering, capture and retirement contracts as other owners.
+The logical zero-byte Host owner may include allocator/owner metadata; none of
+these checks claims zero RSS or zero total allocation.
+
+ORT's non-provider-owned device scratch retains its explicit minimum-only
+policy. Optional-only demand there declines before placement FFI or scratch
+allocation; it does not add per-node preferred allocation or swallow failures.

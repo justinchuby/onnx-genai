@@ -126,9 +126,9 @@ impl WorkspaceLane {
                 capacity.minimum()
             )
         })?;
-        if bytes == 0 || !alignment.is_power_of_two() {
+        if capacity.is_empty() || !alignment.is_power_of_two() {
             return Err(format!(
-                "invalid workspace request: {bytes} bytes, alignment {alignment}; request nonzero bytes with power-of-two alignment"
+                "invalid workspace request: {bytes} bytes, alignment {alignment}; request nonempty capacity bounds with power-of-two alignment"
             ));
         }
         if self.ordering.is_none() {

@@ -214,7 +214,7 @@ pub(super) fn merge_workspace_peak(
 ) {
     let alignment = peak.alignment.max(requirement.alignment);
     let capacity = peak.capacity.serial_peak(requirement.capacity);
-    if requirement.capacity.minimum() > peak.capacity.minimum() {
+    if peak.capacity.is_empty() || requirement.capacity.minimum() > peak.capacity.minimum() {
         *peak = requirement;
     }
     peak.capacity = capacity;
@@ -828,7 +828,7 @@ impl Executor {
                     continue;
                 }
             };
-            if requirement.capacity.minimum() == 0 {
+            if requirement.capacity.is_empty() {
                 continue;
             }
             let peak = match requirement.lifetime {
@@ -909,7 +909,7 @@ impl Executor {
         slot: &mut Option<PreparedWorkspace>,
         peak: WorkspaceRequirement,
     ) -> Result<()> {
-        if peak.capacity.minimum() == 0 {
+        if peak.capacity.is_empty() {
             return Ok(());
         }
         let bytes = usize::try_from(peak.capacity.minimum()).map_err(|_| {
@@ -1050,7 +1050,7 @@ impl Executor {
                     continue;
                 }
             };
-            if requirement.capacity.minimum() == 0 {
+            if requirement.capacity.is_empty() {
                 continue;
             }
             let peak = match requirement.lifetime {

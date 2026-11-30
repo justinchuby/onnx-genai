@@ -20,7 +20,7 @@ use onnx_runtime_memory_api::{
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspacePoolError {
     #[error(
-        "Host workspace rejects capacity {capacity:?} aligned to {alignment} for {role:?}; use nonzero addressable capacity, power-of-two alignment and a Workspace role"
+        "Host workspace rejects capacity {capacity:?} aligned to {alignment} for {role:?}; use nonempty addressable capacity bounds, power-of-two alignment and a Workspace role"
     )]
     InvalidRequest {
         capacity: CapacityRange,
@@ -298,7 +298,7 @@ impl HostWorkspacePool {
                 .and_then(|bytes| std::alloc::Layout::from_size_align(bytes, alignment).ok())
                 .is_some()
         };
-        if capacity.minimum() == 0
+        if capacity.is_empty()
             || !matches!(role, MemoryRole::Workspace { .. })
             || !valid_layout(capacity, alignment)
         {
@@ -971,5 +971,63 @@ mod tests {
         drop(other);
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
+    fn optional_only_zero_partial_and_full_owners_are_reused_without_issuer_calls() {
+        for budget in [0, 32, 96] {
+            let (books, manager, _, pool) = fixture(budget);
+            let range = CapacityRange::new(0, 96).unwrap();
+            assert!(!range.is_empty());
+            assert!(CapacityRange::exact(0).is_empty());
+            let invalid_calls = books.callbacks();
+            for alignment in [0, 3] {
+                assert!(pool.checkout(range, alignment, ROLE).is_err());
+            }
+            assert_eq!(books.callbacks(), invalid_calls);
+            let owner = pool.checkout(range, 16, ROLE).unwrap();
+            assert_eq!(owner.len(), budget as usize);
+            let identity = owner.identity();
+            let wrapper = std::ptr::from_ref(owner.as_ref());
+            assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+            pool.recycle_completed(owner).unwrap();
+            let control = books.callbacks();
+            drop(
+                books
+                    .reserve(Tier::Host, 0, ROLE, HolderId::new(99))
+                    .unwrap(),
+            );
+            books.0.release(Tier::Host, 0);
+            assert_eq!(books.callbacks(), (control.0 + 1, control.1 + 1));
+            let before = books.callbacks();
+            for _ in 0..4096 {
+                let owner = pool
+                    .checkout(CapacityRange::new(0, 192).unwrap(), 16, ROLE)
+                    .unwrap();
+                assert_eq!(owner.identity(), identity);
+                assert_eq!(std::ptr::from_ref(owner.as_ref()), wrapper);
+                assert_eq!(owner.len(), budget as usize);
+                pool.recycle_completed(owner).unwrap();
+            }
+            assert_eq!(
+                books.callbacks(),
+                before,
+                "minimum-fit owners never chase preferred, including zero grants"
+            );
+            assert!(pool.checkout(CapacityRange::exact(0), 16, ROLE).is_err());
+            assert_eq!(books.callbacks(), before);
+            pool.trim_idle(u64::MAX).unwrap();
+            assert!(manager.snapshot().unwrap().allocations.is_empty());
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            let owner = pool.checkout(range, 16, ROLE).unwrap();
+            assert_ne!(
+                owner.identity(),
+                identity,
+                "retired owner permits a fresh coarse admission"
+            );
+            assert!(books.callbacks().0 > before.0);
+            pool.recycle_completed(owner).unwrap();
+            pool.trim_idle(u64::MAX).unwrap();
+        }
     }
 }

@@ -2051,15 +2051,15 @@ impl KernelDispatchContext<'_> {
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
         requirement: WorkspaceRequirement,
     ) -> Result<Option<WorkspaceView>> {
-        if requirement.capacity.minimum() != 0
+        if !requirement.capacity.is_empty()
             && workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None
         {
             return Err(EpError::KernelFailed(format!(
-            "provider '{}' declared no executor workspace for node #{} ('{}::{}') but execution requires {} bytes; declare Metadata workspace planning for this selected implementation before preparing the session",
-            self.ep.name(), node.id.0, node.domain, node.op_type, requirement.capacity.minimum(),
+            "provider '{}' declared no executor workspace for node #{} ('{}::{}') but execution declares workspace capacity {:?}; declare Metadata workspace planning for this selected implementation before preparing the session",
+            self.ep.name(), node.id.0, node.domain, node.op_type, requirement.capacity,
         )).into());
         }
-        if requirement.capacity.minimum() != 0
+        if !requirement.capacity.is_empty()
             && (requirement.alignment == 0 || !requirement.alignment.is_power_of_two())
         {
             return Err(EpError::KernelFailed(format!(
@@ -2071,7 +2071,7 @@ impl KernelDispatchContext<'_> {
             WorkspaceLifetime::SessionPersistent => &mut *self.persistent_workspace,
             WorkspaceLifetime::StepScoped => &mut *self.step_workspace,
         };
-        let workspace = if requirement.capacity.minimum() == 0 {
+        let workspace = if requirement.capacity.is_empty() {
             None
         } else {
             let required = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
@@ -2119,10 +2119,11 @@ impl KernelDispatchContext<'_> {
             }
             let pointer = prepared.buffer.as_mut_ptr();
             let address = pointer as usize;
-            if prepared.buffer.len() < required
+            let offered = prepared.buffer.len();
+            if offered < required
                 || address == 0
                 || !address.is_multiple_of(requirement.alignment)
-                || address.checked_add(required).is_none()
+                || address.checked_add(offered).is_none()
             {
                 return Err(EpError::KernelFailed(format!(
                     "node #{} ('{}::{}') workspace backing at {address:#x} cannot cover {required} bytes aligned to {}; prepare and lend a live, aligned enclosing workspace",

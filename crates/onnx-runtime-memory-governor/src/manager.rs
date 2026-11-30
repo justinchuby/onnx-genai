@@ -1846,7 +1846,7 @@ impl ScopedMemoryBinding {
         let invalid = |reason: &str| AllocationTransactionError::Step {
             stage: "workspace range validation",
             reason: Arc::from(format!(
-                "Host workspace {capacity:?}, alignment {alignment}, role {role:?}, binding device {:?}: {reason}; use nonzero addressable bounds, power-of-two alignment and a Host Workspace binding",
+                "Host workspace {capacity:?}, alignment {alignment}, role {role:?}, binding device {:?}: {reason}; use nonempty addressable bounds, power-of-two alignment and a Host Workspace binding",
                 self.authority.registered.device()
             )),
         };
@@ -1855,7 +1855,7 @@ impl ScopedMemoryBinding {
         let (Some(minimum), Some(preferred)) = (minimum, preferred) else {
             return Err(invalid("capacity bounds exceed usize"));
         };
-        if minimum == 0
+        if capacity.is_empty()
             || self.authority.registered.device() != DeviceKey::HOST
             || !matches!(role, MemoryRole::Workspace { .. })
             || std::alloc::Layout::from_size_align(preferred, alignment).is_err()

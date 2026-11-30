@@ -354,16 +354,23 @@ impl Kernel for ScratchKernel {
         _: &mut [TensorMut<'_>],
         workspace: Option<WorkspaceView>,
     ) -> EpResult<()> {
-        if self.requested.load(Ordering::SeqCst) == 0 {
+        if self.requested.load(Ordering::SeqCst) == 0 && self.preferred == 0 {
             assert!(workspace.is_none());
             self.calls.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
         let workspace = workspace
             .ok_or_else(|| EpError::KernelFailed("fixture did not receive workspace".into()))?;
-        assert!(workspace.bytes() >= self.bytes);
+        if self.requested.load(Ordering::SeqCst) != 0 {
+            assert!(workspace.bytes() >= self.bytes);
+        }
         assert!(workspace.bytes() >= self.requested.load(Ordering::SeqCst));
-        let scratch = unsafe { std::slice::from_raw_parts_mut(workspace.ptr().0.cast::<u64>(), 8) };
+        let words = workspace.bytes().min(self.bytes) / 8;
+        let scratch = if words == 0 {
+            &mut [][..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(workspace.ptr().0.cast::<u64>(), words) }
+        };
         let generation = self.calls.fetch_add(1, Ordering::SeqCst) as u64;
         assert!(
             !self.panic_next.swap(false, Ordering::SeqCst),
@@ -380,7 +387,10 @@ impl Kernel for ScratchKernel {
         for (i, slot) in scratch.iter_mut().enumerate() {
             *slot = generation + i as u64;
         }
-        assert_eq!(scratch.iter().sum::<u64>(), 8 * generation + 28);
+        assert_eq!(
+            scratch.iter().sum::<u64>(),
+            words as u64 * generation + (words * words.saturating_sub(1) / 2) as u64
+        );
         self.seen.lock().unwrap().push(workspace.ptr().0 as usize);
         self.capacities.lock().unwrap().push(workspace.bytes());
         assert_eq!(self.active.fetch_sub(1, Ordering::SeqCst), 1);
@@ -1386,4 +1396,116 @@ fn step_bound_planner_failure_returns_its_prefix_before_state_release() {
     assert_eq!(manager.process_used(Tier::Host), 0);
     fixture.release(state);
     assert_eq!(fixture.returns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn optional_only_compute_caches_zero_partial_and_full_offers_and_returns_on_failure() {
+    for panic in [false, true] {
+        for lifetime in [
+            WorkspaceLifetime::StepScoped,
+            WorkspaceLifetime::SessionPersistent,
+        ] {
+            for budget in [0, 32, 192] {
+                let books = Arc::new(onnx_runtime_memory_governor::LedgerGovernor::new(
+                    onnx_runtime_memory_governor::LeaseLedger::new_for_device(
+                        onnx_runtime_memory_api::DeviceKey::HOST,
+                        0,
+                        budget,
+                        0,
+                    ),
+                ));
+                let manager = ProcessMemoryManager::new().unwrap();
+                let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+                let resources = CpuMemoryResources::new(
+                    DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+                    Default::default(),
+                )
+                .unwrap()
+                .with_workspace_pool(pool.clone())
+                .unwrap();
+                let mut fixture = Fixture::with_workspace(resources, true, None, lifetime, 192);
+                fixture.requested.store(0, Ordering::SeqCst);
+                let state = fixture.state();
+                assert!(fixture.compute(state).is_null());
+                let identity = manager.snapshot().unwrap().allocations[0].identity;
+                for _ in 0..32 {
+                    assert!(fixture.compute(state).is_null());
+                    assert_eq!(
+                        manager.snapshot().unwrap().allocations[0].identity,
+                        identity
+                    );
+                }
+                assert!(
+                    fixture
+                        .capacities
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|&bytes| bytes == budget as usize)
+                );
+                assert_eq!(books.used(Tier::Host), budget);
+                if panic {
+                    fixture.panic_next.store(true, Ordering::SeqCst);
+                } else {
+                    fixture.fail.store(true, Ordering::SeqCst);
+                }
+                assert!(!fixture.compute(state).is_null());
+                fixture.release(state);
+                pool.trim_idle(u64::MAX).unwrap();
+                assert!(manager.snapshot().unwrap().allocations.is_empty());
+                assert_eq!(books.used(Tier::Host), 0);
+                assert_eq!(manager.process_used(Tier::Host), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn optional_only_unsupported_range_keeps_zero_owner_without_warm_issuer_calls() {
+    for lifetime in [
+        WorkspaceLifetime::StepScoped,
+        WorkspaceLifetime::SessionPersistent,
+    ] {
+        let books = Arc::new(RecordingGovernor::new_host(0));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let mut fixture = Fixture::with_workspace(resources, true, None, lifetime, 192);
+        fixture.requested.store(0, Ordering::SeqCst);
+        let state = fixture.state();
+        assert!(fixture.compute(state).is_null());
+        let before = (books.claims(), books.releases());
+        drop(
+            books
+                .reserve(
+                    Tier::Host,
+                    0,
+                    MemoryRole::Workspace {
+                        step_scoped: matches!(lifetime, WorkspaceLifetime::StepScoped),
+                    },
+                    HolderId::new(99),
+                )
+                .unwrap(),
+        );
+        books.probe_zero_release();
+        assert_eq!(
+            (books.claims(), books.releases()),
+            (before.0 + 1, before.1 + 1)
+        );
+        let warm = (books.claims(), books.releases());
+        for _ in 0..128 {
+            assert!(fixture.compute(state).is_null());
+        }
+        assert_eq!((books.claims(), books.releases()), warm);
+        assert!(fixture.capacities.lock().unwrap().iter().all(|&n| n == 0));
+        fixture.release(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
 }
