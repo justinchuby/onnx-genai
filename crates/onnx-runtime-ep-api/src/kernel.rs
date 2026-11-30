@@ -2501,6 +2501,15 @@ mod host_admission_tests {
 
     struct HostService;
     impl SynchronousHostWorkspace for HostService {
+        fn try_upgrade(
+            &self,
+            _: &mut Option<WorkspaceAllocation>,
+            _: u64,
+            _: usize,
+            _: onnx_runtime_memory_api::MemoryRole,
+        ) -> Result<bool> {
+            panic!("resolver tests supply their own owner callback")
+        }
         fn replace_tight(
             &self,
             _: &mut Option<WorkspaceAllocation>,

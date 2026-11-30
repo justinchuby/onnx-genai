@@ -1288,11 +1288,24 @@ pub struct HostWorkspaceExecutionProof {
 
 /// Explicit capability for completed synchronous Host execution. Device/ordered
 /// providers must not advertise this service merely because pointers are host
-/// accessible. Replacement is cold: it physically retires old backing rather
+/// accessible. Tight replacement is cold: it physically retires old backing rather
 /// than recycling it, then obtains exact demand. No capture synchronization or
 /// new work may occur here. Preflight failures preserve the original owner;
 /// failures after physical retirement leave None and retain funded errors.
 pub trait SynchronousHostWorkspace: Send + Sync {
+    /// Attempt a complete optional owner without pressure. The slot retains its
+    /// mandatory backing on refusal, and contains the new owner on success.
+    /// An error retiring old backing still retains the funded candidate in the
+    /// slot. Capacity and alignment never decrease. Only call when no borrowed
+    /// workspace view is live; a child cannot replace its parent's backing.
+    fn try_upgrade(
+        &self,
+        current: &mut Option<WorkspaceAllocation>,
+        preferred: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<bool>;
+
     fn execution_proof(&self) -> HostWorkspaceExecutionProof {
         HostWorkspaceExecutionProof { _private: () }
     }

@@ -7088,5 +7088,6 @@ complete candidate, so both owners must fit simultaneously. It preserves existin
 capacity and alignment, installs the candidate before physically retiring the old
 owner, and retains the candidate if the old release is quarantined. Existing
 sufficient owners bypass admission; this proves no issuer callbacks on that path,
-not zero synchronization cost or a latency improvement. This pool primitive is
-not yet connected to optional NN operation workspace selection.
+not zero synchronization cost or a latency improvement. The synchronous Host EP
+service exposes the same optional upgrade using the shared managed-owner restore
+guard. It is not yet connected to optional NN operation workspace selection.

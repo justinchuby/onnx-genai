@@ -82,6 +82,18 @@ impl Kernel for ContextCountingKernel {
     }
 }
 impl onnx_runtime_ep_api::SynchronousHostWorkspace for ContextCountingCpu {
+    fn try_upgrade(
+        &self,
+        current: &mut Option<WorkspaceAllocation>,
+        preferred: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> onnx_runtime_ep_api::Result<bool> {
+        self.cpu
+            .synchronous_host_workspace()
+            .expect("CPU has explicit Host workspace support")
+            .try_upgrade(current, preferred, alignment, role)
+    }
     fn replace_tight(
         &self,
         old: &mut Option<WorkspaceAllocation>,
