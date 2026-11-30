@@ -251,6 +251,13 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
 #[derive(Clone)]
 pub struct TokenIds(SharedPayload<TokenId>);
 impl TokenIds {
+    #[cfg(test)]
+    pub(crate) fn retained_capacity_bytes(&self) -> usize {
+        self.0
+            .data
+            .as_ref()
+            .map_or(0, |data| data.capacity() * std::mem::size_of::<TokenId>())
+    }
     pub fn empty() -> Self {
         Self(SharedPayload::empty())
     }
@@ -631,6 +638,10 @@ impl OwnedBytesBuilder {
 #[derive(Clone)]
 pub struct Utf8Text(SharedPayload<u8>);
 impl Utf8Text {
+    #[cfg(test)]
+    pub(crate) fn retained_capacity_bytes(&self) -> usize {
+        self.0.data.as_ref().map_or(0, |data| data.capacity())
+    }
     pub fn empty() -> Self {
         Self(SharedPayload::empty())
     }

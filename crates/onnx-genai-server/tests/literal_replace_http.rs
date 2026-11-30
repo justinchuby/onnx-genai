@@ -339,49 +339,36 @@ async fn native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_rem
     let (status, wire) = request(router.clone(), base.clone()).await;
     assert_eq!(status, StatusCode::OK, "{wire}");
     assert!(wire.contains("data: [DONE]"));
-    let bad = tempfile::tempdir().unwrap();
+    let regex_root = tempfile::tempdir().unwrap();
     decoder::build(
-        bad.path(),
+        regex_root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
         false,
     );
-    let path = bad.path().join("tokenizer.json");
+    let path = regex_root.path().join("tokenizer.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     config["decoder"]["decoders"][2]["pattern"] = json!({"Regex":"@source@+"});
-    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let bad_router = app(AppState::load_with_config(
-        bad.path(),
-        Some("literal".into()),
-        ServerConfig {
-            parallel: onnx_genai_server::ParallelWorkerCount::ONE,
-            engine_config: EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(NativeDecodeDevice::Cpu),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap());
-    let mut unforced = base.clone();
-    unforced.as_object_mut().unwrap().remove("response_format");
-    unforced["stream"] = json!(false);
-    unforced["logit_bias"] = json!({"22":1000});
-    let (status, wire) = request(bad_router.clone(), unforced).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "unforced Regex publication must retain canonical support: {wire}"
-    );
-    let result: Value = serde_json::from_str(&wire).unwrap();
-    assert_eq!(result["choices"][0]["message"]["content"], "7");
-    let response = bad_router
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    // Independent, exact upstream tokenizer semantics, not the maintained
+    // streaming transform or a hard-coded model-identity assumption.
+    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+    let canonical = oracle.decode(&[22], true).unwrap();
+    let higher_bias_canonical = oracle.decode(&[23], true).unwrap();
+    assert_eq!(canonical, "7");
+    assert_eq!(serde_json::from_str::<Value>(&canonical).unwrap(), json!(7));
+    assert_eq!(higher_bias_canonical, "@bad@");
+    assert!(serde_json::from_str::<Value>(&higher_bias_canonical).is_err());
+    let regex_router = load_router(regex_root.path());
+    // The valid Regex decoder does not erase invalid-schema preflight errors.
+    // Exercise the same owner that is subsequently retried successfully.
+    let response = regex_router
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(base.to_string()))
+                .body(Body::from(invalid.to_string()))
                 .unwrap(),
         )
         .await
@@ -397,7 +384,63 @@ async fn native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_rem
             .contains("text/event-stream")
     );
     let error = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    assert!(String::from_utf8_lossy(&error).contains("regex Replace"));
+    assert!(String::from_utf8_lossy(&error).contains("processor configuration"));
+    // Both buffered and SSE requests must mask the higher-biased invalid token
+    // and publish the independent canonical JSON7 with one selected token.
+    // Repeated buffered execution also proves same-owner healthy retry.
+    for stream in [false, true, false] {
+        let mut body = base.clone();
+        body["stream"] = json!(stream);
+        assert_eq!(body["logit_bias"]["22"], 1000);
+        assert_eq!(body["logit_bias"]["23"], 1001);
+        let (status, wire) = request(regex_router.clone(), body).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let (text, count) = if stream {
+            assert_eq!(
+                wire.lines().filter(|line| *line == "data: [DONE]").count(),
+                1,
+                "{wire}"
+            );
+            let mut text = String::new();
+            let mut count = None;
+            for data in wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+            {
+                let event: Value = serde_json::from_str(data).unwrap();
+                assert!(event.get("error").is_none(), "{event}");
+                if let Some(delta) = event["choices"][0]["delta"]["content"].as_str() {
+                    text.push_str(delta);
+                }
+                if let Some(n) = event["usage"]["completion_tokens"].as_u64() {
+                    count = Some(n);
+                }
+            }
+            (text, count)
+        } else {
+            let result: Value = serde_json::from_str(&wire).unwrap();
+            (
+                result["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                result["usage"]["completion_tokens"].as_u64(),
+            )
+        };
+        assert_eq!(text, canonical, "{wire}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!(7));
+        assert_eq!(count, Some(1), "{wire}");
+    }
+    let mut unforced = base.clone();
+    unforced.as_object_mut().unwrap().remove("response_format");
+    unforced["stream"] = json!(false);
+    unforced["logit_bias"] = json!({"22":1000});
+    let (status, wire) = request(regex_router, unforced).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let result: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], canonical);
+    assert_eq!(result["usage"]["completion_tokens"], 1);
     let (status, wire) = request(router, base).await;
     assert_eq!(status, StatusCode::OK, "{wire}");
     assert!(wire.contains("data: [DONE]"));

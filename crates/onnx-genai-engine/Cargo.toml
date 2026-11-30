@@ -171,12 +171,13 @@ tokenizers = { workspace = true }
 rand = "0.9.5"
 half = { workspace = true, features = ["use-intrinsics"] }
 onnx-runtime-quantization = { workspace = true }
+fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }
 regex = "1.12"
-regex-automata = "0.4.16"
+regex-automata = { workspace = true }
 regex-syntax = "0.8.11"
 # One maintained, publishable compiler source, also bundled in Python sdists.
 onnx-genai-llguidance = { workspace = true }
-toktrie_hf_tokenizers = "1.9.1"
+toktrie_hf_tokenizers = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # statvfs(3) for the disk-capacity probe. `libc` is already in this crate's
@@ -185,6 +186,8 @@ toktrie_hf_tokenizers = "1.9.1"
 libc = "0.2"
 
 [dev-dependencies]
+upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
 async-trait = { workspace = true }
 proptest = "1.9"
 tempfile = "3"

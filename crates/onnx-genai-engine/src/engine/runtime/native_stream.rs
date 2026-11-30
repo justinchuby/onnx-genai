@@ -115,6 +115,8 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         mut delivery: NativeStreamDelivery<'_, '_>,
     ) -> anyhow::Result<GenerateResult> {
+        let _decoded_text_control =
+            crate::decoded_text_control::bind(Some(authority.generation_control()));
         self.workflow.discard_committed_output_publications();
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.options)?;

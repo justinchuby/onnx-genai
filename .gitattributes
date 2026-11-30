@@ -88,3 +88,19 @@ docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/** -text
 docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/reconstruct.patch whitespace=-blank-at-eol,-space-before-tab
 docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/validation/*.log whitespace=-blank-at-eof
 docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/optimized-helper.stdout whitespace=-blank-at-eof
+
+# Maintained matcher/tokenizer provenance and corresponding-source hashes must
+# survive checkout unchanged, including original test data and Unicode notices.
+crates/onnx-genai-regex-automata/** -text
+crates/onnx-genai-fancy-regex/** -text
+crates/onnx-genai-tokenizers/** -text
+crates/onnx-genai-toktrie-hf-tokenizers/** -text
+docs/validation/2026-11-29-contextual-regex-foundation/** -text
+
+# Preserve intentional blank dataset endings/original changelog spaces and the
+# exact validated authored manifest; these are provenance data, not code fixes.
+crates/onnx-genai-regex-automata/testdata/fowler/basic.toml whitespace=-blank-at-eof
+crates/onnx-genai-regex-automata/testdata/fowler/nullsubexpr.toml whitespace=-blank-at-eof
+crates/onnx-genai-regex-automata/testdata/fowler/repetition.toml whitespace=-blank-at-eof
+crates/onnx-genai-tokenizers/CHANGELOG.md whitespace=-blank-at-eol
+crates/onnx-genai-tokenizers/Cargo.toml whitespace=-blank-at-eof

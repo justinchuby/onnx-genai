@@ -520,6 +520,7 @@ pub(crate) fn commit_selected_token(
     if state.step == 0 {
         state.text_decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
             &options.effective_preserved_tokens(),
+            chain.allocation_scope(),
         );
         state
             .text_decoder
@@ -587,7 +588,12 @@ pub(crate) fn commit_selected_token(
     };
     let mut token_text = if decode_text {
         let _span = onnx_genai_ort::prof_span!("loop.detokenize");
-        state.text_decoder.step(tokenizer, token_id)?
+        match probability_prefix.as_ref() {
+            Some((_, accepted)) => state
+                .text_decoder
+                .step_with_probability_bound(tokenizer, token_id, accepted)?,
+            None => state.text_decoder.step(tokenizer, token_id)?,
+        }
     } else {
         String::new()
     };
@@ -1401,7 +1407,8 @@ mod tests {
                 assert_eq!(state.generated_text, text);
                 assert_eq!(events[0].text, text);
                 assert_eq!(events[0].finish_reason, finish);
-                let mut projection = TokenTextDecoder::new(SpecialTokenHandling::Preserve);
+                let mut projection =
+                    TokenTextDecoder::new(SpecialTokenHandling::Preserve, chain.allocation_scope());
                 let mut projected = projection.step(&tokenizer, 3)?;
                 projected.push_str(&projection.finish(&tokenizer)?);
                 assert_eq!(

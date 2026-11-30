@@ -1,0 +1,1558 @@
+{
+  "version": 1,
+  "scope": "Preserved historical evidence and current main783 Runtime/Browser/standard/FT acceptance; not complete thread goal",
+  "archives": [
+    {
+      "file": "final-materials-01.tar.gz",
+      "sha256": "b6bdad9beddef41c6a6f75e336692a988a706834ce553b1c51948a5546950b16",
+      "bytes": 922772,
+      "members": 23
+    },
+    {
+      "file": "final-materials-02.tar.gz",
+      "sha256": "4ae12897062c61188e05e2a8a1801a5d96e009e6c607d0a897e58bae18abb3ee",
+      "bytes": 1739075,
+      "members": 5
+    },
+    {
+      "file": "final-materials-03.tar.gz",
+      "sha256": "eeb2fc6d0b9be45a28cf04b0c86c72768cac3e45ba9d1ea5f29ab37e0202f876",
+      "bytes": 1319136,
+      "members": 13
+    },
+    {
+      "file": "final-materials-04.tar.gz",
+      "sha256": "b90346cd6ca39394566c8e3f034f2828f71a47eb73c7024afc4a29652b30adaa",
+      "bytes": 1541336,
+      "members": 155
+    },
+    {
+      "file": "final-materials-05.tar.gz",
+      "sha256": "74fe634d53bddfaf81194f716bc23ad91f89088b4aaee6cbaa437ff39694f529",
+      "bytes": 1489021,
+      "members": 18
+    },
+    {
+      "file": "final-materials-06.tar.gz",
+      "sha256": "dc8415a2d02b820445efa9828bf8b6b527d7be3f5dc7248634c0bf6cc5c90c00",
+      "bytes": 1308375,
+      "members": 58
+    },
+    {
+      "file": "final-materials-07.tar.gz",
+      "sha256": "17fd9a0cd826330e4dbe0b03e3cc2331b6287541d670f8b95fe12c7213e587df",
+      "bytes": 1139548,
+      "members": 413
+    },
+    {
+      "file": "final-materials-08.tar.gz",
+      "sha256": "bfb9f8a64c4d4f1a2b51fc2c4a7a71699f8f74255f815e299af5fe2626e8483e",
+      "bytes": 85682,
+      "members": 954
+    },
+    {
+      "file": "final-materials-09.tar.gz",
+      "sha256": "0cc437ff8b7717ec6409a8337a7cf65c8f40c948bf406c476f4be50e80478b1a",
+      "bytes": 945279,
+      "members": 508
+    },
+    {
+      "file": "final-materials-10.tar.gz",
+      "sha256": "fa2ce1518c5c012aec6c331ae61a83d48b471a4328bf012fca7caeb1fd508683",
+      "bytes": 169295,
+      "members": 1117
+    },
+    {
+      "file": "final-materials-11.tar.gz",
+      "sha256": "c0bb33036568f0e62281c02032897abc3faa39a25d9d81fc8770fae420712b11",
+      "bytes": 199437,
+      "members": 1255
+    },
+    {
+      "file": "final-materials-12.tar.gz",
+      "sha256": "6867a5ab0e896d9e1c87164546322408e4a8b27e621eb66de50509e53debb3de",
+      "bytes": 419568,
+      "members": 951
+    },
+    {
+      "file": "final-materials-13.tar.gz",
+      "sha256": "29e55ecab17e73b6f8cb7ae24d080bfe056c2b2061e3deeb5247e944117562f1",
+      "bytes": 105434,
+      "members": 970
+    },
+    {
+      "file": "final-materials-14.tar.gz",
+      "sha256": "af84a8ae9865a3febf55b37e2af0a7781f3a8167893ba2cb4906913a82a731e5",
+      "bytes": 784583,
+      "members": 805
+    },
+    {
+      "file": "final-materials-15.tar.gz",
+      "sha256": "8e3a1fec903e962bf23d8d8e9aa5bf24c44775d3debe7d1e83d6efc4fbaa3739",
+      "bytes": 257958,
+      "members": 1291
+    },
+    {
+      "file": "final-materials-16.tar.gz",
+      "sha256": "aad60c9a89f2e47ba5679991d60b7f3819cf9169ddae1acb8de2fa44d0d20db1",
+      "bytes": 954010,
+      "members": 467
+    },
+    {
+      "file": "final-materials-17.tar.gz",
+      "sha256": "1d5b574e5acecc825e4bbff2d7bd69b3ffd3b108447102e9ad9852c43aa0e3d5",
+      "bytes": 1527528,
+      "members": 54
+    },
+    {
+      "file": "final-materials-18.tar.gz",
+      "sha256": "fb1d537753e05f4b612567c04def64f7dfdc40beac0b9f5258bf2621cc6bb898",
+      "bytes": 1329437,
+      "members": 22
+    },
+    {
+      "file": "final-materials-19.tar.gz",
+      "sha256": "14741d71d3c9210d9684ce7f76f2ccaa305f540b3d17de34a6f358172b520f01",
+      "bytes": 1306707,
+      "members": 112
+    }
+  ],
+  "member_indexes": [
+    {
+      "file": "final-members-01.json",
+      "sha256": "eba9c7ad6f94c042634b899bed64b242652671b6dde45dec5a078e916c25ab3a",
+      "bytes": 1499730,
+      "members": 3348
+    },
+    {
+      "file": "final-members-02.json",
+      "sha256": "d2710ee8f852e06d7ac3c60e26b27c3e26a256a5e51cb22ef0a127a672289702",
+      "bytes": 1499984,
+      "members": 3598
+    },
+    {
+      "file": "final-members-03.json",
+      "sha256": "7a3a59e214890b2b6d89715548f349ec14e3ca5fc4f0ebf235a0e31f204610dc",
+      "bytes": 952541,
+      "members": 2245
+    }
+  ],
+  "total_members": 9191,
+  "external_binary_witnesses": [
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-union-r73-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "29e58f908bd817b92884864a29975c25e86a5f733ab701fa208a3b6bec8cb4b2",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "server-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_server-3bc8d41231624930",
+          "sha256": "a045d60ffb330edeb69ee6f8b903d1f43e6cb234885b5530cc691d24e0446f7b",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "candidate_tree_execution": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/candidate_tree_execution-a8c5e6d4f7a52728",
+          "sha256": "3a9e270d487660a0e46452cc7368e581ac2bbc2e71f8814cdf94fa8f9c674a7f",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "candidate_tree_execution"
+          ],
+          "filter": null
+        },
+        "dflash_flat_block": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/dflash_flat_block-c986a112421fc662",
+          "sha256": "b384d9fc1116e46357d2cfdf038c4d6dee80597e1180c047ee3b1044c2b55b81",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "dflash_flat_block"
+          ],
+          "filter": null
+        },
+        "workflow_session_continuation": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+          "sha256": "c66e4ceb63cc70d8071b7b0082d5c605ea8f13b1924455fa21f3a471d6b2e52b",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "workflow_session_continuation"
+          ],
+          "filter": null
+        },
+        "literal_decoder": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/literal_decoder-b8fcd6896252ef60",
+          "sha256": "bb3744d423da2d5e8005d4e3cd2d249d5aec5580faf42b07ab9c247b6b91f30d",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "literal_decoder"
+          ],
+          "filter": null
+        },
+        "native_engine": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/native_engine-4301f4d764502465",
+          "sha256": "9b5e916e6b52d09daaba92f0b26c56f23caaf09ecb2ed005c35cc3a7c60f0d1b",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "native_engine"
+          ],
+          "filter": null
+        },
+        "adapter_workflow_e2e": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/adapter_workflow_e2e-511ceca808323cc0",
+          "sha256": "948cdff5188e07b56aad5571dafcd9138ed95a37928866f7f970a7dbe348afff",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "adapter_workflow_e2e"
+          ],
+          "filter": null
+        },
+        "automatic_lora_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/automatic_lora_http-615b0280e2f9a10d",
+          "sha256": "df5a60fe102f4ee945207fee350873949f3a1ffef6770913318abcafb292caf2",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "automatic_lora_http"
+          ],
+          "filter": null
+        },
+        "lora_container_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/lora_container_http-eb07a6ad667eff93",
+          "sha256": "e563db2f200f44ce4933fa2cdba9753187ab3be5bff7fbc6815c692a60ae4222",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "lora_container_http"
+          ],
+          "filter": null
+        },
+        "hosted_token_policy_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/hosted_token_policy_http-233c328aff703894",
+          "sha256": "eccf44d9bc2d2996631cf7e83665ada7ac9065231508570128b830a6adf6c232",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "hosted_token_policy_http"
+          ],
+          "filter": null
+        },
+        "regex_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/regex_replace_http-6ee3b2c99b033e79",
+          "sha256": "74054dc9720ac1fb050faef2c0a0cc3c77188848ba66ed70b91061cfb397d458",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "regex_replace_http"
+          ],
+          "filter": null
+        },
+        "literal_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/literal_replace_http-bb8917a8405b757c",
+          "sha256": "8e750b68bc64e9567a18872e3e6769af71dd741d7e0886d5251d813c7ce62d86",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "literal_replace_http"
+          ],
+          "filter": null
+        },
+        "ngram_stream_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/ngram_stream_http-4d562bf8b248ad28",
+          "sha256": "66cf22c0c6c945399348845052733d9c8f090d655688c0f49eea029a86c9a4d7",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "ngram_stream_http"
+          ],
+          "filter": null
+        },
+        "generic_workflow_metrics_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/generic_workflow_metrics_http-76737adc6f98ef75",
+          "sha256": "277850cd78938b57a0611226d0e65bbdc98eaf6c6f71d3521ec9aa0b44b9e893",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "generic_workflow_metrics_http"
+          ],
+          "filter": null
+        },
+        "protocol_timings_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/protocol_timings_http-a76657f6bddcccda",
+          "sha256": "d9f8c967887876b7fcd2e9d13e2c0ab876f970a0da6591065e3636267904ac48",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "protocol_timings_http"
+          ],
+          "filter": null
+        },
+        "image_batch_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/image_batch_http-7947e524db23562b",
+          "sha256": "732c522579e9f0f7e155dc59bb127ab80394284e4da6d331c89ab9fb260ae94f",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "image_batch_http"
+          ],
+          "filter": null
+        },
+        "mixed_media_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/mixed_media_http-ffc5c564b47b2ca6",
+          "sha256": "42be86a5bb5e0e3036e6e3ac9bc9eac1a42a93ce5610ee7d64cb4a79fcb02f3e",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "mixed_media_http"
+          ],
+          "filter": null
+        },
+        "alternate_lifecycle": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/alternate_lifecycle-99c173851c232305",
+          "sha256": "9e5f32a0934d28b1be159388ee0636f25e52c09134e37d83fa464644f1d5d5ad",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "alternate_lifecycle"
+          ],
+          "filter": null
+        },
+        "deferred_tools_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/deferred_tools_http-e6d00203b37715f4",
+          "sha256": "cea33c2a58a391a16d77dde0cb4a433ae328e17262fd134868aa4ac3d426f400",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "deferred_tools_http"
+          ],
+          "filter": null
+        },
+        "tool_result_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/tool_result_http-5d30902900fd4ba9",
+          "sha256": "c81b6d3b662ff2fe6d6be8d9dcc8acee45d36c7ef811335e24c1f097c6c2bfa7",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-union-r73.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "tool_result_http"
+          ],
+          "filter": null
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-audio-final-r74-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "38e0f25b6f1d8bfcf73f66c35ba7305839fc5fdcc7bf2f1ba535f9f59ed7c4ef",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "server-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_server-3bc8d41231624930",
+          "sha256": "fa57f0641caaaba7e5f4f2ebe0dedec479d49821a069990e944e142db5ae3e43",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "audio_waveform": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_waveform-704de2b96ed92f41",
+          "sha256": "46250239aeadd3048aac0e6a0bfdd2b213e937d43bea1861595e21d0d372d701",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "audio_waveform"
+          ],
+          "filter": null
+        },
+        "automatic_lora_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/automatic_lora_http-615b0280e2f9a10d",
+          "sha256": "418205511774dcc22bc1f9e151230c410f463b7a50486023d47d1dc311bb8891",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "automatic_lora_http"
+          ],
+          "filter": null
+        },
+        "regex_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/regex_replace_http-6ee3b2c99b033e79",
+          "sha256": "b36c1cfe93299ea718d087c12d904ae04b5436b8d4f7c7ab4e6a64d3cef7601c",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "regex_replace_http"
+          ],
+          "filter": null
+        },
+        "literal_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/literal_replace_http-bb8917a8405b757c",
+          "sha256": "f039a531f1436a2505d51f8d6e3686708bd2cd6d99f47d0f190f7f67ca0d54b0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "literal_replace_http"
+          ],
+          "filter": null
+        },
+        "audio_codec_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_codec_http-4c2dc68fbedfcfce",
+          "sha256": "ee12d88c5be981715aa90c69419db3671b7b9cef7819b4d050f77e73c0d078d9",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "audio_codec_http"
+          ],
+          "filter": null
+        },
+        "mixed_media_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/mixed_media_http-ffc5c564b47b2ca6",
+          "sha256": "ee2b0cda84b7a392d5b5d246af1705792377f90bf4338b1a8c5a83a2e5655bdc",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "mixed_media_http"
+          ],
+          "filter": null
+        },
+        "ngram_stream_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/ngram_stream_http-4d562bf8b248ad28",
+          "sha256": "7714d24821133085bc2187b38f141e1b5859475bc49c1e08e60bb2cea472d0bd",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "ngram_stream_http"
+          ],
+          "filter": null
+        },
+        "preprocess-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_preprocess-fb74541bf8723ef2",
+          "sha256": "7d30bfdf1155ba4a9caad39fa829a62d699e6da1ce2914de78714d6119813c15",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "preprocess-mp4": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_mp4_presentation-767f679a3633827b",
+          "sha256": "2a4fb2bf363bc60db6755bf9d366fe84ef1d490d3b443ec200fe4c0c3b30ceb0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--test",
+            "audio_mp4_presentation"
+          ],
+          "filter": null
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-audio-final-r75-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "38e0f25b6f1d8bfcf73f66c35ba7305839fc5fdcc7bf2f1ba535f9f59ed7c4ef",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "server-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_server-3bc8d41231624930",
+          "sha256": "fa57f0641caaaba7e5f4f2ebe0dedec479d49821a069990e944e142db5ae3e43",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "audio_waveform": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_waveform-704de2b96ed92f41",
+          "sha256": "46250239aeadd3048aac0e6a0bfdd2b213e937d43bea1861595e21d0d372d701",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "audio_waveform"
+          ],
+          "filter": null
+        },
+        "automatic_lora_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/automatic_lora_http-615b0280e2f9a10d",
+          "sha256": "418205511774dcc22bc1f9e151230c410f463b7a50486023d47d1dc311bb8891",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "automatic_lora_http"
+          ],
+          "filter": null
+        },
+        "regex_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/regex_replace_http-6ee3b2c99b033e79",
+          "sha256": "b36c1cfe93299ea718d087c12d904ae04b5436b8d4f7c7ab4e6a64d3cef7601c",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "regex_replace_http"
+          ],
+          "filter": null
+        },
+        "literal_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/literal_replace_http-bb8917a8405b757c",
+          "sha256": "f039a531f1436a2505d51f8d6e3686708bd2cd6d99f47d0f190f7f67ca0d54b0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "literal_replace_http"
+          ],
+          "filter": null
+        },
+        "audio_codec_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_codec_http-4c2dc68fbedfcfce",
+          "sha256": "ee12d88c5be981715aa90c69419db3671b7b9cef7819b4d050f77e73c0d078d9",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "audio_codec_http"
+          ],
+          "filter": null
+        },
+        "mixed_media_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/mixed_media_http-ffc5c564b47b2ca6",
+          "sha256": "ee2b0cda84b7a392d5b5d246af1705792377f90bf4338b1a8c5a83a2e5655bdc",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "mixed_media_http"
+          ],
+          "filter": null
+        },
+        "ngram_stream_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/ngram_stream_http-4d562bf8b248ad28",
+          "sha256": "7714d24821133085bc2187b38f141e1b5859475bc49c1e08e60bb2cea472d0bd",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "ngram_stream_http"
+          ],
+          "filter": null
+        },
+        "preprocess-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_preprocess-fb74541bf8723ef2",
+          "sha256": "7d30bfdf1155ba4a9caad39fa829a62d699e6da1ce2914de78714d6119813c15",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "preprocess-mp4": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_mp4_presentation-767f679a3633827b",
+          "sha256": "2a4fb2bf363bc60db6755bf9d366fe84ef1d490d3b443ec200fe4c0c3b30ceb0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--test",
+            "audio_mp4_presentation"
+          ],
+          "filter": null
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-audio-final-r76-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "38e0f25b6f1d8bfcf73f66c35ba7305839fc5fdcc7bf2f1ba535f9f59ed7c4ef",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "server-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_server-3bc8d41231624930",
+          "sha256": "fa57f0641caaaba7e5f4f2ebe0dedec479d49821a069990e944e142db5ae3e43",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "audio_waveform": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_waveform-704de2b96ed92f41",
+          "sha256": "46250239aeadd3048aac0e6a0bfdd2b213e937d43bea1861595e21d0d372d701",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-engine",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,workflow-test-support",
+            "--test",
+            "audio_waveform"
+          ],
+          "filter": null
+        },
+        "automatic_lora_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/automatic_lora_http-615b0280e2f9a10d",
+          "sha256": "418205511774dcc22bc1f9e151230c410f463b7a50486023d47d1dc311bb8891",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "automatic_lora_http"
+          ],
+          "filter": null
+        },
+        "regex_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/regex_replace_http-6ee3b2c99b033e79",
+          "sha256": "b36c1cfe93299ea718d087c12d904ae04b5436b8d4f7c7ab4e6a64d3cef7601c",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "regex_replace_http"
+          ],
+          "filter": null
+        },
+        "literal_replace_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/literal_replace_http-bb8917a8405b757c",
+          "sha256": "f039a531f1436a2505d51f8d6e3686708bd2cd6d99f47d0f190f7f67ca0d54b0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "literal_replace_http"
+          ],
+          "filter": null
+        },
+        "audio_codec_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_codec_http-4c2dc68fbedfcfce",
+          "sha256": "ee12d88c5be981715aa90c69419db3671b7b9cef7819b4d050f77e73c0d078d9",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "audio_codec_http"
+          ],
+          "filter": null
+        },
+        "mixed_media_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/mixed_media_http-ffc5c564b47b2ca6",
+          "sha256": "ee2b0cda84b7a392d5b5d246af1705792377f90bf4338b1a8c5a83a2e5655bdc",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "mixed_media_http"
+          ],
+          "filter": null
+        },
+        "ngram_stream_http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/ngram_stream_http-4d562bf8b248ad28",
+          "sha256": "7714d24821133085bc2187b38f141e1b5859475bc49c1e08e60bb2cea472d0bd",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-server",
+            "--no-default-features",
+            "--features",
+            "native-backend,cuda-13000,metrics,workflow-test-support",
+            "--test",
+            "ngram_stream_http"
+          ],
+          "filter": null
+        },
+        "preprocess-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_preprocess-fb74541bf8723ef2",
+          "sha256": "7d30bfdf1155ba4a9caad39fa829a62d699e6da1ce2914de78714d6119813c15",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--lib"
+          ],
+          "filter": null
+        },
+        "preprocess-mp4": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_mp4_presentation-767f679a3633827b",
+          "sha256": "2a4fb2bf363bc60db6755bf9d366fe84ef1d490d3b443ec200fe4c0c3b30ceb0",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r74.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-preprocess",
+            "--test",
+            "audio_mp4_presentation"
+          ],
+          "filter": null
+        },
+        "mp4-reader-presentation": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/presentation-78d6a0049bce4cb5",
+          "sha256": "afacba3b0d19bd2e925c02d425e1c3d4fa1f31faba1fe123b64174a93f11366d",
+          "cargo": [
+            "cargo",
+            "--config",
+            "/private/tmp/nxrt-contextual-regex-audio-final-r76.toml",
+            "test",
+            "--locked",
+            "--offline",
+            "-j",
+            "1",
+            "-p",
+            "onnx-genai-symphonia-isomp4",
+            "--test",
+            "presentation"
+          ],
+          "filter": null
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-final-union-r79-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "gemma4": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/gemma4_chained_workflow-3debca9c4bdea946",
+          "sha256": "2b87fe020e4c9e3bc83b89a94e20eeff3ae6fde1b9bd442a4c4dcee22a8095c7"
+        },
+        "canonical-parity": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/canonical_execution_parity-04a27933a4190eb9",
+          "sha256": "990a98cb9db9d5bde41883d8a3ba29c13b3a04c0e5c916090489182598cbd3d9"
+        },
+        "one-runtime": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/one_runtime_e2e-53b0f25c6da26007",
+          "sha256": "b6bda5e6270c8722d1e27a99bcd879d6d8344336651c3c1a4b28495fdd40ae1f"
+        },
+        "corpus-composite": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/real_model_workflow_corpus-4dcd12d760a946ea",
+          "sha256": "1b8e97471cb7a0f2b4b3ef2314dbb65fbf1368da44d1f47c48f33cc8204ed0c3"
+        },
+        "native-chained": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/native_workflow_parity-0e7bedd3de87d9ed",
+          "sha256": "ec15559bef27bcc9bec30397a21eeaaf573722732d9b30ccd54965da131f1935"
+        },
+        "asr-engine": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/asr_prompt_layout-75ea7284a0c6dda2",
+          "sha256": "f2672ab43fdc79b58d6435a89fb7b52afd113a27d60697147a444ef58b2e1dc0"
+        },
+        "asr-http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/asr_prompt_layout_http-467b52b87c645125",
+          "sha256": "347817095f7c0a55fd34992a126599fa24ce5367825946d2fc5cbb7ebae4eada"
+        },
+        "metadata": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/decoder_recognizer_agreement-1b59b4a361ed4ffd",
+          "sha256": "83742ec042998a420ba91940e545877e68b11e08650ff39c69e8970e6392423c"
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-artifact-r9-receipt.json",
+      "role": "artifacts_before_install",
+      "recorded": {
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/crates/onnx-genai-tokenizers-0.1.0-dev.6.crate": "09525226df3b4a6d3308623b6a97d94ba90a7638ad10ef1edb4e61ccd34dab88",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/crates/onnx-genai-fancy-regex-0.1.0-dev.6.crate": "f846d007c8392b13d0def3f29fd5881361051af3f9d0be966cbbf1d464e40924",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/crates/onnx-genai-regex-automata-0.1.0-dev.6.crate": "9069f53811dc96007a0b1fe641fabbcc83a0b2d52e0b991629263657fe01d8c9",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/crates/onnx-genai-toktrie-hf-tokenizers-0.1.0-dev.6.crate": "d9d895d844d566a35b48df5e8b9b5e3aab5db1d362a7f2b41b4d916ca85ddb05",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/sdists/onnx_genai-0.1.0.dev6.tar.gz": "8dac16f487678afd48be2f4f4565b605834cbe5c2b88c4845e0f97dbc1ad128b",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/sdists/onnx_genai_server-0.1.0.dev6.tar.gz": "34d80af53118c278a4b7213d9a3ca70962bf45fd46f0e458fd45ab7009ffba09",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/wheels/onnx_genai_server-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "b6ec0aba5f4abe09cde053fac57e8ac87152d1fe4cba65b2e1e072964026f435",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r9/wheels/onnx_genai-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "f253ab9d8799566b7b76ba8e477bf4867a0784503e899bf0f2d3310183bf2845"
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-artifact-ft-r10-receipt.json",
+      "role": "ft_artifacts",
+      "recorded": {
+        "/private/tmp/nxrt-contextual-regex-artifacts-ft-r10/wheels/onnx_genai-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "ddd05f385014bd8dc1a16bb04c76331b3438e745b5d86bfd26a2320500de2c1d",
+        "/private/tmp/nxrt-contextual-regex-artifacts-ft-r10/wheels/onnx_genai_server-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "49533815652d16e216016612afd4837659117aad25c8ea9847c9e6ef41b5adf4"
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-final-union-r81-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "83d653a202a945972ead4b8d7cd94e74904444a72910655955fc6278730848bd"
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-artifact-r83b-receipt.json",
+      "role": "artifacts_before_install",
+      "recorded": {
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-tokenizers-0.1.0-dev.6.crate": "0ac9702999a09499d1354ce08f94ddd23bc9ccb2094edb0c7afd23ed1545b2a3",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-fancy-regex-0.1.0-dev.6.crate": "955551add17bea624e666c54b4cb1e1b175a8936f9232dd091b5e2d78d602c6b",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-regex-automata-0.1.0-dev.6.crate": "e8d0b578b24e47ce13bc45e1148ea0cb5c050d89de7e77b51780b080e68d13ae",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-toktrie-hf-tokenizers-0.1.0-dev.6.crate": "c63b30b85823a894fbe727ae7919fa05d2066b9e34162d1a08194a397a3745b4",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai-0.1.0.dev6.tar.gz": "52c064bdb65c74f5b783f046184689c982eb3839d7b3e8404473b5cc0b8a9a3c",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai_server-0.1.0.dev6.tar.gz": "4d4231860125debedda2d79c77646925646940cac5f5c461a9ea9a883516fa65",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai_server-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "1cf5c6b888e691a76ea9715298be0d3a9ef6b0bd0b430fd78bf163d8deea30f1",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "9cd086f0c88a2db9549b3a5ab9dd760a7e505144627b0fc2f2ea5992d4bc3457"
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-final-union-r81b-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "engine-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+          "sha256": "83d653a202a945972ead4b8d7cd94e74904444a72910655955fc6278730848bd"
+        },
+        "server-lib": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_server-3bc8d41231624930",
+          "sha256": "0e25ed2cbf9182e6fa225c1a9ca489b368cbf982e17424ba0272ab76233101c0"
+        },
+        "audio-library": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/onnx_genai_preprocess-fb74541bf8723ef2",
+          "sha256": "e80d18a2ec24421dfe38858a436a031c25097ebaca76809a1b3770985a679f1f"
+        },
+        "audio-spectrum": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_spectrogram-d68ebe8969c4a9b2",
+          "sha256": "0976852c4ef7288cb34b18be252a5b05db99220e6a5b656c1a676d8e4474a6ce"
+        },
+        "audio-dataflow": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_dataflow-697e7cfa2df4bbbd",
+          "sha256": "c4bd18f9eaedb223895818c3ff9cd06c940b40e221b72de1058a93ab20926a7a"
+        },
+        "audio-windows": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_windows-76c270b5c19456b7",
+          "sha256": "9368246d4be4c2ca25b6696407784fab8795501e77697dad0695334ce9ed71d1"
+        },
+        "native-spectrum": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_spectrogram-64de04fd12de1bd3",
+          "sha256": "73dcf0bf01bb1d592c7f6d21434d65944369b13a8ffd2560890b01d74fee0d71"
+        },
+        "asr-engine": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/asr_prompt_layout-9b183a0b75992a01",
+          "sha256": "c30b328dd0a094484c7beebde8aa20a6fa5b712eb63bd81182d6b9aa23d6d3d7"
+        },
+        "asr-http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/asr_prompt_layout_http-4c33a2996cee3e88",
+          "sha256": "ffb26a9badbe9cc786791c03ffe4faf9dd06f556ae614e6094a9807612b61f3a"
+        },
+        "metadata": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/decoder_recognizer_agreement-1b59b4a361ed4ffd",
+          "sha256": "83742ec042998a420ba91940e545877e68b11e08650ff39c69e8970e6392423c"
+        },
+        "automatic-lora": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/automatic_lora_http-615b0280e2f9a10d",
+          "sha256": "68065cf6ef7a49a56a2fecb5ee6a4a89c7570490c69a38ee85d64398b59bf4d5"
+        },
+        "regex-http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/regex_replace_http-6ee3b2c99b033e79",
+          "sha256": "b1daf786255c91eefc06f96b9fa252b7c75b4623147ff5dea80f6c1e0b315f39"
+        },
+        "codec-http": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/audio_codec_http-4c2dc68fbedfcfce",
+          "sha256": "aeca4e737c6a690fcbcbcd0189e10acc54dd0ed80c249888b28c49da8c89c5b8"
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-final-union-r81c-receipt.json",
+      "role": "binaries",
+      "recorded": {
+        "gemma4": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/gemma4_chained_workflow-3debca9c4bdea946",
+          "sha256": "09bfbc8cc6fc4f48b6b9d6e859ad737139eef236174a70aa8e5e85bafb14c0ad"
+        },
+        "canonical-parity": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/canonical_execution_parity-04a27933a4190eb9",
+          "sha256": "d18d9e71785e162f06ede677ea7d96e1fc3da11daa74900ef743b4b52d124156"
+        },
+        "one-runtime": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/one_runtime_e2e-53b0f25c6da26007",
+          "sha256": "dcb893a8940d60f359659f91a7287ea1603051127cc32aa3258d9b5591c997dc"
+        },
+        "corpus-composite": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/real_model_workflow_corpus-4dcd12d760a946ea",
+          "sha256": "c64686deecd791da0a01306892db0970fc80dbf36b80630b130972a6ef6ef500"
+        },
+        "native-chained": {
+          "path": "/private/tmp/nxrt-contextual-regex-typecheck-target/debug/deps/native_workflow_parity-0e7bedd3de87d9ed",
+          "sha256": "b1171e3b98c1e38d003f824bf002cfdc8ba7a95d2ee1f5e5eb19dba2317c1c4b"
+        }
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-artifact-r83c-receipt.json",
+      "role": "artifacts_after_install",
+      "recorded": {
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-tokenizers-0.1.0-dev.6.crate": "0ac9702999a09499d1354ce08f94ddd23bc9ccb2094edb0c7afd23ed1545b2a3",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-fancy-regex-0.1.0-dev.6.crate": "955551add17bea624e666c54b4cb1e1b175a8936f9232dd091b5e2d78d602c6b",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-regex-automata-0.1.0-dev.6.crate": "e8d0b578b24e47ce13bc45e1148ea0cb5c050d89de7e77b51780b080e68d13ae",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/crates/onnx-genai-toktrie-hf-tokenizers-0.1.0-dev.6.crate": "c63b30b85823a894fbe727ae7919fa05d2066b9e34162d1a08194a397a3745b4",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai-0.1.0.dev6.tar.gz": "52c064bdb65c74f5b783f046184689c982eb3839d7b3e8404473b5cc0b8a9a3c",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/sdists/onnx_genai_server-0.1.0.dev6.tar.gz": "4d4231860125debedda2d79c77646925646940cac5f5c461a9ea9a883516fa65",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai_server-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "1cf5c6b888e691a76ea9715298be0d3a9ef6b0bd0b430fd78bf163d8deea30f1",
+        "/private/tmp/nxrt-contextual-regex-artifacts-r83b/wheels/onnx_genai-0.1.0.dev6-cp310-abi3-macosx_11_0_arm64.whl": "9cd086f0c88a2db9549b3a5ab9dd760a7e505144627b0fc2f2ea5992d4bc3457"
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    },
+    {
+      "receipt": "/private/tmp/nxrt-contextual-regex-artifact-ft-r84-receipt.json",
+      "role": "ft_artifacts",
+      "recorded": {
+        "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "51cc220b0c88f69108ac0602fd92d49c48db852432367c64d7f9288c5f4378ad",
+        "/private/tmp/nxrt-contextual-regex-artifacts-ft-r84/wheels/onnx_genai_server-0.1.0.dev6-cp315-abi3.abi3t-macosx_11_0_arm64.whl": "eb6769b84b11950b39dcf1d2a7f19c96892cf228e1a65c8964c56b52ad672175"
+      },
+      "qualification": "at-execution recorded bytes; no assertion that mutable Cargo cache paths remain unchanged"
+    }
+  ],
+  "unmaterialized_historical_helper_versions": [],
+  "qualifications": [
+    "R72/R73/R76/R78 historical guards omitted two tracked Gemma graph inputs; do not claim those guards covered the complete source.",
+    "R79 actual scope is derived from commands/cwds/44 positive outcomes and its exact8896 Git-tree proof; inherited descriptive scope strings remain unchanged.",
+    "R81 failed external single-line terminal parsing after actual Engine1468pass/1ignore; R81b reuses that verified same-source prefix with the existing fail-closed multiline parser.",
+    "Compiler cache original paths are mutable; historical output bytes are represented by their recorded hashes and 90 recorded bindings to17 distinct immutable SHA-addressed copies. Five changed original paths and their pre-R81 mtimes are listed in the location audit.",
+    "Compiled wheels, SDKs, CLI binaries and compiler object copies are not embedded in these source/provenance archives.",
+    "R83 stopped at the precompile4GiB guard after7 successful commands. R83b retained that red receipt and reused verified same-source commands; retained artifact SHA first bound at R83b admission. R83b completed36successes then sandbox denied the final localhost bind. R83c executes that exact completion command successfully and4fresh Cargo artifact checks; the standard37 joint proof preserves both original failed receipts.",
+    "Final documentation/evidence followup is separate from the exact source head used by the actual acceptance runs."
+  ]
+}

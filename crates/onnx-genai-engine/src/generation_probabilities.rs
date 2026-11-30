@@ -103,7 +103,10 @@ mod tests {
         let error = GenerationLogprobs::prepare(vec![unprepared], text.clone(), &[0]).unwrap_err();
         assert!(format!("{error:#}").contains("precommit decoder text"));
         let mut entry = TokenLogprob::new(&scope, 0, -0.5, &[(0, -0.5)])?;
-        let decoder = crate::tokenization::TokenTextDecoder::default();
+        let decoder = crate::tokenization::TokenTextDecoder::new(
+            crate::tokenization::SpecialTokenHandling::Skip,
+            &scope,
+        );
         entry.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
             &entry,
@@ -160,7 +163,10 @@ mod tests {
         let wrong =
             TokenTextFragments::prepare(Some(&tokenizer), &[0], &Default::default(), &scope)?;
         let mut entry = TokenLogprob::new(&scope, 1, -0.25, &[(1, -0.25)])?;
-        let decoder = crate::tokenization::TokenTextDecoder::default();
+        let decoder = crate::tokenization::TokenTextDecoder::new(
+            crate::tokenization::SpecialTokenHandling::Skip,
+            &scope,
+        );
         entry.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
             &entry,
@@ -230,7 +236,10 @@ mod tests {
         )?;
         let tokenizer = onnx_genai_ort::Tokenizer::from_file(path)?;
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024);
-        let first = crate::tokenization::TokenTextDecoder::default();
+        let first = crate::tokenization::TokenTextDecoder::new(
+            crate::tokenization::SpecialTokenHandling::Skip,
+            &scope,
+        );
         let mut a = TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0)])?;
         a.prepared_top = Some(TokenTextFragments::prepare_alternatives(
             &tokenizer,
@@ -239,7 +248,10 @@ mod tests {
             &first.probability_budget(),
             &scope,
         )?);
-        let mut foreign = crate::tokenization::TokenTextDecoder::default();
+        let mut foreign = crate::tokenization::TokenTextDecoder::new(
+            crate::tokenization::SpecialTokenHandling::Skip,
+            &scope,
+        );
         assert_eq!(foreign.step(&tokenizer, 0)?, "a");
         let budget = foreign
             .probability_budget()

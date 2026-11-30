@@ -1,3 +1,4 @@
+#![deny(unfulfilled_lint_expectations)]
 //! Generation engine.
 //!
 //! The core orchestrator that ties together:
@@ -15,6 +16,8 @@ pub(crate) mod connector_bridge;
 pub mod decision;
 pub(crate) mod decode;
 pub(crate) mod decode_loop;
+mod decoded_text_control;
+pub use decoded_text_control::decoded_text_resource_limit;
 pub mod embedding;
 pub mod engine;
 pub mod fim;
@@ -288,3 +291,11 @@ pub use config::{
     WorkflowProviderTestExecution, WorkflowProviderTestObserver, WorkflowSelectionTestCancellation,
     WorkflowSelectionTestGate,
 };
+mod contextual_decoder;
+mod contextual_search;
+mod regex_stream;
+mod strip_domain;
+
+mod regex_memory;
+mod regex_program;
+mod regex_replace;

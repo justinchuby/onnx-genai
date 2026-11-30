@@ -458,9 +458,7 @@ impl<'a> ContinuousBatchManager<'a> {
             &options,
             Some(self.tokenizer),
             false,
-            preparation
-                .as_ref()
-                .map(|prepared| prepared.contract().clone()),
+            preparation.clone(),
             self.allocation_scope.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;

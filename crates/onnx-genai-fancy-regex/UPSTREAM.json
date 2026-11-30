@@ -1,0 +1,90 @@
+{
+  "name": "fancy-regex",
+  "version": "0.17.0",
+  "archive": "upstream/fancy-regex-0.17.0.crate",
+  "sha256": "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8",
+  "registry": "https://crates.io/api/v1/crates/fancy-regex/0.17.0/download",
+  "license": "MIT",
+  "upstream_repository": "https://github.com/fancy-regex/fancy-regex",
+  "source_files": {
+    "src/analyze.rs": "83446e3ae41c4f31b05823625770873d6ce27a30755164005003524510b87c3f",
+    "src/compile.rs": "8f1bb68927606540965792ad7dfea60f5f8bca7d244707650649784a6ee10bf4",
+    "src/error.rs": "a868560b711ecde24aef07a7eeb5cb74b3563c13dcdd1de553c71be38202e4f6",
+    "src/expand.rs": "122f2fe0beb68f19a36ac2f1f9963692eefa0f5d5f4c7c6b4d0dccde401a2984",
+    "src/lib.rs": "655674fdce8ea8bad038150fd2f3997aad04d7713213fb8b564094961cdcef68",
+    "src/optimize.rs": "a7c6efba04c4b435412fdc7f0754b5aa9268b0b3c479cf0d09811920a7d1ddcd",
+    "src/parse.rs": "c15666ddb32906690c9bd7dfa9012618f561ae23b3181cbfb8b09e1674b5638f",
+    "src/parse_flags.rs": "73fb78791cadde939c6398a54f156eb3ad69dbe63923427f05d24301f5cf9b44",
+    "src/replacer.rs": "cf3992fea4c44c2f9846e5cb91f99d0814b2ea8c9b170f77bc2f5db3efcfd753",
+    "src/vm.rs": "d7db3431bdbeca1010f23ac976703ce11a33179e795b6bda77b4168a9037874e"
+  },
+  "maintained_files": {
+    "src/unicode_fold.rs": "05a35a8c5b247bc8be0d666c99981e3ad44e20df326bdb92b54371a060d31b20",
+    "src/delegate.rs": "9b5bd6797161fe3648243b17be1bc6eb4dbae06fec281f0179db7ee8d5d26b8d",
+    "src/budget.rs": "bc2efae0f0bb8745afb25a89218ca6776604660617622c994d1b3edb5b753f7a",
+    "src/reverse.rs": "00e56000ee643ef4974ea82bce6ec8d3895bc56b3de9cfd0c0846b0752a961e6",
+    "src/vm.rs": "1f9497bf3acf43a36abd8dc1c770d7bc7e08ae453677332879d8b193a66e7d52",
+    "src/unicode_case_folding_simple.rs": "7622c7f7f03ac0dc2f2bcd51c81a217d64de0cc912f62f1add5f676603a02456",
+    "src/error.rs": "523e8898432c82521a9db4c4dc6e3a0974d0d2121e0f4f43eb1a477b5289f866",
+    "src/lib.rs": "07ea757ec20fa7b5c86dc8a243ac7912572eee7b221c22721da2e9725c9ba2f2",
+    "src/immutable.rs": "41d8790b93bf9694c11d286d24380eed9a6bd69d8d864d76348cde8d9d3da146",
+    "src/optimize.rs": "a7c6efba04c4b435412fdc7f0754b5aa9268b0b3c479cf0d09811920a7d1ddcd",
+    "src/expand.rs": "122f2fe0beb68f19a36ac2f1f9963692eefa0f5d5f4c7c6b4d0dccde401a2984",
+    "src/first_consumption.rs": "a4ee1a614564fec87d3d0b7692d54549cb3e0cf47721c617e25836ac18f529f5",
+    "src/analyze.rs": "12f1011096cd58d68337466b7849e17e4d85dfba159a98deb5942c213fe9d765",
+    "src/replacer.rs": "cf3992fea4c44c2f9846e5cb91f99d0814b2ea8c9b170f77bc2f5db3efcfd753",
+    "src/parse.rs": "3a80c4993953697c44a95d429bc636565677181f25786085ce8aa439d69eeb38",
+    "src/compile.rs": "9e626ef353b1986a34b7a5cb857fc0c754965a1b3310cc68e8c1ea8492483811",
+    "src/regular_projection.rs": "25578346b8dad7b5b3e4a8996962b94a3fe7ab24f28fae3338e095741f04d9b1",
+    "src/parse_flags.rs": "b533bb304761aba58ae418dd38e0e9959f06b49df8c1095f18582096f7bedea6",
+    "tests/budget_contract.rs": "2341da91e8d93c1a095f308e029555a09e915317da6662adc686c1027e169e45",
+    "tests/reverse_oracle.rs": "ec0661fd6bc455007e9e93717183397aa51525af93e474b8314bb74964b28eff",
+    "tests/splitting.rs": "55a60e7953e92cf542fff8016c24607d3da4fdf9cbf68712348cc430b2bc0f3f",
+    "tests/send_sync.rs": "c199289872770882213bb79bb2bb8af0075d95fbd8170195eec6940935e8991c",
+    "tests/finding.rs": "d4f5b2443b216ece0b2a79b594fb6cbb0bcd65a0fe732ad8d4314e6e95c29b54",
+    "tests/owned_execution.rs": "694164d2bea3c45cea7e09a5b873148a0ff3495fa9c3d73c6cbff3fd7035b2f6",
+    "tests/allocator_peak.rs": "f0510feb1ec41e39bc0e390f5095057e205c4f674c6d888f3ee0869d5ecd2ccd",
+    "tests/first_consumption.rs": "ce1ee731f36cb98d53db8a71923689ca57b89e65d06b90b7f66695e43a917436",
+    "tests/replace.rs": "689fef80c2cd243a510be212cb8e6a04a30a0b0fa6f1dd6be63b17a9abb158d8",
+    "tests/regex_options.rs": "39beeac1f558257d0a177fa0fd78d59da912740b9a0c60d97ed7a7f181008061",
+    "tests/test_distribution.py": "0a0168e7914bcc1f8c2cfe257d1db3a317977b3e293466149f7542a749aa095b",
+    "tests/oniguruma.rs": "37e6c0c9410209675ffa2729cf23d50bfd9def8fa65bbf9599129659c9d8b200",
+    "tests/unicode_casei.rs": "3e022bf4cc892fc9ab5b50b29bb0ae1acba8399b4612db04f21a4f8d7496e6eb",
+    "tests/immutable_profile.rs": "13bfb524dcc76661c6ea32a859ede8df5e95ebb1418693f65cb022b48300228f",
+    "tests/matching.rs": "da552d03c81a97e958f93bfbfa624141928eed6b77d27d305d1e22c8fcff581b",
+    "tests/captures.rs": "90c87757804742f7b830442388bf3b6a7f548ebd0d5158f59dbfd73ec40f37a3",
+    "tests/common/mod.rs": "b8ab2a7a3a25adad8317c8eb1f4566df6a81978c3a7ab49847ec2f838d77c888",
+    "tests/oniguruma/test_utf8.c": "1e4813ac64703cfdbcdca359b82856c5c6778abf977e577992f6b34ab26b92de",
+    "tests/oniguruma/test_utf8_ignore.c": "6415e8361b25c8ac701e933638d441f0eef39908cbd8edc5247fceaf89348f04",
+    "tests/oniguruma/README.md": "4fefed770c6ae44d7564ef4ba469905d7cb8a29fca66bb993b1632027c867189",
+    "tests/oniguruma/.gitattributes": "b8d35d419a619abf4283b4f1e8a3daeaca142c87df6634b4cd706b726d29a88d"
+  },
+  "embedded_sources": [
+    {
+      "name": "regex-syntax",
+      "version": "0.8.11",
+      "archive": "upstream/regex-syntax-0.8.11.crate",
+      "sha256": "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4",
+      "licenses": {
+        "LICENSE-MIT": {
+          "path": "upstream/regex-syntax-0.8.11-LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        "LICENSE-APACHE": {
+          "path": "upstream/regex-syntax-0.8.11-LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        "src/unicode_tables/LICENSE-UNICODE": {
+          "path": "upstream/regex-syntax-0.8.11-LICENSE-UNICODE",
+          "sha256": "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+        }
+      },
+      "files": {
+        "src/unicode_tables/case_folding_simple.rs": {
+          "path": "src/unicode_case_folding_simple.rs",
+          "sha256": "7622c7f7f03ac0dc2f2bcd51c81a217d64de0cc912f62f1add5f676603a02456"
+        }
+      }
+    }
+  ]
+}
