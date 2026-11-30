@@ -952,3 +952,34 @@ mod softmax_first {
         }
     }
 }
+
+#[test]
+fn standard_routed_moe_empty_tokens_preserve_empty_output() {
+    let Fixture { graph, banks, .. } = fixture(0);
+    let mut reference = InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+    let tensors = encoded_inputs(0, 16, 32, [None, None]);
+    let inputs = tensors
+        .iter()
+        .map(|(n, t)| (n.as_str(), t))
+        .collect::<Vec<_>>();
+    let output = reference.run(&inputs).unwrap();
+    assert!(output[0].to_vec_f32().is_empty());
+
+    // Exercise actual private-op session execution after fusion, independently
+    // of the matcher, which still deliberately requires positive static T.
+    let fused = InferenceSession::from_graph(fixture(1).graph).unwrap();
+    assert!(fused.graph().nodes.values().any(|n| n.op_type == OP));
+    let mut graph = fused.graph().clone();
+    let x = graph.inputs[0];
+    let router = graph.inputs[1];
+    let y = graph.outputs[0];
+    graph.value_mut(x).shape = static_shape([1, 0, 16]);
+    graph.value_mut(router).shape = static_shape([0, 3]);
+    graph.value_mut(y).shape = static_shape([1, 0, 16]);
+    let bytes =
+        onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
+    let mut reloaded =
+        InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
+            .unwrap();
+    assert!(reloaded.run(&inputs).unwrap()[0].to_vec_f32().is_empty());
+}

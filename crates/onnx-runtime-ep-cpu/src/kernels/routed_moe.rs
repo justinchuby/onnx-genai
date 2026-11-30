@@ -1,6 +1,7 @@
 use onnx_runtime_ep_api::{
     DevicePtr, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut,
-    TensorView, WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceView,
+    TensorView, WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement,
+    WorkspaceView,
 };
 use onnx_runtime_ir::routed_moe::{BankEncoding as BankFormat, OP, THRESHOLD};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
@@ -94,6 +95,49 @@ impl RoutedMoe {
 }
 
 impl RoutedMoe {
+    // Empty token batches still validate descriptors and affine scale values,
+    // but never construct row loans, decode packed blocks, or request scratch.
+    fn validate_empty(&self, inputs: &[TensorView], out: &TensorMut, g: &Geometry) -> Result<()> {
+        for (name, view) in [("X", &inputs[0]), ("router", &inputs[1])] {
+            crate::strided::validate_host_storage::<f32>(OP, name, view)?;
+        }
+        let output = TensorView::new(
+            DevicePtr(out.data.0.cast_const()),
+            out.dtype,
+            out.shape,
+            out.strides,
+            out.device,
+        )
+        .with_byte_offset(out.byte_offset);
+        crate::strided::validate_host_storage::<f32>(OP, "Y", &output)?;
+        let (first, down) = self.prepare_banks(inputs, g)?;
+        for (name, bank) in [
+            ("first expert bank (inputs 2..4)", first),
+            ("down expert bank (inputs 5..7)", down),
+        ] {
+            // Packed preparation has already checked the complete descriptor.
+            // Only affine encodings have payload-level scale invariants.
+            if let Prepared::Affine(bank) = bank {
+                bank.validate().map_err(|e| error(format!("{name}: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+    fn prepare_banks<'a>(
+        &'a self,
+        inputs: &'a [TensorView<'a>],
+        g: &Geometry,
+    ) -> Result<(Prepared<'a>, Prepared<'a>)> {
+        let first = Prepared::new(&self.first, &inputs[2..5], [g.experts, g.inter2, g.hidden])
+            .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
+        let down = Prepared::new(
+            &self.down,
+            &inputs[5..8],
+            [g.experts, g.hidden, g.intermediate],
+        )
+        .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
+        Ok((first, down))
+    }
     fn actual<'a>(
         &'a self,
         inputs: &'a [TensorView<'a>],
@@ -111,14 +155,7 @@ impl RoutedMoe {
         )
         .with_byte_offset(out.byte_offset);
         crate::strided::validate_host_storage::<f32>(OP, "Y", &output)?;
-        let first = Prepared::new(&self.first, &inputs[2..5], [g.experts, g.inter2, g.hidden])
-            .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
-        let down = Prepared::new(
-            &self.down,
-            &inputs[5..8],
-            [g.experts, g.hidden, g.intermediate],
-        )
-        .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
+        let (first, down) = self.prepare_banks(inputs, g)?;
         Ok(Actual {
             x,
             router,
@@ -141,6 +178,9 @@ impl RoutedMoe {
             .map(OutputMetadata::from_view)
             .collect::<smallvec::SmallVec<[_; 1]>>();
         let g = Geometry::new(self, &metadata, &facts)?;
+        if g.tokens == 0 {
+            return self.validate_empty(inputs, &outputs[0], &g);
+        }
         let actual = self.actual(inputs, &outputs[0], &g)?;
         if g.tokens > 1
             && (matches!(self.first, BankFormat::Packed(_))
@@ -340,7 +380,11 @@ impl Kernel for RoutedMoe {
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        Geometry::new(self, inputs, outputs)?.conservative(self.k)?;
+        let g = Geometry::new(self, inputs, outputs)?;
+        if g.tokens == 0 {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        }
+        g.conservative(self.k)?;
         Ok(WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
@@ -370,6 +414,12 @@ impl Kernel for RoutedMoe {
                     "Y differs from prepared FLOAT X geometry; bind a matching output and refresh metadata",
                 ));
             }
+            if g.tokens == 0 {
+                self.validate_empty(inputs, &outputs[0], &g)?;
+                return Ok(WorkspaceExecutionPreparation::Ready(
+                    WorkspaceRequirement::NONE,
+                ));
+            }
             let actual = self.actual(inputs, &outputs[0], &g)?;
             let x_row = actual.x.scratch_len();
             let router_row = actual.router.scratch_len();
@@ -382,6 +432,11 @@ impl Kernel for RoutedMoe {
                     tiles::TilePlan::preferred_capacity(&g, self.k, x_row, router_row)?;
             }
             return Ok(WorkspaceExecutionPreparation::Ready(requirement));
+        }
+        if g.tokens == 0 {
+            return Ok(WorkspaceExecutionPreparation::Ready(
+                WorkspaceRequirement::NONE,
+            ));
         }
         Ok(WorkspaceExecutionPreparation::Ready(
             g.conservative(self.k)?.requirement(),
