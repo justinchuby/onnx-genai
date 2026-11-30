@@ -171,7 +171,13 @@ impl PreparedKernel {
             } else {
                 None
             };
-            let workspace = preparation.resolve_execution(self.kernel.as_ref(), inputs, host, |request| {
+            let floor = match preparation {
+                onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => {
+                    onnx_runtime_ep_api::WorkspaceTightFloor::Known(minimum.requirement())
+                }
+                _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            };
+            let workspace = preparation.resolve_execution(self.kernel.as_ref(), inputs, host, floor, |request| {
                 let (requirement, tight) = match request {
                     onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => (requirement,None),
                     onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => (minimum.requirement(),Some(minimum)),

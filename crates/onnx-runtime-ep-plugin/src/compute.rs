@@ -2631,24 +2631,30 @@ unsafe fn prepare_workspace<'k>(
         None
     };
     execution_preparation
-        .resolve_execution::<onnx_runtime_ep_api::EpError>(kernel, inputs, host, |request| {
-            match request {
-                onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => {
-                    prepare_workspace_requirement(
-                        api,
-                        ctx,
-                        placement,
-                        lane,
-                        requirement,
-                        node_label,
-                    )
+        .resolve_execution::<onnx_runtime_ep_api::EpError>(
+            kernel,
+            inputs,
+            host,
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            |request| {
+                match request {
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(requirement) => {
+                        prepare_workspace_requirement(
+                            api,
+                            ctx,
+                            placement,
+                            lane,
+                            requirement,
+                            node_label,
+                        )
+                    }
+                    onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
+                        lane.replace_tight(minimum).map(Some)
+                    }
                 }
-                onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(minimum) => {
-                    lane.replace_tight(minimum).map(Some)
-                }
-            }
-            .map_err(onnx_runtime_ep_api::EpError::KernelFailed)
-        })
+                .map_err(onnx_runtime_ep_api::EpError::KernelFailed)
+            },
+        )
         .map_err(|cause| format!("{node_label}: workspace binding failed: {cause}"))
 }
 

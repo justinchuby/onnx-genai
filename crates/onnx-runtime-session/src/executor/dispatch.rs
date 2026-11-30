@@ -2055,9 +2055,15 @@ impl KernelDispatchContext<'_> {
         } else {
             None
         };
-        preparation.resolve_execution(kernel, views, host, |request| {
-            self.admit_kernel_workspace(node, workspace_planning, request)
-        })
+        // A shared graph floor must come from the complete preparation scope;
+        // the current kernel minimum alone cannot authorize retirement.
+        preparation.resolve_execution(
+            kernel,
+            views,
+            host,
+            onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+            |request| self.admit_kernel_workspace(node, workspace_planning, request),
+        )
     }
 
     fn admit_kernel_workspace(
