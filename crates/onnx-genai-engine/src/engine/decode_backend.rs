@@ -179,17 +179,19 @@ pub(crate) fn model_proto_requires_native_backend(
 
 /// A map checkpoint is meaningful only for the Native decoder participant that
 /// owns its physical commit and immutable logical history.
-pub(crate) fn admit_ngram_map_backend(
+pub(crate) fn admit_stateful_ngram_backend(
     mode: &SpeculativeMode,
     native_decoder: bool,
 ) -> anyhow::Result<()> {
-    if let SpeculativeMode::NgramMap(config) = mode {
-        anyhow::ensure!(
-            native_decoder,
-            "{} requires an ordinary Native decoder with committed map/history ownership; select --backend native and a declared decoder workflow, or --spec-type none for the ORT reference/composite workflow path",
-            config.kind().as_str()
-        );
-    }
+    let name = match mode {
+        SpeculativeMode::NgramMap(config) => config.kind().as_str(),
+        SpeculativeMode::NgramMod(_) => "ngram-mod",
+        _ => return Ok(()),
+    };
+    anyhow::ensure!(
+        native_decoder,
+        "{name} requires an ordinary Native decoder with committed proposer/history ownership; select --backend native and a declared decoder workflow, or --spec-type none for the ORT reference/composite workflow path"
+    );
     Ok(())
 }
 
@@ -202,14 +204,15 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
         | Some(SpeculativeMode::None)
         | Some(SpeculativeMode::PromptLookup { .. })
         | Some(SpeculativeMode::NgramSimple(_))
-        | Some(SpeculativeMode::NgramMap(_)) => None,
+        | Some(SpeculativeMode::NgramMap(_))
+        | Some(SpeculativeMode::NgramMod(_)) => None,
         Some(SpeculativeMode::DraftModel) => Some("draft-model"),
         Some(SpeculativeMode::Mtp(_)) => None,
         Some(SpeculativeMode::Eagle3(_)) => Some("EAGLE-3"),
     };
     if let Some(mode) = unsupported {
         anyhow::bail!(
-            "native decoder backend does not support per-request {mode} speculative decoding; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, or an admitted MTP proposer"
+            "native decoder backend does not support per-request {mode} speculative decoding; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, or an admitted MTP proposer"
         );
     }
     // `num_speculative_tokens` only has meaning alongside an implemented native
@@ -221,12 +224,13 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
                 SpeculativeMode::PromptLookup { .. }
                     | SpeculativeMode::NgramSimple(_)
                     | SpeculativeMode::NgramMap(_)
+                    | SpeculativeMode::NgramMod(_)
                     | SpeculativeMode::Mtp(_)
             )
         )
     {
         anyhow::bail!(
-            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v or admitted MTP, or remove the width override"
+            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod or admitted MTP, or remove the width override"
         );
     }
     Ok(())
@@ -245,6 +249,7 @@ pub(crate) enum NativeSpeculationKind {
     PromptLookup { ngram: usize, max_tokens: usize },
     NgramSimple(crate::config::NgramSimpleConfig),
     NgramMap(crate::NgramMapConfig),
+    NgramMod(crate::NgramModConfig),
     Mtp,
 }
 
@@ -276,6 +281,10 @@ pub(crate) fn native_speculation_plan(
         SpeculativeMode::NgramMap(config) => (
             NativeSpeculationKind::NgramMap(*config),
             config.draft_width().get() + 1,
+        ),
+        SpeculativeMode::NgramMod(config) if config.maximum_draft().get() > 0 => (
+            NativeSpeculationKind::NgramMod(*config),
+            config.maximum_draft().get() + 1,
         ),
         SpeculativeMode::Mtp(config) => (
             NativeSpeculationKind::Mtp,

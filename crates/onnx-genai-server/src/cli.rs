@@ -407,6 +407,13 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
             "{}; Native greedy verification requires per-position logits; processed, constrained and logprob requests use ordinary selection",
             config.compatibility_diagnostic()
         );
+    } else if let onnx_genai_engine::SpeculativeMode::NgramMod(config) =
+        engine_config.speculative_mode
+    {
+        eprintln!(
+            "{}; Native raw greedy verification requires per-position logits; processed requests use ordinary selection",
+            config.compatibility_diagnostic()
+        );
     } else if matches!(
         args.engine.spec_type,
         Some(crate::runtime_args::SpeculationType::None)
