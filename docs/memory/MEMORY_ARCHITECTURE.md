@@ -268,8 +268,10 @@ projection widths stay static, and dynamic output restoration must use
 Changing token counts reuse the existing operation workspace protocol; matching
 adds no execution owner or quota callback. Empty token batches request no
 workspace and preserve descriptor and affine-scale validation without decoding
-packed blocks. Static rank-three activations remain supported; symbolic
-rank-three products are not inferred by this matcher.
+packed blocks. Static rank-three activations remain supported. Dynamic rank-three activations
+also fuse when removing a static unit axis leaves exactly the router's token
+dimension, as in `[1,T,H]` or `[T,1,H]`. General symbolic products, repeated
+symbols and nonunit symbolic factors are not inferred by this matcher.
 
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the

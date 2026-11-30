@@ -996,7 +996,12 @@ fn standard_routed_moe_empty_tokens_preserve_empty_output() {
     assert!(reloaded.run(&inputs).unwrap()[0].to_vec_f32().is_empty());
 }
 
-fn dynamic_rank_two_fixture(formats: [Option<Format>; 2], h: usize, i: usize) -> Fixture {
+fn dynamic_fixture(
+    formats: [Option<Format>; 2],
+    h: usize,
+    i: usize,
+    unit_axis: Option<usize>,
+) -> Fixture {
     use onnx_runtime_ir::{Dim, SymbolId};
     let mut fixture = fixture_banks(5, h, i, formats);
     let graph = &mut fixture.graph;
@@ -1021,6 +1026,9 @@ fn dynamic_rank_two_fixture(formats: [Option<Format>; 2], h: usize, i: usize) ->
     }
     for id in [graph.inputs[0], graph.outputs[0]] {
         graph.value_mut(id).shape.remove(0);
+        if let Some(axis) = unit_axis {
+            graph.value_mut(id).shape.insert(axis, Dim::Static(1));
+        }
     }
     let shape_output = graph
         .nodes
@@ -1029,59 +1037,68 @@ fn dynamic_rank_two_fixture(formats: [Option<Format>; 2], h: usize, i: usize) ->
         .unwrap()
         .outputs[0]
         .unwrap();
-    graph.value_mut(shape_output).shape = static_shape([2]);
+    graph.value_mut(shape_output).shape = static_shape([graph.value(graph.inputs[0]).shape.len()]);
     fixture
 }
 
 #[test]
-fn dynamic_routed_moe_reuses_serialized_sessions_across_empty_and_changing_tokens() {
+fn dynamic_routed_moe_reuses_serialized_sessions_across_token_counts_and_unit_axes() {
     for formats in [
         [None, None],
         [Some(Format::Q4_0), None],
         [None, Some(Format::Q8_0)],
         [Some(Format::Q4_0), Some(Format::Q8_0)],
     ] {
-        let Fixture { graph, banks, .. } = dynamic_rank_two_fixture(formats, 32, 32);
-        let mut reference = InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
-        let bytes =
-            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-        let mut fused =
-            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
+        for unit_axis in [None, Some(0), Some(1)] {
+            let Fixture { graph, banks, .. } = dynamic_fixture(formats, 32, 32, unit_axis);
+            let mut reference =
+                InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+            let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
-        assert!(
-            fused.graph().nodes.values().any(|n| n.op_type == OP),
-            "{formats:?}"
-        );
-        let bytes =
-            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
-                .unwrap();
-        let mut reloaded =
-            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
-                .unwrap();
-        for t in [0, 1, 3, 8, 1, 0] {
-            let mut tensors = encoded_inputs(t, 32, 32, formats);
-            tensors[0].1 = Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
-            let inputs = tensors
-                .iter()
-                .map(|(n, t)| (n.as_str(), t))
-                .collect::<Vec<_>>();
-            let want = reference.run(&inputs).unwrap();
-            assert_eq!(want[0].shape, [t, 32]);
-            assert_eq!(want[0].to_vec_f32().len(), t * 32);
-            for session in [&mut fused, &mut reloaded] {
-                let got = session.run(&inputs).unwrap();
-                assert_eq!(got[0].shape, [t, 32]);
-                assert_eq!(got[0].to_vec_f32().len(), want[0].to_vec_f32().len());
-                for (index, (a, b)) in got[0]
-                    .to_vec_f32()
+            let mut fused = InferenceSession::from_graph(
+                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                fused.graph().nodes.values().any(|n| n.op_type == OP),
+                "{formats:?}"
+            );
+            let bytes =
+                onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
+                    .unwrap();
+            let mut reloaded = InferenceSession::from_graph(
+                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+            )
+            .unwrap();
+            for t in [0, 1, 3, 8, 1, 0] {
+                let mut tensors = encoded_inputs(t, 32, 32, formats);
+                let mut shape = vec![t, 32];
+                if let Some(axis) = unit_axis {
+                    shape.insert(axis, 1);
+                }
+                tensors[0].1 = Tensor::from_f32(&shape, &tensors[0].1.to_vec_f32()).unwrap();
+                let inputs = tensors
                     .iter()
-                    .zip(want[0].to_vec_f32())
-                    .enumerate()
-                {
-                    assert!(
-                        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
-                        "{formats:?} T={t} output {index}: {a:?} != {b:?}"
-                    );
+                    .map(|(n, t)| (n.as_str(), t))
+                    .collect::<Vec<_>>();
+                let want = reference.run(&inputs).unwrap();
+                assert_eq!(want[0].shape, shape);
+                assert_eq!(want[0].to_vec_f32().len(), t * 32);
+                for session in [&mut fused, &mut reloaded] {
+                    let got = session.run(&inputs).unwrap();
+                    assert_eq!(got[0].shape, shape);
+                    assert_eq!(got[0].to_vec_f32().len(), want[0].to_vec_f32().len());
+                    for (index, (a, b)) in got[0]
+                        .to_vec_f32()
+                        .iter()
+                        .zip(want[0].to_vec_f32())
+                        .enumerate()
+                    {
+                        assert!(
+                            a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                            "{formats:?} unit_axis={unit_axis:?} T={t} output {index}: {a:?} != {b:?}"
+                        );
+                    }
                 }
             }
         }
@@ -1100,7 +1117,7 @@ fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
             mut graph,
             selected,
             ..
-        } = dynamic_rank_two_fixture([None, None], 32, 32);
+        } = dynamic_fixture([None, None], 32, 32, None);
         match case {
             0 => graph.value_mut(graph.inputs[1]).shape[0] = Dim::Symbolic(SymbolId(2)),
             1 => {
@@ -1136,7 +1153,7 @@ fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
     use onnx_runtime_ir::{Dim, SymbolId};
     for case in 0..5 {
         let Fixture { mut graph, .. } =
-            dynamic_rank_two_fixture([Some(Format::Q4_0), Some(Format::Q8_0)], 32, 32);
+            dynamic_fixture([Some(Format::Q4_0), Some(Format::Q8_0)], 32, 32, None);
         let root = graph
             .nodes
             .values()
@@ -1177,4 +1194,36 @@ fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
     QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
     RoutedMoeFusion.run(&mut graph, &ctx).unwrap();
     assert!(!graph.nodes.values().any(|n| n.op_type == OP));
+}
+
+#[test]
+fn routed_moe_does_not_guess_symbolic_products_from_leading_axes() {
+    use onnx_runtime_ir::{Dim, SymbolId};
+    use onnx_runtime_optimizer::{
+        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
+        routed_moe::RoutedMoeFusion,
+    };
+    let t = Dim::Symbolic(SymbolId(0));
+    let u = Dim::Symbolic(SymbolId(2));
+    for leading in [
+        [Dim::Static(2), t],
+        [t, Dim::Static(2)],
+        [t, t],
+        [t, u],
+        [u, t],
+        [Dim::Static(0), t],
+        [t, Dim::Static(0)],
+    ] {
+        let mut graph = dynamic_fixture([None, None], 32, 32, Some(0)).graph;
+        for id in [graph.inputs[0], graph.outputs[0]] {
+            graph.value_mut(id).shape[..2].copy_from_slice(&leading);
+        }
+        let ctx = PassContext::new();
+        QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
+        RoutedMoeFusion.run(&mut graph, &ctx).unwrap();
+        assert!(
+            !graph.nodes.values().any(|n| n.op_type == OP),
+            "{leading:?}"
+        );
+    }
 }
