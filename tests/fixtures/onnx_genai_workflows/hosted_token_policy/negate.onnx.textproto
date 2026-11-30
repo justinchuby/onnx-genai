@@ -1,7 +1,45 @@
-ir_version: 10
-opset_import { domain: "" version: 21 }
-graph { name: "computed_media_negate"
- node { input: "x" output: "y" op_type: "Neg" }
- input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 32 } } } } }
- output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 32 } } } } }
+ir_version: 11
+graph {
+  node {
+    input: "x"
+    output: "y"
+    op_type: "Neg"
+  }
+  name: "computed_media_negate"
+  input {
+    name: "x"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "y"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 24
 }

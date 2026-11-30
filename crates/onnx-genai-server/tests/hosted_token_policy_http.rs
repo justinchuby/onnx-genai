@@ -28,7 +28,11 @@ fn computed_audio_package(normal_template: bool) -> tempfile::TempDir {
     // unavailable in the explicit ORT reference. This authored fixture uses
     // its exact boolean identity and keeps the same waveform/KV mismatch signal.
     let model_path = root.path().join("model.onnx.textproto");
-    let model = std::fs::read_to_string(&model_path).unwrap();
+    // Git checkouts may use CRLF on Windows; match the authored graph
+    // expression independently of the checkout line-ending convention.
+    let model = std::fs::read_to_string(&model_path)
+        .unwrap()
+        .replace("\r\n", "\n");
     let boolean_where = r#"  node {
     input: "audio.silent"
     input: "audio.past_positive"

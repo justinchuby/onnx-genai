@@ -4610,7 +4610,10 @@ fn matmul_dense_into_with_backend(
         return Ok(());
     }
 
+    #[cfg(any(feature = "mlas", target_os = "macos", target_os = "ios"))]
     let (m, k, n) = (geom.m, geom.k, geom.n);
+    #[cfg(not(any(feature = "mlas", target_os = "macos", target_os = "ios")))]
+    let _ = backend;
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
 
     // Original-view preparation runs before this dense compute function.
