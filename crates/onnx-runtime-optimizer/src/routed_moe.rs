@@ -2,7 +2,7 @@
 
 use onnx_runtime_ir::pattern::MatchSession;
 use onnx_runtime_ir::{
-    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, as_static_shape,
+    Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, as_static_shape,
 };
 
 use crate::{OptimizationPass, PassContext, Result, quantized_grouped::literal};
@@ -135,13 +135,18 @@ fn candidate(
     region.extend([activation.id, p1.node.id, p2.node.id]);
 
     let dims = |v| g.value(v).tensor_shape().and_then(|s| as_static_shape(s));
-    let xd = dims(x).ok_or("expected static activation geometry")?;
-    let &[tokens, experts] = dims(router)
-        .as_deref()
-        .ok_or("expected static router geometry")?
-    else {
-        return Err("router must be [tokens, experts]");
+    let xd = g
+        .value(x)
+        .tensor_shape()
+        .ok_or("expected known activation rank")?;
+    let rd = g
+        .value(router)
+        .tensor_shape()
+        .ok_or("expected known router rank")?;
+    let [router_tokens, Dim::Static(experts)] = rd.as_slice() else {
+        return Err("router must be [tokens, static experts]");
     };
+    let experts = *experts;
     let hidden = p1.depth;
     let intermediate = p2.depth;
     let inter2 = intermediate
@@ -150,15 +155,24 @@ fn candidate(
     let k = literal(g, ctx, k_value)
         .and_then(|v| usize::try_from(*v.first()?).ok())
         .ok_or("expected static top-k")?;
-    if !(2..=3).contains(&xd.len())
-        || xd.last() != Some(&hidden)
-        || xd[..xd.len() - 1]
-            .iter()
-            .try_fold(1usize, |a, b| a.checked_mul(*b))
-            != Some(tokens)
-        || tokens == 0
+    // Equality of the row dimension is the proof needed by the fused kernel.
+    // Rank-three flattening still requires a concrete product; no symbolic
+    // multiplication or inferred equality is guessed here.
+    let matching_tokens = match xd.as_slice() {
+        [tokens, Dim::Static(width)] => tokens == router_tokens && *width == hidden,
+        [
+            Dim::Static(batch),
+            Dim::Static(sequence),
+            Dim::Static(width),
+        ] => {
+            *width == hidden
+                && batch.checked_mul(*sequence).map(Dim::Static).as_ref() == Some(router_tokens)
+        }
+        _ => false,
+    };
+    if !matching_tokens
         || !(1..=experts).contains(&k)
-        || dims(*out).as_deref() != Some(xd.as_slice())
+        || g.value(*out).tensor_shape() != Some(xd)
         || [x, router, *out]
             .iter()
             .any(|&v| g.value(v).dtype != DataType::Float32)
@@ -175,17 +189,23 @@ fn candidate(
     let h = i64::try_from(hidden).map_err(|_| "hidden width exceeds INT64")?;
     let i = i64::try_from(intermediate).map_err(|_| "intermediate width exceeds INT64")?;
     let i2 = i64::try_from(inter2).map_err(|_| "interleaved width exceeds INT64")?;
-    let expected_shape = xd
-        .iter()
-        .map(|&d| i64::try_from(d))
-        .collect::<std::result::Result<Vec<_>, _>>()
+    let expected_shape = as_static_shape(xd)
+        .map(|dims| {
+            dims.into_iter()
+                .map(i64::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .transpose()
         .map_err(|_| "input dimension exceeds INT64")?;
     if *vals != logits
         || *indices != top_indices
         || mask_routing != routing
         || p1.routes != selected
         || up_proj != proj1
-        || (!shape_source.is_some_and(|n| n.op_type == "Shape") && !eq(shape, &expected_shape))
+        || (!shape_source.is_some_and(|n| n.op_type == "Shape")
+            && !expected_shape
+                .as_deref()
+                .is_some_and(|expected| eq(shape, expected)))
         || ![
             (reduce_axis, &[1][..]),
             (axis3, &[2]),

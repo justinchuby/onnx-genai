@@ -126,7 +126,11 @@ fn affine_moe_cpu_executes_selected_fusion_against_standard_graph() {
             ("x", Tensor::from_f32(&[1, t, 16], &x).unwrap()),
             (
                 "router",
-                Tensor::from_f32(&[t, 3], &logits[..t * 3]).unwrap(),
+                Tensor::from_f32(
+                    &[t, 3],
+                    &logits.into_iter().cycle().take(t * 3).collect::<Vec<_>>(),
+                )
+                .unwrap(),
             ),
             (
                 "w1",
@@ -233,7 +237,11 @@ fn encoded_inputs(
         ("x".into(), Tensor::from_f32(&[1, t, h], &x).unwrap()),
         (
             "router".into(),
-            Tensor::from_f32(&[t, 3], &logits[..t * 3]).unwrap(),
+            Tensor::from_f32(
+                &[t, 3],
+                &logits.into_iter().cycle().take(t * 3).collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ),
     ];
     for (p, (n, d)) in [(2 * i, h), (h, i)].into_iter().enumerate() {
@@ -851,7 +859,11 @@ mod softmax_first {
                 ("x", Tensor::from_f32(&[t, 16], &x).unwrap()),
                 (
                     "router",
-                    Tensor::from_f32(&[1, t, 3], &logits[..t * 3]).unwrap(),
+                    Tensor::from_f32(
+                        &[1, t, 3],
+                        &logits.into_iter().cycle().take(t * 3).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
                 ),
                 (
                     "w1",
@@ -966,7 +978,7 @@ fn standard_routed_moe_empty_tokens_preserve_empty_output() {
     assert!(output[0].to_vec_f32().is_empty());
 
     // Exercise actual private-op session execution after fusion, independently
-    // of the matcher, which still deliberately requires positive static T.
+    // of the matcher, exercising the serialized private-op contract directly.
     let fused = InferenceSession::from_graph(fixture(1).graph).unwrap();
     assert!(fused.graph().nodes.values().any(|n| n.op_type == OP));
     let mut graph = fused.graph().clone();
@@ -982,4 +994,187 @@ fn standard_routed_moe_empty_tokens_preserve_empty_output() {
         InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
             .unwrap();
     assert!(reloaded.run(&inputs).unwrap()[0].to_vec_f32().is_empty());
+}
+
+fn dynamic_rank_two_fixture(formats: [Option<Format>; 2], h: usize, i: usize) -> Fixture {
+    use onnx_runtime_ir::{Dim, SymbolId};
+    let mut fixture = fixture_banks(5, h, i, formats);
+    let graph = &mut fixture.graph;
+    for (id, name) in [(0, "tokens"), (1, "selected_rows")] {
+        graph.symbol_constraints.insert(
+            SymbolId(id),
+            onnx_runtime_ir::SymbolConstraints::new(SymbolId(id), Some(name.into())),
+        );
+    }
+    let ids = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
+    for id in ids {
+        let v = graph.value_mut(id);
+        v.name
+            .get_or_insert_with(|| format!("dynamic_routed_{}", id.0));
+        for dim in &mut v.shape {
+            *dim = match *dim {
+                Dim::Static(5) => Dim::Symbolic(SymbolId(0)),
+                Dim::Static(10) => Dim::Symbolic(SymbolId(1)),
+                dim => dim,
+            };
+        }
+    }
+    for id in [graph.inputs[0], graph.outputs[0]] {
+        graph.value_mut(id).shape.remove(0);
+    }
+    let shape_output = graph
+        .nodes
+        .values()
+        .find(|n| n.op_type == "Shape")
+        .unwrap()
+        .outputs[0]
+        .unwrap();
+    graph.value_mut(shape_output).shape = static_shape([2]);
+    fixture
+}
+
+#[test]
+fn dynamic_routed_moe_reuses_serialized_sessions_across_empty_and_changing_tokens() {
+    for formats in [
+        [None, None],
+        [Some(Format::Q4_0), None],
+        [None, Some(Format::Q8_0)],
+        [Some(Format::Q4_0), Some(Format::Q8_0)],
+    ] {
+        let Fixture { graph, banks, .. } = dynamic_rank_two_fixture(formats, 32, 32);
+        let mut reference = InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+        let bytes =
+            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
+        let mut fused =
+            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
+                .unwrap();
+        assert!(
+            fused.graph().nodes.values().any(|n| n.op_type == OP),
+            "{formats:?}"
+        );
+        let bytes =
+            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
+                .unwrap();
+        let mut reloaded =
+            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
+                .unwrap();
+        for t in [0, 1, 3, 8, 1, 0] {
+            let mut tensors = encoded_inputs(t, 32, 32, formats);
+            tensors[0].1 = Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+            let inputs = tensors
+                .iter()
+                .map(|(n, t)| (n.as_str(), t))
+                .collect::<Vec<_>>();
+            let want = reference.run(&inputs).unwrap();
+            assert_eq!(want[0].shape, [t, 32]);
+            assert_eq!(want[0].to_vec_f32().len(), t * 32);
+            for session in [&mut fused, &mut reloaded] {
+                let got = session.run(&inputs).unwrap();
+                assert_eq!(got[0].shape, [t, 32]);
+                assert_eq!(got[0].to_vec_f32().len(), want[0].to_vec_f32().len());
+                for (index, (a, b)) in got[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(want[0].to_vec_f32())
+                    .enumerate()
+                {
+                    assert!(
+                        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                        "{formats:?} T={t} output {index}: {a:?} != {b:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
+    use onnx_runtime_ir::{Dim, SymbolId};
+    use onnx_runtime_optimizer::{
+        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
+        routed_moe::RoutedMoeFusion,
+    };
+    for case in 0..5 {
+        let Fixture {
+            mut graph,
+            selected,
+            ..
+        } = dynamic_rank_two_fixture([None, None], 32, 32);
+        match case {
+            0 => graph.value_mut(graph.inputs[1]).shape[0] = Dim::Symbolic(SymbolId(2)),
+            1 => {
+                let shape = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.op_type == "Shape")
+                    .unwrap()
+                    .id;
+                graph.replace_input(shape, 0, Some(graph.inputs[1]));
+            }
+            2 => graph.add_output(selected),
+            3 => {
+                let reshape = graph.value(graph.outputs[0]).producer.unwrap();
+                let constant = ints(&mut graph, &[5, 32]);
+                graph.replace_input(reshape, 1, Some(constant));
+            }
+            _ => {}
+        }
+        let ctx = PassContext::new();
+        QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
+        RoutedMoeFusion.run(&mut graph, &ctx).unwrap();
+        assert_eq!(
+            graph.nodes.values().any(|n| n.op_type == OP),
+            case == 4,
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
+    use onnx_runtime_ir::{Dim, SymbolId};
+    for case in 0..5 {
+        let Fixture { mut graph, .. } =
+            dynamic_rank_two_fixture([Some(Format::Q4_0), Some(Format::Q8_0)], 32, 32);
+        let root = graph
+            .nodes
+            .values()
+            .find(|n| n.op_type == "GroupedMatMul")
+            .unwrap()
+            .clone();
+        let a = root.inputs[0].unwrap();
+        let routes = root.inputs[2].unwrap();
+        let y = root.outputs[0].unwrap();
+        match case {
+            0 => graph.value_mut(routes).shape[0] = Dim::Symbolic(SymbolId(2)),
+            1 => graph.value_mut(y).shape[0] = Dim::Symbolic(SymbolId(2)),
+            2 => graph.value_mut(a).shape[1] = Dim::Symbolic(SymbolId(2)),
+            3 => graph.value_mut(y).shape[2] = Dim::Static(7),
+            _ => {}
+        }
+        assert_eq!(
+            onnx_runtime_ir::quantized_grouped::recognize_packed(&graph, &root).is_ok(),
+            case == 4,
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
+    use onnx_runtime_optimizer::{
+        OptimizationPass, PassContext, quantized_grouped::QuantizedGroupedFusion,
+        routed_moe::RoutedMoeFusion,
+    };
+    let mut graph = fixture(1).graph;
+    for id in [graph.inputs[0], graph.outputs[0]] {
+        graph.value_mut(id).shape = static_shape([i64::MAX as usize + 1, 0, 16]);
+    }
+    graph.value_mut(graph.inputs[1]).shape = static_shape([0, 3]);
+    let ctx = PassContext::new();
+    QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
+    RoutedMoeFusion.run(&mut graph, &ctx).unwrap();
+    assert!(!graph.nodes.values().any(|n| n.op_type == OP));
 }

@@ -1,6 +1,8 @@
 //! Shared operator names and GGUF grouped-projection eligibility.
 
-use crate::{Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, as_static_shape, is_default_domain};
+use crate::{
+    Attribute, DataType, Dim, Graph, Node, RUNTIME_DOMAIN, as_static_shape, is_default_domain,
+};
 
 pub const OP: &str = "AffineQuantizedGroupedMatMul";
 pub const PACKED_OP: &str = "PackedGroupedMatMul";
@@ -75,27 +77,29 @@ pub fn recognize_packed(
             .tensor_shape()
             .and_then(|dims| as_static_shape(dims))
     };
-    let activation_shape = shape(*a);
-    let Some(&[m, depth]) = activation_shape.as_deref() else {
-        return Err("expected static grouped activation shape [M,K]");
+    // Only the row count may vary. Shared IR dimensions prove that the
+    // activation, routing and output describe the same live row batch.
+    let activation_shape = g.value(*a).tensor_shape();
+    let Some([m, Dim::Static(depth)]) = activation_shape.map(Vec::as_slice) else {
+        return Err("expected grouped activation shape [M, static K]");
     };
-    let route_shape = shape(*idx);
-    let Some(&[route_rows, lanes]) = route_shape.as_deref() else {
-        return Err("expected static grouped route shape [M,lanes]");
+    let route_shape = g.value(*idx).tensor_shape();
+    let Some([route_rows, Dim::Static(lanes)]) = route_shape.map(Vec::as_slice) else {
+        return Err("expected grouped route shape [M, static lanes]");
     };
     if groups == 0
         || n == 0
         || k == 0
         || !k.is_multiple_of(metadata.format().block().0)
-        || m == 0
-        || depth != k
+        || *depth != k
         || route_rows != m
         || metadata.dtype() != DataType::Float32
         || g.value(*w).dtype != DataType::Float32
         || shape(*w).as_deref() != Some(metadata.shape())
         || g.value(*packed).dtype != DataType::Uint8
         || shape(*packed).as_deref() != Some(&[metadata.packed_bytes()])
-        || shape(*y).as_deref() != Some(&[m, lanes, n])
+        || g.value(*y).tensor_shape().map(Vec::as_slice)
+            != Some(&[*m, Dim::Static(*lanes), Dim::Static(n)])
     {
         return Err("packed expert bank or grouped projection shapes are incompatible");
     }
