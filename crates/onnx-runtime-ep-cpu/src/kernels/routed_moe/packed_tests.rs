@@ -619,3 +619,74 @@ fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
         }
     }
 }
+
+#[test]
+fn empty_tokens_validate_banks_without_workspace_or_output_writes() {
+    for packed in [[false, false], [true, false], [false, true], [true, true]] {
+        let (k, f) = fixture_with(packed, [Format::Q4_0, Format::Q8_0], 0);
+        let inputs = views(&f, packed);
+        let mut output = Owned::f32(&[0, 32], &[123.]);
+        let metadata = inputs
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
+            .collect::<Vec<_>>();
+        let mut output_view = output.view_mut();
+        let facts = [OutputMetadata::from_view(&output_view)];
+        assert!(
+            matches!(k.workspace_requirement(&metadata, &facts).unwrap(), WorkspacePreparation::Ready(r) if r == WorkspaceRequirement::NONE)
+        );
+        assert_eq!(
+            k.workspace_requirement_for_execution(
+                &inputs,
+                std::slice::from_ref(&output_view),
+                &metadata,
+                &facts,
+                None
+            )
+            .unwrap()
+            .require_ready()
+            .unwrap(),
+            WorkspaceRequirement::NONE
+        );
+        k.execute_with_workspace(&inputs, std::slice::from_mut(&mut output_view), None)
+            .unwrap();
+        assert_eq!(output.to_f32(), [123.]);
+    }
+}
+
+#[test]
+fn empty_tokens_keep_host_stride_and_scale_guards_before_payload_reads() {
+    let (k, mut f) = fixture_with([false, false], [Format::Q4_0, Format::Q8_0], 0);
+    // A bad first scale must not be inspected until the down-bank descriptor
+    // passes. Error precedence proves both preparations still precede reads.
+    f[3].bytes[..4].copy_from_slice(&0f32.to_le_bytes());
+    let mut out = Owned::f32(&[0, 32], &[123.]);
+    for invalid_stride in [false, true] {
+        let mut inputs = views(&f, [false, false]);
+        let invalid = [];
+        if invalid_stride {
+            inputs[5].strides = &invalid;
+        } else {
+            inputs[5].device = DeviceId::cuda(0);
+        }
+        let message = k
+            .execute(&inputs, &mut [out.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("down expert bank (inputs 5..7)"),
+            "{message}"
+        );
+    }
+    let inputs = views(&f, [false, false]);
+    let message = k
+        .execute(&inputs, &mut [out.view_mut()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("first expert bank (inputs 2..4)")
+            && message.contains("positive and finite"),
+        "{message}"
+    );
+    assert_eq!(out.to_f32(), [123.]);
+}

@@ -62,15 +62,14 @@ impl Geometry {
         let leading = x.shape[..x.shape.len() - 1]
             .iter()
             .try_fold(1usize, |a, &b| a.checked_mul(b));
-        if tokens == 0
-            || hidden == 0
+        if hidden == 0
             || intermediate == 0
             || leading != Some(tokens)
             || config.k == 0
             || config.k > experts
         {
             return Err(error(format!(
-                "X shape {:?}, router {:?}, intermediate {intermediate}, k={} have invalid token/projection geometry; use positive dimensions, matching tokens and 1<=k<=experts",
+                "X shape {:?}, router {:?}, intermediate {intermediate}, k={} have invalid token/projection geometry; use positive projection dimensions, matching tokens and 1<=k<=experts",
                 x.shape, router.shape, config.k
             )));
         }
