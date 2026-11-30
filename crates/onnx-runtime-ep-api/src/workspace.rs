@@ -88,6 +88,11 @@ impl<const N: usize> WorkspaceLayout<N> {
         self.layout.align()
     }
 
+    /// Embed this checked layout as one region of a larger operation loan.
+    pub fn allocation_layout(&self) -> Layout {
+        self.layout
+    }
+
     /// Validate the complete layout once and split it into nonoverlapping raw
     /// views. Zero-sized regions need no readable or writable backing.
     pub fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; N]> {

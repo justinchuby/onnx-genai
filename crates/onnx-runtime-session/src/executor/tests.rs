@@ -14680,7 +14680,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        75,
+        80,
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
@@ -14787,15 +14787,15 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         assert_eq!(allocations.len(), 1);
         let expected = identity.get_or_insert(allocations[0].identity);
         assert_eq!(*expected, allocations[0].identity);
-        // Portable payload lanes need max(52,72), or max(54,75) with
+        // Portable payload lanes need max(52,72), max(68,80) with AVX2 pairs, or max(54,75) with
         // MLAS byte zero points. Neither route may charge the sum.
         let peak = books.used(Tier::Host);
-        assert!(matches!(peak, 72 | 75), "unexpected live peak: {peak}");
+        assert!(matches!(peak, 72 | 75 | 80), "unexpected live peak: {peak}");
         assert_eq!(*admitted_peak.get_or_insert(peak), peak);
         assert_eq!(manager.process_used(Tier::Host), peak);
         assert!(executor.workspace_preparation_memo.is_none());
     }
-    pool.trim_idle(75).unwrap();
+    pool.trim_idle(80).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert!(
         executor
@@ -14831,7 +14831,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         "deferred preparation must still validate input dtype"
     );
     drop(executor);
-    pool.trim_idle(75).unwrap();
+    pool.trim_idle(80).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
 }
 

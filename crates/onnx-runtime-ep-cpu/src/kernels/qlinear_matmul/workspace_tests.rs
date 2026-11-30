@@ -7,7 +7,14 @@ use onnx_runtime_ir::DeviceId;
 // A scale 4, B zeros/scales 8+8 and epilogue 8. MLAS adds two byte
 // zero points; the final region needs no trailing alignment padding.
 fn unsigned_direct_bytes() -> u64 {
-    if cfg!(feature = "mlas") { 54 } else { 52 }
+    if cfg!(feature = "mlas") {
+        return 54;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return 68;
+    }
+    52
 }
 
 fn fixture() -> [Owned; 8] {

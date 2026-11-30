@@ -26,6 +26,21 @@ use std::mem::MaybeUninit;
 #[cfg(feature = "mlas")]
 use std::sync::{Arc, Mutex};
 
+enum Accumulation<'p, 's> {
+    #[cfg(feature = "mlas")]
+    Mlas(QgemmPlan),
+    Native(qgemm_native::BoundPlan<'p, 's>),
+}
+#[cfg(feature = "mlas")]
+impl Accumulation<'_, '_> {
+    fn mlas(&self) -> Option<&QgemmPlan> {
+        match self {
+            Self::Mlas(plan) => Some(plan),
+            Self::Native(_) => None,
+        }
+    }
+}
+
 /// The payload is dropped before its Host grant, including after cache eviction.
 #[cfg(feature = "mlas")]
 struct GrantedQgemmPack {
@@ -694,7 +709,21 @@ impl QLinearMatMulKernel {
             b_scale_lane,
             epilogue,
             b_byte_lane,
+            native_region,
         ] = publication.bind(workspace)?;
+        // All outer regions are admitted before any source read. Native bind
+        // additionally checks the pool and nested packing geometry without writes.
+        let mut accumulation = match &publication.accumulation {
+            #[cfg(feature = "mlas")]
+            workspace::AccumulationPlan::Mlas(route) => {
+                Accumulation::Mlas(route.bind(publication.a_quant.scalar_zero_point())?)
+            }
+            workspace::AccumulationPlan::Native(plan) => {
+                // SAFETY: the exclusive outer loan proves this checked nested
+                // region is disjoint and live until all batches finish.
+                Accumulation::Native(unsafe { plan.bind(native_region) }?)
+            }
+        };
         // SAFETY: the executor exclusively lends live Host workspace through
         // this synchronous call; the complete typed layout proves alignment,
         // exact region bounds and pairwise disjointness. No initialized values
@@ -736,13 +765,6 @@ impl QLinearMatMulKernel {
         }
         let a_signed = inputs[0].dtype == DataType::Int8;
         let b_signed = inputs[3].dtype == DataType::Int8;
-        #[cfg(feature = "mlas")]
-        let qgemm = publication
-            .route
-            .map(|route| route.bind(publication.a_quant.scalar_zero_point()))
-            .transpose()?;
-        #[cfg(not(feature = "mlas"))]
-        let qgemm: Option<QgemmPlan> = None;
         // Both routes read the operands as raw bytes, so neither materializes a
         // widened copy: the native kernel widens `A` to `i16` pairs as it packs
         // and reads `B` straight out of the caller's buffer.
@@ -750,8 +772,8 @@ impl QLinearMatMulKernel {
         // they exist only to feed the packer -- so skip the copy, which is
         // `geometry.b_matrix_len` bytes on every call and dominates decode at large K and N.
         #[cfg(feature = "mlas")]
-        let pack_key = qgemm
-            .as_ref()
+        let pack_key = accumulation
+            .mlas()
             .and_then(|plan| self.pack_key(&inputs[3], &geometry, plan));
         #[cfg(feature = "mlas")]
         let existing_pack = pack_key
@@ -762,8 +784,7 @@ impl QLinearMatMulKernel {
         let pack_ready = existing_pack.is_some();
         #[cfg(not(feature = "mlas"))]
         let pack_ready = false;
-        let flip_a = publication.route.is_some_and(|route| route.flip_a);
-        let flip_b = publication.route.is_some_and(|route| route.flip_b);
+        let (flip_a, flip_b) = publication.accumulation.flips();
         let a_bytes = operand_bytes(&publication.a, a_snapshot, flip_a)?;
         #[cfg(test)]
         if flip_a {
@@ -787,9 +808,9 @@ impl QLinearMatMulKernel {
         };
         #[cfg(feature = "mlas")]
         let packed = packed_owner.as_deref().map(|owner| &owner.packed);
-        #[cfg(not(feature = "mlas"))]
-        let packed: Option<&()> = None;
-        let (m, k, n) = (geometry.m, geometry.k, geometry.n);
+        let n = geometry.n;
+        #[cfg(feature = "mlas")]
+        let (m, k) = (geometry.m, geometry.k);
         let out_dtype = outputs[0].dtype;
         let sink: &mut [u8] = if publication.staged() {
             #[cfg(test)]
@@ -831,128 +852,86 @@ impl QLinearMatMulKernel {
             let a_zero_points = a_quant.zero_points;
             let b_zero_points = b_quant.zero_points;
             let b_scales = b_quant.scales;
-            #[cfg(feature = "mlas")]
-            let mlas_zero_points = match &qgemm {
-                Some(plan) => plan.b_zero_point_bytes(b_zero_points, b_bytes_lane)?,
-                None => &[],
-            };
-            #[cfg(not(feature = "mlas"))]
-            let mlas_zero_points: &[u8] = &[];
             #[cfg(not(feature = "mlas"))]
             let _ = b_bytes_lane;
-
-            // Decided before the accumulator is sized because the two paths
-            // want different buffers: the scalar gemm below accumulates into
-            // `products` and needs it zeroed, while MLAS overwrites every
-            // element it is given (the shim leaves `IsAccumulateMode` false, so
-            // the first `k` block runs in `ZeroMode`).
-            #[cfg(feature = "mlas")]
-            let fused = match (&qgemm, &mut epilogue) {
-                (Some(_), EpilogueScratch::F32(storage)) => {
-                    fused_scale(&a_quant, b_scales, y_scale, storage)
-                }
-                _ => None,
-            };
-
-            if let Some(plan) = &qgemm {
-                // Requantize inside MLAS when the combined scale allows it, so
-                // each output tile is scaled while it is still in cache and the
-                // bytes land in `output` directly. Only a non-finite scale --
-                // which MLAS maps to the output minimum where the scalar loop
-                // maps it to the zero point -- keeps a call off this path.
+            let products = match &mut accumulation {
                 #[cfg(feature = "mlas")]
-                if let Some(scale) = fused {
-                    let region =
-                        &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len];
-                    plan.run_requantized(
-                        m,
-                        n,
-                        k,
-                        &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
-                        match packed {
-                            Some(packed) => mlas_sys::QgemmWeights::Packed(packed),
-                            None => mlas_sys::QgemmWeights::Dense {
-                                bytes: &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
-                                signed: plan.b_signed,
+                Accumulation::Mlas(plan) => {
+                    let mlas_zero_points = plan.b_zero_point_bytes(b_zero_points, b_bytes_lane)?;
+                    let fused = match &mut epilogue {
+                        EpilogueScratch::F32(storage) => {
+                            fused_scale(&a_quant, b_scales, y_scale, storage)
+                        }
+                        _ => None,
+                    };
+                    if let Some(scale) = fused {
+                        let region =
+                            &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len];
+                        plan.run_requantized(
+                            m,
+                            n,
+                            k,
+                            &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
+                            match packed {
+                                Some(packed) => mlas_sys::QgemmWeights::Packed(packed),
+                                None => mlas_sys::QgemmWeights::Dense {
+                                    bytes: &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
+                                    signed: plan.b_signed,
+                                },
                             },
-                        },
-                        mlas_zero_points,
-                        scale,
-                        region,
-                        out_dtype == DataType::Int8,
-                        y_zero_point,
-                        products_storage,
-                    )?;
-                    if batch + 1 < geometry.batch_count {
-                        next_index(&geometry.batch_shape, &mut batch_index);
+                            mlas_zero_points,
+                            scale,
+                            region,
+                            out_dtype == DataType::Int8,
+                            y_zero_point,
+                            products_storage,
+                        )?;
+                        if batch + 1 < geometry.batch_count {
+                            next_index(&geometry.batch_shape, &mut batch_index);
+                        }
+                        continue;
                     }
-                    continue;
+                    let products = initialize_products(products_storage);
+                    match packed {
+                        Some(packed) => plan.run_packed(
+                            m,
+                            n,
+                            k,
+                            &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
+                            packed,
+                            mlas_zero_points,
+                            products,
+                        )?,
+                        None => plan.run(
+                            m,
+                            n,
+                            k,
+                            &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
+                            &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
+                            mlas_zero_points,
+                            products,
+                        )?,
+                    }
+                    products
                 }
-                let products = initialize_products(products_storage);
-                match packed {
-                    Some(packed) => plan.run_packed(
-                        m,
-                        n,
-                        k,
-                        &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
-                        packed,
-                        mlas_zero_points,
+                Accumulation::Native(native) => {
+                    let products = initialize_products(products_storage);
+                    native.run(
+                        qgemm_native::Operand {
+                            bytes: &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
+                            signed: a_signed,
+                        },
+                        qgemm_native::Operand {
+                            bytes: &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
+                            signed: b_signed,
+                        },
+                        a_zero_points,
+                        b_zero_points,
                         products,
-                    )?,
-                    None => plan.run(
-                        m,
-                        n,
-                        k,
-                        &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
-                        &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
-                        mlas_zero_points,
-                        products,
-                    )?,
+                    )?;
+                    products
                 }
-                requantize_typed_rows(
-                    products,
-                    &a_quant,
-                    b_scales,
-                    n,
-                    y_scale,
-                    y_zero_point,
-                    out_dtype,
-                    &mut sink[batch * geometry.tile_len..(batch + 1) * geometry.tile_len],
-                    &mut epilogue,
-                )?;
-                if batch + 1 < geometry.batch_count {
-                    next_index(&geometry.batch_shape, &mut batch_index);
-                }
-                continue;
-            }
-
-            // The integer half of the product, on the operand bytes. See
-            // [`qgemm_native`]: the zero points are lifted out of the `k` loop
-            // by expanding
-            //   sum_k (a_k - az) * (b_kn - bz_n)
-            //     = sum_k (a_k - az) * b_kn  -  bz_n * sum_k (a_k - az)
-            // which is an identity over the integers, so under wrapping
-            // arithmetic (exactly arithmetic mod 2^32) both sides reduce to the
-            // same `i32`. Wrapping addition is associative and commutative, so
-            // the kernel's blocking and its thread count are likewise unable to
-            // change a single output bit, on overflow included.
-            let products = initialize_products(products_storage);
-            qgemm_native::qgemm(
-                qgemm_native::Operand {
-                    bytes: &a_bytes[a_offset..a_offset + geometry.a_matrix_len],
-                    signed: a_signed,
-                },
-                qgemm_native::Operand {
-                    bytes: &b_bytes[b_offset..b_offset + geometry.b_matrix_len],
-                    signed: b_signed,
-                },
-                a_zero_points,
-                b_zero_points,
-                m,
-                k,
-                n,
-                products,
-            );
+            };
 
             requantize_typed_rows(
                 products,
@@ -1301,41 +1280,6 @@ impl QgemmPlan {
             products,
         );
         Ok(())
-    }
-}
-
-#[cfg(not(feature = "mlas"))]
-struct QgemmPlan;
-
-#[cfg(not(feature = "mlas"))]
-impl QgemmPlan {
-    fn run(
-        &self,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: &[u8],
-        _: &[u8],
-        _: &[u8],
-        _: &mut [i32],
-    ) -> Result<()> {
-        unreachable!("QgemmPlan::select never yields a plan without the mlas feature")
-    }
-
-    /// Unreachable without `mlas`: `packed` is always `None` there, so this
-    /// exists only to keep the dispatch in `execute` type-checking.
-    #[allow(clippy::too_many_arguments)]
-    fn run_packed(
-        &self,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: &[u8],
-        _: &(),
-        _: &[u8],
-        _: &mut [i32],
-    ) -> Result<()> {
-        unreachable!("no pack exists without the mlas feature")
     }
 }
 
@@ -2530,7 +2474,14 @@ mod tests {
 
     // Exact direct bound for this module's M=N=2, scalar F32 fixture.
     fn basic_workspace_bytes() -> u64 {
-        if cfg!(feature = "mlas") { 54 } else { 52 }
+        if cfg!(feature = "mlas") {
+            return 54;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return 68;
+        }
+        52
     }
 
     /// Owned test data for arithmetic oracles; production consumes only the

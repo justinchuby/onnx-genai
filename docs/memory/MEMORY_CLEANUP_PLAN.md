@@ -4009,7 +4009,8 @@ Nonempty metadata preparation now returns Deferred: metadata lacks the actual
 origins and strides that decide publication capacity. The live execution hook
 returns the exact complete operation requirement. With the portable-payload
 follow-up below, the two-node disjoint graph needs max(52,72) = 72 bytes on
-the native route, or max(54,75) = 75 with the reference route's byte zero points.
+the native route, max(68,80) = 80 with native AVX2 A pairs, or max(54,75) = 75 with the
+reference route's byte zero points.
 It never reserves the sum or an unconditional alias allowance. Repeated calls reuse the existing workspace owner; reclamation and
 re-admission continue through the shared governor. Empty results remain a
 metadata-ready zero-workspace case while invalid quantization parameters still
@@ -4055,12 +4056,10 @@ poisoned outputs and updated values at unchanged input addresses. The separate
 per-row ARM64 observer keeps the batch-count comparison and counts remaining
 execute allocations. These witnesses are not process-RSS or latency studies.
 
-This does not finish all quantized scratch migration: native AVX2 A pairs and
-per-task B panels remain separate heap payloads, as do unrelated half-GEMM
-panels. Rank-dependent broadcast metadata also remains allocated. Future packing
-migration must preserve the selected algorithm and use coarse per-operation and
-bounded worker regions rather than one quota request per tile. No whole-kernel
-allocation-free, CUDA or model-throughput claim follows.
+The native AVX2 follow-up below also places A pairs and B panels in the
+operation loan. Unrelated half-GEMM panels and rank-dependent broadcast metadata
+remain allocated. No whole-kernel allocation-free, CUDA or model-throughput
+claim follows.
 
 Validation on macOS ARM64: native CPU library 2,442 passed (26 existing ignored),
 MLAS-enabled CPU library 2,530 passed (43 feature-dependent ignored), Session
@@ -4080,3 +4079,47 @@ bytes together, produce the checked nondegenerate result and refund after trim.
 At zero budget all three lanes refuse, charge zero and retain the actionable
 failure. These are correctness, allocation and accounting results, not a new
 latency or total-RSS comparison.
+
+### Native QGEMM packing uses the operation loan
+
+A resolved native plan now supplies the selected AVX2 schedule and its nested
+scratch layout to QLinearMatMul's existing operation loan. A checked layout can
+be embedded with `WorkspaceLayout::allocation_layout()`; this is a read-only
+layout query, not another resource request or owner. The outer accumulation plan
+is an enum selecting MLAS or Native. A bound native plan borrows only that plan
+and its workspace, and borrows inputs/products separately for each batch.
+The previous non-MLAS dummy execution methods are removed.
+
+The native layout holds `M * ceil(K/2)` i32 A pairs and bounded i16 B-panel
+slots. Serial execution uses slot zero. Parallel execution uses original block
+IDs when there are fewer tasks than workers, and actual worker IDs otherwise.
+The panel count is bounded by the smaller of the planned task count and the
+current pool width. The original fused/packed choice, parallel threshold,
+MR/NR/NC/KC blocking and task grid are preserved; quota pressure never silently
+selects a different algorithm. As before, the experimental fused-row override
+is cached lazily; the first live planning call now needs its resolved value.
+MLAS, NEON and portable paths reserve no AVX2 packing region.
+
+The complete outer and nested layouts are bound before source reads or writes;
+the native binding also rejects a changed pool width. Each batch writes all A
+pairs before publishing a shared initialized slice. Panels stay
+`MaybeUninit<i16>` throughout packing: each worker writes every 32-element pair
+its microkernel will load, including missing columns and an odd-K partner.
+Unused KC padding is never exposed as an initialized slice or read. There is no
+new caller-thread whole-panel clear or initialization state retained between
+operations. The blocking scheduler joins every callback before the loan can
+retire. Worker slots cannot be held across nested scheduling or user callbacks.
+
+Cross-platform tests cover the original grid equations, all slot modes,
+overflow, short/misaligned storage, pool changes and untouched canaries. x86-only
+regressions cover actual packing at K=1/511/512/513 and ragged column widths,
+repeated batches through one bound plan, dirty panels, signedness and seeded
+wrapping accumulation. A separate size-specific allocator witness requires the
+native packed route and checks that A-pair and B-panel payload sizes no longer
+allocate during observed execution. Those x86 execution assertions require an
+AVX2 host; ARM tests and cross-compilation cannot establish that they ran.
+
+This change does not establish zero quota overhead, model throughput or a new
+latency result. The operation owner still follows the existing admission,
+reuse, reclamation and refund protocol; no tile, panel or batch requests its own
+quota. Remaining half-GEMM panels and shape metadata are separate work.

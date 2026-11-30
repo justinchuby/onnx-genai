@@ -100,3 +100,109 @@ fn strided_operands_and_typed_quantization_refill_admitted_payload_lanes() {
             }
         });
 }
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn native_avx2_pairs_and_packed_panels_borrow_the_operation_loan() {
+    use onnx_runtime_ep_api::TensorView;
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        eprintln!("SKIPPED: packing allocation witness requires actual AVX2");
+        return;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            const M: usize = 12;
+            const K: usize = 513;
+            const N: usize = 257;
+            const PAIRS: usize = M * K.div_ceil(2) * 4;
+            const PANEL: usize = 512 * 256 * 2;
+            let (_, control) = watched([PAIRS, PANEL], || {
+                black_box(vec![0u8; black_box(PAIRS)]);
+                black_box(vec![0u8; black_box(PANEL)]);
+            });
+            assert_eq!(control, [1, 1]);
+            let mut a = vec![1u8; M * K];
+            let data = [
+                Tensor::floats(FloatDType::F32, &[M], &[1.; M]),
+                Tensor::u8(&[M], &[0; M]),
+                Tensor::u8(&[K, N], &vec![1; K * N]),
+                Tensor::floats(FloatDType::F32, &[], &[1.]),
+                Tensor::u8(&[], &[0]),
+                Tensor::floats(FloatDType::F32, &[], &[16.]),
+                Tensor::u8(&[], &[0]),
+            ];
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(a.as_ptr().cast()),
+                    DataType::Uint8,
+                    &[M, K],
+                    &[K as i64, 1],
+                    DeviceId::cpu(),
+                ),
+                data[0].view(),
+                data[1].view(),
+                data[2].view(),
+                data[3].view(),
+                data[4].view(),
+                data[5].view(),
+                data[6].view(),
+            ];
+            let provider = CpuExecutionProvider::new();
+            let kernel = provider
+                .get_kernel(
+                    &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
+                    &[],
+                    10,
+                )
+                .unwrap();
+            let mut y = vec![0xa5u8; M * N];
+            let output = |ptr| {
+                TensorMut::new(
+                    DevicePtrMut(ptr),
+                    DataType::Uint8,
+                    &[M, N],
+                    &[N as i64, 1],
+                    DeviceId::cpu(),
+                )
+            };
+            let request = kernel
+                .workspace_requirement_for_execution(
+                    &inputs,
+                    &[output(y.as_mut_ptr().cast())],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .require_ready()
+                .unwrap();
+            assert_eq!(
+                request.capacity.minimum() as usize,
+                M * N * 4 + M * 8 + N * 8 + PAIRS + PANEL,
+                "probe must exercise the packed AVX2 plan; unset ONNX_GENAI_CPU_QGEMM_FUSED_ROWS"
+            );
+            let mut prepared =
+                PreparedKernel::new(&provider, kernel, &inputs, &[output(y.as_mut_ptr().cast())]);
+            prepared
+                .execute(&inputs, &mut [output(y.as_mut_ptr().cast())])
+                .unwrap();
+            for value in [2u8, 1, 2, 1] {
+                a.fill(value);
+                black_box(&a);
+                y.fill(0xa5);
+                let (result, counts) = watched([PAIRS, PANEL], || {
+                    prepared.execute(&inputs, &mut [output(y.as_mut_ptr().cast())])
+                });
+                result.unwrap();
+                assert_eq!(
+                    counts,
+                    [0, 0],
+                    "AVX2 payloads must use their admitted regions"
+                );
+                assert!(y.iter().all(|&v| v == 32 * value));
+            }
+        });
+}
