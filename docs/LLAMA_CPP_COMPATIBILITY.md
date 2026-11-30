@@ -615,9 +615,9 @@ is an object; multiple buffered results form an array. The default limit is 128
 prompts (`--max-completion-prompts`). Disconnects and stream failures prevent
 submission of later prompts. Native streams decode incrementally and verify the
 published prefix against the final model text.
-Server-side `--spec-type ngram-simple`, `ngram-map-k` and `ngram-map-k4v`
-select pinned llama.cpp self-speculation without a new HTTP request field.
-Each strategy has `--spec-<strategy>-size-n`, `--spec-<strategy>-size-m` and
+Server-side `--spec-type ngram-simple`, `ngram-map-k`, `ngram-map-k4v` and
+`ngram-mod` select pinned llama.cpp self-speculation without a new HTTP request
+field. Simple and map strategies have `--spec-<strategy>-size-n`, `--spec-<strategy>-size-m` and
 `--spec-<strategy>-min-hits` parameters, with defaults 12, 48 and 1.
 N/M accept 1..=1024; min-hits accepts positive signed-32-bit values. Map
 min-hits retains the authored value and uses its unsigned-16-bit conversion,
@@ -628,6 +628,29 @@ activate speculation. Repeated scalar parameters use their last value.
 Unknown strategies and strategy combinations are rejected. `--spec-type none`
 also disables automatic canonical MTP loading; omitting the option preserves
 the model's existing metadata policy.
+
+The modulo strategy uses `--spec-ngram-mod-n-match`,
+`--spec-ngram-mod-n-min` and `--spec-ngram-mod-n-max`, defaulting to 24, 48
+and 64. Match width accepts 1..=1024; minimum and maximum accept 0..=1024.
+Zero and minimum greater than maximum retain their upstream meaning rather
+than being normalized. A maximum of zero produces no speculative proposal.
+These parameters also validate when inactive and use the last repeated value.
+
+Its fixed table contains 4,194,304 signed token entries (16 MiB payload).
+The committed table and an admitted working copy coexist during a turn, so
+updating retained state needs at least 32 MiB of table payload plus governed
+history, proposal scratch and normal decoder resources. Insufficient memory
+returns a contextual quota error; it does not silently change the strategy.
+The table belongs to the Native logical session and physical owner, with the
+same commit-authority checks as map checkpoints. It is not a shared global
+cache. `/props` includes the resolved dimensions, entry count, payload bytes
+and `cache_scope` in `nxrt_capabilities.speculation`.
+
+The modulo oracle is generated from the pinned upstream C++ implementation,
+including its wrapping hash, collision overwrite, occupancy reset, draft
+bounds and low-acceptance feedback transitions. It records 20 cases and 84
+transitions; this is algorithm-level evidence, separate from runtime and HTTP
+acceptance.
 
 The simple oracle covers minimum-history, reverse-search, position-zero sentinel
 and copied-length boundaries. The maintained map oracle covers both map kinds,
