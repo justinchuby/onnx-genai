@@ -1898,7 +1898,15 @@ impl EinsumKernel {
                 &right_ordered,
                 |inputs, outputs| {
                     self.matmul
-                        .execute_with_workspace(inputs, outputs, workspace)
+                        .execute_with_workspace(inputs, outputs, workspace)?;
+                    if matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16) {
+                        // Nested half execution can use panel scratch. Do not
+                        // report zero or charge the overprovisioned caller offer;
+                        // exact attribution needs the nested execution's plan.
+                        self.last_workspace_bytes
+                            .store(usize::MAX, Ordering::Relaxed);
+                    }
+                    Ok(())
                 },
             )?
             .is_some()
@@ -3148,10 +3156,12 @@ fn views_may_overlap(input: &TensorView, output: &TensorMut) -> bool {
 }
 
 /// Execution workspace attributed by the most recent successful dispatch.
+/// `None` means unavailable attribution (including nested half MatMul), not zero.
 #[doc(hidden)]
 pub fn benchmark_last_workspace_bytes(kernel: &dyn Kernel) -> Option<usize> {
     let kernel = kernel.as_any().downcast_ref::<EinsumKernel>()?;
-    Some(kernel.last_workspace_bytes.load(Ordering::Relaxed))
+    let bytes = kernel.last_workspace_bytes.load(Ordering::Relaxed);
+    (bytes != usize::MAX).then_some(bytes)
 }
 
 /// Execute one validation dispatch and return the native branch that fired.
@@ -4034,11 +4044,37 @@ mod tests {
                         .unwrap();
                     assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
                     assert_eq!(
+                        benchmark_last_workspace_bytes(&*kernel),
+                        None,
+                        "nested half scratch must never be reported as known zero"
+                    );
+                    assert_eq!(
                         route(&*kernel),
                         (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
                     );
                 }
             });
+    }
+
+    #[test]
+    fn lowered_f32_direct_reports_known_zero_workspace() {
+        let kernel = kernel(
+            "ik,kj->ij",
+            &[vec![2, 3], vec![3, 2]],
+            ExecutionMode::Optimized,
+        );
+        let a = Owned::f32(&[2, 3], &[1.; 6]);
+        let b = Owned::f32(&[3, 2], &[1.; 6]);
+        let mut y = Owned::zeros_f32(&[2, 2]);
+        kernel
+            .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
+            .unwrap();
+        assert_eq!(y.to_f32(), [3.; 4]);
+        assert_eq!(
+            route(&*kernel),
+            (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
+        );
+        assert_eq!(benchmark_last_workspace_bytes(&*kernel), Some(0));
     }
 
     #[test]

@@ -231,16 +231,29 @@ impl PreparedKernel {
             .iter()
             .map(|shape| TensorMetadata::new(dtype, shape, true))
             .collect::<Vec<_>>();
+        let output_metadata = [onnx_runtime_ep_api::OutputMetadata::tensor(
+            dtype,
+            &case.output_shape,
+        )];
+        let preparation = kernel
+            .workspace_requirement(&metadata, &output_metadata)
+            .expect("benchmark metadata workspace preparation must succeed");
+        // All cases execute distinct, dense input/output tensors. Prepare that
+        // actual layout class once outside timing; no address/alias-changing
+        // calls are supported by this fixed-fixture benchmark adapter.
+        let tensors = inputs(case);
+        let input_views = tensors.iter().map(Tensor::view).collect::<Vec<_>>();
+        let mut output = Tensor::zeros(case.dtype, &case.output_shape);
         let request = kernel
-            .workspace_requirement(
+            .workspace_requirement_for_execution(
+                &input_views,
+                &[output.view_mut()],
                 &metadata,
-                &[onnx_runtime_ep_api::OutputMetadata::tensor(
-                    dtype,
-                    &case.output_shape,
-                )],
+                &output_metadata,
+                Some(preparation),
             )
-            .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)
-            .expect("benchmark workspace planning must succeed");
+            .and_then(onnx_runtime_ep_api::WorkspaceExecutionPreparation::require_ready)
+            .expect("benchmark live workspace planning must succeed without bound refinement");
         assert!(request.alignment <= std::mem::align_of::<u64>());
         let bytes = usize::try_from(request.capacity.minimum())
             .expect("benchmark workspace is addressable");
@@ -1099,7 +1112,9 @@ fn bench_einsum(c: &mut Criterion, allowed: &AllowedCpus, emit_evidence: bool) {
             .expect("allocation route probe must receive Einsum");
         let (allocation_calls, allocated_bytes) = allocations();
         let workspace = optimized.scratch.len() * 8;
-        let dispatch_workspace = benchmark_last_workspace_bytes(&*optimized).unwrap_or(0);
+        let dispatch_workspace = benchmark_last_workspace_bytes(&*optimized)
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_else(|| "unknown".into());
         println!(
             "EINSUM_SETUP case={} native_us={:.3} generic_us={:.3} oracle_us={:.3} route={} \
              dispatch_workspace_bytes={dispatch_workspace} reusable_workspace_bytes={workspace} \

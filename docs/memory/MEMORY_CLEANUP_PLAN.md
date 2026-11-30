@@ -4193,3 +4193,22 @@ have separate ownership work remaining. Output vectors and rank-dependent
 broadcast metadata are also separate. The current change introduces no
 panel-, tile- or batch-level quota protocol and makes no zero-latency-overhead,
 whole-operation allocation-free, total-RSS or NUMA-placement claim.
+
+Einsum's benchmark and conformance adapters resolve deferred requirements using
+actual dense, disjoint views before execution (outside benchmark timing).
+The diagnostic byte probe reports unknown for nested half execution rather
+than false zero. Conformance can report the exact resolved required capacity;
+it must not substitute the rounded caller offer, allocation traffic or RSS.
+
+Validation at implementation commit `2b668f9d8` on Apple M1 Max: full CPU
+library suites passed 2463 native / 2551 MLAS tests (26 / 43 explicitly ignored),
+including the corrected Einsum lowering; panel allocation and five public
+projection-workspace cases passed in both configurations. Strict CPU all-target
+lint passed in both configurations. All 464 Session library tests, 29 control-flow
+and four projection-rounding cases passed, together with strict Session lint.
+Actual x86 macOS CPU all-target strict cross-check passed with and without
+MLAS, and the default-feature x86 test executable linked. The MLAS half-convert
+assembly now selects the target's Mach-O or ELF read-only section. This is not
+an x86 hardware execution or latency result. Subsequent diagnostic/adapter
+changes receive focused validation separately; no earlier binary is presented
+as their exact-source proof.
