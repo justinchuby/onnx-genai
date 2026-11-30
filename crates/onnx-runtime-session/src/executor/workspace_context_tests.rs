@@ -1865,3 +1865,375 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ControlFlowMoEKind {
+    QMoE,
+    Block,
+}
+impl ControlFlowMoEKind {
+    fn width(self) -> usize {
+        match self {
+            Self::QMoE => 16,
+            Self::Block => 32,
+        }
+    }
+    fn factor(self) -> f32 {
+        match self {
+            Self::QMoE => 512.,
+            Self::Block => 2048.,
+        }
+    }
+    fn assert_warm_callbacks(self, before: (usize, usize), after: (usize, usize)) {
+        // Inline legacy QMoE deliberately expands two selected experts for
+        // each of two iterations/slices in each of four warm outer Runs.
+        // Its offload cache only accepts eligible mapped banks. BlockMoE's
+        // immutable inline banks use the dense retention cache instead.
+        let transient = match self {
+            Self::QMoE => 2 * 2 * 4,
+            Self::Block => 0,
+        };
+        assert_eq!(
+            after,
+            (before.0 + transient, before.1 + transient),
+            "{self:?}"
+        );
+    }
+}
+
+fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph {
+    let mut body = match kind {
+        ControlFlowMoEKind::QMoE => qmoe_context_graph(),
+        ControlFlowMoEKind::Block => block_context_graph(true),
+    };
+    let [x, router, y] = ["x", "router", "y"].map(|name| {
+        body.values
+            .iter()
+            .find(|(_, value)| value.name.as_deref() == Some(name))
+            .unwrap()
+            .0
+    });
+    let body_rows = body.create_symbol(None);
+    for value in [x, router, y] {
+        body.value_mut(value).shape[0] = Dim::Symbolic(body_rows);
+    }
+    if op == "Loop" {
+        let iteration = body.create_named_value("iteration", DataType::Int64, static_shape([]));
+        let condition = body.create_named_value("continue", DataType::Bool, static_shape([]));
+        body.inputs = vec![iteration, condition, x, router];
+        body.outputs = vec![condition, y, router];
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports = body.opset_imports.clone();
+    graph.opset_imports.insert(String::new(), 24);
+    let rows = graph.create_symbol(None);
+    let shape = |width| {
+        if op == "Loop" {
+            vec![Dim::Symbolic(rows), Dim::Static(width)]
+        } else {
+            vec![Dim::Static(2), Dim::Symbolic(rows), Dim::Static(width)]
+        }
+    };
+    let input = graph.create_named_value("input", DataType::Float32, shape(kind.width()));
+    let router_input = graph.create_named_value("router", DataType::Float32, shape(4));
+    graph.add_input(input);
+    graph.add_input(router_input);
+    let output = graph.create_named_value("output", DataType::Float32, shape(kind.width()));
+    graph.add_output(output);
+    let mut inputs = Vec::new();
+    let mut outputs = vec![output];
+    if op == "Loop" {
+        for (name, dtype, bytes) in [
+            ("trip_count", DataType::Int64, 2i64.to_le_bytes().to_vec()),
+            ("condition", DataType::Bool, vec![1]),
+        ] {
+            let value = graph.create_named_value(name, dtype, static_shape([]));
+            graph.set_initializer(
+                value,
+                WeightRef::Inline(
+                    onnx_runtime_ir::TensorData::from_raw(dtype, vec![], bytes).into(),
+                ),
+            );
+            inputs.push(Some(value));
+        }
+        outputs.push(graph.create_named_value("final_router", DataType::Float32, shape(4)));
+    }
+    inputs.extend([Some(input), Some(router_input)]);
+    let mut node = Node::new(NodeId(0), op, inputs, outputs);
+    if op == "Scan" {
+        node.attributes
+            .insert("num_scan_inputs".into(), Attribute::Int(2));
+        node.attributes
+            .insert("scan_input_axes".into(), Attribute::Ints(vec![0, 0]));
+        node.attributes
+            .insert("scan_output_axes".into(), Attribute::Ints(vec![0]));
+    }
+    graph.insert_node(node);
+    graph.subgraphs.insert((NodeId(0), "body".into()), body);
+    graph
+}
+
+type ControlFlowWorkspaceFixture = (
+    Executor,
+    Arc<AtomicUsize>,
+    Arc<WorkspaceCountingAuthority>,
+    onnx_runtime_memory_governor::HostWorkspacePool,
+    onnx_runtime_memory_governor::ProcessMemoryManager,
+);
+fn moe_control_flow_workspace_fixture(
+    op: &str,
+    kind: ControlFlowMoEKind,
+) -> ControlFlowWorkspaceFixture {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            onnx_runtime_memory_api::DeviceKey::HOST,
+            0,
+            1024 * 1024,
+            0,
+        )),
+        claims: Default::default(),
+        returns: Default::default(),
+    })));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+            .unwrap(),
+        onnx_runtime_ep_cpu::CpuWeightCacheLimits {
+            dense_bytes: 64 * 1024,
+            expert_bytes: 0,
+        },
+    )
+    .unwrap()
+    .with_workspace_pool(pool.clone())
+    .unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
+        cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+        metadata_queries: queries.clone(),
+        workspace_calls: Default::default(),
+    });
+    let executor = Executor::build(
+        moe_control_flow_workspace_graph(op, kind),
+        Arc::new(WeightStore::new()),
+        ep,
+        None,
+    )
+    .unwrap();
+    (executor, queries, books, pool, manager)
+}
+fn run_moe_control_flow_workspace(
+    executor: &mut Executor,
+    op: &str,
+    rows: usize,
+    kind: ControlFlowMoEKind,
+) {
+    let steps = if op == "Scan" { 2 } else { 1 };
+    let mut values = vec![1.; steps * rows * kind.width()];
+    if op == "Scan" {
+        values[rows * kind.width()..].fill(2.);
+    }
+    let input_shape = if op == "Scan" {
+        vec![steps, rows, kind.width()]
+    } else {
+        vec![rows, kind.width()]
+    };
+    let router_shape = if op == "Scan" {
+        vec![steps, rows, 4]
+    } else {
+        vec![rows, 4]
+    };
+    let input = Tensor::from_f32(&input_shape, &values).unwrap();
+    let router = Tensor::from_f32(&router_shape, &vec![0.; steps * rows * 4]).unwrap();
+    let output = executor
+        .run(&[("input", &input), ("router", &router)])
+        .unwrap();
+    let expected = if op == "Scan" {
+        [
+            vec![kind.factor(); rows * kind.width()],
+            vec![2. * kind.factor(); rows * kind.width()],
+        ]
+        .concat()
+    } else {
+        vec![kind.factor() * kind.factor(); rows * kind.width()]
+    };
+    assert_eq!(output[0].shape.as_slice(), input_shape.as_slice());
+    assert_eq!(output[0].to_vec_f32(), expected);
+}
+
+#[test]
+fn loop_and_scan_workspace_metadata_follows_actual_child_signature_eviction() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (op, kind) in ["Loop", "Scan"]
+        .into_iter()
+        .flat_map(|op| [ControlFlowMoEKind::QMoE, ControlFlowMoEKind::Block].map(|kind| (op, kind)))
+    {
+        let (mut executor, queries, books, pool, manager) =
+            moe_control_flow_workspace_fixture(op, kind);
+        let mut first = None;
+        one.install(|| {
+            for rows in 1..=CHILD_EXECUTOR_CACHE_CAPACITY + 1 {
+                run_moe_control_flow_workspace(&mut executor, op, rows, kind);
+                let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+                assert_eq!(child.stats().builds, rows as u64);
+                assert_eq!(
+                    child.stats().runs,
+                    (2 * rows) as u64,
+                    "both actual iterations/slices must execute"
+                );
+                let memo = child
+                    .compiled
+                    .last()
+                    .unwrap()
+                    .exec
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap();
+                if first.is_none() {
+                    first = Some(Arc::clone(memo));
+                }
+                assert!(memo.collected.validity.is_current());
+            }
+            let old = first.as_ref().unwrap();
+            let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+            assert_eq!(child.compiled.len(), CHILD_EXECUTOR_CACHE_CAPACITY);
+            assert!(!child.compiled.iter().any(|plan| {
+                plan.signature
+                    .iter()
+                    .any(|input| input.shape == [1, kind.width()])
+            }));
+            assert!(
+                !old.collected.validity.is_current(),
+                "retaining metadata must not retain an evicted child kernel or its proof"
+            );
+            run_moe_control_flow_workspace(&mut executor, op, 1, kind);
+            let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+            assert_eq!(
+                child.stats().builds,
+                (CHILD_EXECUTOR_CACHE_CAPACITY + 2) as u64
+            );
+            assert!(!Arc::ptr_eq(
+                old,
+                child
+                    .compiled
+                    .last()
+                    .unwrap()
+                    .exec
+                    .workspace_collection_memo
+                    .as_ref()
+                    .unwrap()
+            ));
+            run_moe_control_flow_workspace(
+                &mut executor,
+                op,
+                CHILD_EXECUTOR_CACHE_CAPACITY + 1,
+                kind,
+            );
+            let callbacks = books.callbacks();
+            let count = queries.load(Ordering::Relaxed);
+            let identities = manager
+                .snapshot()
+                .unwrap()
+                .allocations
+                .iter()
+                .map(|owner| owner.identity)
+                .collect::<Vec<_>>();
+            for _ in 0..4 {
+                run_moe_control_flow_workspace(
+                    &mut executor,
+                    op,
+                    CHILD_EXECUTOR_CACHE_CAPACITY + 1,
+                    kind,
+                );
+            }
+            assert_eq!(queries.load(Ordering::Relaxed), count);
+            kind.assert_warm_callbacks(callbacks, books.callbacks());
+            assert_eq!(
+                manager
+                    .snapshot()
+                    .unwrap()
+                    .allocations
+                    .iter()
+                    .map(|owner| owner.identity)
+                    .collect::<Vec<_>>(),
+                identities
+            );
+            assert_eq!(
+                executor.subgraph_execs[&(NodeId(0), "body".into())]
+                    .stats()
+                    .builds,
+                (CHILD_EXECUTOR_CACHE_CAPACITY + 2) as u64
+            );
+        });
+        drop(executor);
+        drop(first);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[test]
+fn loop_and_scan_workspace_metadata_rechecks_actual_child_execution_context() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let two = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for (op, kind) in ["Loop", "Scan"]
+        .into_iter()
+        .flat_map(|op| [ControlFlowMoEKind::QMoE, ControlFlowMoEKind::Block].map(|kind| (op, kind)))
+    {
+        let (mut executor, queries, books, pool, manager) =
+            moe_control_flow_workspace_fixture(op, kind);
+        let mut previous: Option<Arc<WorkspaceCollectionMemo>> = None;
+        for target in [&one, &two, &one] {
+            target.install(|| {
+                let before = queries.load(Ordering::Relaxed);
+                run_moe_control_flow_workspace(&mut executor, op, 2, kind);
+                assert_eq!(
+                    queries.load(Ordering::Relaxed),
+                    before + 1,
+                    "each context transition queries once, not once per iteration"
+                );
+                let child = &executor.subgraph_execs[&(NodeId(0), "body".into())];
+                assert_eq!(
+                    child.stats().builds,
+                    1,
+                    "context invalidation must not masquerade as signature eviction"
+                );
+                let exec = &child.compiled.last().unwrap().exec;
+                let context = exec.ep.workspace_preparation_context().read();
+                if let Some(old) = &previous {
+                    assert!(
+                        old.current_retirement(context).is_none(),
+                        "same shapes cannot reuse a certificate from another execution context"
+                    );
+                }
+                previous = Some(Arc::clone(exec.workspace_collection_memo.as_ref().unwrap()));
+                let callbacks = books.callbacks();
+                let count = queries.load(Ordering::Relaxed);
+                for _ in 0..4 {
+                    run_moe_control_flow_workspace(&mut executor, op, 2, kind);
+                }
+                assert_eq!(queries.load(Ordering::Relaxed), count);
+                kind.assert_warm_callbacks(callbacks, books.callbacks());
+            });
+        }
+        drop(executor);
+        drop(previous);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}

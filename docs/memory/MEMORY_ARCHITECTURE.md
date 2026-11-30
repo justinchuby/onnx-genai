@@ -606,10 +606,29 @@ parent graph or an unselected branch. An actual If regression checks that an
 8-byte parent lane grows to the later child minimum of 64 before the first
 160-byte weight request, while a 128-byte parent lane under a 256-byte budget
 refuses those weights without Tight. Warm child Runs query no additional
-metadata or quota. Loop/Scan signature changes and cache eviction require
-further coverage before promoting child results into parent certificates;
-matching a shape/key across recompilation is insufficient under the fixed-kernel
-workspace contract.
+metadata or quota.
+
+Actual Loop and Scan regressions additionally execute both legacy QMoE and
+BlockMoE bodies. Loop checks two successive applications; Scan uses two distinct
+input slices and verifies their output order. They exceed the child signature
+LRU capacity, retain an old metadata Arc, and verify that eviction revokes its
+flag without retaining the kernel. Revisiting the evicted shape rebuilds its
+plan; a recent shape remains cached. Separate tests keep one signature plan and
+switch Rayon widths 1 → 2 → 1: each transition queries metadata once, the old
+context is rejected, and warm Runs query none. Warm physical allocation
+identities stay unchanged. With an explicit 64-KiB dense retention ceiling,
+BlockMoE adds no warm quota callbacks. Inline legacy QMoE instead has a measured
+control count of 16 transient claims and returns over four two-step Runs: its
+mmap offload retention path does not accept these inline banks. An expert-cache
+ceiling alone does not change that eligibility. This is not a default-QMoE
+zero-callback or latency claim. Both cases release issuer/process usage to zero
+at teardown.
+
+These are local child-cache proofs. They do not certify every future signature
+or unselected branch for the parent graph. Promoting them into parent retirement
+certificates still requires that broader identity/lifecycle proof; matching a
+shape/key across recompilation is insufficient under the fixed-kernel workspace
+contract.
 
 The Block execution plan owns the reader/ticket/refusal. Execution consumes it
 instead of admitting weights again, and builds payloads only after complete
