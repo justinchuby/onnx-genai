@@ -2,6 +2,7 @@ use super::*;
 use onnx_runtime_ep_api::{DeviceBuffer, WorkspaceAllocation};
 
 struct ContextCountingCpu {
+    host_probe: Option<Arc<HostAdmissionProbeState>>,
     cpu: CpuExecutionProvider,
     metadata_queries: Arc<AtomicUsize>,
     workspace_calls: Arc<WorkspaceCallCounts>,
@@ -132,6 +133,14 @@ impl ExecutionProvider for ContextCountingCpu {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
+        if self.host_probe.is_some() {
+            return KernelMatch::Supported {
+                workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+                cost: Cost::ZERO,
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous(); n.output_values().count()],
+            };
+        }
         self.cpu.supports_op(n, v, s, d, l)
     }
     fn get_kernel(
@@ -141,7 +150,14 @@ impl ExecutionProvider for ContextCountingCpu {
         v: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         Ok(Box::new(ContextCountingKernel {
-            inner: self.cpu.get_kernel(n, s, v)?,
+            inner: if let Some(state) = &self.host_probe {
+                Box::new(HostAdmissionProbeKernel {
+                    state: state.clone(),
+                    cold_site: n.id == NodeId(0),
+                })
+            } else {
+                self.cpu.get_kernel(n, s, v)?
+            },
             metadata_queries: self.metadata_queries.clone(),
             workspace_calls: self.workspace_calls.clone(),
         }))
@@ -390,6 +406,7 @@ fn check_live_context(
 ) {
     let calls = Arc::new(WorkspaceCallCounts::default());
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
         metadata_queries: Arc::default(),
         workspace_calls: calls.clone(),
@@ -486,6 +503,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     let calls = Arc::new(WorkspaceCallCounts::default());
     let metadata_queries = Arc::new(AtomicUsize::new(0));
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
         metadata_queries: metadata_queries.clone(),
         workspace_calls: calls.clone(),
@@ -605,6 +623,7 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
     let metadata_queries = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(WorkspaceCallCounts::default());
     let ep = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
         metadata_queries: metadata_queries.clone(),
         workspace_calls: calls.clone(),
@@ -682,6 +701,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
             let calls = Arc::new(WorkspaceCallCounts::default());
             let metadata_queries = Arc::new(AtomicUsize::new(0));
             let ep = Arc::new(ContextCountingCpu {
+                host_probe: None,
                 cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
                 metadata_queries: metadata_queries.clone(),
                 workspace_calls: calls.clone(),
@@ -783,6 +803,7 @@ fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() 
             .unwrap();
         let calls = Arc::new(WorkspaceCallCounts::default());
         let provider = ContextCountingCpu {
+            host_probe: None,
             cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
             metadata_queries: Arc::new(AtomicUsize::new(0)),
             workspace_calls: calls.clone(),
@@ -835,6 +856,7 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
     let queries = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(WorkspaceCallCounts::default());
     let provider = Arc::new(ContextCountingCpu {
+        host_probe: None,
         cpu: CpuExecutionProvider::new(),
         metadata_queries: queries.clone(),
         workspace_calls: calls.clone(),
@@ -893,4 +915,307 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
         "changed execution context must invalidate Partial just as it invalidates Complete metadata"
     );
     assert_deferred_collection(&executor);
+}
+
+struct HostAdmissionProbeState {
+    unknown_later: bool,
+    books: Arc<WorkspaceCountingAuthority>,
+    pending: std::sync::Mutex<Option<onnx_runtime_memory_governor::MemoryLease>>,
+    cached: std::sync::Mutex<Option<HostAdmissionProbeWeights>>,
+    offers: std::sync::Mutex<Vec<(usize, Option<u64>)>>,
+}
+struct HostAdmissionProbeWeights {
+    payload: Vec<f32>,
+    _lease: onnx_runtime_memory_governor::MemoryLease,
+}
+struct HostAdmissionProbeKernel {
+    state: Arc<HostAdmissionProbeState>,
+    cold_site: bool,
+}
+impl HostAdmissionProbeKernel {
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(if self.cold_site {
+                8
+            } else {
+                64
+            }),
+            alignment: 16,
+            lifetime: WorkspaceLifetime::StepScoped,
+        }
+    }
+}
+impl Kernel for HostAdmissionProbeKernel {
+    fn workspace_requirement(
+        &self,
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        Ok(if self.cold_site || self.state.unknown_later {
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred
+        } else {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(self.requirement())
+        })
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        _: &[TensorView],
+        _: &[TensorMut],
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+        _: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        Ok(if self.cold_site {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(
+                onnx_runtime_ep_api::HostAdmissionRequirement::new(self.requirement())?,
+            )
+        } else {
+            onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(self.requirement())
+        })
+    }
+    fn prepare_host_workspace_admission(
+        &self,
+        _: &[TensorView],
+        offer: onnx_runtime_ep_api::HostWorkspaceOffer,
+        attempt: onnx_runtime_ep_api::HostAdmissionAttempt,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionAttempt, HostAdmissionDecision};
+        self.state.offers.lock().unwrap().push((
+            offer.bytes(),
+            offer
+                .tight_target()
+                .map(|t| t.requirement().capacity.minimum()),
+        ));
+        if self.state.cached.lock().unwrap().is_some() {
+            return Ok(HostAdmissionDecision::Ready);
+        }
+        assert!(self.state.pending.lock().unwrap().is_none());
+        match self.state.books.reserve(
+            Tier::Host,
+            160,
+            MemoryRole::Weights,
+            onnx_runtime_memory_governor::HolderId::new(91),
+        ) {
+            Ok(lease) => {
+                *self.state.pending.lock().unwrap() = Some(lease);
+                Ok(HostAdmissionDecision::Ready)
+            }
+            Err(
+                onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+                | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+            ) if attempt == HostAdmissionAttempt::CurrentOwner
+                && offer.tight_target().is_some() =>
+            {
+                Ok(HostAdmissionDecision::RetryTightMinimum)
+            }
+            Err(error) => Err(EpError::Memory(error)),
+        }
+    }
+    fn discard_host_workspace_admission(&self) {
+        drop(self.state.pending.lock().unwrap().take());
+    }
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
+        panic!("Session must dispatch the workspace-aware probe")
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let workspace = workspace.expect("probe requires real workspace backing");
+        assert!(workspace.bytes() as u64 >= self.requirement().capacity.minimum());
+        assert_eq!(inputs[0].shape, [4]);
+        assert_eq!(outputs[0].shape, [4]);
+        let increment = if self.cold_site {
+            if self.state.cached.lock().unwrap().is_none() {
+                let lease = self
+                    .state
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("payload must be funded first");
+                let mut payload = Vec::new();
+                payload.try_reserve_exact(40).map_err(|e| {
+                    EpError::KernelFailed(format!("Host probe weights allocation failed: {e}"))
+                })?;
+                payload.resize(40, 1f32);
+                assert_eq!(payload.capacity() * std::mem::size_of::<f32>(), 160);
+                *self.state.cached.lock().unwrap() = Some(HostAdmissionProbeWeights {
+                    payload,
+                    _lease: lease,
+                });
+            }
+            self.state
+                .cached
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .payload
+                .iter()
+                .sum::<f32>()
+                / 40.
+        } else {
+            1.
+        };
+        for index in 0..4 {
+            // Session validates these contiguous Float32 views against their owned backing.
+            unsafe {
+                outputs[0]
+                    .data_ptr_mut::<f32>()
+                    .add(index)
+                    .write(inputs[0].data_ptr::<f32>().add(index).read() + increment);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota() {
+    use onnx_runtime_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+    for (later_node, unknown_later) in [(false, false), (true, false), (true, true)] {
+        let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                256,
+                0,
+            )),
+            claims: AtomicUsize::new(0),
+            returns: AtomicUsize::new(0),
+        })));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
+        .unwrap();
+        let state = Arc::new(HostAdmissionProbeState {
+            unknown_later,
+            books: books.clone(),
+            pending: Default::default(),
+            cached: Default::default(),
+            offers: Default::default(),
+        });
+        let calls = Arc::new(WorkspaceCallCounts::default());
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: Some(state.clone()),
+            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
+            metadata_queries: Default::default(),
+            workspace_calls: calls.clone(),
+        });
+        // A completed earlier workload leaves a physically funded oversized slot.
+        let history = ep
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(128),
+                16,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        ep.deallocate_workspace(history).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 128);
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        let mut value = input;
+        for id in 0..if later_node { 2 } else { 1 } {
+            let output =
+                graph.create_named_value(format!("out_{id}"), DataType::Float32, static_shape([4]));
+            graph.insert_node(Node::new(
+                NodeId(id),
+                "Identity",
+                vec![Some(value)],
+                vec![output],
+            ));
+            value = output;
+        }
+        graph.add_output(value);
+        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+        let report = executor
+            .prepare_with_device_bindings(&[("input", &input)], &mut [])
+            .unwrap();
+        assert!(matches!(
+            report,
+            WorkspacePreparationReport::Deferred { .. }
+        ));
+        if unknown_later {
+            let error = executor.run(&[("input", &input)]).unwrap_err();
+            assert!(error.to_string().contains("160"), "{error}");
+            assert_eq!(
+                *state.offers.lock().unwrap(),
+                [(128, None)],
+                "another unresolved site cannot authorize retirement of the shared lane"
+            );
+            assert_eq!(manager.process_used(Tier::Host), 128);
+            assert_eq!(books.used(Tier::Host), 128);
+            assert!(state.pending.lock().unwrap().is_none());
+            assert!(state.cached.lock().unwrap().is_none());
+            drop(executor);
+            drop(state);
+            pool.trim_idle(u64::MAX).unwrap();
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            continue;
+        }
+        let output = executor.run(&[("input", &input)]).unwrap();
+        let increment: f32 = if later_node { 2. } else { 1. };
+        assert_eq!(
+            output[0].as_bytes(),
+            [
+                1. + increment,
+                2. + increment,
+                3. + increment,
+                4. + increment
+            ]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+        );
+        drop(output);
+        let target = if later_node { 64 } else { 8 };
+        assert_eq!(
+            *state.offers.lock().unwrap(),
+            [(128, Some(target)), (target as usize, None)]
+        );
+        assert_eq!(books.used(Tier::Host), target + 160);
+        assert_eq!(manager.process_used(Tier::Host), target);
+        assert!(state.pending.lock().unwrap().is_none());
+        let callbacks = books.callbacks();
+        let workspace_calls = calls.snapshot();
+        for round in 0..16 {
+            let input = Tensor::from_f32(&[4], &[round as f32; 4]).unwrap();
+            let output = executor.run(&[("input", &input)]).unwrap();
+            assert_eq!(
+                output[0].as_bytes(),
+                (round as f32 + increment).to_le_bytes().repeat(4)
+            );
+        }
+        assert_eq!(
+            books.callbacks(),
+            callbacks,
+            "warm execution must not negotiate or return weight/workspace quota"
+        );
+        assert_eq!(
+            calls.snapshot().0 - workspace_calls.0,
+            16,
+            "each Run checks out one pooled lane; later nodes must fit without another checkout"
+        );
+        assert_deferred_collection(&executor);
+        drop(executor);
+        drop(state);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
 }
