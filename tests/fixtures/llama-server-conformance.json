@@ -480,16 +480,37 @@
         "ngram_mod_http",
         "ngram_mod_http_owners",
         "ngram_mod_http_disconnect",
-        "native_conditioning_workspace_order"
+        "native_conditioning_workspace_order",
+        "probability_context_prepared_regex",
+        "canonical_transactional_bpe",
+        "canonical_descriptor_funding",
+        "canonical_selected_bound_authority",
+        "contextual_regex_chain_terminal",
+        "contextual_regex_vocab_defaults",
+        "contextual_regex_word_boundary_vocab",
+        "contextual_regex_backref_vocab",
+        "contextual_regex_resource_retry",
+        "contextual_regex_terminal_authority",
+        "contextual_regex_selected_clock",
+        "contextual_regex_owned_execution",
+        "contextual_regex_retained_program",
+        "contextual_regex_ast_prefix",
+        "contextual_regex_native_http",
+        "contextual_regex_ort_http",
+        "contextual_regex_native_live",
+        "contextual_regex_ort_whole_turn",
+        "contextual_regex_literal_capture_http",
+        "contextual_regex_raw_grammars",
+        "contextual_regex_lora_parameter_frames"
       ],
       "remaining": [
-        "Bounded literal String Replace, including explicit empty-pattern scalar insertion, after proven fused byte decoders is source-linked; contextual Regex Replace, other unproved decoder chains and general contextual DFA/model/device coverage remain open or explicitly unsupported. Raw grammar retains vocabulary-byte semantics. State/frontier/work/specification limits are explicit capability bounds, not universal compatibility.",
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
         "Source-linked decoded Regex/Lark Native Engine goldens and HTTP tool-Lark goldens do not add a public arbitrary Regex/decoded-Lark wire field; HTTP grammar deliberately retains raw-byte semantics. Broader combinations and fresh final-source execution remain required.",
         "Budget/ownership cases are bounded Engine/compiler/CPU/loader contracts, not HTTP/browser/GPU acceptance or complete managed worker/grammar memory. Primitive probability/top-K numeric payloads have bounded source-linked owners and pre-sampler admission. Decoder/projection metadata, record-handle vectors, transport JSON and remaining parser/replay allocations still require their own ownership work; generic object-owner followups are not linked here. Source definitions do not report a fresh combined-cohort result.",
         "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
         "Metrics/ngram semantic integration, period-3 exact spec counters, real MTP head/full-engine provenance, and cancellation/stop/chunk boundaries are newly source-linked but have not been executed on this integrated revision. Native CUDA remains explicitly incomplete. Full final runtime/strict acceptance is pending.",
-        "Runtime-hosted workflow selection definitions require fresh final-source acceptance; arbitrary graph-owned samplers, GPU Rust processors and multirow policies remain unsupported and are not completed by early refusal. Lark model-token terminals combined with invalid/incomplete UTF-8 vocabulary pieces, contextual Strip/Replace or response projection still require a synchronized tagged-token/text executor; explicit capability refusal is not completed support for that cross-product."
+        "Runtime-hosted workflow selection definitions require fresh final-source acceptance; arbitrary graph-owned samplers, GPU Rust processors and multirow policies remain unsupported and are not completed by early refusal. Lark model-token terminals combined with invalid/incomplete UTF-8 vocabulary pieces, contextual Strip/Replace or response projection still require a synchronized tagged-token/text executor; explicit capability refusal is not completed support for that cross-product.",
+        "Bounded literal String Replace and the contextual Regex foundation have scoped revision-bound validation in docs/validation/2026-11-29-contextual-regex-foundation/README.md. General pending-VM/cut/recursive frontier, nonregular shared-prefix/post-match practicality, unit-event decoder chains (including wider WordPiece/Metaspace/BPE/CTC combinations), realtime finite-versus-unlimited clocks and broader model/device/control/live cross-products remain open. Raw grammar keeps vocabulary-byte authority; implementation resource uncertainty remains typed refusal, not false language rejection. Static model-load/compiler transient peaks, complete decoder/projection scratch ownership and RSS are not closed by retained-layout tests."
       ]
     },
     {
@@ -609,7 +630,8 @@
         "lora_auto_peft_order",
         "lora_auto_sparse_reference_quota",
         "lora_auto_http_peft_collision",
-        "lora_auto_http_ngram_maps"
+        "lora_auto_http_ngram_maps",
+        "contextual_regex_lora_parameter_frames"
       ],
       "remaining": [
         "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, packed base matrices, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
@@ -2099,7 +2121,7 @@
       "target": "test:literal_replace_http",
       "test": "native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_remains_usable",
       "execution_contract": "Actual Native CPU fixture through in-process HTTP router; buffered/SSE as asserted",
-      "assertions": "Invalid schema and unsupported contextual decoder fail before SSE; unforced Regex publication stays canonical and valid independent requests recover.",
+      "assertions": "Invalid JSON schema remains HTTP400 before SSE; supported Regex @source@+ uses independent upstream-tokenizers0.23.2 oracle for id22 JSON7 and higher-biased id23 invalid canonical text, buffered/SSE JSON7 with usage1 and same-owner healthy retry; unforced canonical publication remains supported.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -3198,8 +3220,8 @@
       "source": "crates/onnx-genai-engine/src/canonical_decode_bound.rs",
       "target": "lib",
       "test": "canonical_decode_bound::tests::probability_alternative_rejects_prefix_revision_without_mutating_source_decoder",
-      "execution_contract": "Canonical incremental decoder with independently understood nonmonotonic regex; no universal contextual Regex support",
-      "assertions": "A counterfactual that changes already emitted X to ab rejects before publication, leaves source decoder unchanged and refunds preparation capacity.",
+      "execution_contract": "Actual BPEDecoder canonical nonmonotonicity independently evaluated by unmodified tokenizers 0.23.2; prepared Regex separately defers contextual terminal matches; no general nonregular VM/RSS claim",
+      "assertions": "Real canonical [a</w>c] = ac is not a prefix of [a</w>c,b] = a cb. Counterfactual preparation returns typed NonMonotonicText, leaves the live source decoder unchanged and refunds temporary grants.",
       "source_markers": []
     },
     "probability_context_native_retry": {
@@ -7616,6 +7638,269 @@
       "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
       "assertions": "Actual 8192-byte decoded-PCM refusal and wrong raw analysis rate leave Native component run count unchanged; valid same-Engine retry runs head once with independent scalar/mask golden. Does not claim all FFT workspace is governed.",
       "source_markers": []
+    },
+    "contextual_regex_chain_terminal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/contextual_decoder.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "contextual_decoder::tests::canonical_regex_chain_preserves_token_units_fusion_and_literal_capture_content",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Authored Regex stages before/after fusion preserve canonical token-unit, Unicode, captures-as-literal replacement and real terminal semantics.",
+      "source_markers": [
+        "canonical_regex_chain_preserves_token_units_fusion_and_literal_capture_content"
+      ]
+    },
+    "contextual_regex_vocab_defaults": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "response_constraint::tests::contextual_regular_grammar_fifty_thousand_vocab_uses_actual_default_response_and_token_budgets",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Fifty thousand distinct real vocabulary spellings keep default128 token/default4MiB response budgets, positive/negative masks and independent canonical terminal controls.",
+      "source_markers": [
+        "contextual_regular_grammar_fifty_thousand_vocab_uses_actual_default_response_and_token_budgets"
+      ]
+    },
+    "contextual_regex_word_boundary_vocab": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "response_constraint::tests::contextual_word_boundary_grammar_fifty_thousand_vocab_has_positive_negative_and_eos_controls_at_defaults",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Actual Unicode word-boundary AST, 50k vocabulary, default budgets and positive/negative/EOS masks.",
+      "source_markers": [
+        "contextual_word_boundary_grammar_fifty_thousand_vocab_has_positive_negative_and_eos_controls_at_defaults"
+      ]
+    },
+    "contextual_regex_backref_vocab": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "response_constraint::tests::nonregular_backreference_fifty_thousand_distinct_vocab_uses_default_clock_and_response_budget",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Initial mask for nonregular backreference over50k distinct noise spellings, default128/default4MiB, a concrete canonical EOS witness and immutable negative prefixes. Not shared-prefix/post-match/general nonregular practicality.",
+      "source_markers": [
+        "nonregular_backreference_fifty_thousand_distinct_vocab_uses_default_clock_and_response_budget"
+      ]
+    },
+    "contextual_regex_resource_retry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "response_constraint::tests::fallback_workspace_refusal_is_typed_unknown_and_larger_workspace_retries_same_language",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Implementation work/space uncertainty is actionable typed refusal with rollback and funded retry, never a fabricated false grammar mask.",
+      "source_markers": [
+        "fallback_workspace_refusal_is_typed_unknown_and_larger_workspace_retries_same_language"
+      ]
+    },
+    "contextual_regex_terminal_authority": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "response_constraint::tests::streaming_terminal_authority_preserves_long_piece_language_and_candidate_order",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Long actual pieces and candidate order retain independent canonical grammar language without an extra raw-history materialization cap.",
+      "source_markers": [
+        "streaming_terminal_authority_preserves_long_piece_language_and_candidate_order"
+      ]
+    },
+    "contextual_regex_selected_clock": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/publication_decoder.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "lib",
+      "test": "publication_decoder::selected_clock_tests::selected_replay_uses_actual_corpus_over_default_clock_and_rejects_underprepared_requests",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Replay uses actual512 selected corpus; a prepared128 budget refuses with unchanged funding, fresh actual-corpus preparation matches the independent canonical decoder.",
+      "source_markers": [
+        "selected_replay_uses_actual_corpus_over_default_clock_and_rejects_underprepared_requests"
+      ]
+    },
+    "contextual_regex_owned_execution": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-fancy-regex/tests/owned_execution.rs",
+      "package": "onnx-genai-fancy-regex",
+      "package_manifest": "crates/onnx-genai-fancy-regex/Cargo.toml",
+      "target": "test:owned_execution",
+      "test": "precompiled_authority_reuses_loaded_program_and_rejects_new_compilers_before_work_or_allocation",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Actual loaded program is reused under caller-owned mutable authority; execution cannot construct a fresh hidden compiler.",
+      "source_markers": [
+        "precompiled_authority_reuses_loaded_program_and_rejects_new_compilers_before_work_or_allocation"
+      ]
+    },
+    "contextual_regex_retained_program": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-fancy-regex/tests/immutable_profile.rs",
+      "package": "onnx-genai-fancy-regex",
+      "package_manifest": "crates/onnx-genai-fancy-regex/Cargo.toml",
+      "target": "test:immutable_profile",
+      "test": "loaded_program_profile_matches_every_retained_requested_allocation",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Actual GlobalAlloc retained requested-layout addresses and lengths across seven program classes match the immutable profile. Not allocator usable bytes, transient compiler peak, RSS or cross-platform proof.",
+      "source_markers": [
+        "loaded_program_profile_matches_every_retained_requested_allocation"
+      ]
+    },
+    "contextual_regex_ast_prefix": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-fancy-regex/tests/first_consumption.rs",
+      "package": "onnx-genai-fancy-regex",
+      "package_manifest": "crates/onnx-genai-fancy-regex/Cargo.toml",
+      "target": "test:first_consumption",
+      "test": "model_ast_first_consumption_proves_only_unmatched_prefixes_for_original_future_matches",
+      "execution_contract": "Actual synthetic Native CPU/core execution with independent unchanged registry tokenizer/matcher oracle where specified; no model-accuracy, GPU, RSS or broader decoder-chain claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Accepted-AST first-consumption summary proves only immutable unmatched prefixes against independent original matcher future continuations; no original source/origin is discarded.",
+      "source_markers": [
+        "model_ast_first_consumption_proves_only_unmatched_prefixes_for_original_future_matches"
+      ]
+    },
+    "contextual_regex_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "native_contextual_anchored_regex_json_buffered_sse_probability_and_retry_are_canonical",
+      "execution_contract": "Actual Native CPU ONNX logits through in-process HTTP Router; no mocked inference, TCP/browser, GPU or final-cohort claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Adversarial unmasked bad-token control, actual schema mask, buffered/SSE canonical text, probability fragment concatenation and healthy retry.",
+      "source_markers": [
+        "native_contextual_anchored_regex_json_buffered_sse_probability_and_retry_are_canonical"
+      ]
+    },
+    "contextual_regex_ort_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "explicit_ort_contextual_backreference_exact_continuation_and_probability_are_canonical",
+      "execution_contract": "Actual explicitly selected ORT reference ONNX execution through in-process HTTP Router; interpreted workflow publishes only at whole-turn commit, never provisional live text. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Actual explicit reference backend, backreference continuation, independent canonical/probability text and retry.",
+      "source_markers": [
+        "explicit_ort_contextual_backreference_exact_continuation_and_probability_are_canonical"
+      ]
+    },
+    "contextual_regex_native_live": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "native_regex_long_live_prefix_replay_and_active_cancel_keep_actual_execution_authority",
+      "execution_contract": "Actual Native CPU ONNX logits through in-process HTTP Router; no mocked inference, TCP/browser, GPU or final-cohort claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "512-request/32KiB canonical output publishes a proper prefix with actual selected>0 and<512, processing1 and complete coverage; byte-exact replay does not resample; raw-body drop interrupts actual work before512 and healthy retry succeeds.",
+      "source_markers": [
+        "native_regex_long_live_prefix_replay_and_active_cancel_keep_actual_execution_authority"
+      ]
+    },
+    "contextual_regex_ort_whole_turn": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "explicit_ort_regex_long_whole_turn_canonical_sse_replay_and_budget_retry",
+      "execution_contract": "Actual explicitly selected ORT reference ONNX execution through in-process HTTP Router; interpreted workflow publishes only at whole-turn commit, never provisional live text. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Actual512-request/32KiB buffered and SSE canonical text; byte-exact GET replay without resampling; actual1024-byte output policy failure and same-slot healthy retry. Not live-prefix or active-cancel proof.",
+      "source_markers": [
+        "explicit_ort_regex_long_whole_turn_canonical_sse_replay_and_budget_retry"
+      ]
+    },
+    "contextual_regex_literal_capture_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "native_contextual_regex_capture_replacement_is_literal_content",
+      "execution_contract": "Actual Native CPU ONNX logits through in-process HTTP Router; no mocked inference, TCP/browser, GPU or final-cohort claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Captured matcher groups never interpolate dollar capture syntax in decoder replacement content.",
+      "source_markers": [
+        "native_contextual_regex_capture_replacement_is_literal_content"
+      ]
+    },
+    "contextual_regex_raw_grammars": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "test:regex_replace_http",
+      "test": "native_contextual_regex_does_not_reinterpret_raw_gbnf_or_lark_as_replaced_content",
+      "execution_contract": "Actual Native CPU ONNX logits through in-process HTTP Router; no mocked inference, TCP/browser, GPU or final-cohort claim. Exact scoped runtime receipt/source hashes and remaining limitations: docs/validation/2026-11-29-contextual-regex-foundation/README.md. Definitions are not universal parity.",
+      "assertions": "Raw GBNF/Lark retains authored vocabulary-byte grammar authority before publication replacement, with real adversarial unmasked token control.",
+      "source_markers": [
+        "native_contextual_regex_does_not_reinterpret_raw_gbnf_or_lark_as_replaced_content"
+      ]
+    },
+    "probability_context_prepared_regex": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/canonical_decode_bound.rs",
+      "target": "lib",
+      "test": "canonical_decode_bound::tests::probability_prepared_regex_delays_revision_and_preserves_source_after_alternatives",
+      "execution_contract": "Request-owned prepared contextual Regex with actual token clock/default byte owner and independent registry tokenizers decode oracle; no premature terminal match publication",
+      "assertions": "Real a$ replacement canonical values remain X and ab. Streaming a defers X, alternative b produces ab without changing live source, temporary alternative grants refund, and live EOF still emits X.",
+      "source_markers": []
+    },
+    "canonical_transactional_bpe": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/tokenization.rs",
+      "target": "lib",
+      "test": "tokenization::tests::canonical_bpe_rejected_step_preserves_numeric_text_cursor_and_grants_then_retries",
+      "execution_contract": "Ordinary canonical stream keeps scope-owned immutable TokenIds/Utf8Text old and candidate owners until success; independent registry tokenizer canonical values establish real prefix retraction",
+      "assertions": "A rejected real BPE step preserves original IDs/prefix backing pointers, cursor and granted bytes. Foreign scope rebinding is refused; EOF is healthy, all state grants refund and a fresh response succeeds on the same scope.",
+      "source_markers": []
+    },
+    "canonical_selected_bound_authority": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/tokenization.rs",
+      "target": "lib",
+      "test": "tokenization::tests::selected_canonical_bound_rejects_foreign_token_tokenizer_and_origin_before_state_change",
+      "execution_contract": "Typed selected-extension proof binds exact selected token, live prefix origin and actual immutable tokenizer owner; real provider spelling bound is reused without another vocabulary lookup",
+      "assertions": "Wrong token, independently loaded tokenizer and foreign prefix origin all fail with typed CanonicalStreamBoundMismatch before IDs/text/cursor/grants change; the valid extension then decodes and refunds on the same owner.",
+      "source_markers": []
+    },
+    "canonical_descriptor_funding": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "target": "lib",
+      "test": "response_constraint::tests::canonical_descriptor_is_lazy_fallible_admitted_and_refunded_with_payload_owners",
+      "execution_contract": "Canonical descriptor Box is absent before actual request scope; exact concrete Layout is admitted before a fallible global allocation. Numeric/text backing owners remain separately funded; no full metadata/RSS claim.",
+      "assertions": "Quota refuses before constructor/allocator, allocator null preserves typed cause and refunds, real pressure releases into same-owner retry, foreign clone charges neither scope, old-plus-new descriptors retain distinct actual backing and share already-funded payload until final drop.",
+      "source_markers": []
+    },
+    "contextual_regex_lora_parameter_frames": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_automatic_lora_contextual_regex_json_masks_and_restores_same_owner",
+      "execution_contract": "Real Native CPU opaque-matrix model and actual declared red PEFT factors; independent registry tokenizers0.23.2 canonical oracle; actual provider counters gate any post-forward failure claim. One-token turns do not establish active cancellation or byte-exact KV restoration.",
+      "assertions": "Unconstrained higher-biased invalid token must actually win; enum7/8 masks it while preserving factor-driven raw selected-ID 8-to-7 difference. Buffered/SSE agree with independent canonical text, one selected token and terminal. Invalid schema/bad adapter refuse; const9 requires actual forward increase with zero selected output and same-owner/fresh-owner base/red recovery.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -7882,7 +8167,9 @@
         "replay",
         "replay_reader_body_lifetime",
         "replay_reader_global_pressure",
-        "replay_reader_offset_refund"
+        "replay_reader_offset_refund",
+        "contextual_regex_native_live",
+        "contextual_regex_ort_whole_turn"
       ],
       "assertions": "Byte-exact retained event replay and model-qualified lookup.",
       "remaining": [
@@ -8387,7 +8674,13 @@
         "image_batch_adapter_scope",
         "browser_official_image_batch_upload",
         "startup_constraint_native_http",
-        "ngram_mod_http"
+        "ngram_mod_http",
+        "contextual_regex_native_http",
+        "contextual_regex_ort_http",
+        "contextual_regex_native_live",
+        "contextual_regex_ort_whole_turn",
+        "contextual_regex_literal_capture_http",
+        "contextual_regex_raw_grammars"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
