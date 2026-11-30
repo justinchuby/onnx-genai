@@ -345,6 +345,7 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.request.options)?;
+        self.admit_ngram_map_request(&request.request.options)?;
         anyhow::ensure!(
             request.session_id.is_none()
                 || self.adapter_service().is_none()
@@ -390,6 +391,15 @@ impl Engine {
                 ),
             };
         }
+        super::admit_ngram_map_backend(
+            request
+                .request
+                .options
+                .speculative_mode
+                .as_ref()
+                .unwrap_or(&self.speculative_mode),
+            false,
+        )?;
         // Everything that reaches here runs the declared workflow: a
         // no-decode-core prompt, and any request carrying tensors or component
         // overrides. All of it still shares this runtime's scheduler, and —

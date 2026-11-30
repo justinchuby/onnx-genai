@@ -33,6 +33,10 @@ use onnx_genai_engine::NativeDecodeDevice;
 pub enum SpeculationType {
     None,
     NgramSimple,
+    #[value(name = "ngram-map-k")]
+    NgramMapK,
+    #[value(name = "ngram-map-k4v")]
+    NgramMapK4v,
 }
 
 /// Backend, device and memory-ceiling flags.
@@ -41,13 +45,32 @@ pub struct EngineArgs {
     /// Speculative strategy. Other upstream strategies need their own execution participants.
     #[arg(long = "spec-type", value_enum)]
     pub spec_type: Option<SpeculationType>,
-    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    #[arg(long, overrides_with = "spec_ngram_simple_size_n", value_parser = clap::value_parser!(u16).range(1..=1024))]
     pub spec_ngram_simple_size_n: Option<u16>,
-    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    #[arg(long, overrides_with = "spec_ngram_simple_size_m", value_parser = clap::value_parser!(u16).range(1..=1024))]
     pub spec_ngram_simple_size_m: Option<u16>,
     /// Retained for pinned CLI compatibility; ngram-simple does not use min-hits.
-    #[arg(long, requires = "spec_type", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
+    #[arg(long, overrides_with = "spec_ngram_simple_min_hits", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
     pub spec_ngram_simple_min_hits: Option<u32>,
+
+    /// Lookup n-gram width for map-k (default: 12).
+    #[arg(long, overrides_with = "spec_ngram_map_k_size_n", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_map_k_size_n: Option<u16>,
+    /// Maximum copied continuation width for map-k (default: 48).
+    #[arg(long, overrides_with = "spec_ngram_map_k_size_m", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_map_k_size_m: Option<u16>,
+    /// Retained pinned map-k parameter; map-k does not filter proposals by hits (default: 1).
+    #[arg(long, overrides_with = "spec_ngram_map_k_min_hits", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
+    pub spec_ngram_map_k_min_hits: Option<u32>,
+    /// Lookup n-gram width for map-k4v (default: 12).
+    #[arg(long, overrides_with = "spec_ngram_map_k4v_size_n", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_map_k4v_size_n: Option<u16>,
+    /// Maximum copied continuation width for map-k4v (default: 48).
+    #[arg(long, overrides_with = "spec_ngram_map_k4v_size_m", value_parser = clap::value_parser!(u16).range(1..=1024))]
+    pub spec_ngram_map_k4v_size_m: Option<u16>,
+    /// Minimum map-k4v continuation hits; values above 65535 wrap as upstream uint16 (default: 1).
+    #[arg(long, overrides_with = "spec_ngram_map_k4v_min_hits", value_parser = clap::value_parser!(u32).range(1..=2147483647))]
+    pub spec_ngram_map_k4v_min_hits: Option<u32>,
 
     /// Decoder backend: native by default; ort/auto are reference test modes.
     #[arg(
@@ -177,23 +200,44 @@ impl EngineArgs {
             config.limits.host_ram_limit = limit;
         }
         self.apply_device(&mut config);
-        let has_ngram_options = self.spec_ngram_simple_size_n.is_some()
-            || self.spec_ngram_simple_size_m.is_some()
-            || self.spec_ngram_simple_min_hits.is_some();
-        anyhow::ensure!(
-            !has_ngram_options || matches!(self.spec_type, Some(SpeculationType::NgramSimple)),
-            "--spec-ngram-simple-* options require --spec-type ngram-simple; select that strategy or remove its parameters"
-        );
+        // Upstream applies each scalar callback even for a currently unselected
+        // strategy. Validate and retain all authored flags; only the selected
+        // strategy decides execution. Unselected options never enable drafting.
+        let simple = onnx_genai_engine::NgramSimpleConfig::new(
+            self.spec_ngram_simple_size_n.unwrap_or(12),
+            self.spec_ngram_simple_size_m.unwrap_or(48),
+            self.spec_ngram_simple_min_hits.unwrap_or(1),
+        )?;
+        let map = |kind, n, m, hits| -> anyhow::Result<_> {
+            Ok(onnx_genai_engine::NgramMapConfig::new(
+                kind,
+                onnx_genai_engine::NgramKeyWidth::new(n)?,
+                onnx_genai_engine::NgramDraftWidth::new(m)?,
+                onnx_genai_engine::NgramMapMinHits::new(hits)?,
+            ))
+        };
+        let map_k = map(
+            onnx_genai_engine::NgramMapKind::Key,
+            self.spec_ngram_map_k_size_n.unwrap_or(12),
+            self.spec_ngram_map_k_size_m.unwrap_or(48),
+            self.spec_ngram_map_k_min_hits.unwrap_or(1),
+        )?;
+        let map_k4v = map(
+            onnx_genai_engine::NgramMapKind::KeyFourValues,
+            self.spec_ngram_map_k4v_size_n.unwrap_or(12),
+            self.spec_ngram_map_k4v_size_m.unwrap_or(48),
+            self.spec_ngram_map_k4v_min_hits.unwrap_or(1),
+        )?;
         config.auto_enable_mtp = !matches!(self.spec_type, Some(SpeculationType::None));
         config.speculative_mode = match self.spec_type {
             None | Some(SpeculationType::None) => onnx_genai_engine::SpeculativeMode::None,
-            Some(SpeculationType::NgramSimple) => onnx_genai_engine::SpeculativeMode::NgramSimple(
-                onnx_genai_engine::NgramSimpleConfig::new(
-                    self.spec_ngram_simple_size_n.unwrap_or(12),
-                    self.spec_ngram_simple_size_m.unwrap_or(48),
-                    self.spec_ngram_simple_min_hits.unwrap_or(1),
-                )?,
-            ),
+            Some(SpeculationType::NgramSimple) => {
+                onnx_genai_engine::SpeculativeMode::NgramSimple(simple)
+            }
+            Some(SpeculationType::NgramMapK) => onnx_genai_engine::SpeculativeMode::NgramMap(map_k),
+            Some(SpeculationType::NgramMapK4v) => {
+                onnx_genai_engine::SpeculativeMode::NgramMap(map_k4v)
+            }
         };
         Ok(config)
     }
@@ -272,6 +316,100 @@ mod tests {
         engine: EngineArgs,
     }
     #[test]
+    fn pinned_ngram_map_flags_keep_typed_domains_defaults_wrap_and_inactive_parameters()
+    -> anyhow::Result<()> {
+        use clap::Parser;
+        for (strategy, kind, prefix) in [
+            (
+                "ngram-map-k",
+                onnx_genai_engine::NgramMapKind::Key,
+                "--spec-ngram-map-k",
+            ),
+            (
+                "ngram-map-k4v",
+                onnx_genai_engine::NgramMapKind::KeyFourValues,
+                "--spec-ngram-map-k4v",
+            ),
+        ] {
+            let defaults = NgramCli::try_parse_from(["test", "--spec-type", strategy])?;
+            let onnx_genai_engine::SpeculativeMode::NgramMap(config) =
+                defaults.engine.to_config()?.speculative_mode
+            else {
+                anyhow::bail!("CLI did not select map")
+            };
+            assert_eq!(config, onnx_genai_engine::NgramMapConfig::default_for(kind));
+            let n = format!("{prefix}-size-n");
+            let m = format!("{prefix}-size-m");
+            let hits = format!("{prefix}-min-hits");
+            let args = [
+                "test",
+                "--spec-type",
+                strategy,
+                &n,
+                "1",
+                &m,
+                "3",
+                &hits,
+                "65536",
+                &n,
+                "2",
+                "--spec-ngram-simple-size-m",
+                "7",
+            ];
+            let parsed = NgramCli::try_parse_from(args)?;
+            let onnx_genai_engine::SpeculativeMode::NgramMap(config) =
+                parsed.engine.to_config()?.speculative_mode
+            else {
+                anyhow::bail!("CLI did not select requested map")
+            };
+            assert_eq!(config.kind(), kind);
+            assert_eq!(
+                (config.key_width().get(), config.draft_width().get()),
+                (2, 3)
+            );
+            assert_eq!(
+                (config.min_hits().authored(), config.min_hits().effective()),
+                (65536, 0)
+            );
+            assert!(
+                config
+                    .compatibility_diagnostic()
+                    .contains("effective-u16-min-hits=0")
+            );
+            for (flag, value) in [
+                (&n, "0"),
+                (&n, "1025"),
+                (&m, "0"),
+                (&m, "1025"),
+                (&hits, "0"),
+                (&hits, "2147483648"),
+            ] {
+                assert!(
+                    NgramCli::try_parse_from(["test", "--spec-type", strategy, flag, value])
+                        .is_err(),
+                    "{flag}={value}"
+                );
+            }
+            // Every authored callback validates, including a bad earlier value
+            // and a parameter belonging to an inactive strategy.
+            assert!(NgramCli::try_parse_from(["test", &n, "0", &n, "1"]).is_err());
+            assert!(NgramCli::try_parse_from(["test", "--spec-type", "none", &m, "0"]).is_err());
+            let unused = NgramCli::try_parse_from(["test", "--spec-type", "none", &m, "2"])?;
+            assert_eq!(
+                unused.engine.to_config()?.speculative_mode,
+                onnx_genai_engine::SpeculativeMode::None
+            );
+            assert!(!unused.engine.to_config()?.auto_enable_mtp);
+            let inactive = NgramCli::try_parse_from(["test", &m, "2"])?;
+            assert_eq!(
+                inactive.engine.to_config()?.speculative_mode,
+                onnx_genai_engine::SpeculativeMode::None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pinned_ngram_simple_flags_resolve_all_parameters_and_refuse_unknown_strategies()
     -> anyhow::Result<()> {
         use clap::Parser;
@@ -301,7 +439,7 @@ mod tests {
                 && diagnostic.contains("does not change proposals"),
             "{diagnostic}"
         );
-        for kind in ["draft", "ngram-map-k", "ngram-simple,ngram-map-k", "typo"] {
+        for kind in ["draft", "ngram-cache", "ngram-simple,ngram-map-k", "typo"] {
             let error = NgramCli::try_parse_from(["test", "--spec-type", kind])
                 .err()
                 .expect("unknown/unsupported upstream strategy must not be accepted then ignored");
@@ -319,7 +457,11 @@ mod tests {
                 "{flag}={value}"
             );
         }
-        assert!(NgramCli::try_parse_from(["test", "--spec-ngram-simple-size-n", "1"]).is_err());
+        let inactive = NgramCli::try_parse_from(["test", "--spec-ngram-simple-size-n", "1"])?;
+        assert_eq!(
+            inactive.engine.to_config()?.speculative_mode,
+            onnx_genai_engine::SpeculativeMode::None
+        );
         let unused = NgramCli::try_parse_from([
             "test",
             "--spec-type",
@@ -327,10 +469,12 @@ mod tests {
             "--spec-ngram-simple-size-m",
             "2",
         ])?;
-        assert!(
-            unused.engine.to_config().is_err(),
-            "a parameter for an unselected strategy must not silently disappear"
+        assert_eq!(unused.engine.spec_ngram_simple_size_m, Some(2));
+        assert_eq!(
+            unused.engine.to_config()?.speculative_mode,
+            onnx_genai_engine::SpeculativeMode::None
         );
+        assert!(!unused.engine.to_config()?.auto_enable_mtp);
         let default = NgramCli::try_parse_from(["test"])?;
         assert_eq!(
             default.engine.to_config()?.speculative_mode,

@@ -424,6 +424,55 @@ impl PendingNativeQuantum {
     pub(crate) fn is_terminal(&self) -> bool {
         matches!(self.disposition, PendingDisposition::Terminal { .. })
     }
+    /// Validate the already admitted complete history while the physical turn
+    /// can still roll back. Commit authority is available only on this owner.
+    pub(crate) fn prepare_history(
+        mut self,
+        history: crate::TokenIds,
+    ) -> anyhow::Result<PreparedNativeQuantum> {
+        let prompt = self.prompt_tokens();
+        let generated = self.generated_tokens();
+        let expected = prompt
+            .len()
+            .checked_add(generated.len())
+            .context("Native staged history length overflow; reduce the prompt or output limit")?;
+        anyhow::ensure!(
+            history.len() == expected
+                && history.starts_with(prompt)
+                && history[prompt.len()..] == *generated,
+            "Native staged history does not match its quantum: retained {} tokens, expected {} prompt plus {} generated tokens; prepare the exact admitted history before committing physical state",
+            history.len(),
+            prompt.len(),
+            generated.len()
+        );
+        let map = match self.cursor.speculation.take() {
+            Some(execution) => {
+                let (execution, checkpoint) = execution.seal_map(history.clone())?;
+                self.cursor.speculation = Some(execution);
+                checkpoint.map(|checkpoint| {
+                    crate::speculative::ngram_map::publication::PreparedMapPublication::new(
+                        checkpoint,
+                        self.physical_authority.clone(),
+                    )
+                })
+            }
+            None => None,
+        };
+        Ok(PreparedNativeQuantum {
+            pending: self,
+            history,
+            map,
+        })
+    }
+}
+
+#[must_use = "commit the matching Native participants before publishing the prepared history or events"]
+pub(crate) struct PreparedNativeQuantum {
+    pending: PendingNativeQuantum,
+    history: crate::TokenIds,
+    map: Option<crate::speculative::ngram_map::publication::PreparedMapPublication>,
+}
+impl PreparedNativeQuantum {
     /// Identity checks and owner moves only: every fallible token materializer,
     /// decoder finish and tool parser ran while physical rollback was possible.
     pub(crate) fn commit(
@@ -431,34 +480,38 @@ impl PendingNativeQuantum {
         receipt: CommittedStreamingQuantum,
         physical: crate::engine::NativeCommittedTurn,
     ) -> anyhow::Result<CommittedNativeQuantum> {
-        if !receipt.belongs_to(&self.cursor.authority) || receipt.id() != self.quantum {
-            self.cursor.authority.cancel();
+        let pending = self.pending;
+        if !receipt.belongs_to(&pending.cursor.authority) || receipt.id() != pending.quantum {
+            pending.cursor.authority.cancel();
             anyhow::bail!(
                 "Native streaming receipt does not match the staged response/quantum; never publish uncommitted or different-response events"
             );
         }
-        if !self.physical_authority.matches(&physical) {
-            self.cursor.authority.cancel();
+        if !pending.physical_authority.matches(&physical) {
+            pending.cursor.authority.cancel();
             anyhow::bail!(
                 "Native streaming physical receipt belongs to another turn; commit the exact admitted Native participant before releasing its batch or terminal output"
             );
         }
-        let continuation = match self.disposition {
-            PendingDisposition::Continue => NativeQuantumContinuation::Continue(self.cursor),
+        let map = self.map.map(|map| map.commit(&physical)).transpose()?;
+        let continuation = match pending.disposition {
+            PendingDisposition::Continue => NativeQuantumContinuation::Continue(pending.cursor),
             PendingDisposition::Terminal {
                 result,
                 publications,
             } => NativeQuantumContinuation::Terminal(NativeResponseCommit {
                 result,
                 prepared: publications,
-                authority: self.cursor.authority.clone(),
-                quantum: self.quantum,
+                authority: pending.cursor.authority.clone(),
+                quantum: pending.quantum,
             }),
         };
         Ok(CommittedNativeQuantum {
+            history: self.history,
+            map,
             events: crate::CommittedTokenBatch {
-                events: self.events,
-                admission: self.event_admission,
+                events: pending.events,
+                admission: pending.event_admission,
             },
             continuation,
         })
@@ -510,12 +563,21 @@ impl NativeResponseCommit {
 }
 
 pub(crate) struct CommittedNativeQuantum {
+    history: crate::TokenIds,
+    map: Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
     continuation: NativeQuantumContinuation,
     events: crate::CommittedTokenBatch,
 }
 impl CommittedNativeQuantum {
-    pub(crate) fn into_parts(self) -> (crate::CommittedTokenBatch, NativeQuantumContinuation) {
-        (self.events, self.continuation)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        crate::TokenIds,
+        Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint>,
+        crate::CommittedTokenBatch,
+        NativeQuantumContinuation,
+    ) {
+        (self.history, self.map, self.events, self.continuation)
     }
 }
 
@@ -552,9 +614,22 @@ mod tests {
         quantum: StreamingQuantum,
         native: crate::engine::NativeDecoderTurnParticipant,
     ) -> anyhow::Result<CommittedNativeQuantum> {
+        let prepared = prepare_pending_history(pending)?;
         let gate = quantum.begin_commit()?;
         let physical = native.commit()?;
-        pending.commit(gate.finish(), physical)
+        prepared.commit(gate.finish(), physical)
+    }
+
+    fn prepare_pending_history(
+        pending: PendingNativeQuantum,
+    ) -> anyhow::Result<PreparedNativeQuantum> {
+        let history = crate::TokenIds::copy_from_slices(
+            pending.cursor.chain.allocation_scope().clone(),
+            pending.prompt_tokens(),
+            pending.generated_tokens(),
+            crate::ProcessorAllocationRole::History,
+        )?;
+        pending.prepare_history(history)
     }
 
     fn fresh_cursor(
@@ -581,6 +656,341 @@ mod tests {
             authority,
             None,
         )
+    }
+
+    mod ngram_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_ngram_decoder.rs"
+        ));
+    }
+
+    #[test]
+    fn native_ngram_map_cursor_verifies_real_blocks_and_publishes_matching_checkpoints()
+    -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let token = ngram_fixture::build(
+            fixture.path(),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        let load = || {
+            Engine::from_dir(
+                fixture.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )
+        };
+        let prompt = vec![token; 8];
+        let options = GenerateOptions {
+            max_new_tokens: 9,
+            greedy: true,
+            temperature: 0.0,
+            stop_on_eos: false,
+            ..Default::default()
+        };
+        // The source fixture has a small declared context; the ninth output
+        // must fit before comparing the two actual Native generation paths.
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.path().join("manifest.json"))?)?;
+        let capacity = usize::try_from(manifest["max_position_embeddings"].as_u64().unwrap())?;
+        ngram_fixture::extend_context(
+            fixture.path(),
+            capacity.max(prompt.len() + options.max_new_tokens + 3),
+        )?;
+        let expected = load()?.generate(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(prompt.clone()),
+            options: options.clone(),
+        })?;
+        assert_eq!(expected.token_ids.as_ref(), vec![token; 9].as_slice());
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            assert_ngram_map_cursor_matches(
+                &mut load()?,
+                &prompt,
+                &options,
+                kind,
+                &expected,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn assert_ngram_map_cursor_matches(
+        engine: &mut Engine,
+        prompt: &[TokenId],
+        options: &GenerateOptions,
+        kind: crate::NgramMapKind,
+        expected: &GenerateResult,
+        require_block: bool,
+    ) -> anyhow::Result<crate::SpeculativeStats> {
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let chain = chain(options, &tokenizer)?;
+        let history = crate::TokenIds::copy_from_slices(
+            chain.allocation_scope().clone(),
+            prompt,
+            &[],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let config = crate::NgramMapConfig::new(
+            kind,
+            crate::NgramKeyWidth::new(1)?,
+            crate::NgramDraftWidth::new(2)?,
+            crate::NgramMapMinHits::new(1)?,
+        );
+        let execution = crate::native_speculative::NativeSpeculativeExecution::ngram_map(
+            config,
+            3,
+            chain.allocation_scope().clone(),
+            128,
+            history,
+            None,
+        )?;
+        let runtime = engine.workflow.iteration_runtime(
+            onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
+        )?;
+        let authority = StreamingGenerationControl::new();
+        engine.native_session.as_mut().unwrap().reset()?;
+        let mut cursor = NativeGenerationCursor::start(
+            engine.native_session.as_mut().unwrap(),
+            &runtime,
+            &engine.workflow,
+            &tokenizer,
+            prompt.to_vec(),
+            prompt.to_vec(),
+            PreparedPrompt::Reused { tokens: 0 },
+            options.clone(),
+            chain,
+            None,
+            &authority,
+            Some(execution),
+        )?;
+        let mut emitted = Vec::new();
+        let mut saw_block = false;
+        let mut cache: Option<crate::speculative::ngram_map::publication::CommittedMapCheckpoint> =
+            None;
+        let (result, stats) = loop {
+            let quantum = authority.begin_quantum()?;
+            let native = engine.admit_native_cursor_test_turn()?;
+            let identity = native.output_authority().logical_identity();
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &runtime,
+                &tokenizer,
+                &quantum,
+                native.output_authority(),
+            )?;
+            let stats = pending.speculative_stats();
+            let (history, checkpoint, events, continuation) =
+                commit_pending(pending, quantum, native)?.into_parts();
+            let checkpoint =
+                checkpoint.expect("a map quantum must retain its committed checkpoint");
+            let physical = engine.native_session.as_ref().unwrap();
+            assert!(checkpoint.matching_checkpoint(identity, physical).is_some());
+            if let Some(previous) = &cache {
+                assert!(
+                    previous.matching_checkpoint(identity, physical).is_some(),
+                    "the prior committed map must remain valid for its decoder and generation"
+                );
+            }
+            cache = Some(checkpoint);
+            saw_block |= events.len() > 1;
+            emitted.extend(events.into_iter().map(|event| event.token_id));
+            assert!(history.starts_with(prompt));
+            assert_eq!(&history[prompt.len()..], emitted.as_slice());
+            match continuation {
+                NativeQuantumContinuation::Continue(next) => cursor = next,
+                NativeQuantumContinuation::Terminal(response) => {
+                    break (
+                        response.complete(&runtime, authority.finish_response()?)?,
+                        stats,
+                    );
+                }
+            }
+        };
+        assert!(cache.is_some());
+        if require_block {
+            assert!(
+                saw_block,
+                "{kind:?} must execute a nonempty actual multi-token proposal"
+            );
+            assert!(
+                stats.verification_steps > 0
+                    && stats.proposed_tokens > 0
+                    && stats.accepted_tokens > 0,
+                "{kind:?}: {stats:?}"
+            );
+        }
+        assert!(stats.accepted_tokens <= stats.proposed_tokens);
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert_eq!(result.text, expected.text);
+        assert_eq!(emitted, expected.token_ids.as_ref());
+        Ok(stats)
+    }
+
+    #[test]
+    fn native_ngram_map_keeps_seed_and_bonus_inside_output_and_context_budgets()
+    -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let ids = ngram_fixture::build_cycle(
+            fixture.path(),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        )?;
+        let prompt = ids.into_iter().cycle().take(18).collect::<Vec<_>>();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.path().join("manifest.json"))?)?;
+        let capacity = usize::try_from(manifest["max_position_embeddings"].as_u64().unwrap())?;
+        ngram_fixture::extend_context(fixture.path(), capacity.max(prompt.len() + 9 + 3))?;
+        let load = || {
+            Engine::from_dir(
+                fixture.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )
+        };
+        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
+            let mut verified_nonempty = false;
+            for budget in 1usize..=9 {
+                for context in [None, Some(prompt.len() + budget)] {
+                    let options = GenerateOptions {
+                        max_new_tokens: budget,
+                        max_context: context,
+                        greedy: true,
+                        temperature: 0.0,
+                        stop_on_eos: false,
+                        ..Default::default()
+                    };
+                    let expected = load()?.generate(crate::GenerateRequest {
+                        prompt: crate::GeneratePrompt::TokenIds(prompt.clone()),
+                        options: options.clone(),
+                    })?;
+                    assert_eq!(expected.token_ids.len(), budget);
+                    let stats = assert_ngram_map_cursor_matches(
+                        &mut load()?,
+                        &prompt,
+                        &options,
+                        kind,
+                        &expected,
+                        false,
+                    )?;
+                    assert!(
+                        stats.proposed_tokens <= budget.saturating_sub(2),
+                        "{kind:?} output={budget} context={context:?}: {stats:?}; reserve the target seed and bonus before drafting"
+                    );
+                    if budget <= 2 {
+                        assert_eq!(
+                            stats.verification_steps, 0,
+                            "{kind:?}: a seed and bonus leave no speculative capacity"
+                        );
+                    }
+                    verified_nonempty |= stats.proposed_tokens > 0 && stats.accepted_tokens > 0;
+                }
+            }
+            assert!(
+                verified_nonempty,
+                "{kind:?} cyclic actual Native fixture must verify nonempty drafts"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_cursor_history_must_match_before_commit_and_failed_preparation_allows_retry()
+    -> anyhow::Result<()> {
+        for wrong in 0..3 {
+            let mut engine = engine()?;
+            let authority = StreamingGenerationControl::new();
+            let options = GenerateOptions {
+                max_new_tokens: 1,
+                stop_on_eos: false,
+                ..Default::default()
+            };
+            let cursor = fresh_cursor(&mut engine, options.clone(), &authority)?;
+            let before = engine.native_session.as_ref().unwrap().current_len();
+            let native = engine.admit_native_cursor_test_turn()?;
+            let quantum = authority.begin_quantum()?;
+            let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                &tokenizer,
+                &quantum,
+                native.output_authority(),
+            )?;
+            let prompt_len = pending.prompt_tokens().len();
+            assert!(!pending.generated_tokens().is_empty());
+            let mut wrong_tokens = pending.prompt_tokens().to_vec();
+            wrong_tokens.extend_from_slice(pending.generated_tokens());
+            match wrong {
+                0 => {
+                    wrong_tokens.pop();
+                }
+                1 => wrong_tokens[0] = wrong_tokens[0].wrapping_add(1),
+                _ => wrong_tokens[prompt_len] = wrong_tokens[prompt_len].wrapping_add(1),
+            }
+            let history = crate::TokenIds::copy_from_slices(
+                pending.cursor.chain.allocation_scope().clone(),
+                &wrong_tokens,
+                &[],
+                crate::ProcessorAllocationRole::History,
+            )?;
+            let error = pending.prepare_history(history).err().expect(
+                "wrong length, prompt or generated suffix must not acquire commit authority",
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("Native staged history does not match its quantum")
+            );
+            assert!(engine.take_committed_workflow_publications().is_empty());
+            native.abort(
+                &mut engine,
+                crate::pipeline::TurnAbortReason::ExecutionFailure,
+            )?;
+            assert_eq!(
+                engine.native_session.as_ref().unwrap().current_len(),
+                before
+            );
+            drop(quantum);
+
+            let retry = StreamingGenerationControl::new();
+            let cursor = fresh_cursor(&mut engine, options, &retry)?;
+            let native = engine.admit_native_cursor_test_turn()?;
+            let quantum = retry.begin_quantum()?;
+            let pending = cursor.advance(
+                engine.native_session.as_mut().unwrap(),
+                &engine.workflow,
+                &tokenizer,
+                &quantum,
+                native.output_authority(),
+            )?;
+            let prepared = prepare_pending_history(pending)?;
+            let payload = prepared.history.as_ptr();
+            let gate = quantum.begin_commit()?;
+            let committed = prepared.commit(gate.finish(), native.commit()?)?;
+            let (history, _map, events, continuation) = committed.into_parts();
+            assert_eq!(
+                history.as_ptr(),
+                payload,
+                "commit must move the admitted history, not copy it"
+            );
+            assert_eq!(events.len(), 1);
+            match continuation {
+                NativeQuantumContinuation::Terminal(response) => {
+                    let result = response.complete(&engine.workflow, retry.finish_response()?)?;
+                    assert!(history.ends_with(&result.token_ids));
+                }
+                NativeQuantumContinuation::Continue(_) => {
+                    anyhow::bail!("one-token retry did not finish")
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -656,7 +1066,10 @@ mod tests {
                 // A real admitted Native participant must commit before a
                 // matching gate receipt can expose this staged continuation.
                 let committed = commit_pending(pending, quantum, native_turn)?;
-                let (events, continuation) = committed.into_parts();
+                let (history, _map, events, continuation) = committed.into_parts();
+                assert_eq!(history.len(), prompt.len() + count);
+                assert!(history.starts_with(&prompt));
+                assert_eq!(&history[prompt.len()..], &baseline.token_ids[..count]);
                 assert_eq!(events.len(), 1);
                 all_events.extend(events);
                 match continuation {
@@ -725,7 +1138,8 @@ mod tests {
         assert!(pending.is_terminal());
         let foreign = other.begin_quantum()?.begin_commit()?.finish();
         assert_eq!(foreign.id(), quantum.id());
-        let error = match pending.commit(foreign, native_turn.commit()?) {
+        let prepared = prepare_pending_history(pending)?;
+        let error = match prepared.commit(foreign, native_turn.commit()?) {
             Ok(_) => anyhow::bail!("another response's receipt exposed uncommitted Native events"),
             Err(error) => error,
         };
@@ -739,10 +1153,10 @@ mod tests {
     fn native_cursor_requires_matching_physical_commit_receipt_to_release_batch_and_terminal()
     -> anyhow::Result<()> {
         let _requires_physical: fn(
-            PendingNativeQuantum,
+            PreparedNativeQuantum,
             CommittedStreamingQuantum,
             crate::engine::NativeCommittedTurn,
-        ) -> anyhow::Result<CommittedNativeQuantum> = PendingNativeQuantum::commit;
+        ) -> anyhow::Result<CommittedNativeQuantum> = PreparedNativeQuantum::commit;
         let mut engine = engine()?;
         let authority = StreamingGenerationControl::new();
         let cursor = fresh_cursor(
@@ -769,9 +1183,10 @@ mod tests {
             "must stage actual Native forward output"
         );
         let unrelated = engine.admit_native_cursor_test_turn()?;
+        let prepared = prepare_pending_history(pending)?;
         let gate = quantum.begin_commit()?;
         let foreign_receipt = unrelated.commit()?;
-        let error = pending.commit(gate.finish(), foreign_receipt).err().expect(
+        let error = prepared.commit(gate.finish(), foreign_receipt).err().expect(
             "same physical worker plus another successful turn is not the staged turn's authority",
         );
         assert!(
@@ -895,14 +1310,15 @@ mod tests {
         )?;
         assert!(pending.is_terminal());
         assert!(pending.generated_tokens().is_empty());
+        let prepared = prepare_pending_history(pending)?;
         let commit = quantum.begin_commit()?;
         assert!(
             authority.cancel(),
             "cancellation during physical commit must stay latched"
         );
         let physical = native_turn.commit()?;
-        let committed = pending.commit(commit.finish(), physical)?;
-        let (events, continuation) = committed.into_parts();
+        let committed = prepared.commit(commit.finish(), physical)?;
+        let (_history, _map, events, continuation) = committed.into_parts();
         assert!(events.is_empty());
         assert!(matches!(
             continuation,
@@ -1015,7 +1431,7 @@ mod tests {
                 native_turn.output_authority(),
             )?;
             assert_eq!(pending.is_terminal(), index == 2);
-            let (events, continuation) =
+            let (_history, _map, events, continuation) =
                 commit_pending(pending, quantum, native_turn)?.into_parts();
             assert_eq!(events.len(), 1);
             assert_eq!(events.events()[0].token_id, [5, 15, 26][index]);
@@ -1069,7 +1485,8 @@ mod tests {
                 .is_empty(),
             "staged finality cannot escape before physical commit"
         );
-        let (events, continuation) = commit_pending(pending, quantum, native_turn)?.into_parts();
+        let (_history, _map, events, continuation) =
+            commit_pending(pending, quantum, native_turn)?.into_parts();
         assert_eq!(events.len(), 1);
         assert!(
             engine

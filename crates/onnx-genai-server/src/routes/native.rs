@@ -342,6 +342,14 @@ impl NativeFinalMetadata {
                 onnx_genai_engine::logits::LogitBias::Ban => Value::Null,
             }})).collect::<Vec<_>>(),
         });
+        settings["speculative.types"] = json!(
+            options
+                .speculative_mode
+                .as_ref()
+                .map(crate::speculation::ResolvedSpeculation::from_mode)
+                .unwrap_or(handle.engine.speculation)
+                .type_name()
+        );
         if let Some(seed) = options.seed {
             settings["seed"] = json!(seed);
         }
