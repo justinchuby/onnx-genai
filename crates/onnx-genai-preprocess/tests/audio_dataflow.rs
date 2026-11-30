@@ -158,6 +158,10 @@ fn raw_log_mel_and_explicit_normalization_publish_different_sources() {
     )
     .unwrap();
     let expected = LogMelExtractor::from_config(LogMelConfig {
+        window: onnx_genai_preprocess::audio::AnalysisWindow {
+            function: onnx_genai_preprocess::audio::WindowFunction::Hann,
+            sampling: onnx_genai_preprocess::audio::WindowSampling::Periodic,
+        },
         n_mels: 4,
         sample_rate: 8000,
         n_fft: 64,

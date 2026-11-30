@@ -153,9 +153,11 @@ pub struct DecodedAudio {
     pub sample_rate: u32,
 }
 
-/// Inspectable periodic-Hann / Slaney analysis geometry, supplied by a package.
+/// Inspectable window / Slaney analysis geometry, supplied by a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogMelConfig {
+    /// Window coefficients and periodic/symmetric sampling, separate from FFT padding.
+    pub window: AnalysisWindow,
     pub n_mels: usize,
     pub sample_rate: u32,
     pub n_fft: usize,
@@ -186,29 +188,64 @@ impl SpectrumProjection {
         }
     }
 }
-/// Window coefficients are sampled periodically over the authored win_length;
-/// the shorter window is zero-padded at the center of the FFT input.
-#[derive(Debug, Clone, Copy)]
-enum AnalysisWindow {
+/// Window function independent of its periodic/symmetric sampling grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFunction {
     Hann,
     Hamming,
     Rectangular,
 }
+
+/// Periodic windows sample an N-point period; symmetric windows include both
+/// endpoints of an N-1 interval. Every one-point window is the unit window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSampling {
+    Periodic,
+    Symmetric,
+}
+
+/// Explicit analysis coefficients and their sampling convention. Short windows
+/// are centered and zero-padded separately by the FFT analysis geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisWindow {
+    pub function: WindowFunction,
+    pub sampling: WindowSampling,
+}
 impl AnalysisWindow {
     fn from_declared(window: Option<&str>) -> Result<Self, AudioPreprocessError> {
-        match window {
-            Some("hann") => Ok(Self::Hann),
-            Some("hamming") => Ok(Self::Hamming),
-            Some("rectangular") => Ok(Self::Rectangular),
-            other => Err(AudioPreprocessError::InvalidConfig(format!(
-                "spectrogram requires explicit window: hann, hamming or rectangular; got {other:?}; declare one supported analysis window"
-            ))),
+        let (function, sampling) = match window {
+            Some("hann") => (WindowFunction::Hann, WindowSampling::Periodic),
+            Some("hann_symmetric") => (WindowFunction::Hann, WindowSampling::Symmetric),
+            Some("hamming") => (WindowFunction::Hamming, WindowSampling::Periodic),
+            Some("hamming_symmetric") => (WindowFunction::Hamming, WindowSampling::Symmetric),
+            Some("rectangular") => (WindowFunction::Rectangular, WindowSampling::Periodic),
+            other => {
+                return Err(AudioPreprocessError::InvalidConfig(format!(
+                    "analysis requires explicit window: hann, hann_symmetric, hamming, hamming_symmetric or rectangular; got {other:?}; declare one supported analysis window"
+                )));
+            }
+        };
+        Ok(Self { function, sampling })
+    }
+    fn coefficient(self, index: usize, length: usize) -> f32 {
+        if length == 1 {
+            return 1.0;
         }
+        let (constant, cosine) = match self.function {
+            WindowFunction::Hann => (0.5, 0.5),
+            WindowFunction::Hamming => (0.54, 0.46),
+            WindowFunction::Rectangular => return 1.0,
+        };
+        let denominator = match self.sampling {
+            WindowSampling::Periodic => length,
+            WindowSampling::Symmetric => length - 1,
+        };
+        constant - cosine * (2.0 * PI * index as f32 / denominator as f32).cos()
     }
 }
 
 /// Shared centered/reflected FFT analysis. The compiled window and projection
-/// are explicit; log-mel keeps its periodic-Hann/power recipe.
+/// are explicit; log-mel keeps its power projection and declared window.
 struct SpectrumAnalysis {
     n_fft: usize,
     hop_length: usize,
@@ -249,15 +286,7 @@ impl SpectrumAnalysis {
         window.resize(n_fft, 0.0);
         let offset = (n_fft - win_length) / 2;
         for index in 0..win_length {
-            window[offset + index] = match window_kind {
-                AnalysisWindow::Hann => {
-                    0.5 - 0.5 * (2.0 * PI * index as f32 / win_length as f32).cos()
-                }
-                AnalysisWindow::Hamming => {
-                    0.54 - 0.46 * (2.0 * PI * index as f32 / win_length as f32).cos()
-                }
-                AnalysisWindow::Rectangular => 1.0,
-            };
+            window[offset + index] = window_kind.coefficient(index, win_length);
         }
         Ok(Self {
             n_fft,
@@ -428,6 +457,10 @@ impl LogMelExtractor {
     /// Mel bins and target sample rate remain caller supplied.
     pub fn new(n_mels: usize, sample_rate: u32) -> Result<Self, AudioPreprocessError> {
         Self::from_config(LogMelConfig {
+            window: AnalysisWindow {
+                function: WindowFunction::Hann,
+                sampling: WindowSampling::Periodic,
+            },
             n_mels,
             sample_rate,
             n_fft: WHISPER_N_FFT,
@@ -439,6 +472,7 @@ impl LogMelExtractor {
     /// Creates an extractor with explicit analysis geometry.
     pub fn from_config(config: LogMelConfig) -> Result<Self, AudioPreprocessError> {
         let LogMelConfig {
+            window,
             n_mels,
             sample_rate,
             n_fft,
@@ -460,7 +494,7 @@ impl LogMelExtractor {
         // Reject overflowing/unallocatable mel dimensions before constructing
         // the FFT analysis plan and its scratch/window allocations.
         let mel_filters = create_mel_filterbank(n_mels, sample_rate, n_fft)?;
-        let analysis = SpectrumAnalysis::new(n_fft, hop_length, win_length, AnalysisWindow::Hann)?;
+        let analysis = SpectrumAnalysis::new(n_fft, hop_length, win_length, window)?;
         Ok(Self {
             n_mels,
             sample_rate,
@@ -1870,6 +1904,10 @@ mod geometry_tests {
             (32, 7, 17, 44100, 9),
         ] {
             let extractor = LogMelExtractor::from_config(LogMelConfig {
+                window: AnalysisWindow {
+                    function: WindowFunction::Hann,
+                    sampling: WindowSampling::Periodic,
+                },
                 n_mels: mels,
                 sample_rate: rate,
                 n_fft: fft,
@@ -1937,6 +1975,10 @@ mod geometry_tests {
             (4, 8000, 16, 4, 0),
         ] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                window: AnalysisWindow {
+                    function: WindowFunction::Hann,
+                    sampling: WindowSampling::Periodic,
+                },
                 n_mels: mels,
                 sample_rate: rate,
                 n_fft: fft,
@@ -1959,6 +2001,10 @@ mod geometry_tests {
         // reported error also pins mel admission before analysis construction.
         for n_fft in [16, isize::MAX as usize] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                window: AnalysisWindow {
+                    function: WindowFunction::Hann,
+                    sampling: WindowSampling::Periodic,
+                },
                 n_mels: usize::MAX,
                 sample_rate: 8000,
                 n_fft,
@@ -1975,6 +2021,10 @@ mod geometry_tests {
     #[test]
     fn thirty_second_padding_uses_the_declared_target_rate() {
         let extractor = LogMelExtractor::from_config(LogMelConfig {
+            window: AnalysisWindow {
+                function: WindowFunction::Hann,
+                sampling: WindowSampling::Periodic,
+            },
             n_mels: 4,
             sample_rate: 8000,
             n_fft: 128,
@@ -2071,5 +2121,37 @@ mod audio_presentation_tests {
         packet.trim_start = Duration::ZERO;
         packet.trim_end = Duration::ZERO;
         assert_eq!(presented_frames(&packet, clock, rate, 700).unwrap(), 0..700);
+    }
+}
+
+#[cfg(test)]
+mod window_sampling_tests {
+    use super::*;
+    #[test]
+    fn window_sampling_empty_and_singleton_boundaries_keep_explicit_geometry() {
+        for function in [WindowFunction::Hann, WindowFunction::Hamming] {
+            for sampling in [WindowSampling::Periodic, WindowSampling::Symmetric] {
+                let window = AnalysisWindow { function, sampling };
+                let error = SpectrumAnalysis::new(4, 1, 0, window)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("win_length=0")
+                        && error.contains("correct the declared analysis geometry"),
+                    "{error}"
+                );
+                let analysis = SpectrumAnalysis::new(4, 1, 1, window).unwrap();
+                assert_eq!(analysis.window, [0.0, 1.0, 0.0, 0.0]);
+                let extractor =
+                    SpectrogramExtractor::new(8000, 4, 1, 1, SpectrumProjection::Power, window)
+                        .unwrap();
+                let empty = extractor.extract(&[]).unwrap();
+                assert_eq!((empty.bins, empty.frames), (3, 0));
+                assert!(empty.data.is_empty());
+                let single = extractor.extract(&[0.25]).unwrap();
+                assert_eq!((single.bins, single.frames), (3, 1));
+                assert_eq!(single.data, [0.0625; 3]);
+            }
+        }
     }
 }

@@ -2355,12 +2355,16 @@ its kind can be declared.
 ## Audio analysis geometry is runtime data
 
 The log-mel extractor accepts explicit `LogMelConfig`: mel count, target sample
-rate, FFT size, hop and periodic-Hann window length. Audio programs consume the
+rate, FFT size, hop, window length and typed window function/sampling. Audio programs consume the
 existing metadata fields rather than accepting only 80/128 bins and a fixed
 16 kHz / 400 / 160 recipe. Invalid or unallocatable dimensions return actionable
 errors. The established convenience recipe and Slaney filter reference values
 remain numerically unchanged. Centered reflection and terminal-frame discard
-remain explicit implementation conventions; other windows/scales fail closed.
+remain explicit implementation conventions. Periodic/symmetric cosine windows
+share one sampling rule (denominator N versus N-1), with an explicit singleton
+unit window for either convention. Existing `window: hann` remains periodic; the `_symmetric`
+selectors reuse the existing field so old readers reject unknown values rather
+than ignore a new convention field. Unsupported selectors/scales fail closed.
 No new serialized field or adapter ABI is needed for this geometry change.
 Transform SSA/source execution and pure-waveform programs follow the explicit
 semantics below.

@@ -84,12 +84,14 @@ not a guessed rank-3 mel output or a fixed hop/rate formula.
 `spectrogram` consumes its named waveform and publishes a float32 tensor with
 shape `[batch, n_fft / 2 + 1, floor(samples / hop_length)]`, in frequency-major
 order. Declare `mode: power` or `mode: magnitude`, and `window: hann`,
-`window: hamming` or `window: rectangular`. Both selectors are required; unknown
+`window: hamming`, `window: hann_symmetric`, `window: hamming_symmetric` or
+`window: rectangular`. Both selectors are required; unknown
 or missing selectors fail at compilation. Also author positive `n_fft` (at least
 2), `hop_length` and `win_length` (at most `n_fft`).
 
-All three windows occupy the centered `win_length` positions of the FFT input,
-with zero coefficients outside that interval. For `0 <= j < win_length`, their
+All windows occupy the centered `win_length` positions of the FFT input,
+with zero coefficients outside that interval. For `win_length > 1` and
+`0 <= j < win_length`, their
 explicit coefficient contracts are:
 
 | Selector | Coefficient |
@@ -98,8 +100,17 @@ explicit coefficient contracts are:
 | `hamming` | `0.54 - 0.46 cos(2πj / win_length)` |
 | `rectangular` | `1` |
 
-Hann and Hamming are periodic, using `win_length` rather than `win_length - 1`
-in the denominator, including a length-one window. Sample boundaries use
+The existing `hann` and `hamming` selectors remain periodic, with denominator
+`win_length` in the cosine. Their `_symmetric` variants use `win_length - 1`
+instead; the function coefficients stay the same. Every length-one window is
+the unit window `[1]`, for both sampling conventions, matching the explicit
+[PyTorch singleton definition](https://docs.pytorch.org/docs/2.15/generated/torch.hann_window.html).
+This corrects the earlier prerelease periodic-singleton values (zero/`0.08`);
+periodic coefficients for lengths above one remain unchanged. The upstream C++
+helper's literal length-one formula differs; no singleton bit-parity with that
+helper is claimed. Window sampling and placement in
+the FFT are independent: shortening a symmetric window does not change the FFT
+length or turn the zero padding into reflection. Sample boundaries use
 centered reflection, the forward FFT is unnormalized, and only its nonnegative
 frequency bins are emitted without doubling. Power is `re² + im²`; magnitude is
 `hypot(re, im)` directly, preserving representable finite magnitudes when squaring
@@ -114,9 +125,9 @@ retains its own valid-frame interval for `emit_valid_frames` and
 `emit_validity_mask`, including padding and clipping on the selected branch.
 An unpadded ragged batch fails with padding guidance. `whisper_log_mel`
 normalization requires a `log_mel` source and rejects a linear spectrum.
-The FFT implementation is shared with log-mel, which retains its existing
-periodic-Hann/power projection and normalization recipe without materializing a full intermediate
-spectrum.
+The FFT implementation and typed window-function/sampling contract are shared
+with log-mel, without materializing a full intermediate spectrum. Window choice
+does not change its power projection, mel scale or normalization recipe.
 
 ```yaml
 - {op: decode, outputs: [decoded]}
@@ -134,7 +145,11 @@ spectrum.
 ## Log-mel and normalization
 
 `log_mel` consumes its named waveform, using the declared mel count, sample rate,
-FFT size, hop and periodic-Hann window length. It does **not** implicitly resample:
+FFT size, hop, window length and the same explicit `window` selectors as linear
+spectra. An omitted log-mel window remains periodic `hann`, including the
+`LogMelExtractor::new` convenience API. A public `LogMelConfig` explicitly carries
+an `AnalysisWindow` with independent `WindowFunction` and `WindowSampling`.
+It does **not** implicitly resample:
 its analysis rate must match the input; insert `resample` explicitly when needed.
 A preceding `resample` supplies the rate if the analysis transform omits it.
 Centered reflected analysis uses `floor(samples / hop_length)` frames and Slaney
@@ -152,8 +167,12 @@ Sample and frame length output roles are checked as different units.
 The public `LogMelExtractor` convenience API still returns normalized features;
 the executable program applies only the transforms it actually declares.
 Unsupported operations fail explicitly instead of being accepted as no-ops.
-More DSP operations, windows/scales, codecs and the
-server's remaining legacy feature-input path still require compatibility work.
+Symmetric Hann is required by [llama.cpp's actual Conformer
+frontend](https://github.com/ggml-org/llama.cpp/blob/9fde456d34a7b617cd6b3b5a5a25a8674a0fc2a0/tools/mtmd/mtmd-audio.cpp#L1430-L1444).
+This window increment does not implement that entire frontend: centered **zero**
+padding, preemphasis, natural-log/additive-floor variants and per-feature
+normalization still require explicit capabilities. More DSP operations, window functions/scales,
+codecs and the server's remaining legacy feature-input path remain open.
 Declared pure-waveform CTC/greedy packages execute through the
 [file transcription API](TRANSCRIPTION.md).
 

@@ -776,7 +776,12 @@
         "asr_role_limits",
         "asr_role_http",
         "asr_role_http_negative",
-        "asr_role_http_retry"
+        "asr_role_http_retry",
+        "audio_symmetric_dft",
+        "audio_symmetric_boundaries",
+        "native_audio_symmetric_spectrum",
+        "native_audio_symmetric_mel",
+        "native_audio_symmetric_retry"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -7555,6 +7560,61 @@
       "test": "native_asr_role_layout_prompt_limits_and_declared_conditioning_fail_before_sse_and_retry",
       "execution_contract": "Real Native multipart prepare/refusal/retry lifecycle; source definition requires fresh exact-revision execution receipt, no real external ASR/language-quality claim",
       "assertions": "Token/byte and undeclared conditioning failures return JSON before SSE; corrected requests on the same router execute successfully.",
+      "source_markers": []
+    },
+    "audio_symmetric_dft": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "symmetric_sampling_matches_independent_dft_and_preserves_periodic_distinction",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
+      "assertions": "Independent f64 DFT/window oracle for power and magnitude, odd/even FFT, short/one/two-point symmetric Hann/Hamming, explicit contrast with retained periodic conventions.",
+      "source_markers": []
+    },
+    "audio_symmetric_boundaries": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/src/audio.rs",
+      "target": "lib",
+      "test": "audio::window_sampling_tests::window_sampling_empty_and_singleton_boundaries_keep_explicit_geometry",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
+      "assertions": "Zero window rejects before analysis; every periodic/symmetric Hann/Hamming singleton is a unit impulse at centered FFT placement, independently confirmed by Torch 2.15. Empty feature geometry and singleton powers remain explicit; N>1 periodic conventions remain unchanged.",
+      "source_markers": []
+    },
+    "native_audio_symmetric_spectrum": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_symmetric_windows_features_masks_and_analytical_head_are_distinct",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
+      "assertions": "Actual Native CPU workflow and ONNX ReduceMean consume symmetric Hann/Hamming power/magnitude; two amplitudes/lengths, independent closed-form spectra, mask/frame identity and head scalar.",
+      "source_markers": []
+    },
+    "native_audio_symmetric_mel": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_symmetric_hann_log_mel_reaches_the_authored_head_without_implicit_normalization",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
+      "assertions": "Actual Native CPU raw log-mel reaches ONNX head; independent symmetric-window powers and analytic Slaney filter triangles, two amplitudes, shape/frame/mask and unnormalized raw values.",
+      "source_markers": []
+    },
+    "native_audio_symmetric_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_symmetric_window_pcm_limit_and_rate_refusal_preserve_same_engine_retry",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic fixture / CPU DSP or Native workflow, not HTTP/browser/device or complete Conformer preprocessing parity.",
+      "assertions": "Actual 8192-byte decoded-PCM refusal and wrong raw analysis rate leave Native component run count unchanged; valid same-Engine retry runs head once with independent scalar/mask golden. Does not claim all FFT workspace is governed.",
       "source_markers": []
     }
   },
