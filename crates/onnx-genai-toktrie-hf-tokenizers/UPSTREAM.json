@@ -1,0 +1,18 @@
+{
+  "name": "toktrie_hf_tokenizers",
+  "version": "1.9.1",
+  "archive": "upstream/toktrie_hf_tokenizers-1.9.1.crate",
+  "sha256": "85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20",
+  "registry": "https://crates.io/api/v1/crates/toktrie_hf_tokenizers/1.9.1/download",
+  "upstream_repository": "https://github.com/guidance-ai/llguidance",
+  "license_files": {
+    "LICENSE": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+  },
+  "source_files": {
+    "src/lib.rs": "374768bea20ff4cd8dfd5d61fcf009dd4f561de7f478629a3b55f6ae22fe65fd"
+  },
+  "maintained_files": {
+    "src/lib.rs": "62481fe12e76785c7cab2107fba9a18d69d6059090fe52a90e63da420b78f019",
+    "tests/test_distribution.py": "fded7154b30f613d52d4c75f4d9d914dfa9c0a55740c048997a93d28245edbde"
+  }
+}

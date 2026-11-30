@@ -122,3 +122,24 @@ and six-bit packet timing. Publish it before `onnx-genai-preprocess`. Like the
 Matroska reader it keeps exact published core/common types and distributes
 corresponding source, original archive, notices and provenance in crates and
 GenAI wheels. There is no registry/path fallback or legacy alias.
+
+## Maintained canonical decoder matcher packages
+
+The contextual decoder foundation uses four workspace-owned packages, pinned to
+the workspace version, in this publication order:
+
+1. `onnx-genai-regex-automata` (maintained regex-automata 0.4.16).
+2. `onnx-genai-fancy-regex` (maintained fancy-regex 0.17.0).
+3. `onnx-genai-tokenizers` (maintained tokenizers 0.23.2).
+4. `onnx-genai-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
+
+Publish these before `onnx-genai-llguidance` and `onnx-genai-engine`. Production
+Cargo aliases resolve one private tokenizer/matcher type source, including the
+llguidance adapter; there is no global registry patch or fallback. Unchanged
+registry tokenizers/fancy-regex remain independent development oracles.
+Each maintained tree includes its original archive, exact provenance, licenses,
+modified-source ledger and artifact verifier. Both GenAI wheels/sdists carry
+the corresponding source; original Unicode permission notices remain intact.
+No crate/wheel publication is authorized by adding these packages. Scoped
+verification and outstanding compiler/runtime boundaries are recorded in
+[the foundation evidence](../validation/2026-11-29-contextual-regex-foundation/README.md).
