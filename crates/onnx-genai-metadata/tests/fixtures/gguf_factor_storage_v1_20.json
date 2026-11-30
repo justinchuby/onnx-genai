@@ -1,23 +1,8 @@
 {
   "schema_version": "1.20",
   "adapters": {
-    "target_manifest": {
-      "targets": [
-        {
-          "id": "projection",
-          "component": "model",
-          "initializer": "projection",
-          "node_name": "projection",
-          "output_name": "projection.output",
-          "activation_dtype": "float32",
-          "input_features": 32,
-          "output_features": 2,
-          "rank": 2,
-          "alpha": 4.0
-        }
-      ]
-    },
     "selection": {
+      "kind": "workflow_ports",
       "segments": "segments",
       "adapter_counts": "counts",
       "scales": "scales",
@@ -59,6 +44,25 @@
               "a": "gguf:q8_0",
               "b": "float16"
             }
+          }
+        ]
+      }
+    },
+    "targets": {
+      "kind": "explicit",
+      "manifest": {
+        "targets": [
+          {
+            "id": "projection",
+            "component": "model",
+            "initializer": "projection",
+            "node_name": "projection",
+            "output_name": "projection.output",
+            "activation_dtype": "float32",
+            "input_features": 32,
+            "output_features": 2,
+            "rank": 2,
+            "alpha": 4.0
           }
         ]
       }

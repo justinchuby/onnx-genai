@@ -308,20 +308,45 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
     // Gate each signed semantic declaration before typed deserialization, just
     // as typed admission does for callers constructing metadata directly.
     if let Some(adapters) = document.get("adapters") {
+        if adapters
+            .get("targets")
+            .and_then(|value| value.get("kind"))
+            .and_then(serde_yaml::Value::as_str)
+            == Some("discover")
+            || adapters
+                .get("selection")
+                .and_then(|value| value.get("kind"))
+                .and_then(serde_yaml::Value::as_str)
+                == Some("request")
+        {
+            crate::version::gate_feature_use(
+                version,
+                crate::version::SchemaFeature::AutomaticAdapterTargets,
+                "adapters.targets/selection",
+            )
+            .map_err(crate::MetadataError::Parse)?;
+        }
         let gate = |value: &serde_yaml::Value, path: &str| -> Result<(), crate::MetadataError> {
-            if let Some(alpha) = value.get("alpha").and_then(serde_yaml::Value::as_f64) {
+            if let Some(value) = value.get("alpha")
+                && !value.is_null()
+            {
+                // Internally tagged target variants buffer their payload before
+                // Serde visits scalar fields, so preserve this source field's
+                // exact site while enforcing its signed-value feature gate.
+                let alpha = value.as_f64().ok_or_else(|| crate::MetadataError::Parse(format!("{path}.alpha must be a numeric source alpha (or null where optional); retain the exact saved numeric alpha rather than a string/Boolean/container")))?;
                 crate::version::gate_signed_adapter_alpha(version, alpha, &format!("{path}.alpha"))
                     .map_err(crate::MetadataError::Parse)?;
             }
             Ok(())
         };
         if let Some(targets) = adapters
-            .get("target_manifest")
+            .get("targets")
+            .and_then(|v| v.get("manifest"))
             .and_then(|v| v.get("targets"))
             .and_then(serde_yaml::Value::as_sequence)
         {
             for (index, target) in targets.iter().enumerate() {
-                let path = format!("adapters.target_manifest.targets[{index}]");
+                let path = format!("adapters.targets.manifest.targets[{index}]");
                 gate(target, &path)?;
                 if let Some(slice) = target.get("output_slice") {
                     gate(slice, &format!("{path}.output_slice"))?;

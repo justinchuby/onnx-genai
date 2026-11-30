@@ -3,26 +3,29 @@ use onnx_genai_metadata::{InferenceMetadata, WorkflowNode, compile_workflow, val
 const ADAPTER_WORKFLOW: &str = r#"
 schema_version: v1
 adapters:
-  target_manifest:
-    targets:
-      - id: projection
-        component: decoder
-        initializer: projection.weight
-        layer_index: 0
-        node_name: projection
-        output_name: projection.output
-        activation_dtype: float32
-        input_features: 2
-        output_features: 2
-        rank: 1
-        alpha: 1.0
-        output_slice:
-          role: projection
-          offset: 0
-          width: 2
+  targets:
+    kind: explicit
+    manifest:
+      targets:
+        - id: projection
+          component: decoder
+          initializer: projection.weight
+          layer_index: 0
+          node_name: projection
+          output_name: projection.output
+          activation_dtype: float32
+          input_features: 2
+          output_features: 2
           rank: 1
           alpha: 1.0
+          output_slice:
+            role: projection
+            offset: 0
+            width: 2
+            rank: 1
+            alpha: 1.0
   selection:
+    kind: workflow_ports
     segments: request.adapter_segments
     adapter_counts: request.adapter_counts
     scales: request.adapter_scales
@@ -247,7 +250,7 @@ fn adapter_manifest_and_source_contracts_fail_loud() {
     assert!(
         errors
             .iter()
-            .any(|error| error.contains("absent from adapters.target_manifest"))
+            .any(|error| error.contains("absent from adapters.targets.manifest"))
     );
     assert!(
         errors
@@ -264,19 +267,35 @@ fn adapter_manifest_and_source_contracts_fail_loud() {
             .iter()
             .any(|error| error.contains("scale_encoding must be alpha_over_rank"))
     );
-    let policy_invalid = ADAPTER_WORKFLOW.replacen("        rank: 1", "        rank: 2", 1);
-    let metadata: InferenceMetadata =
-        serde_yaml::from_str(&policy_invalid).expect("invalid target policy parses");
+    let mut metadata: InferenceMetadata = serde_yaml::from_str(ADAPTER_WORKFLOW).unwrap();
+    metadata
+        .adapters
+        .as_mut()
+        .unwrap()
+        .targets
+        .explicit_manifest_mut()
+        .unwrap()
+        .targets[0]
+        .rank = Some(2);
     let errors = validate_metadata(&metadata).expect_err("target policy mismatch must fail");
     assert!(
         errors
             .iter()
             .any(|error| error.contains("violates target policy"))
     );
-    let slice_policy_invalid =
-        ADAPTER_WORKFLOW.replacen("          rank: 1", "          rank: 2", 1);
-    let metadata: InferenceMetadata =
-        serde_yaml::from_str(&slice_policy_invalid).expect("invalid slice policy parses");
+    let mut metadata: InferenceMetadata = serde_yaml::from_str(ADAPTER_WORKFLOW).unwrap();
+    metadata
+        .adapters
+        .as_mut()
+        .unwrap()
+        .targets
+        .explicit_manifest_mut()
+        .unwrap()
+        .targets[0]
+        .output_slice
+        .as_mut()
+        .unwrap()
+        .rank = Some(2);
     let errors = validate_metadata(&metadata).expect_err("output-slice policy mismatch must fail");
     assert!(
         errors

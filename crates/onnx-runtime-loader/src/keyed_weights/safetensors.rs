@@ -45,18 +45,56 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
-pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
-    let (prefix, rest) = data
-        .split_at_checked(8)
-        .ok_or("truncated SafeTensors length prefix")?;
-    let len = usize::try_from(u64::from_le_bytes(prefix.try_into().unwrap()))
+fn header_length(prefix: &[u8]) -> Result<usize, String> {
+    let prefix: [u8; 8] = prefix
+        .try_into()
+        .map_err(|_| "truncated SafeTensors length prefix")?;
+    let len = usize::try_from(u64::from_le_bytes(prefix))
         .map_err(|_| "SafeTensors header length exceeds host address space")?;
     if len > 100_000_000 {
         return Err("SafeTensors header exceeds the 100 MB format limit".into());
     }
+    Ok(len)
+}
+
+pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
+    let (prefix, rest) = data
+        .split_at_checked(8)
+        .ok_or("truncated SafeTensors length prefix")?;
+    let len = header_length(prefix)?;
     let (header, payload) = rest
         .split_at_checked(len)
         .ok_or("truncated SafeTensors header")?;
+    parse_header(header, payload.len(), 8 + len)
+}
+
+/// The same canonical validation as `parse`, without borrowing/reading payload.
+/// `prefix_and_header` must end exactly at the data section, and `file_len` is
+/// obtained by the caller from its opened file. This is metadata, not a payload
+/// owner or permission to read offsets from a different/mutated container.
+pub(super) fn index(prefix_and_header: &[u8], file_len: u64) -> Result<Entries, String> {
+    let (prefix, header) = prefix_and_header
+        .split_at_checked(8)
+        .ok_or("truncated SafeTensors length prefix")?;
+    let len = header_length(prefix)?;
+    if len != header.len() {
+        return Err(
+            "SafeTensors index must contain exactly its length prefix and complete header".into(),
+        );
+    }
+    let file_len = usize::try_from(file_len)
+        .map_err(|_| "SafeTensors file length exceeds host address space")?;
+    let payload_len = file_len
+        .checked_sub(prefix_and_header.len())
+        .ok_or("SafeTensors declared file length is shorter than its header")?;
+    parse_header(header, payload_len, prefix_and_header.len())
+}
+
+fn parse_header(
+    header: &[u8],
+    payload_len: usize,
+    payload_offset: usize,
+) -> Result<Entries, String> {
     if header.first() != Some(&b'{') {
         return Err("SafeTensors header must start with '{'".into());
     }
@@ -68,7 +106,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
     let mut end = 0;
     for (key, tensor) in tensors {
         let [start, stop] = tensor.data_offsets;
-        if start != end || stop < start || stop > payload.len() {
+        if start != end || stop < start || stop > payload_len {
             return Err(format!(
                 "invalid SafeTensors byte range [{start}, {stop}) for key {key:?}; ranges must partition the data buffer"
             ));
@@ -135,13 +173,13 @@ pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
                 packed_format: None,
                 decoded_dims: None,
                 dims: tensor.shape,
-                offset: 8 + len + start,
+                offset: payload_offset + start,
                 len: size,
             },
         );
         end = stop;
     }
-    if end != payload.len() {
+    if end != payload_len {
         return Err("SafeTensors has unindexed trailing payload bytes".into());
     }
     Ok(entries)

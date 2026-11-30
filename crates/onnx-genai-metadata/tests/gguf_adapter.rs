@@ -238,9 +238,9 @@ fn signed_policy_document() -> serde_json::Value {
     artifact["index"] = json!(0);
     artifact["alpha"] = json!(4.0);
     doc["adapters"]["artifacts"] = json!({"peft":artifact});
-    doc["adapters"]["target_manifest"]["targets"][0]["alpha"] = json!(4.0);
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] = json!(4.0);
     doc["schema_version"] = json!("1.21");
-    doc["adapters"]["target_manifest"]["targets"][0]["output_slice"] =
+    doc["adapters"]["targets"]["manifest"]["targets"][0]["output_slice"] =
         json!({"role":"full","offset":0,"width":2,"alpha":4.0});
     doc["adapters"]["artifacts"]["peft"]["bindings"][0]["alpha"] = json!(4.0);
     doc
@@ -262,12 +262,12 @@ fn signed_alpha_semantics_gate_all_raw_and_typed_policy_locations_without_changi
             "adapters.artifacts.peft.bindings[0].alpha",
         ),
         (
-            "/adapters/target_manifest/targets/0/alpha",
-            "adapters.target_manifest.targets[0].alpha",
+            "/adapters/targets/manifest/targets/0/alpha",
+            "adapters.targets.manifest.targets[0].alpha",
         ),
         (
-            "/adapters/target_manifest/targets/0/output_slice/alpha",
-            "adapters.target_manifest.targets[0].output_slice.alpha",
+            "/adapters/targets/manifest/targets/0/output_slice/alpha",
+            "adapters.targets.manifest.targets[0].output_slice.alpha",
         ),
     ];
     for (pointer, path) in fields {
@@ -344,11 +344,20 @@ fn signed_alpha_zero_and_nonfinite_typed_values_are_rejected_in_every_policy() {
                     "bindings[0].alpha"
                 }
                 2 => {
-                    service.target_manifest.targets[0].alpha = Some(value);
+                    service
+                        .targets
+                        .explicit_manifest_mut()
+                        .expect("explicit fixture targets")
+                        .targets[0]
+                        .alpha = Some(value);
                     "targets[0].alpha"
                 }
                 _ => {
-                    service.target_manifest.targets[0]
+                    service
+                        .targets
+                        .explicit_manifest_mut()
+                        .expect("explicit fixture targets")
+                        .targets[0]
                         .output_slice
                         .as_mut()
                         .unwrap()

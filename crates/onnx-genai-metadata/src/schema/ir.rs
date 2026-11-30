@@ -602,11 +602,9 @@ pub enum SpeculationSafety {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterServiceContract {
-    /// Authoritative, architecture-neutral bindings resolved by producer/import tooling.
-    pub target_manifest: LoraTargetManifest,
-    /// Explicit load-time tooling fallback. Runtime execution never guesses targets.
-    #[serde(default)]
-    pub discovery_fallback: AdapterDiscoveryFallback,
+    /// Authored explicit mapping or an unresolved runtime discovery request.
+    /// Only the executor's separate resolved catalogue is execution authority.
+    pub targets: AdapterTargetRequest,
     /// Request-scoped adapter-set inputs. These are immutable SSA inputs for one request.
     pub selection: AdapterSelectionContract,
     /// Generic application capability required from the runtime or execution provider.
@@ -621,9 +619,37 @@ pub struct AdapterServiceContract {
     pub planning: AdapterPlanningContract,
 }
 
+/// Native request selections do not invent workflow SSA ports.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterSelectionContract {
+    Request { max_adapters: usize },
+    WorkflowPorts(AdapterWorkflowSelectionPorts),
+}
+impl AdapterSelectionContract {
+    pub fn max_adapters(&self) -> usize {
+        match self {
+            Self::Request { max_adapters } => *max_adapters,
+            Self::WorkflowPorts(ports) => ports.max_adapters,
+        }
+    }
+    pub fn workflow_ports(&self) -> Option<&AdapterWorkflowSelectionPorts> {
+        match self {
+            Self::Request { .. } => None,
+            Self::WorkflowPorts(ports) => Some(ports),
+        }
+    }
+    pub fn workflow_ports_mut(&mut self) -> Option<&mut AdapterWorkflowSelectionPorts> {
+        match self {
+            Self::Request { .. } => None,
+            Self::WorkflowPorts(ports) => Some(ports),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AdapterSelectionContract {
+pub struct AdapterWorkflowSelectionPorts {
     /// Int64[batch,max_adapters] segment IDs in composition order.
     pub segments: String,
     /// Int64[batch] number of valid adapter IDs in each row.
@@ -836,13 +862,54 @@ pub struct AdapterProvenance {
     pub revision: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AdapterDiscoveryFallback {
-    #[default]
-    Disabled,
-    /// Tooling/load-time graph discovery may produce a resolved manifest; execution may not guess.
-    ToolingOnly,
+/// Target selection is authored intent, not proof that an executor can apply it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterTargetRequest {
+    Explicit {
+        manifest: LoraTargetManifest,
+    },
+    Discover {
+        component: String,
+        source_identity: AdapterSourceParameterIdentity,
+        source_storage: AdapterSourceParameterStorage,
+    },
+}
+impl AdapterTargetRequest {
+    pub fn explicit_manifest(&self) -> Option<&LoraTargetManifest> {
+        match self {
+            Self::Explicit { manifest } => Some(manifest),
+            Self::Discover { .. } => None,
+        }
+    }
+    pub fn explicit_manifest_mut(&mut self) -> Option<&mut LoraTargetManifest> {
+        match self {
+            Self::Explicit { manifest } => Some(manifest),
+            Self::Discover { .. } => None,
+        }
+    }
+}
+
+/// Literal source identities; no module/family/shape-based matching is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterSourceParameterIdentity {
+    ExactInitializerNames,
+    OriginalParameterNames { metadata_property: String },
+}
+
+/// Proven physical weight axes relative to the source A/B feature axes.
+/// This is an importer contract, not an inference from square/non-square shape.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterSourceParameterStorage {
+    /// Stored delta is B@A in [output_features,input_features] axes.
+    OutIn,
+    /// Stored delta is A.T@B.T in [input_features,output_features] axes.
+    InOut,
+    /// Each initializer declares exactly out_in or in_out under this property.
+    /// Mixed exported orientations need no module-name/family heuristic.
+    MetadataProperty { metadata_property: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

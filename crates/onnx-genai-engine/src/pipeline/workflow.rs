@@ -1754,6 +1754,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         }
         let prepare_adapters = (|| -> anyhow::Result<()> {
             if let Some(service) = &engine.plan.adapter_service {
+                let selection = service.selection.workflow_ports().context("portable workflow adapters require selection.kind: workflow_ports; resolve request selections on the Native decoder instead")?;
                 if !service.portable_fallback {
                     anyhow::bail!(
                         "adapter capability '{}' is unavailable in the portable workflow runtime and portable_fallback is disabled",
@@ -1764,22 +1765,22 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 // selection tensors belongs to batch row i. The runtime, not
                 // the package, associates a batch row with a request.
                 let adapter_counts = values
-                    .get(&service.selection.adapter_counts)
+                    .get(&selection.adapter_counts)
                     .with_context(|| {
                         format!(
                             "adapter service counts input '{}' is unavailable",
-                            service.selection.adapter_counts
+                            selection.adapter_counts
                         )
                     })?
                     .to_vec_i64()
                     .with_context(|| {
                         format!(
                             "adapter service counts input '{}' must be host int64",
-                            service.selection.adapter_counts
+                            selection.adapter_counts
                         )
                     })?;
                 let batch_rows = adapter_counts.len();
-                let active_rows = if let Some(active) = &service.selection.active {
+                let active_rows = if let Some(active) = &selection.active {
                     workflow_bool_rows(&values, active)?
                 } else {
                     vec![true; batch_rows]
@@ -4901,11 +4902,12 @@ impl WorkflowRuntime {
         std::collections::BTreeMap<String, onnx_genai_metadata::LiteralValue>,
     )> {
         if let Some(service) = self.plan.adapter_service.as_ref() {
+            let selection = service.selection.workflow_ports().context("workflow input binding requires selection.kind: workflow_ports; do not pass unresolved Native request selection through portable SSA inputs")?;
             let selection_names = [
-                Some(service.selection.segments.as_str()),
-                Some(service.selection.adapter_counts.as_str()),
-                Some(service.selection.scales.as_str()),
-                service.selection.active.as_deref(),
+                Some(selection.segments.as_str()),
+                Some(selection.adapter_counts.as_str()),
+                Some(selection.scales.as_str()),
+                selection.active.as_deref(),
             ];
             let supplied = selection_names
                 .into_iter()

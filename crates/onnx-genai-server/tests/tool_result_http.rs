@@ -12,6 +12,7 @@ use onnx_genai_server::{AppState, ServerConfig, app};
 use serde_json::{Value, json};
 use std::path::Path;
 use tower::ServiceExt;
+
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -50,13 +51,13 @@ fn fixture(vision: bool) -> (tempfile::TempDir, axum::Router) {
     let mut metadata: Value = serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     if vision {
         metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
-        tool_fixture::complete_tokenizer(root.path(), &metadata);
     }
     // Tool history is admitted only under an explicit package protocol. This
     // fixture supplies that contract; production must never infer one.
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] = json!([3]);
     metadata["schema_version"] = json!("v1.3");
     metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
+    tool_fixture::complete_tokenizer(root.path(), &mut metadata);
     std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
     // Assert source IDs before rendering, without inflating the tiny prompt.
     let template = "{% if messages[-1].role != 'tool' or messages[-1].tool_call_id != 'call_known' %}{{ raise_exception('tool result lost its original call ID') }}{% endif %}{% if messages[-2].tool_calls[0].id != 'call_known' %}{{ raise_exception('assistant call identity changed') }}{% endif %}{{ messages[-1].content }}";

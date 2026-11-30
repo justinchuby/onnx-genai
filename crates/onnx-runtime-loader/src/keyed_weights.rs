@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 mod gguf;
+pub use gguf::header::{GgufHeaderSource, scan_gguf_header};
 mod safetensors;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +62,44 @@ pub struct KeyedTensorView<'a> {
     pub data: &'a [u8],
 }
 
+/// Validated metadata for one SafeTensors tensor. It owns no payload bytes and
+/// does not authorize a future read from a different or changed source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedTensorMetadata {
+    pub dtype: DataType,
+    pub shape: Vec<usize>,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+/// Inspect only a SafeTensors length prefix and complete JSON header, checking
+/// all ranges against the opened source's actual total length. The caller owns
+/// and admits header parsing storage; no tensor payload is read or allocated.
+pub fn safetensors_index(
+    prefix_and_header: &[u8],
+    file_len: u64,
+) -> Result<BTreeMap<String, KeyedTensorMetadata>, LoaderError> {
+    let entries = safetensors::index(prefix_and_header, file_len).map_err(|detail| {
+        LoaderError::GraphBuild(format!(
+            "SafeTensors: {detail}; provide the complete header and actual opened-file length"
+        ))
+    })?;
+    Ok(entries
+        .into_iter()
+        .map(|(name, entry)| {
+            (
+                name,
+                KeyedTensorMetadata {
+                    dtype: entry.dtype,
+                    shape: entry.dims,
+                    offset: entry.offset,
+                    bytes: entry.len,
+                },
+            )
+        })
+        .collect())
+}
+
 /// Inspect caller-owned SafeTensors bytes without mapping or copying payloads.
 /// The caller remains responsible for its allocation and dtype capabilities.
 pub fn safetensors_views(
@@ -102,6 +141,53 @@ pub struct GgufViews<'a> {
     pub tensors: BTreeMap<String, KeyedTensorView<'a>>,
     pub adapter_metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
 }
+
+/// Header-only GGUF tensor metadata. Packed storage and logical dimensions
+/// remain distinct, using the same canonical GGML interpretation as full views.
+pub struct GgufTensorMetadata {
+    pub storage: KeyedTensorMetadata,
+    pub packed_format: Option<&'static str>,
+    pub decoded_shape: Option<Vec<usize>>,
+}
+pub struct GgufIndex<'a> {
+    pub tensors: BTreeMap<String, GgufTensorMetadata>,
+    pub adapter_metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+}
+
+/// Validate a complete caller-admitted GGUF header against the actual source
+/// length without reading, mapping, allocating or decoding any tensor payload.
+/// Borrowed metadata retains the header owner; offsets describe only this
+/// inspected source snapshot and are not future file-read permission.
+pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderError> {
+    let (entries, adapter_metadata) =
+        gguf::index_with_metadata(header, file_len).map_err(|detail| {
+            LoaderError::GraphBuild(format!(
+                "GGUF: {detail}; supply the complete header and actual opened-file length"
+            ))
+        })?;
+    Ok(GgufIndex {
+        tensors: entries
+            .into_iter()
+            .map(|(name, entry)| {
+                (
+                    name,
+                    GgufTensorMetadata {
+                        storage: KeyedTensorMetadata {
+                            dtype: entry.dtype,
+                            shape: entry.dims,
+                            offset: entry.offset,
+                            bytes: entry.len,
+                        },
+                        packed_format: entry.packed_format,
+                        decoded_shape: entry.decoded_dims,
+                    },
+                )
+            })
+            .collect(),
+        adapter_metadata,
+    })
+}
+
 pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
     let (entries, adapter_metadata) = gguf::parse_with_metadata(data).map_err(|detail| {
         LoaderError::GraphBuild(format!(
