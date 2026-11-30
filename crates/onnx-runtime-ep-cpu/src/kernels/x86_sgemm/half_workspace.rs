@@ -17,7 +17,7 @@ use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout, WorkspaceView};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use rayon::prelude::*;
 
-use super::{HalfFormat, KC, MR, NR};
+use super::{HalfFormat, KC, MR, NR, StripGrid};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::scoped_scratch::{DispatchFailure, ScratchSlots};
 
@@ -100,11 +100,9 @@ impl Plan {
             .checked_mul(k)
             .and_then(|v| v.checked_mul(MR))
             .ok_or_else(fail)?;
-        let n_panels = n.div_ceil(NR);
-        let target_tasks = workers.saturating_mul(8).max(1);
-        let panels_per_strip = n_panels.div_ceil(target_tasks).clamp(1, 16);
-        let strip_cols = panels_per_strip * NR;
-        let strip_count = n.div_ceil(strip_cols);
+        let grid = StripGrid::new(n, workers.saturating_mul(8).max(1));
+        let strip_cols = grid.columns();
+        let strip_count = grid.count();
         let (indexing, slots) = if workers == 1 {
             (SlotIndexing::Serial, 1)
         } else if strip_count < workers {
@@ -113,7 +111,7 @@ impl Plan {
             (SlotIndexing::Worker, workers)
         };
         // Keep the original fixed KC stride, including unused depth padding.
-        let panel_width = KC * panels_per_strip * NR;
+        let panel_width = KC * strip_cols;
         let panel_elements = panel_width.checked_mul(slots).ok_or_else(fail)?;
         let layout = WorkspaceLayout::new([
             Layout::array::<f32>(packed_elements).map_err(|_| fail())?,
