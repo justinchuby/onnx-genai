@@ -86,9 +86,16 @@ impl Plan {
         let blocks = column_blocks
             .checked_mul(row_blocks)
             .ok_or_else(|| fail("task grid overflows"))?;
+        // Rounded row height can leave trailing empty callbacks in the original
+        // grid. They return before taking a slot. Nonempty block IDs are the
+        // contiguous prefix below, so Task indexing needs no remapping.
+        let panel_tasks = column_blocks
+            .checked_mul(m.div_ceil(block_height))
+            .ok_or_else(|| fail("nonempty panel task count overflows"))?;
+        debug_assert!(panel_tasks <= blocks);
         let indexing = if blocks <= 1 || !parallel {
             SlotIndexing::Serial
-        } else if blocks < workers {
+        } else if panel_tasks < workers {
             SlotIndexing::Task
         } else {
             SlotIndexing::Worker
@@ -98,7 +105,7 @@ impl Plan {
         } else {
             match indexing {
                 SlotIndexing::Serial => 1,
-                SlotIndexing::Task => blocks,
+                SlotIndexing::Task => panel_tasks,
                 SlotIndexing::Worker => workers,
             }
         };
@@ -212,7 +219,7 @@ mod tests {
                             } else if !parallel || p.blocks <= 1 {
                                 1
                             } else {
-                                workers.min(p.blocks)
+                                workers.min(columns * m.div_ceil(p.block_height))
                             };
                             assert_eq!(p.slots, expected_slots);
                             assert_eq!(
@@ -233,6 +240,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_row_callbacks_do_not_reserve_panel_slots_or_change_the_task_grid() {
+        let p = Plan::new(65, 1024, 1024, 64, 8).unwrap();
+        assert_eq!((p.column_blocks, p.block_height, p.blocks), (4, 8, 64));
+        assert_eq!((p.indexing, p.slots), (SlotIndexing::Task, 36));
+        let mut nonempty = 0;
+        let mut empty = 0;
+        for block in 0..p.blocks {
+            if (block / p.column_blocks) * p.block_height >= p.m {
+                empty += 1;
+                continue;
+            }
+            assert_eq!(p.slot_index(block), block);
+            assert!(p.slot_index(block) < p.slots);
+            nonempty += 1;
+        }
+        assert_eq!((nonempty, empty), (36, 28));
+        assert_eq!(p.panel_width * p.slots * 2, 9 * 1024 * 1024);
+        let equal = Plan::new(12, 513, 257, 4, 8).unwrap();
+        assert_eq!((equal.indexing, equal.slots), (SlotIndexing::Worker, 4));
+        let serial = Plan::new(12, 513, 257, 1, 8).unwrap();
+        assert_eq!(
+            (serial.blocks, serial.indexing, serial.slots),
+            (2, SlotIndexing::Serial, 1)
+        );
+        assert!((0..serial.blocks).all(|block| serial.slot_index(block) == 0));
     }
 
     #[test]

@@ -4093,8 +4093,12 @@ The previous non-MLAS dummy execution methods are removed.
 The native layout holds `M * ceil(K/2)` i32 A pairs and bounded i16 B-panel
 slots. Serial execution uses slot zero. Parallel execution uses original block
 IDs when there are fewer tasks than workers, and actual worker IDs otherwise.
-The panel count is bounded by the smaller of the planned task count and the
-current pool width. The original fused/packed choice, parallel threshold,
+The panel count is bounded by the smaller of the nonempty original callback
+count and the current pool width. Rounded row groups can leave empty tail
+callbacks: those stay in the original task grid but return before acquiring a
+slot. For example, the 65-row, 1,024-column, 64-worker grid keeps all 64
+callbacks while reserving 36 panel slots for the nonempty prefix, rather than
+64 slots. The original fused/packed choice, parallel threshold,
 MR/NR/NC/KC blocking and task grid are preserved; quota pressure never silently
 selects a different algorithm. As before, the experimental fused-row override
 is cached lazily; the first live planning call now needs its resolved value.
