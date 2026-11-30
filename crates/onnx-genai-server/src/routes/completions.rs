@@ -7,9 +7,10 @@ pub(crate) async fn completions(
     headers: HeaderMap,
     ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
+    let handle = resolve_body_model(&state, &body).await?;
     let selected_default = crate::output_defaults::apply_completion_defaults(
         &mut body,
-        state.config.output_constraint.as_ref(),
+        handle.output_constraint.as_ref(),
     );
     let request_default = selected_default.clone();
     let result = async move {
@@ -42,7 +43,6 @@ pub(crate) async fn completions(
             sampling: Arc::clone(&first.sampling),
         });
     }
-    let handle = resolve_model(&state.registry, &first.sampling.model).await?;
     if first.suffix.is_some() && handle.fim_config.is_none() {
         return Err(ApiError::invalid_request(
             "suffix requires a model declaring FIM tokens; choose a FIM-capable package or omit suffix",
@@ -676,32 +676,50 @@ async fn stream_completions(
     Ok(ping.response(ReceiverStream::new(rx)))
 }
 
+/// Resolve once on the original object; lowering and execution hold this same
+/// loaded incarnation even if a concurrent unload/reload changes the registry.
+pub(super) async fn resolve_body_model(
+    state: &AppState,
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Arc<ModelHandle>, ApiError> {
+    let model = match body.get("model") {
+        None => "",
+        Some(serde_json::Value::String(model)) => model,
+        Some(_) => {
+            return Err(ApiError::invalid_request(
+                "model must be a string model identifier; omit it to select the default loaded model",
+            ));
+        }
+    };
+    resolve_model(&state.registry, model).await
+}
+
 pub(crate) async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, ApiError> {
-    let selected_default = state
-        .config
+    let handle = resolve_body_model(&state, &body).await?;
+    let selected_default = handle
         .output_constraint
         .as_ref()
         .and_then(|default| default.apply_chat(&mut body));
     let mut request: ChatCompletionRequest = serde_path_to_error::deserialize(serde_json::Value::Object(body))
         .map_err(|error| ApiError::invalid_request(format!("invalid chat generation parameters: {error}; check messages, tools and output constraints")).with_startup_constraint(selected_default.as_ref()))?;
     request.startup_constraint = selected_default;
-    chat_completions_prepared(state, headers, request).await
+    chat_completions_prepared(state, headers, request, handle).await
 }
 
 pub(super) async fn chat_completions_prepared(
     state: AppState,
     headers: HeaderMap,
     mut request: ChatCompletionRequest,
+    handle: Arc<ModelHandle>,
 ) -> Result<Response, ApiError> {
     let selected_default = request.startup_constraint.clone();
     let result = async move {
         validate_request(&request, &state.config)?;
         super::llama::validate_extensions(&request)?;
-        let handle = resolve_model(&state.registry, &request.model).await?;
         super::llama::validate_slot_selection(&request, &handle)?;
         request.model = handle.id.clone();
         let requested_session_id = session_id_from_headers(&headers)?;

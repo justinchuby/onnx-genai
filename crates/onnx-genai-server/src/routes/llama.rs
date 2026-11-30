@@ -169,7 +169,7 @@ pub(crate) async fn props(
     {
         params.remove("samplers");
     }
-    if let Some(default) = &state.config.output_constraint {
+    if let Some(default) = &handle.output_constraint {
         let (field, value) = default.advertised_parameter();
         properties["default_generation_settings"]["params"][field] = value;
     }

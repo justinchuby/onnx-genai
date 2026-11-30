@@ -2976,3 +2976,58 @@ schema selection, explicit overrides, native/chat null distinctions, buffered
 and SSE content, and `/props`. These links specify test behavior; only a fresh
 receipt for the tested revision establishes execution. They do not establish
 all model/template/tool combinations, installed frontend parity or GPU parity.
+
+
+## Per-model preset output defaults
+
+INI `grammar`, `grammar-file`, `j`/`json-schema` and `jf`/`json-schema-file`
+participate in the existing global/base/model/explicit-CLI cascade. Each option
+is an independent key. The pinned upstream router merges matching keys, then
+renders child arguments in `common_arg::operator<` order: grammar, grammar-file,
+JSON Schema, JSON Schema file. The last retained callback wins regardless of
+INI line order. Thus CLI grammar does not erase a model's distinct schema key;
+the schema callback still follows it. A standalone local or downloaded executable retains direct CLI argv
+order. Router catalogs use child key order; a downloaded Hub artifact is
+classified by its actual preset/executable plan before choosing either mode.
+No repository-name or model-family inference selects this policy. One opaque `StartupConstraintArgs` Clap group retains all distinct key
+owners while recording the direct winner from Clap value indices; no second
+argv parser or lossy file-path conversion is involved. `ServeArgs.source` owns
+initial source selection and incremental CLI updates: normal parsing still
+requires a source, omitted update fields preserve the captured source, and an
+explicit new primary source replaces the old primary. Cache ownership survives
+source changes; Hub and preset selection remain mutually exclusive. Incremental
+updates do not recapture environment defaults. Repeated INI keys replace earlier text before callbacks run. Retained
+files are bounded UTF-8 captures, and schemas validate at their callback; only
+the final grammar is compiled. Preset/Hub startup defers a shadowed CLI grammar
+until this final selection, before serving. Future catalog defaults retain typed
+callback plans without running them as imaginary children; a model that actually
+inherits the plan resolves it before constructing its execution owners. Thus a
+global value replaced by every named model does not reject those models.
+
+A catalog admits at most 1 MiB of unique captured constraint payload, in
+addition to its 1 MiB INI and 4096-entry limits. `[*]` cascades share immutable
+capture and validated payload backing, rather than copying it for every model.
+The aggregate cap applies to INI-sourced captures. CLI captures remain separately
+bounded to four retained option keys, each within the existing argument budget,
+and shared by child declarations. The INI cap measures grammar text / compact JSON payload, not process RSS
+or JSON AST backing; it is an explicit configuration admission limit. Independent
+entries count separately, even if they refer to the same path. Successful captures are never
+reopened during loading or requests. A failed read/schema capture installs no
+payload, so an actual model load can retry a repaired file. The selected owner retains the INI path,
+section/line, key and referenced file origin for deferred model-aware errors.
+
+Each loaded model incarnation stores its selected owner. Generation resolves
+one model handle from the original request, applies that owner's existing
+presence-sensitive native/chat lowering, and executes against that same handle.
+Responses and Messages resolve before translation and retain the handle through
+chat execution. Per-model `/props` advertises the same owner. Programmatic server
+defaults remain a fallback when a model declaration selects no constraint.
+Empty startup schema `{}` retains its authored value in `/props`. Native and
+legacy completion startup sampling treats it as any JSON value, matching the
+upstream CLI converter. Chat inheritance subsequently applies the upstream chat
+empty-object normalization and constrains an object. Internal native lowering
+uses the standard equivalent `true` schema only when that startup owner is
+actually selected; an explicit wire `{}` or `{"type":"object"}` retains the
+existing object policy. Other empty/null/response-format/tool semantics are shared with global
+defaults. Source-linked tests describe real Native dual-model buffered/SSE and
+failure/retry behavior; only revision-bound receipts establish execution.

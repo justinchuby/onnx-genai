@@ -34,6 +34,9 @@ struct SharedPresetText {
     text: Arc<str>,
     path: OnceLock<Arc<Path>>,
     repository: OnceLock<Result<crate::model_hub::HubModel, String>>,
+    constraint: OnceLock<crate::startup_constraint_arg::CapturedConstraint>,
+    capture_lock: std::sync::Mutex<()>,
+    constraint_budget: Option<Arc<std::sync::Mutex<usize>>>,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct PresetText(Arc<SharedPresetText>);
@@ -67,11 +70,62 @@ impl PresetText {
             .clone()
             .map_err(anyhow::Error::msg)
     }
+    pub(crate) fn captured(
+        text: String,
+        value: crate::startup_constraint_arg::CapturedConstraint,
+    ) -> Self {
+        let captured = Self::from_shared(text.into());
+        let _ = captured.0.constraint.set(value);
+        captured
+    }
+    fn capture_constraint(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<crate::startup_constraint_arg::CapturedConstraint> {
+        if let Some(captured) = self.0.constraint.get() {
+            return Ok(captured.clone());
+        }
+        let _held = self.0.capture_lock.lock().map_err(|_| {
+            anyhow::anyhow!("preset constraint capture lock poisoned; restart startup")
+        })?;
+        if let Some(captured) = self.0.constraint.get() {
+            return Ok(captured.clone());
+        }
+        // Failed reads/schema validation do not create an immutable payload.
+        // Retrying a repaired file is safe; successful capture is never reopened.
+        let captured =
+            crate::startup_constraint_arg::CapturedConstraint::capture(key, self.as_str())?;
+        if let Some(budget) = &self.0.constraint_budget {
+            let bytes = captured.retained_payload_bytes()?;
+            let mut used = budget.lock().map_err(|_| {
+                anyhow::anyhow!(
+                    "preset constraint payload admission lock poisoned; restart startup"
+                )
+            })?;
+            let next = used.checked_add(bytes).filter(|next| *next <= PRESET_BYTES).with_context(|| format!("preset referenced constraint payloads exceed the catalog's {PRESET_BYTES}-byte aggregate admission budget; use fewer/smaller constraints or share them through [*]"))?;
+            *used = next;
+        }
+        Ok(self.0.constraint.get_or_init(|| captured).clone())
+    }
+
+    fn with_constraint_budget(text: Arc<str>, budget: Arc<std::sync::Mutex<usize>>) -> Self {
+        Self(Arc::new(SharedPresetText {
+            text,
+            path: OnceLock::new(),
+            repository: OnceLock::new(),
+            constraint: OnceLock::new(),
+            capture_lock: std::sync::Mutex::new(()),
+            constraint_budget: Some(budget),
+        }))
+    }
     pub(crate) fn from_shared(text: Arc<str>) -> Self {
         Self(Arc::new(SharedPresetText {
             text,
             path: OnceLock::new(),
             repository: OnceLock::new(),
+            constraint: OnceLock::new(),
+            capture_lock: std::sync::Mutex::new(()),
+            constraint_budget: None,
         }))
     }
 }
@@ -96,7 +150,7 @@ impl PartialEq<&str> for PresetText {
         self.as_str() == *other
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PresetValue {
     pub(crate) value: PresetText,
     pub(crate) origin: OptionOrigin,
@@ -119,6 +173,7 @@ pub struct ModelPresetRuntime {
     pub(crate) context: Option<usize>,
     pub(crate) defaults: Option<onnx_genai_metadata::GenerationDefaults>,
     pub(crate) template: Option<TemplateSource>,
+    pub(crate) output_constraint: ModelOutputDefault,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,9 +203,78 @@ impl TemplateSource {
         }
     }
 }
+/// A future catalog fallback is not an executed child. Only a selected model
+/// may execute its retained callbacks; loaded handles always retain an owner.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum ModelOutputDefault {
+    #[default]
+    Absent,
+    CatalogCallbacks(PresetOptions),
+    Selected(crate::OutputConstraintDefault),
+}
+impl ModelOutputDefault {
+    pub(crate) fn resolve(&self) -> anyhow::Result<Option<crate::OutputConstraintDefault>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Selected(owner) => Ok(Some(owner.clone())),
+            Self::CatalogCallbacks(options) => resolve_output_callbacks(options),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum OutputResolutionStage<'a> {
+    Model,
+    Catalog,
+    Direct(Option<&'a crate::startup_constraint_arg::CapturedConstraint>),
+}
+const OUTPUT_KEYS: [&str; 4] = ["grammar", "grammar-file", "json-schema", "json-schema-file"];
+fn resolve_output_callbacks(
+    options: &PresetOptions,
+) -> anyhow::Result<Option<crate::OutputConstraintDefault>> {
+    let mut selected = None;
+    for key in OUTPUT_KEYS {
+        if let Some(value) = options.get(key) {
+            let captured = value
+                .value
+                .capture_constraint(key)
+                .with_context(|| format!("capture preset {key} from {:?}", value.origin))?;
+            selected = Some((key, value, captured));
+        }
+    }
+    selected
+        .map(|(key, value, captured)| {
+            captured
+                .resolve()
+                .map(|owner| owner.with_preset_origin(key, value.origin.clone()))
+                .with_context(|| format!("resolve selected preset {key} from {:?}", value.origin))
+        })
+        .transpose()
+}
 impl ModelPresetRuntime {
     pub(crate) fn resolve(options: &PresetOptions) -> anyhow::Result<Self> {
-        Self::resolve_values(options).with_context(|| {
+        Self::resolve_at(options, OutputResolutionStage::Model)
+    }
+    pub(crate) fn resolve_direct(
+        options: &PresetOptions,
+        selected: Option<&crate::startup_constraint_arg::CapturedConstraint>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            selected.is_some()
+                || !options
+                    .keys()
+                    .any(|key| OUTPUT_KEYS.contains(&key.as_str())),
+            "direct output options need their ordered captured CLI selection; build ServeInvocation from actual Clap matches"
+        );
+        Self::resolve_at(options, OutputResolutionStage::Direct(selected))
+    }
+    pub(crate) fn catalog_defaults(options: &PresetOptions) -> anyhow::Result<Self> {
+        Self::resolve_at(options, OutputResolutionStage::Catalog)
+    }
+    fn resolve_at(
+        options: &PresetOptions,
+        stage: OutputResolutionStage<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::resolve_values(options, stage).with_context(|| {
             let sources = options
                 .iter()
                 .map(|(key, value)| format!("{key}: {:?}", value.origin))
@@ -159,7 +283,10 @@ impl ModelPresetRuntime {
             format!("resolve startup model options from [{sources}]")
         })
     }
-    fn resolve_values(options: &PresetOptions) -> anyhow::Result<Self> {
+    fn resolve_values(
+        options: &PresetOptions,
+        stage: OutputResolutionStage<'_>,
+    ) -> anyhow::Result<Self> {
         let get = |key: &str| options.get(key).map(|v| v.value.as_str());
         let backend = get("backend")
             .map(crate::runtime_args::parse_decode_backend)
@@ -229,7 +356,32 @@ impl ModelPresetRuntime {
                     .get("chat-template")
                     .map(|value| TemplateSource::Inline(value.value.clone()))
             });
+        // common_arg::operator< compares args[0]. The child renders these
+        // independent keys in this exact order, regardless of INI line order.
+        let output_constraint = match stage {
+            OutputResolutionStage::Direct(selected) => selected
+                .map(|captured| captured.resolve())
+                .transpose()?
+                .map(ModelOutputDefault::Selected)
+                .unwrap_or_default(),
+            OutputResolutionStage::Model => resolve_output_callbacks(options)?
+                .map(ModelOutputDefault::Selected)
+                .unwrap_or_default(),
+            OutputResolutionStage::Catalog => {
+                let callbacks = options
+                    .iter()
+                    .filter(|(key, _)| OUTPUT_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<PresetOptions>();
+                if callbacks.is_empty() {
+                    ModelOutputDefault::Absent
+                } else {
+                    ModelOutputDefault::CatalogCallbacks(callbacks)
+                }
+            }
+        };
         Ok(Self {
+            output_constraint,
             warmup: false,
             origins: options
                 .iter()
@@ -262,6 +414,10 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
         "top-p" | "LLAMA_ARG_TOP_P" => "top-p",
         "chat-template" | "LLAMA_ARG_CHAT_TEMPLATE" => "chat-template",
         "chat-template-file" | "LLAMA_ARG_CHAT_TEMPLATE_FILE" => "chat-template-file",
+        "grammar" => "grammar",
+        "grammar-file" => "grammar-file",
+        "j" | "json-schema" => "json-schema",
+        "jf" | "json-schema-file" => "json-schema-file",
         "jinja" | "no-jinja" | "LLAMA_ARG_JINJA" => "jinja",
         "dedup-cache-models" => "dedup-cache-models",
         _ => anyhow::bail!(
@@ -325,6 +481,7 @@ impl ModelPresets {
             )
         })?;
         let source_path: Arc<Path> = Arc::from(path);
+        let constraint_budget = Arc::new(std::sync::Mutex::new(0usize));
         let mut global = PresetOptions::new();
         let mut models = BTreeMap::<String, PresetOptions>::new();
         let mut section = "default".to_owned();
@@ -431,18 +588,14 @@ impl ModelPresets {
                     line,
                 }
             };
+            let value =
+                PresetText::with_constraint_budget(value.into(), Arc::clone(&constraint_budget));
             let values = if section == "*" {
                 &mut global
             } else {
                 models.entry(section.clone()).or_default()
             };
-            values.insert(
-                key.into(),
-                PresetValue {
-                    value: value.into(),
-                    origin,
-                },
-            );
+            values.insert(key.into(), PresetValue { value, origin });
         }
         let mut canonical = BTreeMap::new();
         for (name, options) in models {
@@ -506,6 +659,283 @@ impl ModelPresets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preset_four_output_keys_preserve_all_cross_layer_child_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for word in ["global", "model", "cli"] {
+            let grammar = format!("root ::= \"{word}\"");
+            let schema = format!(r#"{{"const":"{word}"}}"#);
+            let gf = dir.path().join(format!("{word}.gbnf"));
+            let jf = dir.path().join(format!("{word}.json"));
+            std::fs::write(&gf, &grammar).unwrap();
+            std::fs::write(&jf, &schema).unwrap();
+            rows.push([
+                (grammar.clone(), ("grammar", serde_json::json!(grammar))),
+                (
+                    gf.display().to_string(),
+                    ("grammar", serde_json::json!(grammar)),
+                ),
+                (schema, ("json_schema", serde_json::json!({"const":word}))),
+                (
+                    jf.display().to_string(),
+                    ("json_schema", serde_json::json!({"const":word})),
+                ),
+            ]);
+        }
+        let keys = ["grammar", "grammar-file", "json-schema", "json-schema-file"];
+        for left in 0..4 {
+            for right in 0..4 {
+                let ini = format!(
+                    "[*]\n{}={}\n[A]\n{}={}\n",
+                    keys[left], rows[0][left].0, keys[right], rows[1][right].0
+                );
+                let parsed =
+                    ModelPresets::parse(Path::new("ordering.ini"), ini.as_bytes()).unwrap();
+                let output =
+                    ModelPresetRuntime::resolve(&parsed.layered("A", &Default::default()).unwrap())
+                        .unwrap()
+                        .output_constraint
+                        .resolve()
+                        .unwrap()
+                        .unwrap();
+                let expected = if right >= left {
+                    &rows[1][right].1
+                } else {
+                    &rows[0][left].1
+                };
+                assert_eq!(
+                    &output.advertised_parameter(),
+                    expected,
+                    "global{left}/section{right}"
+                );
+                let mut cli = PresetOptions::new();
+                cli.insert(
+                    keys[left].into(),
+                    PresetValue {
+                        value: rows[2][left].0.clone().into(),
+                        origin: OptionOrigin::CommandLine,
+                    },
+                );
+                let output = ModelPresetRuntime::resolve(&parsed.layered("A", &cli).unwrap())
+                    .unwrap()
+                    .output_constraint
+                    .resolve()
+                    .unwrap()
+                    .unwrap();
+                let expected = if left >= right {
+                    &rows[2][left].1
+                } else {
+                    &rows[1][right].1
+                };
+                assert_eq!(
+                    &output.advertised_parameter(),
+                    expected,
+                    "CLI{left}/section{right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preset_shared_constraints_charge_catalog_payload_once_and_reject_total_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.gbnf");
+        // Most bytes are valid whitespace, so this tests actual retained source
+        // payload rather than relying on a compiler expansion estimate.
+        std::fs::write(
+            &file,
+            format!("root ::= \"world\"{}", " ".repeat(PRESET_BYTES / 2)),
+        )
+        .unwrap();
+        let text = format!("[*]\ngrammar-file={}\n[A]\n[B]\n[C]\n", file.display());
+        let preset = ModelPresets::parse(Path::new("shared.ini"), text.as_bytes()).unwrap();
+        let mut owners = Vec::new();
+        for name in ["A", "B", "C"] {
+            owners.push(
+                ModelPresetRuntime::resolve(&preset.layered(name, &Default::default()).unwrap())
+                    .unwrap()
+                    .output_constraint
+                    .resolve()
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            owners[0].advertised_parameter(),
+            owners[2].advertised_parameter()
+        );
+        let shared = preset.global["grammar-file"]
+            .value
+            .0
+            .constraint_budget
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            *shared.lock().unwrap(),
+            std::fs::metadata(&file).unwrap().len() as usize
+        );
+        let text = format!(
+            "[A]\ngrammar-file={}\n[B]\ngrammar-file={}\n",
+            file.display(),
+            file.display()
+        );
+        let preset = ModelPresets::parse(Path::new("expanded.ini"), text.as_bytes()).unwrap();
+        ModelPresetRuntime::resolve(&preset.layered("A", &Default::default()).unwrap()).unwrap();
+        let error = ModelPresetRuntime::resolve(&preset.layered("B", &Default::default()).unwrap())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("aggregate admission budget"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn preset_output_constraints_follow_child_key_order_and_same_key_cli_overlay() {
+        let preset = ModelPresets::parse(
+            Path::new("policy.ini"),
+            br#"[*]
+json-schema={"const":"global"}
+[A]
+grammar=root ::= ?
+json-schema={"const":"model"}
+"#,
+        )
+        .unwrap();
+        let mut invocation = PresetOptions::new();
+        invocation.insert(
+            "grammar".into(),
+            PresetValue {
+                value: "root ::= ?".into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        );
+        let resolved =
+            ModelPresetRuntime::resolve(&preset.layered("A", &invocation).unwrap()).unwrap();
+        assert_eq!(
+            resolved
+                .output_constraint
+                .resolve()
+                .unwrap()
+                .unwrap()
+                .advertised_parameter(),
+            ("json_schema", serde_json::json!({"const":"model"}))
+        );
+        invocation.insert(
+            "json-schema".into(),
+            PresetValue {
+                value: r#"{"const":"cli"}"#.into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        );
+        let resolved =
+            ModelPresetRuntime::resolve(&preset.layered("A", &invocation).unwrap()).unwrap();
+        assert_eq!(
+            resolved
+                .output_constraint
+                .resolve()
+                .unwrap()
+                .unwrap()
+                .advertised_parameter()
+                .1,
+            serde_json::json!({"const":"cli"})
+        );
+    }
+
+    #[test]
+    fn preset_constraint_files_are_captured_once_with_origin_and_bounded_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let grammar = dir.path().join("model.lark");
+        std::fs::write(&grammar, "%llguidance\nstart: ?").unwrap();
+        let text = format!("[A]\ngrammar-file={}\n", grammar.display());
+        let parsed = ModelPresets::parse(Path::new("trusted-policy.ini"), text.as_bytes()).unwrap();
+        let options = parsed.layered("A", &PresetOptions::new()).unwrap();
+        let first = ModelPresetRuntime::resolve(&options)
+            .unwrap()
+            .output_constraint
+            .resolve()
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&grammar).unwrap();
+        let second = ModelPresetRuntime::resolve(&options)
+            .unwrap()
+            .output_constraint
+            .resolve()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, second);
+        let origin = second.error_context();
+        assert!(
+            origin.contains("trusted-policy.ini")
+                && origin.contains("model.lark")
+                && origin.contains("Section"),
+            "{origin}"
+        );
+        for (name, bytes, expected) in [
+            ("bad.json", b"{?".as_slice(), "JSON"),
+            ("bad-utf8.json", &[255][..], "UTF-8"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let text = format!("[A]\njson-schema-file={}\n", path.display());
+            let preset = ModelPresets::parse(Path::new("errors.ini"), text.as_bytes()).unwrap();
+            let options = preset.layered("A", &Default::default()).unwrap();
+            let error = ModelPresetRuntime::resolve(&options).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected)
+                    && message.contains(name)
+                    && message.contains("errors.ini"),
+                "{message}"
+            );
+            std::fs::write(&path, "{}").unwrap();
+            let repaired = ModelPresetRuntime::resolve(&options).unwrap();
+            assert_eq!(
+                repaired
+                    .output_constraint
+                    .resolve()
+                    .unwrap()
+                    .unwrap()
+                    .advertised_parameter(),
+                ("json_schema", serde_json::json!({}))
+            );
+        }
+        let text = format!(
+            "[A]\ngrammar-file={}\njson-schema={{}}\n",
+            grammar.display()
+        );
+        let preset = ModelPresets::parse(Path::new("missing.ini"), text.as_bytes()).unwrap();
+        let error = ModelPresetRuntime::resolve(&preset.layered("A", &Default::default()).unwrap())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("model.lark"));
+    }
+
+    #[test]
+    fn preset_replaced_keys_are_not_callbacks_but_retained_schema_keys_validate() {
+        let preset = ModelPresets::parse(
+            Path::new("keys.ini"),
+            b"[A]\njson-schema={?\njson-schema={}\n",
+        )
+        .unwrap();
+        assert!(
+            ModelPresetRuntime::resolve(&preset.layered("A", &Default::default()).unwrap()).is_ok()
+        );
+        let preset = ModelPresets::parse(
+            Path::new("keys.ini"),
+            b"[A]\njson-schema={?\njson-schema-file=missing.json\n",
+        )
+        .unwrap();
+        let message = format!(
+            "{:#}",
+            ModelPresetRuntime::resolve(&preset.layered("A", &Default::default()).unwrap())
+                .unwrap_err()
+        );
+        assert!(
+            message.contains("JSON Schema") && !message.contains("cannot open"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn global_template_layers_share_backing_across_lazy_catalog_entries() {
         let text = "x".repeat(PRESET_BYTES / 2);

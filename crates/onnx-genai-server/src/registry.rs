@@ -44,6 +44,7 @@ pub(crate) struct ModelHandle {
     pub(crate) id: String,
     /// Source admitted for this loaded incarnation, independent of its alias.
     pub(crate) model_path: Arc<std::path::Path>,
+    pub(crate) output_constraint: Option<crate::OutputConstraintDefault>,
     pub(crate) engine: EngineDriver,
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) chat_template: Option<Arc<ChatTemplate>>,
@@ -123,6 +124,7 @@ impl ModelHandle {
         Self {
             id,
             model_path,
+            output_constraint: None,
             engine,
             tokenizer,
             chat_template,
@@ -1891,6 +1893,7 @@ mod tests {
         last_request_at: u64,
     ) -> Arc<ModelHandle> {
         Arc::new(ModelHandle {
+            output_constraint: None,
             id: id.to_string(),
             model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-llm")

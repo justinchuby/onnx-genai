@@ -262,9 +262,6 @@
         "deferred_native_http",
         "deferred_native_refusal",
         "tool_history_content_schema",
-        "hosted_policy_budget",
-        "hosted_policy_http_budget",
-        "hosted_policy_http_live",
         "anthropic_timings_buffered_adapter",
         "anthropic_timings_sse_adapter",
         "anthropic_timings_buffered_http",
@@ -277,7 +274,16 @@
         "responses_tool_timings_http",
         "responses_timing_live_cancel",
         "anthropic_timing_live_cancel",
-        "protocol_tool_timing_sender"
+        "protocol_tool_timing_sender",
+        "preset_output_child_order",
+        "preset_output_payload_admission",
+        "preset_output_file_owner",
+        "preset_output_callback_validation",
+        "preset_output_cli_shadowing",
+        "preset_output_native_protocols",
+        "hosted_policy_budget",
+        "hosted_policy_http_budget",
+        "hosted_policy_http_live"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
@@ -396,6 +402,28 @@
         "audio_native_budget_http",
         "audio_native_stream_http",
         "audio_native_template_stream_http",
+        "anthropic_timings_buffered_http",
+        "anthropic_timings_sse_http",
+        "protocol_timing_publication",
+        "responses_sse_timings_http",
+        "anthropic_tool_timings_http",
+        "responses_tool_timings_http",
+        "responses_timing_live_cancel",
+        "anthropic_timing_live_cancel",
+        "protocol_tool_timing_sender",
+        "preset_output_child_order",
+        "preset_output_payload_admission",
+        "preset_output_file_owner",
+        "preset_output_callback_validation",
+        "preset_output_cli_shadowing",
+        "preset_output_native_protocols",
+        "preset_output_catalog_callback_lifecycle",
+        "preset_output_opaque_cli_file_owner",
+        "preset_output_cli_child_capture",
+        "preset_output_cli_child_native_reorder",
+        "preset_output_shared_origin_payload",
+        "preset_output_cli_update_owner",
+        "preset_output_hub_artifact_order",
         "hosted_policy_computed_media",
         "hosted_policy_budget",
         "hosted_policy_prefix_admission",
@@ -425,15 +453,8 @@
         "generic_metrics_missing_receipt_phase",
         "generic_metrics_no_generation_chain",
         "generic_metrics_actual_http",
-        "anthropic_timings_buffered_http",
-        "anthropic_timings_sse_http",
-        "protocol_timing_publication",
-        "responses_sse_timings_http",
-        "anthropic_tool_timings_http",
-        "responses_tool_timings_http",
-        "responses_timing_live_cancel",
-        "anthropic_timing_live_cancel",
-        "protocol_tool_timing_sender",
+        "preset_output_empty_schema_native_http",
+        "preset_output_empty_schema_lowering",
         "ngram_map_cli_config",
         "ngram_map_http_cancel",
         "ngram_map_http_owners",
@@ -5396,6 +5417,605 @@
         "browserErrors"
       ]
     },
+    "replay_reader_body_lifetime": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::completed_copy_tasks_do_not_refund_unread_http_bodies",
+      "execution_contract": "Real replay byte bodies and Bytes clones; no inference/model claim",
+      "assertions": "Completed copying tasks retain local/global permits through unread bodies and last zero-copy frame clone; exact bytes and final refunds are checked.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_global_pressure": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::evicted_reader_owners_bound_global_retention_and_refuse_before_route_work",
+      "execution_contract": "Real replay middleware/router with slow readers; no inference/model claim",
+      "assertions": "Readers of evicted completed streams consume shared capacity; pressure returns 429 before route work, disconnect releases retained owner, and healthy retry preserves bytes.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_offset_refund": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::rejected_offsets_refund_both_reader_limits",
+      "execution_contract": "Real replay reader admission and lost byte offsets; no inference/model claim",
+      "assertions": "Rejected truncated offsets refund conversation and shared reader permits.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_capacity_config": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::replay_reader_capacity_rejects_semaphore_overflow_before_construction",
+      "execution_contract": "Actual replay constructor and capacity calculation; no runtime generation claim",
+      "assertions": "Unrepresentable shared reader counts reject actionably before constructing a semaphore.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_refused_replacement": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/replay.rs",
+      "target": "lib",
+      "test": "replay::tests::reader_pressure_does_not_cancel_the_existing_active_producer",
+      "execution_contract": "Real replay middleware with a live source byte channel; no inference/model claim",
+      "assertions": "Exhausted global reader capacity rejects same-ID POST before route work while preserving the original producer channel, replay entry and exact retained payload.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "replay_reader_server_configuration": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/state.rs",
+      "target": "lib",
+      "test": "state::replay_configuration_tests::replay_reader_limit_is_validated_with_server_configuration",
+      "execution_contract": "Actual ServerConfig validation; no inference/model claim",
+      "assertions": "An unrepresentable global replay reader limit fails configuration validation with the named field and actionable correction.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_buffered_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_buffered_timings_preserve_real_source_fields_and_unset_absence",
+      "execution_contract": "Adapter unit definition only; fixed upstream b12855 9a278b02b83d476d7c9758c8c91e32392f896e66; fresh exact-revision execution required.",
+      "assertions": "Messages copies every actual source timing field verbatim, omits unset/null measurements and leaves Responses unchanged.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_sse_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_sse_timings_use_only_committed_final_sample_and_never_message_stop",
+      "execution_contract": "Adapter unit definition only; no synthetic values constitute runtime measurement evidence.",
+      "assertions": "Only committed finish statistics reach message_delta; partial-only/unset timings remain absent; message_stop is exactly its type and never carries timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_buffered_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "anthropic_buffered_copies_actual_native_and_reference_generation_timings",
+      "execution_contract": "Real Native CPU and explicit ORT router test definition; source-only until a fresh receipt executes this revision.",
+      "assertions": "Real transformer/KV and authored deterministic head produce three visible world tokens; measured prompt/cache/prediction counts match usage and durations are finite actual samples.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timings_sse_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_partial_blocks",
+      "execution_contract": "Real Native CPU and explicit ORT router test definition; ordinary and per-token-stat streams; fresh runtime receipt still required.",
+      "assertions": "Final message_delta has actual measured timings and correct usage/content, while message_stop and partial/content/start events contain no timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "protocol_timing_publication": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/sse.rs",
+      "target": "lib",
+      "test": "sse::measured_delta_tests::measured_deltas_publish_immediately_with_only_the_last_actual_chunk_measured",
+      "execution_contract": "Unit sender definition; no model inference or synthetic sample is runtime evidence.",
+      "assertions": "Actual reasoning/text batches publish immediately, only the final actual chunk carries its sample, unset stays absent and no delta never creates a timing-only frame.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_sse_timings_adapter": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::responses_sse_timings_belong_to_last_actual_partial_and_completed_event_data",
+      "execution_contract": "Adapter definition against fixed 9a278b02 server-task.cpp; fresh exact-revision execution required.",
+      "assertions": "Partial stats appear only on the last actual event; completed stats stay at event data top level, never in response; unset/null/partial-only data do not fabricate terminal statistics.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_sse_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
+      "target": "test:protocol_timings_http",
+      "test": "responses_sse_copies_real_native_and_reference_timings_at_event_data_only",
+      "execution_contract": "Real Native CPU and explicit ORT HTTP definition, ordinary/per-token and buffered/SSE; runtime receipt pending.",
+      "assertions": "Three authored visible tokens produce measured counts1/2/3 on real text deltas, actual final statistics and proper finite-budget terminal; buffered response and nested response never gain timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_single_token_channel_timings": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_one_selected_token_measures_only_the_last_reasoning_and_text_delta",
+      "execution_contract": "Real Native transformer/KV fixture with one authored combined reasoning/text token then EOS; fresh execution required.",
+      "assertions": "One selected token emits reasoning then text; only the last real text event carries its predicted_n1 sample; actual completed timings count2 and no EOS-only/timing-only event appears.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_tool_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
+      "assertions": "Actual buffered and final message_delta measurements match usage for one/two committed calls; message_stop and partial blocks stay unmeasured.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_tool_timings_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_required_and_auto_tools_preserve_typed_lifecycle",
+      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
+      "assertions": "Actual tool batch sample is on the last arguments delta, terminal sample is on completed data top level, and buffered/nested response remain without timings.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "responses_timing_live_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_responses_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
+      "assertions": "First real reasoning delta already carries actual positive selected count while worker remains live; cancellation emits no success terminal, releases ownership and permits same-worker retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "anthropic_timing_live_cancel": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
+      "target": "test:alternate_lifecycle",
+      "test": "native_anthropic_live_cancel_releases_worker_without_success_terminal",
+      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
+      "assertions": "Timed source deltas remain promptly observable, but cancelled Messages emits no final message_delta/message_stop success or fabricated terminal timings and permits healthy retry.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "protocol_tool_timing_sender": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/completions.rs",
+      "target": "lib",
+      "test": "routes::completions::measured_tool_delivery_tests::committed_tool_delivery_preserves_final_measurement_and_unset_absence",
+      "execution_contract": "Unit committed tool sender definition; synthetic measurements are not runtime evidence.",
+      "assertions": "Tool final chunk always retains the actual optional measurement; only requested final actual arguments delta carries a partial batch sample, prefix/name chunks stay unmeasured and absent source remains absent.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "startup_constraint_cli": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_output_constraint_last_option_wins_and_validates",
+      "execution_contract": "CLI parser/configuration only",
+      "assertions": "All sixteen ordered pairs of the four options, including repeats of the same flag, select the last value through the real server configuration builder; malformed schema rejects before bind.",
+      "source_markers": [
+        "startup_output_constraint_last_option_wins_and_validates"
+      ]
+    },
+    "startup_constraint_files": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_files_are_bounded_utf8_and_report_paths",
+      "execution_contract": "Bounded local file loading; no model execution",
+      "assertions": "Readable schema file succeeds; malformed grammar/schema, missing/non-UTF8/oversized files report the flag and source path.",
+      "source_markers": [
+        "startup_constraint_files_are_bounded_utf8_and_report_paths"
+      ]
+    },
+    "startup_constraint_short_file": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_schema_file_short_option_is_normalized_before_clap",
+      "execution_contract": "CLI argument normalization only",
+      "assertions": "Upstream -jf spelling resolves to --json-schema-file before clap parsing.",
+      "source_markers": [
+        "startup_schema_file_short_option_is_normalized_before_clap"
+      ]
+    },
+    "startup_constraint_invalid": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_constraints_reject_impossible_or_malformed_documents",
+      "execution_contract": "Startup constraint compiler validation; no model execution",
+      "assertions": "Impossible/malformed schema and malformed GBNF reject actionably.",
+      "source_markers": [
+        "startup_constraints_reject_impossible_or_malformed_documents"
+      ]
+    },
+    "startup_constraint_schema_precedence": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_schema_obeys_explicit_request_and_tool_precedence",
+      "execution_contract": "Raw request lowering; no model execution",
+      "assertions": "Schema fallback preserves explicit response_format presence, nonempty grammar/schema and active tools; tool_choice:none permits fallback.",
+      "source_markers": [
+        "startup_schema_obeys_explicit_request_and_tool_precedence"
+      ]
+    },
+    "startup_constraint_user_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_user_grammar_survives_empty_grammar_and_plain_text_requests",
+      "execution_contract": "Raw request lowering; no model execution",
+      "assertions": "User grammar survives empty grammar and text/null response formats; malformed request values remain visible to validation.",
+      "source_markers": [
+        "startup_user_grammar_survives_empty_grammar_and_plain_text_requests"
+      ]
+    },
+    "startup_constraint_native_empty": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::native_empty_grammar_retains_startup_constraint_and_ignores_request_schema",
+      "execution_contract": "Native parameter selection only; no model execution",
+      "assertions": "Empty native grammar preserves startup grammar/schema and takes precedence over a request schema.",
+      "source_markers": [
+        "native_empty_grammar_retains_startup_constraint_and_ignores_request_schema"
+      ]
+    },
+    "startup_constraint_native_null": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_null_schema_selects_any_object_even_without_a_default",
+      "execution_contract": "Native parameter selection only; no model execution",
+      "assertions": "Explicit native null schema selects any JSON object, with and without an operator default.",
+      "source_markers": [
+        "startup_native_null_schema_selects_any_object_even_without_a_default"
+      ]
+    },
+    "startup_constraint_transports": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::startup_schema_flows_through_protocol_translation_and_text_overrides_it",
+      "execution_contract": "Responses/Anthropic request translation; no model execution",
+      "assertions": "Translated requests inherit schema while Responses text.format:text opts out.",
+      "source_markers": [
+        "startup_schema_flows_through_protocol_translation_and_text_overrides_it"
+      ]
+    },
+    "startup_constraint_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::llama_compat::startup_schema_constrains_real_generation_and_explicit_requests_override_it",
+      "execution_contract": "Real tiny ONNX fixture through the default Native backend and in-process HTTP; a matching fresh revision-bound execution receipt is required",
+      "assertions": "Five protocols exercise startup schema, explicit schema override, native-versus-chat null semantics and byte-exact SSE under opposing logits; raw grammar presence wins over even an impossible schema with and without operator defaults; props reports the resolved schema.",
+      "source_markers": [
+        "startup_schema_constrains_real_generation_and_explicit_requests_override_it"
+      ]
+    },
+    "startup_constraint_native_presence": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_grammar_presence_ignores_schema_with_and_without_defaults",
+      "execution_contract": "Native request lowering only; no model execution",
+      "assertions": "Grammar field presence ignores the competing schema for empty/null/nonempty grammar, with and without an operator default; empty grammar inherits the operator constraint.",
+      "source_markers": [
+        "startup_native_grammar_presence_ignores_schema_with_and_without_defaults"
+      ]
+    },
+    "startup_constraint_captured_files": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_file_payload_is_captured_at_parse_without_reopening",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Parsed file content is immutable after modification/deletion; server configuration never reopens a captured file.",
+      "source_markers": [
+        "startup_constraint_file_payload_is_captured_at_parse_without_reopening"
+      ]
+    },
+    "startup_constraint_non_utf8_paths": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_constraint_file_parser_preserves_non_utf8_paths",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Unix non-UTF8 argument bytes reach the contextual file reader rather than being rejected as UTF-8 CLI arguments. Linux additionally loads a real non-UTF8-named file; that successful-file branch requires Linux execution and is not established by macOS results.",
+      "source_markers": [
+        "startup_constraint_file_parser_preserves_non_utf8_paths"
+      ]
+    },
+    "startup_constraint_eager_occurrences": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_invalid_occurrences_fail_before_later_overrides_in_every_position",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Each JSON Schema occurrence is compiled and each file is read before later overrides, including early, middle and final invalid values.",
+      "source_markers": [
+        "startup_invalid_occurrences_fail_before_later_overrides_in_every_position"
+      ]
+    },
+    "startup_constraint_grammar_callback": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Malformed captured GBNF may be replaced by a later valid option; only the final selected grammar compiles, with retained source path.",
+      "source_markers": [
+        "startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is"
+      ]
+    },
+    "startup_constraint_native_format": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_native_response_format_does_not_override_selected_operator_constraint",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Raw response_format cannot replace a selected native startup constraint; without an operator default the existing extension remains available.",
+      "source_markers": [
+        "startup_native_response_format_does_not_override_selected_operator_constraint"
+      ]
+    },
+    "startup_constraint_trusted_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_default_owner_cannot_be_supplied_by_request_json",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Client JSON cannot forge internal selected-constraint ownership or its source origin.",
+      "source_markers": [
+        "startup_default_owner_cannot_be_supplied_by_request_json"
+      ]
+    },
+    "startup_constraint_error_context": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/routes/mod.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "routes::overload_tests::startup_constraint_context_preserves_error_class_and_retry_once",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Selected startup context is appended once while status, error class and retry information remain unchanged.",
+      "source_markers": [
+        "startup_constraint_context_preserves_error_class_and_retry_once"
+      ]
+    },
+    "startup_constraint_deferred_origin": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::llama_compat::startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry",
+      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
+      "assertions": "Actual Native CPU requests on five protocols retain deleted-file origin for deferred grammar failure before SSE; explicit valid overrides retry successfully.",
+      "source_markers": [
+        "startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry"
+      ]
+    },
+    "preset_output_child_order": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_preset.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "model_preset::tests::preset_four_output_keys_preserve_all_cross_layer_child_orders",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "All sixteen global/section pairs and sixteen CLI/section pairs preserve exact child key order and same-key precedence.",
+      "source_markers": []
+    },
+    "preset_output_payload_admission": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_preset.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "model_preset::tests::preset_shared_constraints_charge_catalog_payload_once_and_reject_total_expansion",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "Global captures share one source/compiled payload across models; independent entries cannot exceed aggregate catalog admission.",
+      "source_markers": []
+    },
+    "preset_output_file_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_preset.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "model_preset::tests::preset_constraint_files_are_captured_once_with_origin_and_bounded_errors",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "Successful capture survives removal with INI/reference origin; malformed schema and invalid UTF-8 include the actual path and can retry after repair when no successful payload was installed.",
+      "source_markers": []
+    },
+    "preset_output_callback_validation": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/model_preset.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "model_preset::tests::preset_replaced_keys_are_not_callbacks_but_retained_schema_keys_validate",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "Replaced same-key INI values do not execute callbacks; every retained schema callback validates before later-key selection.",
+      "source_markers": []
+    },
+    "preset_output_cli_shadowing": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_cli_shadowed_bad_grammar_uses_child_schema_but_final_bad_winner_refuses",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "Real CLI startup defers shadowed grammar compilation until model cascade, while a final invalid grammar rejects before serving.",
+      "source_markers": []
+    },
+    "preset_output_native_protocols": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::llama_compat::preset_output_defaults_isolate_real_native_models_and_protocol_presence",
+      "execution_contract": "Source definition only; fresh exact-revision discovery and execution receipt required. No browser/GPU/composed-source claim.",
+      "assertions": "Two actual Native model owners retain independent defaults through raw/completion/chat/Responses/Messages buffered and SSE, explicit overrides, empty grammar, failed override/retry, invalid model fields and per-model props.",
+      "source_markers": []
+    },
+    "preset_output_catalog_callback_lifecycle": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_unselected_catalog_callbacks_allow_named_overrides_and_reject_real_inheritors",
+      "execution_contract": "Source definition; actual Native model load, no network/browser/GPU claim; fresh receipt required.",
+      "assertions": "Bad global schema/file shadowed by a named same-key value permits startup; a real inheritor rejects before publishing its handle, retries after file repair or explicit inline-policy replacement, and preserves the original loaded model owner.",
+      "source_markers": []
+    },
+    "preset_output_opaque_cli_file_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_cli_file_callback_plan_keeps_captured_payload_after_path_removal",
+      "execution_contract": "Actual Clap capture and preset policy resolution; source definition until exact-revision receipt.",
+      "assertions": "Grammar/schema file values remain typed captured owners in the callback plan with no string path round-trip; deletion after parsing does not trigger reopening and selected origin retains the actual file.",
+      "source_markers": []
+    },
+    "preset_output_cli_child_capture": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_cli_distinct_callback_keys_keep_child_order_and_direct_last_winner",
+      "execution_contract": "Source definition; fresh exact-revision positive discovery/execution required.",
+      "assertions": "All sixteen actual Clap pairs retain distinct typed callback owners for preset child sorting while direct server configuration follows the last argv occurrence.",
+      "source_markers": []
+    },
+    "preset_output_cli_child_native_reorder": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_cli_schema_then_bad_grammar_differs_from_direct_startup",
+      "execution_contract": "Source definition; fresh exact-revision positive discovery/execution required.",
+      "assertions": "An actual Native preset child uses sorted schema after bad grammar; a standalone Native source uses the last argv grammar and emits its real admitted token, rather than being overwritten by a retained earlier schema key. A readable malformed grammar file shadowed by later valid direct grammar emits the actual constrained world token; a final malformed file rejects with its captured path before serving.",
+      "source_markers": []
+    },
+    "preset_output_shared_origin_payload": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/output_defaults.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "output_defaults::tests::startup_default_model_origins_share_payload_backing",
+      "execution_contract": "Source definition; fresh exact-revision positive discovery/execution required.",
+      "assertions": "Different trusted per-model origin wrappers retain exact same Arc grammar/schema payload backing instead of duplicating its text/value.",
+      "source_markers": []
+    },
+    "preset_output_cli_update_owner": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "cli::tests::preset_cli_update_preserves_absent_callbacks_and_tracks_new_direct_winner",
+      "execution_contract": "Actual Clap Parser try_update_from through flattened ServeArgs; fresh revision receipt required.",
+      "assertions": "Updating only parallel preserves captured source and all four callback owners, including deleted captured files; a new grammar changes the direct winner while retaining distinct keys for child sorting. Ordinary parse still requires a source; explicit primary-source updates replace the old primary, retain cache, and preserve old owners after invalid update argv.",
+      "source_markers": []
+    },
+    "preset_output_hub_artifact_order": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/startup_source.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "startup_source::tests::preset_hub_artifact_kind_selects_direct_argv_or_router_callbacks",
+      "execution_contract": "Actual loopback managed Hub fixture, authored Native CPU executable and preset manifest; fresh discovery/runtime receipt required.",
+      "assertions": "Artifact plan metadata selects direct argv policy for a downloaded executable (real constrained Native token), while an actual preset uses sorted child callbacks and does not prematurely compile a shadowed CLI grammar.",
+      "source_markers": []
+    },
     "hosted_policy_computed_media": {
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
@@ -5978,72 +6598,6 @@
         "browserErrors"
       ]
     },
-    "replay_reader_body_lifetime": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/replay.rs",
-      "target": "lib",
-      "test": "replay::tests::completed_copy_tasks_do_not_refund_unread_http_bodies",
-      "execution_contract": "Real replay byte bodies and Bytes clones; no inference/model claim",
-      "assertions": "Completed copying tasks retain local/global permits through unread bodies and last zero-copy frame clone; exact bytes and final refunds are checked.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "replay_reader_global_pressure": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/replay.rs",
-      "target": "lib",
-      "test": "replay::tests::evicted_reader_owners_bound_global_retention_and_refuse_before_route_work",
-      "execution_contract": "Real replay middleware/router with slow readers; no inference/model claim",
-      "assertions": "Readers of evicted completed streams consume shared capacity; pressure returns 429 before route work, disconnect releases retained owner, and healthy retry preserves bytes.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "replay_reader_offset_refund": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/replay.rs",
-      "target": "lib",
-      "test": "replay::tests::rejected_offsets_refund_both_reader_limits",
-      "execution_contract": "Real replay reader admission and lost byte offsets; no inference/model claim",
-      "assertions": "Rejected truncated offsets refund conversation and shared reader permits.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "replay_reader_capacity_config": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/replay.rs",
-      "target": "lib",
-      "test": "replay::tests::replay_reader_capacity_rejects_semaphore_overflow_before_construction",
-      "execution_contract": "Actual replay constructor and capacity calculation; no runtime generation claim",
-      "assertions": "Unrepresentable shared reader counts reject actionably before constructing a semaphore.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "replay_reader_refused_replacement": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/replay.rs",
-      "target": "lib",
-      "test": "replay::tests::reader_pressure_does_not_cancel_the_existing_active_producer",
-      "execution_contract": "Real replay middleware with a live source byte channel; no inference/model claim",
-      "assertions": "Exhausted global reader capacity rejects same-ID POST before route work while preserving the original producer channel, replay entry and exact retained payload.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "replay_reader_server_configuration": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/state.rs",
-      "target": "lib",
-      "test": "state::replay_configuration_tests::replay_reader_limit_is_validated_with_server_configuration",
-      "execution_contract": "Actual ServerConfig validation; no inference/model claim",
-      "assertions": "An unrepresentable global replay reader limit fails configuration validation with the named field and actionable correction.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
     "generic_metrics_ssa_rates": {
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/pipeline/execution_observation.rs",
@@ -6308,395 +6862,27 @@
         "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
       ]
     },
-    "startup_constraint_cli": {
+    "preset_output_empty_schema_native_http": {
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/cli.rs",
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml",
       "target": "lib",
-      "test": "cli::tests::startup_output_constraint_last_option_wins_and_validates",
-      "execution_contract": "CLI parser/configuration only",
-      "assertions": "All sixteen ordered pairs of the four options, including repeats of the same flag, select the last value through the real server configuration builder; malformed schema rejects before bind.",
-      "source_markers": [
-        "startup_output_constraint_last_option_wins_and_validates"
-      ]
+      "test": "cli::tests::preset_cli_empty_schema_keeps_raw_scalar_and_chat_object_semantics",
+      "execution_contract": "Source definition; fresh exact-revision positive discovery/execution required.",
+      "assertions": "Actual Native CPU direct CLI and per-model INI {} defaults preserve authored /props schema. The raw highest-logit non-JSON hello candidate is masked: native/legacy buffered and SSE select scalar7, while chat selects object{}. Explicit wire{} and type:object remain object constraints on all three routes. Configured none, ngram-map-k and ngram-map-k4v each preserve their /props selection alongside the schema; constrained biased requests must omit speculative draft counters rather than claim raw-row verification.",
+      "source_markers": []
     },
-    "startup_constraint_files": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_constraint_files_are_bounded_utf8_and_report_paths",
-      "execution_contract": "Bounded local file loading; no model execution",
-      "assertions": "Readable schema file succeeds; malformed grammar/schema, missing/non-UTF8/oversized files report the flag and source path.",
-      "source_markers": [
-        "startup_constraint_files_are_bounded_utf8_and_report_paths"
-      ]
-    },
-    "startup_constraint_short_file": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_schema_file_short_option_is_normalized_before_clap",
-      "execution_contract": "CLI argument normalization only",
-      "assertions": "Upstream -jf spelling resolves to --json-schema-file before clap parsing.",
-      "source_markers": [
-        "startup_schema_file_short_option_is_normalized_before_clap"
-      ]
-    },
-    "startup_constraint_invalid": {
+    "preset_output_empty_schema_lowering": {
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/output_defaults.rs",
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml",
       "target": "lib",
-      "test": "output_defaults::tests::startup_constraints_reject_impossible_or_malformed_documents",
-      "execution_contract": "Startup constraint compiler validation; no model execution",
-      "assertions": "Impossible/malformed schema and malformed GBNF reject actionably.",
-      "source_markers": [
-        "startup_constraints_reject_impossible_or_malformed_documents"
-      ]
-    },
-    "startup_constraint_schema_precedence": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_schema_obeys_explicit_request_and_tool_precedence",
-      "execution_contract": "Raw request lowering; no model execution",
-      "assertions": "Schema fallback preserves explicit response_format presence, nonempty grammar/schema and active tools; tool_choice:none permits fallback.",
-      "source_markers": [
-        "startup_schema_obeys_explicit_request_and_tool_precedence"
-      ]
-    },
-    "startup_constraint_user_grammar": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_user_grammar_survives_empty_grammar_and_plain_text_requests",
-      "execution_contract": "Raw request lowering; no model execution",
-      "assertions": "User grammar survives empty grammar and text/null response formats; malformed request values remain visible to validation.",
-      "source_markers": [
-        "startup_user_grammar_survives_empty_grammar_and_plain_text_requests"
-      ]
-    },
-    "startup_constraint_native_empty": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::native_empty_grammar_retains_startup_constraint_and_ignores_request_schema",
-      "execution_contract": "Native parameter selection only; no model execution",
-      "assertions": "Empty native grammar preserves startup grammar/schema and takes precedence over a request schema.",
-      "source_markers": [
-        "native_empty_grammar_retains_startup_constraint_and_ignores_request_schema"
-      ]
-    },
-    "startup_constraint_native_null": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_native_null_schema_selects_any_object_even_without_a_default",
-      "execution_contract": "Native parameter selection only; no model execution",
-      "assertions": "Explicit native null schema selects any JSON object, with and without an operator default.",
-      "source_markers": [
-        "startup_native_null_schema_selects_any_object_even_without_a_default"
-      ]
-    },
-    "startup_constraint_transports": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "routes::transports::transport_tests::startup_schema_flows_through_protocol_translation_and_text_overrides_it",
-      "execution_contract": "Responses/Anthropic request translation; no model execution",
-      "assertions": "Translated requests inherit schema while Responses text.format:text opts out.",
-      "source_markers": [
-        "startup_schema_flows_through_protocol_translation_and_text_overrides_it"
-      ]
-    },
-    "startup_constraint_native_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/tests.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "tests::llama_compat::startup_schema_constrains_real_generation_and_explicit_requests_override_it",
-      "execution_contract": "Real tiny ONNX fixture through the default Native backend and in-process HTTP; a matching fresh revision-bound execution receipt is required",
-      "assertions": "Five protocols exercise startup schema, explicit schema override, native-versus-chat null semantics and byte-exact SSE under opposing logits; raw grammar presence wins over even an impossible schema with and without operator defaults; props reports the resolved schema.",
-      "source_markers": [
-        "startup_schema_constrains_real_generation_and_explicit_requests_override_it"
-      ]
-    },
-    "startup_constraint_native_presence": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_native_grammar_presence_ignores_schema_with_and_without_defaults",
-      "execution_contract": "Native request lowering only; no model execution",
-      "assertions": "Grammar field presence ignores the competing schema for empty/null/nonempty grammar, with and without an operator default; empty grammar inherits the operator constraint.",
-      "source_markers": [
-        "startup_native_grammar_presence_ignores_schema_with_and_without_defaults"
-      ]
-    },
-    "startup_constraint_captured_files": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_constraint_file_payload_is_captured_at_parse_without_reopening",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Parsed file content is immutable after modification/deletion; server configuration never reopens a captured file.",
-      "source_markers": [
-        "startup_constraint_file_payload_is_captured_at_parse_without_reopening"
-      ]
-    },
-    "startup_constraint_non_utf8_paths": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_constraint_file_parser_preserves_non_utf8_paths",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Unix non-UTF8 argument bytes reach the contextual file reader rather than being rejected as UTF-8 CLI arguments. Linux additionally loads a real non-UTF8-named file; that successful-file branch requires Linux execution and is not established by macOS results.",
-      "source_markers": [
-        "startup_constraint_file_parser_preserves_non_utf8_paths"
-      ]
-    },
-    "startup_constraint_eager_occurrences": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_invalid_occurrences_fail_before_later_overrides_in_every_position",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Each JSON Schema occurrence is compiled and each file is read before later overrides, including early, middle and final invalid values.",
-      "source_markers": [
-        "startup_invalid_occurrences_fail_before_later_overrides_in_every_position"
-      ]
-    },
-    "startup_constraint_grammar_callback": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/cli.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "cli::tests::startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Malformed captured GBNF may be replaced by a later valid option; only the final selected grammar compiles, with retained source path.",
-      "source_markers": [
-        "startup_shadowed_malformed_grammar_text_is_not_compiled_but_final_winner_is"
-      ]
-    },
-    "startup_constraint_native_format": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_native_response_format_does_not_override_selected_operator_constraint",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Raw response_format cannot replace a selected native startup constraint; without an operator default the existing extension remains available.",
-      "source_markers": [
-        "startup_native_response_format_does_not_override_selected_operator_constraint"
-      ]
-    },
-    "startup_constraint_trusted_owner": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/output_defaults.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "output_defaults::tests::startup_default_owner_cannot_be_supplied_by_request_json",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Client JSON cannot forge internal selected-constraint ownership or its source origin.",
-      "source_markers": [
-        "startup_default_owner_cannot_be_supplied_by_request_json"
-      ]
-    },
-    "startup_constraint_error_context": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/mod.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "routes::overload_tests::startup_constraint_context_preserves_error_class_and_retry_once",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Selected startup context is appended once while status, error class and retry information remain unchanged.",
-      "source_markers": [
-        "startup_constraint_context_preserves_error_class_and_retry_once"
-      ]
-    },
-    "startup_constraint_deferred_origin": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/tests.rs",
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
-      "target": "lib",
-      "test": "tests::llama_compat::startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry",
-      "execution_contract": "Source-linked regression definition; fresh revision-bound execution required",
-      "assertions": "Actual Native CPU requests on five protocols retain deleted-file origin for deferred grammar failure before SSE; explicit valid overrides retry successfully.",
-      "source_markers": [
-        "startup_deferred_lark_error_retains_file_origin_before_sse_and_allows_override_retry"
-      ]
-    },
-    "anthropic_timings_buffered_adapter": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
-      "target": "lib",
-      "test": "routes::transports::transport_tests::anthropic_buffered_timings_preserve_real_source_fields_and_unset_absence",
-      "execution_contract": "Adapter unit definition only; fixed upstream b12855 9a278b02b83d476d7c9758c8c91e32392f896e66; fresh exact-revision execution required.",
-      "assertions": "Messages copies every actual source timing field verbatim, omits unset/null measurements and leaves Responses unchanged.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timings_sse_adapter": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
-      "target": "lib",
-      "test": "routes::transports::transport_tests::anthropic_sse_timings_use_only_committed_final_sample_and_never_message_stop",
-      "execution_contract": "Adapter unit definition only; no synthetic values constitute runtime measurement evidence.",
-      "assertions": "Only committed finish statistics reach message_delta; partial-only/unset timings remain absent; message_stop is exactly its type and never carries timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timings_buffered_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "anthropic_buffered_copies_actual_native_and_reference_generation_timings",
-      "execution_contract": "Real Native CPU and explicit ORT router test definition; source-only until a fresh receipt executes this revision.",
-      "assertions": "Real transformer/KV and authored deterministic head produce three visible world tokens; measured prompt/cache/prediction counts match usage and durations are finite actual samples.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timings_sse_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "anthropic_sse_actual_timings_are_on_final_delta_not_message_stop_or_partial_blocks",
-      "execution_contract": "Real Native CPU and explicit ORT router test definition; ordinary and per-token-stat streams; fresh runtime receipt still required.",
-      "assertions": "Final message_delta has actual measured timings and correct usage/content, while message_stop and partial/content/start events contain no timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "protocol_timing_publication": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/sse.rs",
-      "target": "lib",
-      "test": "sse::measured_delta_tests::measured_deltas_publish_immediately_with_only_the_last_actual_chunk_measured",
-      "execution_contract": "Unit sender definition; no model inference or synthetic sample is runtime evidence.",
-      "assertions": "Actual reasoning/text batches publish immediately, only the final actual chunk carries its sample, unset stays absent and no delta never creates a timing-only frame.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_sse_timings_adapter": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/transports.rs",
-      "target": "lib",
-      "test": "routes::transports::transport_tests::responses_sse_timings_belong_to_last_actual_partial_and_completed_event_data",
-      "execution_contract": "Adapter definition against fixed 9a278b02 server-task.cpp; fresh exact-revision execution required.",
-      "assertions": "Partial stats appear only on the last actual event; completed stats stay at event data top level, never in response; unset/null/partial-only data do not fabricate terminal statistics.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_sse_timings_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/protocol_timings_http.rs",
-      "target": "test:protocol_timings_http",
-      "test": "responses_sse_copies_real_native_and_reference_timings_at_event_data_only",
-      "execution_contract": "Real Native CPU and explicit ORT HTTP definition, ordinary/per-token and buffered/SSE; runtime receipt pending.",
-      "assertions": "Three authored visible tokens produce measured counts1/2/3 on real text deltas, actual final statistics and proper finite-budget terminal; buffered response and nested response never gain timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_single_token_channel_timings": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_one_selected_token_measures_only_the_last_reasoning_and_text_delta",
-      "execution_contract": "Real Native transformer/KV fixture with one authored combined reasoning/text token then EOS; fresh execution required.",
-      "assertions": "One selected token emits reasoning then text; only the last real text event carries its predicted_n1 sample; actual completed timings count2 and no EOS-only/timing-only event appears.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_tool_timings_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_anthropic_required_and_auto_tools_preserve_typed_lifecycle",
-      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
-      "assertions": "Actual buffered and final message_delta measurements match usage for one/two committed calls; message_stop and partial blocks stay unmeasured.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_tool_timings_http": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_required_and_auto_tools_preserve_typed_lifecycle",
-      "execution_contract": "Real Native required/auto tool router definition; source links are not executed evidence.",
-      "assertions": "Actual tool batch sample is on the last arguments delta, terminal sample is on completed data top level, and buffered/nested response remain without timings.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "responses_timing_live_cancel": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_responses_live_cancel_releases_worker_without_success_terminal",
-      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
-      "assertions": "First real reasoning delta already carries actual positive selected count while worker remains live; cancellation emits no success terminal, releases ownership and permits same-worker retry.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "anthropic_timing_live_cancel": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/tests/alternate_lifecycle.rs",
-      "target": "test:alternate_lifecycle",
-      "test": "native_anthropic_live_cancel_releases_worker_without_success_terminal",
-      "execution_contract": "Actual Native producer cancellation definition with timings_per_token enabled; fresh receipt required.",
-      "assertions": "Timed source deltas remain promptly observable, but cancelled Messages emits no final message_delta/message_stop success or fabricated terminal timings and permits healthy retry.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
-    },
-    "protocol_tool_timing_sender": {
-      "kind": "rust",
-      "source": "crates/onnx-genai-server/src/routes/completions.rs",
-      "target": "lib",
-      "test": "routes::completions::measured_tool_delivery_tests::committed_tool_delivery_preserves_final_measurement_and_unset_absence",
-      "execution_contract": "Unit committed tool sender definition; synthetic measurements are not runtime evidence.",
-      "assertions": "Tool final chunk always retains the actual optional measurement; only requested final actual arguments delta carries a partial batch sample, prefix/name chunks stay unmeasured and absent source remains absent.",
-      "source_markers": [],
-      "package": "onnx-genai-server",
-      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+      "test": "output_defaults::tests::startup_empty_schema_preserves_raw_any_and_chat_object_contracts",
+      "execution_contract": "Source definition; fresh exact-revision positive discovery/execution required.",
+      "assertions": "Startup raw empty schema remains authored{}; only a selected native default lowers to standard-equivalent true. Chat and explicit wire empty documents retain object normalization; explicit type:object stays an object constraint.",
+      "source_markers": []
     },
     "ngram_map_cli_config": {
       "kind": "rust",
