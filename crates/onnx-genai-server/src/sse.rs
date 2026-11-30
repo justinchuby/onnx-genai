@@ -215,6 +215,26 @@ pub(crate) async fn send_stream_chunk(
         .context("stream receiver closed")
 }
 
+/// Publish one actual token or committed publication batch without delaying it.
+/// Only the last real delta carries its actual measurement; an empty batch
+/// never manufactures a timing-only event.
+pub(crate) async fn send_measured_chat_deltas(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    chunks: impl IntoIterator<Item = ChatCompletionChunk>,
+    sample: Option<onnx_genai_engine::GenerationTimings>,
+) -> anyhow::Result<()> {
+    let mut chunks = chunks.into_iter().peekable();
+    while let Some(mut chunk) = chunks.next() {
+        chunk = chunk.with_timings(if chunks.peek().is_none() {
+            sample
+        } else {
+            None
+        });
+        send_stream_chunk(tx, chunk).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn send_completion_stream_chunk(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     chunk: CompletionChunk,
@@ -955,20 +975,69 @@ impl CompletionChunk {
     }
 }
 
-pub(crate) fn timing_chunk(
-    id: &str,
-    created: u64,
-    model: &str,
-    sample: onnx_genai_engine::GenerationTimings,
-) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.into(),
-        object: "chat.completion.chunk",
-        created,
-        model: model.into(),
-        choices: Vec::new(),
-        nxrt_prompt_tokens: None,
-        prompt_progress: None,
-        timings: Some(crate::timings::render(sample)),
+#[cfg(test)]
+mod measured_delta_tests {
+    use super::*;
+    use axum::{body::to_bytes, response::IntoResponse};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn measured_deltas_publish_immediately_with_only_the_last_actual_chunk_measured() {
+        let sample = onnx_genai_engine::GenerationTimings {
+            speculative: None,
+            prompt_tokens: 2,
+            cached_prompt_tokens: 1,
+            generated_tokens: 3,
+            prompt_elapsed: Duration::from_millis(4),
+            generation_elapsed: Duration::from_millis(5),
+        };
+        for sample in [None, Some(sample)] {
+            let (tx, mut rx) = mpsc::channel(8);
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                send_measured_chat_deltas(
+                    &tx,
+                    [
+                        reasoning_chunk("x", 1, "m", "think".into()),
+                        content_chunk("x", 1, "m", "answer".into(), None),
+                    ],
+                    sample,
+                ),
+            )
+            .await
+            .expect("an actual publication must not wait for another token")
+            .unwrap();
+            let events = [
+                rx.try_recv().unwrap().unwrap(),
+                rx.try_recv().unwrap().unwrap(),
+            ];
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let response = axum::response::Sse::new(tokio_stream::iter(
+                events.into_iter().map(Ok::<_, Infallible>),
+            ))
+            .into_response();
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let values = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert!(values[0].get("timings").is_none());
+            assert_eq!(
+                values[1].get("timings"),
+                sample.map(crate::timings::render).as_ref()
+            );
+            send_measured_chat_deltas(&tx, std::iter::empty(), sample)
+                .await
+                .unwrap();
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "no real delta must not manufacture a timing-only event"
+            );
+        }
     }
 }

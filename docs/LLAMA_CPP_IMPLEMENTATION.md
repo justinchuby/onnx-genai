@@ -2894,6 +2894,36 @@ all 11 replay cases and the separate configuration guard. Server all-target Clip
 Broader browser, device-state rollback and retention-pressure combinations
 remain tracked in the behavioral acceptance matrix.
 
+## Responses and Anthropic measured stream timings
+
+The fixed [b12855 source](https://github.com/ggml-org/llama.cpp/commit/9a278b02b83d476d7c9758c8c91e32392f896e66)
+adds `timings` to buffered `/v1/messages` and the final SSE `message_delta`
+when execution statistics are set. `message_stop` remains a type-only event.
+Messages partial/start/content events do not acquire this final timing object.
+
+The same fixed source already puts Responses SSE statistics at the event data
+level: the last actual partial event carries its partial sample, and the final
+`response.completed` event carries the final sample beside `response`, never
+inside it. The existing finite-budget `response.incomplete` terminal follows the
+same placement. Buffered Responses intentionally remains without timings.
+
+Canonical chat publishers attach each actual token or committed output batch's
+measurement to its last real delta. They publish immediately rather than waiting
+for another token, and never manufacture a timing-only event when no text,
+reasoning or tool delta exists. This applies to visible/private channel splits,
+committed tools and deferred logprob output. Hidden or control selections still
+contribute to the final actual measurement. Raw/native completion timing frames
+are unchanged. Both adapters copy the engine-owned objects verbatim; no duration,
+count, rate or speculative statistic is recomputed. Missing statistics remain
+absent, and intermediate samples cannot stand in for missing final statistics.
+
+Source-linked sender/adapter tests cover immediate multi-delta publication,
+unset/null source statistics and final placement. Real Native CPU and explicit
+ORT HTTP definitions cover ordinary/per-token buffered/SSE output; Native tool,
+combined reasoning/text-token and live cancellation cases cover the actual
+producer boundaries. A fresh revision-bound receipt is required for execution
+claims; these definitions establish no browser/GPU or all-model/template parity.
+The existing timing renderer and first-token accounting semantics are unchanged.
 ## Startup output constraints (b12853)
 
 The startup options `--grammar`, `--grammar-file`, `-j/--json-schema` and

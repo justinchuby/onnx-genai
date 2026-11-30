@@ -1106,35 +1106,27 @@ async fn stream_chat_completion(
                 event = driver_rx.recv() => event,
             } {
                 Some(DriverEvent::Token(token)) => {
-                    if request
+                    let sample = request
                         .extensions
                         .get("timings_per_token")
                         .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                        && let Some(sample) = token.timings
-                    {
-                        send_stream_chunk(
-                            &tx,
-                            crate::sse::timing_chunk(&id, created, &model, sample),
-                        )
-                        .await?;
-                    }
+                        .filter(|enabled| *enabled)
+                        .and(token.timings);
                     let revealed = match channel_gate.push_text(&token.text) {
                         Ok(delta) => delta,
                         Err(error) => break Err(StreamOutputFailure::Projection(error)),
                     };
-                    if !revealed.reasoning.is_empty() {
-                        send_stream_chunk(
-                            &tx,
-                            reasoning_chunk(&id, created, &model, revealed.reasoning),
-                        )
-                        .await?;
-                    }
-                    let content = revealed.content;
-                    if requested_top_logprobs.is_none() && !content.is_empty() {
-                        send_stream_chunk(&tx, content_chunk(&id, created, &model, content, None))
-                            .await?;
-                    }
+                    let reasoning = (!revealed.reasoning.is_empty())
+                        .then(|| reasoning_chunk(&id, created, &model, revealed.reasoning));
+                    let content = (requested_top_logprobs.is_none()
+                        && !revealed.content.is_empty())
+                    .then(|| content_chunk(&id, created, &model, revealed.content, None));
+                    crate::sse::send_measured_chat_deltas(
+                        &tx,
+                        [reasoning, content].into_iter().flatten(),
+                        sample,
+                    )
+                    .await?;
                 }
                 Some(DriverEvent::PromptProgress(progress)) => {
                     if request
@@ -1175,6 +1167,13 @@ async fn stream_chat_completion(
                         &result,
                         requested_top_logprobs,
                         &projection,
+                        (request
+                            .extensions
+                            .get("timings_per_token")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true))
+                        .then_some(result.timings)
+                        .flatten(),
                     )
                     .await?
                     {
@@ -1202,18 +1201,23 @@ async fn stream_chat_completion(
                             return Ok(());
                         }
                     };
-                    if !remaining.reasoning.is_empty() {
-                        send_stream_chunk(
-                            &tx,
-                            reasoning_chunk(&id, created, &model, remaining.reasoning),
-                        )
-                        .await?;
-                    }
-                    let content = remaining.content;
-                    if !content.is_empty() {
-                        send_stream_chunk(&tx, content_chunk(&id, created, &model, content, None))
-                            .await?;
-                    }
+                    let reasoning = (!remaining.reasoning.is_empty())
+                        .then(|| reasoning_chunk(&id, created, &model, remaining.reasoning));
+                    let content = (!remaining.content.is_empty())
+                        .then(|| content_chunk(&id, created, &model, remaining.content, None));
+                    let sample = (request
+                        .extensions
+                        .get("timings_per_token")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true))
+                    .then_some(result.timings)
+                    .flatten();
+                    crate::sse::send_measured_chat_deltas(
+                        &tx,
+                        [reasoning, content].into_iter().flatten(),
+                        sample,
+                    )
+                    .await?;
                     send_stream_chunk(
                         &tx,
                         crate::sse::done_chunk_with_stop(
@@ -1290,18 +1294,18 @@ async fn stream_declared_tool_chat_completion(
             event = driver_rx.recv() => event,
         } {
             Some(DriverEvent::Token(token)) => {
-                if timings_per_token && let Some(sample) = token.timings {
-                    send_stream_chunk(tx, crate::sse::timing_chunk(id, created, model, sample))
-                        .await?;
-                }
                 let revealed = match channel_gate.push_text(&token.text) {
                     Ok(delta) => delta,
                     Err(error) => break Err(StreamOutputFailure::Projection(error)),
                 };
-                if !revealed.reasoning.is_empty() {
-                    send_stream_chunk(tx, reasoning_chunk(id, created, model, revealed.reasoning))
-                        .await?;
-                }
+                let reasoning = (!revealed.reasoning.is_empty())
+                    .then(|| reasoning_chunk(id, created, model, revealed.reasoning));
+                crate::sse::send_measured_chat_deltas(
+                    tx,
+                    reasoning,
+                    timings_per_token.then_some(token.timings).flatten(),
+                )
+                .await?;
                 buffered_text.push_str(&revealed.content);
             }
             Some(DriverEvent::PromptProgress(progress)) => {
@@ -1340,15 +1344,20 @@ async fn stream_declared_tool_chat_completion(
                 }
             };
             let tool_calls = committed_chat_tool_calls(&result);
-            if (requested_top_logprobs.is_none() || tool_calls.is_some())
-                && !remaining.reasoning.is_empty()
-            {
-                send_stream_chunk(tx, reasoning_chunk(id, created, model, remaining.reasoning))
-                    .await?;
-            }
+            let reasoning = ((requested_top_logprobs.is_none() || tool_calls.is_some())
+                && !remaining.reasoning.is_empty())
+            .then(|| reasoning_chunk(id, created, model, remaining.reasoning));
             buffered_text.push_str(&remaining.content);
             if let Some(tool_calls) = tool_calls {
-                send_tool_call_deltas(tx, response, tool_calls).await?;
+                send_tool_call_deltas(
+                    tx,
+                    response,
+                    tool_calls,
+                    result.timings,
+                    timings_per_token,
+                    reasoning,
+                )
+                .await?;
             } else if let Some(requested_top_logprobs) = requested_top_logprobs {
                 if !send_chat_logprob_chunks(
                     tx,
@@ -1356,6 +1365,7 @@ async fn stream_declared_tool_chat_completion(
                     &result,
                     requested_top_logprobs,
                     projection,
+                    timings_per_token.then_some(result.timings).flatten(),
                 )
                 .await?
                 {
@@ -1375,10 +1385,14 @@ async fn stream_declared_tool_chat_completion(
                 )
                 .await?;
             } else {
-                if !buffered_text.is_empty() {
-                    send_stream_chunk(tx, content_chunk(id, created, model, buffered_text, None))
-                        .await?;
-                }
+                let content = (!buffered_text.is_empty())
+                    .then(|| content_chunk(id, created, model, buffered_text, None));
+                crate::sse::send_measured_chat_deltas(
+                    tx,
+                    [reasoning, content].into_iter().flatten(),
+                    timings_per_token.then_some(result.timings).flatten(),
+                )
+                .await?;
                 send_stream_chunk(
                     tx,
                     crate::sse::done_chunk_with_stop(
@@ -3425,6 +3439,7 @@ async fn send_chat_logprob_chunks(
     result: &GenerateResult,
     requested_top_logprobs: usize,
     projection: &ChatProjection,
+    sample: Option<onnx_genai_engine::GenerationTimings>,
 ) -> anyhow::Result<bool> {
     let (id, created, model) = response;
     let logprobs = chat_logprobs(result, Some(requested_top_logprobs))?
@@ -3459,8 +3474,14 @@ async fn send_chat_logprob_chunks(
             return Ok(false);
         }
     };
+    let last_visible = stream_text.iter().rposition(|text| !text.is_empty());
     if !reasoning.is_empty() {
-        send_stream_chunk(tx, reasoning_chunk(id, created, model, reasoning)).await?;
+        send_stream_chunk(
+            tx,
+            reasoning_chunk(id, created, model, reasoning)
+                .with_timings(if last_visible.is_none() { sample } else { None }),
+        )
+        .await?;
     }
     let visible_text = stream_text;
     for (index, content) in visible_text.into_iter().enumerate() {
@@ -3474,7 +3495,12 @@ async fn send_chat_logprob_chunks(
                 Some(ChatLogprobs {
                     content: vec![logprobs.content[index].clone()],
                 }),
-            ),
+            )
+            .with_timings(if last_visible == Some(index) {
+                sample
+            } else {
+                None
+            }),
         )
         .await?;
     }
@@ -3535,12 +3561,24 @@ async fn send_tool_call_deltas(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str),
     tool_calls: Vec<ChatMessageToolCall>,
+    sample: Option<onnx_genai_engine::GenerationTimings>,
+    per_token: bool,
+    reasoning: Option<crate::sse::ChatCompletionChunk>,
 ) -> anyhow::Result<()> {
     let (id, created, model) = response;
-    for chunk in tool_call_delta_chunks(id, created, model, tool_calls) {
-        send_stream_chunk(tx, chunk).await?;
-    }
-    send_stream_chunk(tx, done_chunk(id, created, model, "tool_calls")).await
+    crate::sse::send_measured_chat_deltas(
+        tx,
+        reasoning
+            .into_iter()
+            .chain(tool_call_delta_chunks(id, created, model, tool_calls)),
+        per_token.then_some(sample).flatten(),
+    )
+    .await?;
+    send_stream_chunk(
+        tx,
+        done_chunk(id, created, model, "tool_calls").with_timings(sample),
+    )
+    .await
 }
 
 fn completion_id() -> Result<String, ApiError> {
@@ -4722,5 +4760,70 @@ mod completion_delivery_tests {
             .unwrap();
         drop(released);
         assert!(source.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod measured_tool_delivery_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn committed_tool_delivery_preserves_final_measurement_and_unset_absence() {
+        let measured = onnx_genai_engine::GenerationTimings {
+            speculative: None,
+            prompt_tokens: 3,
+            cached_prompt_tokens: 0,
+            generated_tokens: 2,
+            prompt_elapsed: std::time::Duration::from_millis(4),
+            generation_elapsed: std::time::Duration::from_millis(5),
+        };
+        for sample in [None, Some(measured)] {
+            for per_token in [false, true] {
+                let call: ChatMessageToolCall = serde_json::from_value(serde_json::json!({"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}})).unwrap();
+                let (tx, mut rx) = mpsc::channel(8);
+                send_tool_call_deltas(
+                    &tx,
+                    ("x", 1, "m"),
+                    vec![call],
+                    sample,
+                    per_token,
+                    Some(reasoning_chunk("x", 1, "m", "think".into())),
+                )
+                .await
+                .unwrap();
+                let mut events = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+                let response = Sse::new(tokio_stream::iter(events)).into_response();
+                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                let values = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(values.len(), 4);
+                assert!(
+                    values[..2]
+                        .iter()
+                        .all(|value| value.get("timings").is_none())
+                );
+                assert_eq!(
+                    values[2].get("timings"),
+                    per_token
+                        .then_some(sample)
+                        .flatten()
+                        .map(crate::timings::render)
+                        .as_ref()
+                );
+                assert_eq!(values[3]["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(
+                    values[3].get("timings"),
+                    sample.map(crate::timings::render).as_ref()
+                );
+            }
+        }
     }
 }
